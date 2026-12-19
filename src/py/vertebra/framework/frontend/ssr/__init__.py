@@ -37,9 +37,9 @@ from vertebra.framework.frontend.ssr._ipc import (
     StdioIPCTransport,
 )
 from vertebra.framework.plugins import InitPlugin
+from vertebra.utils.concurrency import SyncPool
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json
-from vertebra.utils.sync_tools import SyncPool
 
 if TYPE_CHECKING:
     from vertebra.framework.config import AppConfig

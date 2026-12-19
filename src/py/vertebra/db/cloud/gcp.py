@@ -11,8 +11,6 @@ from enum import IntEnum
 from typing import Any, ClassVar, Self
 from urllib.parse import parse_qs, urlparse
 
-import anyio
-
 from vertebra._vertebra import encode_alloydb_metadata_exchange as _native_encode_alloydb_metadata_exchange
 from vertebra.db.cloud._common import (
     DEFAULT_CONNECTOR_RETRY_COUNT,
@@ -27,6 +25,7 @@ from vertebra.db.cloud._common import (
     validate_connector_retry_config,
 )
 from vertebra.typing import FrozenBaseStruct
+from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 __all__ = (
@@ -425,7 +424,7 @@ class AsyncAlloyDBDialer(_BaseAlloyDBDialer):
 
     def __init__(self, config: AlloyDBConfig, *, token_cache: Any = None) -> None:
         super().__init__(config, token_cache=token_cache, default_cache_cls_name="AsyncGcpTokenCache")
-        self._refresh_lock = anyio.Lock()
+        self._refresh_lock = asyncio.Lock()
 
     async def refresh_client_cert(
         self,
@@ -474,8 +473,8 @@ class AsyncAlloyDBDialer(_BaseAlloyDBDialer):
                     self.decode_metadata_exchange_response(header + body)
                 except BaseException:
                     writer.close()
-                    with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
-                        await writer.wait_closed()
+                    with contextlib.suppress(Exception):
+                        await shield_cleanup(writer.wait_closed())
                     raise
                 else:
                     return reader, writer
@@ -715,7 +714,7 @@ class AsyncCloudSQLDialer(_BaseCloudSQLDialer):
 
     def __init__(self, config: CloudSQLConfig, *, token_cache: Any = None) -> None:
         super().__init__(config, token_cache=token_cache, default_cache_cls_name="AsyncGcpTokenCache")
-        self._refresh_lock = anyio.Lock()
+        self._refresh_lock = asyncio.Lock()
 
     async def refresh_certificate(
         self,

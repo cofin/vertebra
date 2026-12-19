@@ -129,6 +129,8 @@ class HubStreamBroker(SseStreamBroker):
         self._outbox: deque[tuple[str, _LogEntry]] = deque()
         self._wake: asyncio.Event | None = None
         self._writer: asyncio.Task[None] | None = None
+        self._kick_handle: asyncio.Handle | None = None
+        self._closed = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self.dropped = 0
         with _routes_lock:
@@ -341,7 +343,15 @@ class HubStreamBroker(SseStreamBroker):
 
     async def aclose(self, timeout: float = 2.0) -> None:
         """Flush queued shared-log writes for up to ``timeout`` seconds, then stop the writer."""
+        self._closed = True
+        kick_handle = self._kick_handle
+        if kick_handle is not None:
+            kick_handle.cancel()
+            self._kick_handle = None
         writer = self._writer
+        if writer is None and self._outbox and self.shared_store is not None:
+            self._start_writer()
+            writer = self._writer
         if writer is None:
             return
         deadline = asyncio.get_running_loop().time() + timeout
@@ -451,16 +461,22 @@ class HubStreamBroker(SseStreamBroker):
                 loop = self._loop
                 if running is not None and (loop is None or loop.is_closed()):
                     self._loop = loop = running
+        if self._closed:
+            return
         if loop is None:
             return
         if loop is running:
-            self._start_writer()
+            if self._kick_handle is None:
+                self._kick_handle = loop.call_soon(self._start_writer)
         elif not loop.is_closed():
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(self._start_writer)
 
     def _start_writer(self) -> None:
         """Ensure the writer and relay tasks run on the current loop, then wake the writer."""
+        self._kick_handle = None
+        if self._closed and not self._outbox:
+            return
         store = self.shared_store
         assert store is not None
         loop = asyncio.get_running_loop()

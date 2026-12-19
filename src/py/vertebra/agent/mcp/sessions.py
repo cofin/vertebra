@@ -6,6 +6,7 @@ atomic calls. Both enforce owner isolation, a fixed session lifetime, a capacity
 a reverse index from resource URI to subscribed sessions.
 """
 
+import asyncio
 import hashlib
 import secrets
 import threading
@@ -14,7 +15,6 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-import anyio
 import msgspec
 
 from vertebra.agent.core.validation import require_non_negative_int, require_positive_finite
@@ -400,7 +400,7 @@ class CacheMCPSessionStore:
         item_key = self._item_key(session_id)
         for attempt in range(_UPDATE_ATTEMPTS):
             if attempt:
-                await anyio.sleep(_UPDATE_RETRY_DELAY_S * attempt)
+                await asyncio.sleep(_UPDATE_RETRY_DELAY_S * attempt)
             current = await self._load_session(session_id)
             if current is None or current.owner_id != owner_id:
                 return None

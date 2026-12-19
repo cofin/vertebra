@@ -7,7 +7,6 @@ from typing import Any
 from urllib.parse import urlparse
 from uuid import uuid4
 
-import anyio
 import click
 
 from vertebra.agent.a2a.models import Message, TextPart
@@ -17,6 +16,7 @@ from vertebra.agent.acp.models import ACPSessionUpdate
 from vertebra.agent.services import AgentServices
 from vertebra.cli.ai._helpers import fetch_remote_json
 from vertebra.cli.plugin_registry import app_options, command_app_options_provided, resolve_command_env
+from vertebra.utils.concurrency import run_async
 from vertebra.utils.http_client import AsyncHttpClient
 from vertebra.utils.serializers import encode_json_bytes, format_json, to_json_builtins
 
@@ -112,8 +112,8 @@ def _send_acp(
 ) -> None:
     resolved_cwd = str(Path(cwd).expanduser().resolve()) if cwd is not None else str(Path.cwd())
     try:
-        payload = anyio.run(
-            lambda: _run_acp_prompt(
+        payload = run_async(
+            _run_acp_prompt(
                 message=message,
                 url=url,
                 command=command,
@@ -264,7 +264,7 @@ def _send_a2a(
             metadata={"skill_id": skill_id} if skill_id else None,
         )
         try:
-            task = anyio.run(_send_local_a2a_message, service, a2a_message, tenant or "")
+            task = run_async(_send_local_a2a_message(service, a2a_message, tenant or ""))
         except Exception as exc:
             msg = f"A2A SendMessage failed: {exc}"
             raise click.ClickException(msg) from exc

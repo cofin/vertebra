@@ -5,19 +5,17 @@ incrementally and concurrently over standard I/O pipes with request cancellation
 session notification relay.
 """
 
+import asyncio
 import contextlib
 import sys
 import uuid
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
-import anyio
-import anyio.lowlevel
-import anyio.to_thread
-
 from vertebra.agent.core.awaitables import aclose_quietly
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.mcp.sse_text import sse_events
+from vertebra.utils.concurrency import CancelScope, TaskGroup, checkpoint, run_sync
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
@@ -40,10 +38,10 @@ async def run_stdio_server(
     service.require_python_streams()
     session_context = context if context is not None else AgentContext(session_id=f"stdio-{uuid.uuid4().hex}")
     write_fn = stdout if stdout is not None else _default_stdout_writer
-    write_lock = anyio.Lock()
-    active_scopes: dict[tuple[type[str] | type[int], str | int], anyio.CancelScope] = {}
+    write_lock = asyncio.Lock()
+    active_scopes: dict[tuple[type[str] | type[int], str | int], CancelScope] = {}
     relay_started = False
-    relay_scope: anyio.CancelScope | None = None
+    relay_scope: CancelScope | None = None
     created_session_id: str | None = None
     created_owner_id = service.caller_owner(session_context)
 
@@ -56,7 +54,7 @@ async def run_stdio_server(
     async def _relay_session_notifications(session_id: str, owner_id: str | None) -> None:
         nonlocal relay_scope
         stream = cast("AsyncIterator[bytes]", await service.open_session_stream(session_id, owner_id=owner_id))
-        with anyio.CancelScope() as scope:
+        async with CancelScope() as scope:
             relay_scope = scope
             try:
                 async for chunk in stream:
@@ -66,13 +64,13 @@ async def run_stdio_server(
             finally:
                 await aclose_quietly(stream)
 
-    async with anyio.create_task_group() as session_tg:
+    async with TaskGroup() as session_tg:
 
         async def _dispatch_frame(line: bytes, decoded: Any) -> None:
             nonlocal relay_started, created_session_id, created_owner_id
             req_key = _extract_request_key(decoded)
             resp: bytes | None = None
-            with anyio.CancelScope() as scope:
+            async with CancelScope() as scope:
                 if req_key is not None:
                     active_scopes[req_key] = scope
                 try:
@@ -133,19 +131,19 @@ async def run_stdio_server(
 
             request_tg.start_soon(_dispatch_frame, line, decoded)
 
-        async with anyio.create_task_group() as request_tg:
+        async with TaskGroup() as request_tg:
             if stdin is not None:
                 async for raw_line in stdin:
                     await _handle_line(raw_line)
             else:
                 while True:
-                    raw_line = await anyio.to_thread.run_sync(sys.stdin.buffer.readline)
+                    raw_line = await run_sync(sys.stdin.buffer.readline)
                     if not raw_line:
                         break
                     await _handle_line(raw_line)
 
         if relay_started and created_session_id is not None:
-            await anyio.lowlevel.checkpoint()
+            await checkpoint()
             if relay_scope is not None:
                 relay_scope.cancel()
             service.close_session_stream(created_session_id)
@@ -183,4 +181,4 @@ async def _default_stdout_writer(data: bytes) -> None:
         sys.stdout.buffer.write(b"\n")
         sys.stdout.buffer.flush()
 
-    await anyio.to_thread.run_sync(_write)
+    await run_sync(_write)

@@ -11,7 +11,6 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import urlencode, urlsplit
 
-import anyio
 import msgspec
 
 from vertebra._vertebra import AsyncHttpClient, Request
@@ -65,6 +64,7 @@ from vertebra.cache.keys import resolve_relative_key_prefix
 from vertebra.framework.routing.router import Route
 from vertebra.framework.security import AuthenticatedPrincipal
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
@@ -268,7 +268,7 @@ class OAuthProxy:
                 elif store.scheme in ("memory", "shm"):
                     store.close()
                 else:
-                    await anyio.to_thread.run_sync(store.close)
+                    await run_sync(store.close)
         finally:
             if isinstance(client, AsyncHttpClient):
                 client.close()
@@ -1373,7 +1373,7 @@ class OAuthProxy:
             return await store.get(key)
         if store.scheme in ("memory", "shm"):
             return store.get(key)
-        return await anyio.to_thread.run_sync(store.get, key)
+        return await run_sync(store.get, key)
 
     async def _cache_set(self, key: str, value: bytes, *, ttl: float | None = None) -> None:
         store = self._cache_store
@@ -1385,7 +1385,7 @@ class OAuthProxy:
         if store.scheme in ("memory", "shm"):
             store.set(key, value, ttl=ttl)
             return
-        await anyio.to_thread.run_sync(functools.partial(store.set, key, value, ttl=ttl))
+        await run_sync(functools.partial(store.set, key, value, ttl=ttl))
 
     async def _cache_add(self, key: str, value: bytes, *, ttl: float | None = None) -> bool:
         store = self._cache_store
@@ -1395,7 +1395,7 @@ class OAuthProxy:
             return await store.add(key, value, ttl=ttl)
         if store.scheme in ("memory", "shm"):
             return store.add(key, value, ttl=ttl)
-        return await anyio.to_thread.run_sync(functools.partial(store.add, key, value, ttl=ttl))
+        return await run_sync(functools.partial(store.add, key, value, ttl=ttl))
 
     async def _cache_delete(self, key: str) -> bool:
         store = self._cache_store
@@ -1405,7 +1405,7 @@ class OAuthProxy:
             return await store.delete(key)
         if store.scheme in ("memory", "shm"):
             return store.delete(key)
-        return await anyio.to_thread.run_sync(store.delete, key)
+        return await run_sync(store.delete, key)
 
     async def _best_effort_cache_delete(self, key: str) -> None:
         try:

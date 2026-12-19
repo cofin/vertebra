@@ -1,5 +1,6 @@
 """Shared AI surface discovery, MCP collection, HTTP JSON, and bot runtime helpers."""
 
+import asyncio
 import hashlib
 import hmac
 import inspect
@@ -8,7 +9,6 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, cast
 from urllib.parse import urlparse, urlsplit, urlunsplit
 
-import anyio
 import click
 import msgspec
 
@@ -26,6 +26,7 @@ from vertebra.agent.services import AgentServices
 from vertebra.agent.stdio import is_litestar_mcp_app
 from vertebra.framework.security import JWKSConfig
 from vertebra.typing import MissingDependencyError, VertebraError
+from vertebra.utils.concurrency import TaskGroup, run_async, shield_cleanup
 from vertebra.utils.http_client import AsyncHttpClient, HttpClientError
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -200,11 +201,11 @@ def collect_mcp_skills(app: Any, app_path: str) -> list[dict[str, Any]]:
         if catalog is not None and callable(getattr(catalog, "list_skills", None)):
             raw_skills = catalog.list_skills()
             if inspect.isawaitable(raw_skills):
-                raw_skills = anyio.run(_await_value, raw_skills)
+                raw_skills = run_async(_await_value(raw_skills))
         elif catalog is not None and callable(getattr(catalog, "preloaded_skills", None)):
             raw_skills = catalog.preloaded_skills()
             if inspect.isawaitable(raw_skills):
-                raw_skills = anyio.run(_await_value, raw_skills)
+                raw_skills = run_async(_await_value(raw_skills))
         else:
             raw_skills = getattr(plugin, "skills", ()) or ()
         raw_skills = raw_skills or ()
@@ -271,17 +272,20 @@ async def verify_bot_adapters(
 
 async def run_bot_dev_loops(adapters: Sequence[BotAdapter], router: BotRouter) -> None:
     """Run all enabled dev-loop bot adapters concurrently and close them on exit."""
-    stop_event = anyio.Event()
+    stop_event = asyncio.Event()
     try:
-        async with anyio.create_task_group() as tg:
+        async with TaskGroup() as tg:
             for adapter in adapters:
                 tg.start_soon(_run_single_dev_loop, adapter, router, stop_event)
     finally:
         stop_event.set()
-        with anyio.CancelScope(shield=True):
+
+        async def _close_all() -> None:
             for adapter in adapters:
                 await aclose_quietly(adapter)
             await aclose_quietly(router)
+
+        await shield_cleanup(_close_all())
 
 
 def flatten_exception_leaves(exc: BaseException) -> list[BaseException]:
@@ -349,7 +353,7 @@ def fetch_remote_json(
     client_cls: type[AsyncHttpClient] = AsyncHttpClient,
     error_prefix: str = "HTTP request failed",
 ) -> dict[str, Any]:
-    """Execute ``http_json_request`` synchronously via ``anyio.run`` with redacted Click errors."""
+    """Execute ``http_json_request`` synchronously via ``run_async`` with redacted Click errors."""
 
     async def _run() -> dict[str, Any]:
         return await http_json_request(
@@ -362,7 +366,7 @@ def fetch_remote_json(
         )
 
     try:
-        return anyio.run(_run)
+        return run_async(_run())
     except (HttpClientError, ValueError, msgspec.DecodeError, OSError) as exc:
         msg = f"{error_prefix} ({redact_url(url)}): {exc}"
         raise click.ClickException(msg) from exc
@@ -746,7 +750,7 @@ def _status(
 async def _run_single_dev_loop(
     adapter: BotAdapter,
     router: BotRouter,
-    stop_event: anyio.Event,
+    stop_event: asyncio.Event,
 ) -> None:
     try:
         await adapter.run_dev_loop(router, stop_event=stop_event)

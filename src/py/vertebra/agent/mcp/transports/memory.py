@@ -8,7 +8,6 @@ import secrets
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Self, cast
 
-import anyio
 import msgspec
 
 from vertebra import __version__
@@ -37,6 +36,7 @@ from vertebra.agent.mcp.models import (
 )
 from vertebra.agent.mcp.protocol import stateless_request_meta
 from vertebra.agent.mcp.service import MCPCore
+from vertebra.utils.concurrency import fail_after, shield_cleanup
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
@@ -98,13 +98,13 @@ class InMemoryMCPTransport:
         self._progress_handler = progress_handler
         self._on_notification = on_notification
         self._id_counter = itertools.count(1)
-        self._init_lock = anyio.Lock()
+        self._init_lock = asyncio.Lock()
         self._context: AgentContext | None = None
         self._session_id: str | None = None
         self._initial_result: dict[str, Any] | None = None
         self._started_server = False
         self._relay_task: asyncio.Task[None] | None = None
-        self._relay_ready: anyio.Event | None = None
+        self._relay_ready: asyncio.Event | None = None
         self._closed = False
 
     @property
@@ -167,7 +167,7 @@ class InMemoryMCPTransport:
                     "clientInfo": dict(self._client_info),
                 },
             }
-            with anyio.fail_after(self._timeout_s):
+            async with fail_after(self._timeout_s):
                 raw_resp = await self._core.handle_payload(encode_json_bytes(init_payload), ctx)
             if raw_resp is None:
                 raise MCPClientError("In-memory MCP server returned no initialize response")
@@ -329,8 +329,8 @@ class InMemoryMCPTransport:
         self._relay_ready = None
         if relay_task is not None and not relay_task.done():
             relay_task.cancel()
-            with anyio.CancelScope(shield=True), contextlib.suppress(asyncio.CancelledError):
-                await relay_task
+            with contextlib.suppress(asyncio.CancelledError):
+                await shield_cleanup(relay_task)
         session_id, self._session_id = self._session_id, None
         ctx, self._context = self._context, None
         self._initial_result = None
@@ -367,7 +367,7 @@ class InMemoryMCPTransport:
         call_params = dict(params)
         req_ctx = self._make_request_context(call_params, req_id, enable_progress=enable_progress)
         payload = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": call_params}
-        with anyio.fail_after(self._timeout_s):
+        async with fail_after(self._timeout_s):
             raw_resp = await self._core.handle_payload(encode_json_bytes(payload), req_ctx)
         if raw_resp is None:
             raise MCPClientError(f"In-memory MCP server returned no response for {method}")
@@ -415,9 +415,9 @@ class InMemoryMCPTransport:
             return
         if self._relay_task is not None and not self._relay_task.done():
             return
-        self._relay_ready = anyio.Event()
+        self._relay_ready = asyncio.Event()
         self._relay_task = asyncio.create_task(self._run_session_relay(self._session_id))
-        with anyio.fail_after(self._timeout_s):
+        async with fail_after(self._timeout_s):
             await self._relay_ready.wait()
 
     async def _run_session_relay(self, session_id: str) -> None:

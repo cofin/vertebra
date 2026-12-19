@@ -27,6 +27,7 @@ from vertebra.framework.exceptions import (
 )
 from vertebra.framework.params.markers import ParamValidationError, _parse_msgspec_error
 from vertebra.telemetry.otel import TraceContext
+from vertebra.utils.concurrency import run_async
 from vertebra.utils.serializers import encode_json_bytes, encode_json_bytes_with_encoders
 
 if TYPE_CHECKING:
@@ -683,8 +684,8 @@ def _resolve_sync_awaitable(awaitable: Any, label: str) -> Any:
         msg = f"Async {label} returned a coroutine while an event loop is already running on the current thread"
         raise RuntimeError(msg)
     if inspect.iscoroutine(awaitable):
-        return asyncio.run(awaitable)
-    return asyncio.run(_await_any(awaitable))
+        return run_async(awaitable)
+    return run_async(_await_any(awaitable))
 
 
 def _safe_fallback_500(

@@ -9,7 +9,6 @@ from contextlib import asynccontextmanager, contextmanager
 from typing import Any, ClassVar, Literal, Protocol, Self, cast, overload
 
 import msgspec
-from anyio import CancelScope
 
 from vertebra._vertebra import (
     LeaseBroker,
@@ -44,6 +43,7 @@ from vertebra.db.driver._common import CommonDriverMixin
 from vertebra.db.driver._sync import SyncDatabaseDriver
 from vertebra.db.staging import ObjectStoreStaging
 from vertebra.telemetry.db_propagation import SqlTracePropagator
+from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.schema import to_value_type
 from vertebra.utils.serializers import encode_json
 from vertebra.utils.text import validate_identifier
@@ -1513,8 +1513,8 @@ class AsyncSpannerDriver(
             yield self
         except BaseException:
             if tx.is_active:
-                with CancelScope(shield=True), contextlib.suppress(Exception):
-                    await tx.rollback()
+                with contextlib.suppress(Exception):
+                    await shield_cleanup(tx.rollback())
             raise
         else:
             if tx.is_active:
@@ -1834,14 +1834,14 @@ class AsyncSpannerDriver(
                     await tx.commit()
             except SpannerAbortedError as exc:
                 previous_transaction_id = tx.transaction_id or previous_transaction_id
-                with CancelScope(shield=True), contextlib.suppress(Exception):
-                    await tx.rollback()
+                with contextlib.suppress(Exception):
+                    await shield_cleanup(tx.rollback())
                 if attempt >= attempts:
                     raise
                 await asyncio.sleep(compute_abort_backoff_seconds(exc, attempt))
             except BaseException:
-                with CancelScope(shield=True), contextlib.suppress(Exception):
-                    await tx.rollback()
+                with contextlib.suppress(Exception):
+                    await shield_cleanup(tx.rollback())
                 raise
             else:
                 return result

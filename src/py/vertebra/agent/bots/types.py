@@ -1,10 +1,10 @@
 """Unified chat bot message, interaction, configuration, and protocol contracts."""
 
+import asyncio
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 from urllib.parse import quote, unquote
 
-import anyio
 import msgspec
 
 from vertebra.agent.core.context import CallerIdentity
@@ -307,7 +307,7 @@ class BotAdapter(Protocol):
         """Deliver an outbound ``BotResponse`` to ``channel_id`` and optional ``thread_id``."""
         ...
 
-    async def run_dev_loop(self, router: "BotRouter", *, stop_event: anyio.Event | None = None) -> None:
+    async def run_dev_loop(self, router: "BotRouter", *, stop_event: asyncio.Event | None = None) -> None:
         """Run the adapter's local WebSocket or Socket Mode development loop."""
         ...
 

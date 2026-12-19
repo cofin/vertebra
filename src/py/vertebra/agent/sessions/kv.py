@@ -1,11 +1,10 @@
 """Key-value store backed agent session persistence with distributed CAS support."""
 
+import asyncio
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from typing import Any
 from urllib.parse import quote
-
-import anyio
 
 from vertebra.agent.agents import AgentMessage
 from vertebra.agent.core.validation import require_positive_int
@@ -45,7 +44,7 @@ class KVSessionStore:
         self.key_prefix = key_prefix
         self.distributed = distributed
         self._locks = LockManager()
-        self._write_lock = anyio.Lock()
+        self._write_lock = asyncio.Lock()
 
     def lock(self, owner: str, session_id: str) -> AbstractAsyncContextManager[None]:
         """Acquire a per-session lock for mutual exclusion."""

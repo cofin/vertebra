@@ -3,7 +3,7 @@
 Provides safe path-confined loading from disk with deterministic extension priority
 (``.json`` -> ``.jsonl`` -> ``.yaml`` -> ``.yml``), UTF-8 BOM handling, ``yaml.safe_load``
 parsing, ``msgspec`` decoding/conversion, and non-blocking async execution via
-``anyio.to_thread.run_sync``.
+``vertebra.utils.concurrency.run_sync``.
 """
 
 import functools
@@ -11,12 +11,11 @@ import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Final, Literal
 
-import anyio.to_thread
 import msgspec
 import yaml
-from anyio import Path as AnyioPath
 
 from vertebra.typing import VertebraError
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.serializers import decode_json, decode_json_lines
 
 __all__ = (
@@ -44,7 +43,7 @@ class FixtureError(VertebraError):
 
 
 def open_fixture_sync(
-    fixtures_path: str | Path | AnyioPath,
+    fixtures_path: str | os.PathLike[str],
     fixture_name: str,
     *,
     encoding: str = "utf-8-sig",
@@ -78,7 +77,7 @@ def open_fixture_sync(
 
 
 async def open_fixture_async(
-    fixtures_path: str | Path | AnyioPath,
+    fixtures_path: str | os.PathLike[str],
     fixture_name: str,
     *,
     encoding: str = "utf-8-sig",
@@ -99,11 +98,11 @@ async def open_fixture_async(
         FileNotFoundError: If no matching fixture file exists.
     """
     loader = functools.partial(open_fixture_sync, fixtures_path, fixture_name, encoding=encoding)
-    return await anyio.to_thread.run_sync(loader)
+    return await run_sync(loader)
 
 
 def load_fixture[T](
-    fixtures_path: str | Path | AnyioPath,
+    fixtures_path: str | os.PathLike[str],
     fixture_name: str,
     *,
     type: type[T],
@@ -135,7 +134,7 @@ def load_fixture[T](
 
 
 async def load_fixture_async[T](
-    fixtures_path: str | Path | AnyioPath,
+    fixtures_path: str | os.PathLike[str],
     fixture_name: str,
     *,
     type: type[T],
@@ -166,7 +165,7 @@ async def load_fixture_async[T](
         strict=strict,
         encoding=encoding,
     )
-    return await anyio.to_thread.run_sync(loader)
+    return await run_sync(loader)
 
 
 def _assert_confined(candidate: Path, base_dir: Path, fixture_name: str) -> Path:
@@ -215,7 +214,7 @@ def _validate_fixture_name(fixture_name: str) -> Path:
 
 
 def _resolve_fixture_path(
-    fixtures_path: str | Path | AnyioPath,
+    fixtures_path: str | os.PathLike[str],
     fixture_name: str,
 ) -> tuple[Path, FixtureFormat]:
     """Resolve ``fixture_name`` within ``fixtures_path`` and return its path and format."""

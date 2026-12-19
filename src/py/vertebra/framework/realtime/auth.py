@@ -1,5 +1,6 @@
 """First-party browser and native authorization for LiveState WebSocket sessions."""
 
+import asyncio
 import hashlib
 import inspect
 import logging
@@ -11,7 +12,6 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterat
 from typing import TYPE_CHECKING, Annotated, Any, Protocol, cast
 from urllib.parse import urlsplit
 
-import anyio
 import msgspec
 
 from vertebra._vertebra import realtime_grant_put
@@ -29,6 +29,7 @@ from vertebra.framework.security.websocket import (
 from vertebra.server.channels import pubsub_publish
 from vertebra.server.offload import CorsOffloadSpec, evaluate_cors_preflight, evaluate_cors_response_headers
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.concurrency import TaskGroup, move_on_after
 from vertebra.utils.serializers import decode_json, decode_msgpack, encode_json_bytes, encode_msgpack_bytes
 
 if TYPE_CHECKING:
@@ -706,41 +707,43 @@ class LiveStateTicketMount:
         viewer_channel = room.attach_viewer(session.principal)
         revoked_status: int | None = None
         try:
-            with anyio.move_on_after(max(0, session.expires_at - self._clock())) as validity:
-                async with anyio.create_task_group() as tasks:
+            async with (
+                move_on_after(max(0, session.expires_at - self._clock())) as validity,
+                TaskGroup() as tasks,
+            ):
 
-                    async def watch_authority() -> None:
-                        nonlocal revoked_status
-                        while True:
-                            await anyio.sleep(self._recheck_seconds)
-                            recheck_epoch = await self._check_security_epoch(session)
-                            if recheck_epoch is not None:
-                                revoked_status = recheck_epoch
-                                tasks.cancel_scope.cancel()
-                                return
-                            resolved = await self._authorized_room(context, topic)
-                            if (
-                                resolved is None
-                                or not _same_room(room, resolved)
-                                or resolved.viewer_channel(session.principal) != viewer_channel
-                            ):
-                                revoked_status = 403
-                                tasks.cancel_scope.cancel()
-                                return
+                async def watch_authority() -> None:
+                    nonlocal revoked_status
+                    while True:
+                        await asyncio.sleep(self._recheck_seconds)
+                        recheck_epoch = await self._check_security_epoch(session)
+                        if recheck_epoch is not None:
+                            revoked_status = recheck_epoch
+                            tasks.cancel()
+                            return
+                        resolved = await self._authorized_room(context, topic)
+                        if (
+                            resolved is None
+                            or not _same_room(room, resolved)
+                            or resolved.viewer_channel(session.principal) != viewer_channel
+                        ):
+                            revoked_status = 403
+                            tasks.cancel()
+                            return
 
-                    tasks.start_soon(watch_authority)
-                    if self._subscribe is not None:
-                        tasks.start_soon(
-                            self._forward_publications,
-                            room,
-                            send,
-                            viewer_channel,
-                            session.principal,
-                        )
-                    try:
-                        await self._handle_frames(room, session.principal, receive, send)
-                    finally:
-                        tasks.cancel_scope.cancel()
+                tasks.start_soon(watch_authority)
+                if self._subscribe is not None:
+                    tasks.start_soon(
+                        self._forward_publications,
+                        room,
+                        send,
+                        viewer_channel,
+                        session.principal,
+                    )
+                try:
+                    await self._handle_frames(room, session.principal, receive, send)
+                finally:
+                    tasks.cancel()
         finally:
             room.detach_viewer(viewer_channel)
         if revoked_status is not None:

@@ -10,7 +10,6 @@ import types
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Annotated, Any, Final, NoReturn, Union, cast, get_args, get_origin
 
-import anyio.to_thread
 import msgspec
 from msgspec.inspect import is_struct
 
@@ -72,6 +71,7 @@ from vertebra.framework.di import (
     MissingProviderError,
 )
 from vertebra.framework.di.core import unwrap_optional_type
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_json_sorted
 
 if TYPE_CHECKING:
@@ -1355,7 +1355,7 @@ async def _call_maybe_offload(
 ) -> Any:
     if sync_offload:
         bound = functools.partial(fn, *args, **kwargs)
-        value = await anyio.to_thread.run_sync(bound)
+        value = await run_sync(bound)
     else:
         value = fn(*args, **kwargs)
     if inspect.isawaitable(value):

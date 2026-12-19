@@ -9,9 +9,9 @@ import logging
 from collections.abc import Callable, Coroutine, Mapping
 from typing import Any
 
-import anyio
 import msgspec
 
+from vertebra.utils.concurrency import TaskGroup
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 __all__ = [
@@ -448,7 +448,7 @@ class JSONRPCRouter:
                     return
                 batch_results[index] = await self._dispatch_request(req, context, require_object_params=True)
 
-            async with anyio.create_task_group() as tg:
+            async with TaskGroup() as tg:
                 for idx, raw_item in enumerate(raw_items):
                     tg.start_soon(process_entry, idx, raw_item)
 

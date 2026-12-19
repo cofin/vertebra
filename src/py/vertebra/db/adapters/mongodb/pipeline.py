@@ -4,7 +4,8 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, Protocol, Self
 
 import msgspec
-from anyio import CancelScope
+
+from vertebra.utils.concurrency import shield_cleanup
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.mongodb.driver import AsyncMongoDBDriver, SyncMongoDBDriver
@@ -296,8 +297,7 @@ class AsyncMongoDBPipeline(_MongoDBPipelineBase["AsyncMongoDBDriver"]):
             try:
                 return await cursor.fetch_all()
             finally:
-                with CancelScope(shield=True):
-                    await cursor.aclose()
+                await shield_cleanup(cursor.aclose())
         cursor = await self._driver.aggregate(
             op.collection,
             op.pipeline,
@@ -309,5 +309,4 @@ class AsyncMongoDBPipeline(_MongoDBPipelineBase["AsyncMongoDBDriver"]):
         try:
             return await cursor.fetch_all()
         finally:
-            with CancelScope(shield=True):
-                await cursor.aclose()
+            await shield_cleanup(cursor.aclose())

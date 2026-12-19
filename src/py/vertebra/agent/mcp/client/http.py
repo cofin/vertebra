@@ -7,7 +7,6 @@ import secrets
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import Any, Self, cast
 
-import anyio
 import msgspec
 
 from vertebra import __version__
@@ -54,6 +53,7 @@ from vertebra.agent.mcp.protocol import (
     mcp_parameter_headers,
     stateless_request_meta,
 )
+from vertebra.utils.concurrency import fail_after, shield_cleanup
 from vertebra.utils.http_client import AsyncHttpClient, HttpResponseStream
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -197,12 +197,12 @@ class MCPStreamableHttpClient:
         self._headers = dict(headers or {})
         self._initial_result: dict[str, Any] | None = {} if self.session_id else None
         self._connected = mode == "stateless" or self.session_id is not None
-        self._start_lock = anyio.Lock()
+        self._start_lock = asyncio.Lock()
         self._tool_headers: dict[str, MCPParameterHeaders] = {}
         self._invalid_tools: set[str] = set()
         self._server_capabilities: dict[str, Any] | None = None
         self._get_sse_task: asyncio.Task[None] | None = None
-        self._get_sse_ready: anyio.Event | None = None
+        self._get_sse_ready: asyncio.Event | None = None
         self._last_event_id: str | None = None
 
     async def __aenter__(self) -> Self:
@@ -220,7 +220,7 @@ class MCPStreamableHttpClient:
         drive_inputs: bool = True,
     ) -> dict[str, Any]:
         """Send a JSON-RPC request and drive its request-local input continuations."""
-        with anyio.fail_after(self.timeout_s):
+        async with fail_after(self.timeout_s):
             discovery = await self._prepare()
             if method == "server/discover" and (discovery is not None or self._session_mode):
                 return discovery if discovery is not None else self._initial_result or {}
@@ -257,7 +257,7 @@ class MCPStreamableHttpClient:
             return
         self._ensure_get_sse_task()
         if self._get_sse_ready is not None:
-            with anyio.fail_after(self.timeout_s):
+            async with fail_after(self.timeout_s):
                 await self._get_sse_ready.wait()
 
     async def stop_get_sse_listener(self) -> None:
@@ -266,8 +266,8 @@ class MCPStreamableHttpClient:
         self._get_sse_ready = None
         if task is not None and not task.done():
             task.cancel()
-            with anyio.CancelScope(shield=True), contextlib.suppress(asyncio.CancelledError):
-                await task
+            with contextlib.suppress(asyncio.CancelledError):
+                await shield_cleanup(task)
 
     async def list_tools(
         self,
@@ -534,7 +534,7 @@ class MCPStreamableHttpClient:
     async def poll_task(self, task_id: str, *, on_task: Callable[[MCPTask], Any] | None = None) -> MCPTask:
         """Poll to termination and answer each advertised input key at most once."""
         submitted: set[str] = set()
-        with anyio.fail_after(self.timeout_s):
+        async with fail_after(self.timeout_s):
             while True:
                 task = await self.get_task(task_id)
                 if on_task is not None:
@@ -548,7 +548,7 @@ class MCPStreamableHttpClient:
                         await self.update_task(task_id, await self._resolve_inputs(outstanding, dict(task)))
                         submitted.update(outstanding)
                 interval = task.get("pollIntervalMs")
-                await anyio.sleep(max(0.001, interval / 1000) if type(interval) is int and interval >= 0 else 0.25)
+                await asyncio.sleep(max(0.001, interval / 1000) if type(interval) is int and interval >= 0 else 0.25)
 
     def _http_client(self) -> AsyncHttpClient:
         """Return the injected client or the one native client this instance owns."""
@@ -705,7 +705,7 @@ class MCPStreamableHttpClient:
     def _ensure_get_sse_task(self) -> None:
         if self._get_sse_task is not None and not self._get_sse_task.done():
             return
-        self._get_sse_ready = anyio.Event()
+        self._get_sse_ready = asyncio.Event()
         self._get_sse_task = asyncio.create_task(self._run_get_sse_listener())
 
     async def _run_get_sse_listener(self) -> None:

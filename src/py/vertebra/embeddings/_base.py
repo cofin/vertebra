@@ -16,6 +16,7 @@ from vertebra._vertebra import (
 )
 from vertebra.telemetry.genai import GenAiUsage
 from vertebra.typing import VertebraError
+from vertebra.utils.concurrency import create_event_loop, run_async
 from vertebra.utils.module_loader import ensure_module
 
 __all__ = (
@@ -317,7 +318,7 @@ class Embedder:
         except RuntimeError:
             loop = None
         if loop is None:
-            return cast("T", asyncio.run(cast("Any", coro)))
+            return cast("T", run_async(cast("Any", coro)))
         portal_loop = cls._ensure_sync_portal_loop()
         future = asyncio.run_coroutine_threadsafe(cast("Any", coro), portal_loop)
         return cast("T", future.result())
@@ -337,7 +338,7 @@ class Embedder:
             holder: list[asyncio.AbstractEventLoop] = []
 
             def _runner() -> None:
-                portal = asyncio.new_event_loop()
+                portal = create_event_loop()
                 asyncio.set_event_loop(portal)
                 holder.append(portal)
                 ready.set()

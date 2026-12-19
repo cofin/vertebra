@@ -3,8 +3,6 @@
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
-import anyio
-import anyio.abc
 import msgspec
 
 from vertebra.agent.acp.connection import ACPTransport
@@ -15,6 +13,7 @@ from vertebra.agent.core.context import AgentContext, CallerIdentity, LoweredHea
 from vertebra.agent.core.validation import match_allowed_host, origin_allowed, require_positive_int
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.framework.security.websocket import WebSocketSecurityConfig, extract_websocket_handshake
+from vertebra.utils.concurrency import TaskGroup, shield_cleanup
 from vertebra.utils.serializers import decode_json, encode_json_bytes, to_json_builtins
 from vertebra.utils.validation import FrozenDict
 
@@ -160,20 +159,23 @@ class ACPProxyMount:
             pass
 
         try:
-            async with anyio.create_task_group() as tg:
+            async with TaskGroup() as tg:
                 tg.start_soon(self._relay_client_to_backend, client_transport, backend_transport, context, tg)
                 tg.start_soon(self._relay_backend_to_client, backend_transport, client_transport, context, tg)
         finally:
-            with anyio.CancelScope(shield=True):
+
+            async def _close_transports() -> None:
                 await backend_transport.aclose()
                 await client_transport.aclose()
+
+            await shield_cleanup(_close_transports())
 
     async def _relay_client_to_backend(
         self,
         client: AsgiWebSocketACPTransport,
         backend: ACPTransport,
         context: AgentContext,
-        tg: anyio.abc.TaskGroup,
+        tg: TaskGroup,
     ) -> None:
         try:
             async for raw_frame in client.receive():
@@ -193,14 +195,14 @@ class ACPProxyMount:
                 rewritten = self._rewrite_client_frame(raw_frame, context)
                 await backend.send(rewritten)
         finally:
-            tg.cancel_scope.cancel()
+            tg.cancel()
 
     async def _relay_backend_to_client(
         self,
         backend: ACPTransport,
         client: AsgiWebSocketACPTransport,
         context: AgentContext,
-        tg: anyio.abc.TaskGroup,
+        tg: TaskGroup,
     ) -> None:
         try:
             async for raw_frame in backend.receive():
@@ -210,7 +212,7 @@ class ACPProxyMount:
                         continue
                 await client.send(raw_frame)
         finally:
-            tg.cancel_scope.cancel()
+            tg.cancel()
 
     def _rewrite_client_frame(self, raw_frame: bytes, context: AgentContext) -> bytes:
         injected = self._resolve_injected_mcp_servers(context)

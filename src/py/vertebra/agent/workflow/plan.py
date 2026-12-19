@@ -6,6 +6,7 @@ resumable checkpoints, OpenTelemetry span instrumentation, and real-time
 Hybrid Logical Clock (HLC) StateDeltaFrame broadcasting over vertebra.framework.realtime.live.
 """
 
+import asyncio
 import hashlib
 import logging
 import math
@@ -18,7 +19,6 @@ from contextlib import nullcontext
 from graphlib import CycleError, TopologicalSorter
 from typing import TYPE_CHECKING, Any, Literal, Self
 
-import anyio
 import msgspec
 
 from vertebra.agent.confirmation import AsyncConfirmationGate, SyncConfirmationGate
@@ -32,8 +32,13 @@ from vertebra.agent.workflow.graph import (
     WorkflowLiveState,
 )
 from vertebra.framework.realtime.live import LiveStateRoom
+from vertebra.utils.concurrency import (
+    SyncLoopShardedResource,
+    TaskGroup,
+    fail_after,
+    shield_cleanup,
+)
 from vertebra.utils.serializers import decode_json, encode_json_bytes, to_json_builtins
-from vertebra.utils.sync_tools import SyncLoopShardedResource
 
 if TYPE_CHECKING:
     from vertebra.agent.workflow_store import StoredCheckpoint, WorkflowCheckpointStore
@@ -276,7 +281,7 @@ class WorkflowEngine:
         self.run_timeout_seconds = validated_run_timeout
         self.watchdog_interval = validated_watchdog
         self.store_ttl_seconds = resolved_store_ttl
-        self._plan_notification_locks = SyncLoopShardedResource(anyio.Lock)
+        self._plan_notification_locks = SyncLoopShardedResource(asyncio.Lock)
 
     async def run_plan(
         self,
@@ -289,10 +294,7 @@ class WorkflowEngine:
         run_id: str | None = None,
     ) -> WorkflowPlanCheckpoint:
         """Start or continue an owner-scoped executable plan using durable dispatch reservations."""
-        timeout_cm = (
-            anyio.fail_after(self.run_timeout_seconds) if self.run_timeout_seconds is not None else nullcontext()
-        )
-        with timeout_cm:
+        async with fail_after(self.run_timeout_seconds):
             run = _PlanRun(self, store, context, actions, confirmation_gate)
             plan.validate(run.actions, context)
             await self._prune_expired_checkpoints(store)
@@ -318,10 +320,7 @@ class WorkflowEngine:
         confirmation_gate: AsyncConfirmationGate | None = None,
     ) -> WorkflowPlanCheckpoint:
         """Continue ready nodes and return unresolved reservations for reconciliation."""
-        timeout_cm = (
-            anyio.fail_after(self.run_timeout_seconds) if self.run_timeout_seconds is not None else nullcontext()
-        )
-        with timeout_cm:
+        async with fail_after(self.run_timeout_seconds):
             await self._prune_expired_checkpoints(store)
             return await _PlanRun(self, store, context, actions, confirmation_gate).advance(run_id)
 
@@ -498,7 +497,7 @@ class _PlanRun:
         self.owner_id = owner_id
         self.gate = confirmation_gate
         self._head: tuple[int, WorkflowPlanCheckpoint] | None = None
-        self._commit_lock = anyio.Lock()
+        self._commit_lock = asyncio.Lock()
 
     async def load(self, run_id: str) -> tuple[int, WorkflowPlanCheckpoint]:
         """Read the run from the store and make it the head."""
@@ -566,8 +565,7 @@ class _PlanRun:
                 _LOGGER.debug("Workflow step preparation raised exception", exc_info=True)
                 error = exc
             except BaseException:
-                with anyio.CancelScope(shield=True):
-                    await self._reject_proposals(batch)
+                await shield_cleanup(self._reject_proposals(batch))
                 raise
             if batch:
                 committed = await self._run_round(current, batch)
@@ -674,7 +672,7 @@ class _PlanRun:
                     self._head = None
                     raise RuntimeError("Workflow checkpoint compare_and_swap retry limit exceeded")
                 retries += 1
-                await anyio.sleep(random.uniform(0.001, 0.005))
+                await asyncio.sleep(random.uniform(0.001, 0.005))
                 await self.load(run_id)
 
     async def _swap(
@@ -841,18 +839,16 @@ class _PlanRun:
             try:
                 committed = await self._commit(current.run_id, self._against(current, apply))
             except BaseException:
-                with anyio.CancelScope(shield=True):
-                    await self._reject_proposals(batch)
+                await shield_cleanup(self._reject_proposals(batch))
                 raise
             if committed is None:
-                with anyio.CancelScope(shield=True):
-                    await self._reject_proposals(batch)
+                await shield_cleanup(self._reject_proposals(batch))
                 return False
             if len(running) == 1:
                 await self._run_prepared(current.run_id, running[0])
                 return True
             try:
-                async with anyio.create_task_group() as group:
+                async with TaskGroup() as group:
                     for prepared in running:
                         group.start_soon(self._run_prepared, current.run_id, prepared)
             except BaseExceptionGroup as failures:
@@ -878,13 +874,11 @@ class _PlanRun:
                         owner_id=self.owner_id,
                         scope=("workflow", run_id, prepared.key),
                     )
-                except anyio.get_cancelled_exc_class():
-                    with anyio.CancelScope(shield=True):
-                        await self._commit_outcome(run_id, step.id, reservation, "not_applied")
+                except asyncio.CancelledError:
+                    await shield_cleanup(self._commit_outcome(run_id, step.id, reservation, "not_applied"))
                     raise
                 if not consumed:
-                    with anyio.CancelScope(shield=True):
-                        await self._commit_outcome(run_id, step.id, reservation, "not_applied")
+                    await shield_cleanup(self._commit_outcome(run_id, step.id, reservation, "not_applied"))
                     return
             await self._dispatch(
                 run_id,
@@ -902,12 +896,16 @@ class _PlanRun:
 
     async def _reject_proposals(self, batch: Sequence[_PreparedStep]) -> None:
         """Reject the approval tickets requested for a round whose reservations were not written."""
-        if self.gate is None:
+        gate = self.gate
+        if gate is None:
             return
-        with anyio.CancelScope(shield=True):
+
+        async def _reject_all() -> None:
             for prepared in batch:
                 if prepared.proposed_token is not None:
-                    await self.gate.reject(prepared.proposed_token, owner_id=self.owner_id)
+                    await gate.reject(prepared.proposed_token, owner_id=self.owner_id)
+
+        await shield_cleanup(_reject_all())
 
     async def _dispatch(
         self,
@@ -927,35 +925,36 @@ class _PlanRun:
             context.cancellation_token.raise_if_cancelled()
             telemetry = self.engine.telemetry
             span = telemetry.span_plan_node(run_id, step.id, step.action) if telemetry is not None else nullcontext()
-            with span, anyio.fail_after(timeout):
-                output = await self._invoke_tool(tool, arguments, context)
-                output = to_json_builtins(output)
-        except anyio.get_cancelled_exc_class():
-            with anyio.CancelScope(shield=True):
-                await self._commit_outcome(
+            with span:
+                async with fail_after(timeout):
+                    output = await self._invoke_tool(tool, arguments, context)
+                    output = to_json_builtins(output)
+        except asyncio.CancelledError:
+            await shield_cleanup(
+                self._commit_outcome(
                     run_id,
                     step.id,
                     reservation,
                     "uncertain" if ambiguous_on_failure else "not_applied",
                 )
+            )
             raise
         except Exception as exc:
             _LOGGER.debug("Workflow step execution failed", exc_info=True)
             outcome = "uncertain" if ambiguous_on_failure else "failed"
             error = type(exc).__name__
-        with anyio.CancelScope(shield=True):
-            await self._commit_outcome(run_id, step.id, reservation, outcome, output, error)
+        await shield_cleanup(self._commit_outcome(run_id, step.id, reservation, outcome, output, error))
 
     @staticmethod
     async def _invoke_tool(tool: Tool, arguments: dict[str, Any], context: AgentContext) -> Any:
         output = None
         failure = None
         token = context.cancellation_token
-        async with anyio.create_task_group() as group:
+        async with TaskGroup() as group:
 
             async def cancel_dispatch() -> None:
                 await token.wait_cancelled()
-                group.cancel_scope.cancel()
+                group.cancel()
 
             group.start_soon(cancel_dispatch)
             try:
@@ -964,7 +963,7 @@ class _PlanRun:
                 _LOGGER.debug("Workflow tool invocation raised exception", exc_info=True)
                 failure = exc
             finally:
-                group.cancel_scope.cancel()
+                group.cancel()
         token.raise_if_cancelled()
         if failure is not None:
             raise failure
@@ -992,25 +991,28 @@ class _PlanRun:
         if resolver is None:
             return
         run_id = checkpoint.run_id
+
+        async def _broadcast() -> None:
+            async with self.engine._plan_notification_locks.get():
+                room = resolver(self.owner_id, run_id)
+                if room is None:
+                    return
+                if not isinstance(room.state, WorkflowLiveState) or room.state.run_id != run_id:
+                    room.state = WorkflowLiveState(run_id=run_id, workflow_name=checkpoint.workflow_name)
+                room.state.status = checkpoint.status
+                room.state.revision = checkpoint.revision
+                room.state.active_nodes = sorted(
+                    step_id for step_id, record in checkpoint.reservations.items() if record.status == "running"
+                )
+                room.state.completed_nodes = list(checkpoint.completed_nodes)
+                room.state.node_outputs = dict(checkpoint.node_outputs)
+                room.state.node_errors = dict(checkpoint.errors)
+                await room.broadcast_pending()
+
         try:
-            with anyio.move_on_after(_LIVE_NOTIFICATION_TIMEOUT, shield=True) as scope:
-                async with self.engine._plan_notification_locks.get():
-                    room = resolver(self.owner_id, run_id)
-                    if room is None:
-                        return
-                    if not isinstance(room.state, WorkflowLiveState) or room.state.run_id != run_id:
-                        room.state = WorkflowLiveState(run_id=run_id, workflow_name=checkpoint.workflow_name)
-                    room.state.status = checkpoint.status
-                    room.state.revision = checkpoint.revision
-                    room.state.active_nodes = sorted(
-                        step_id for step_id, record in checkpoint.reservations.items() if record.status == "running"
-                    )
-                    room.state.completed_nodes = list(checkpoint.completed_nodes)
-                    room.state.node_outputs = dict(checkpoint.node_outputs)
-                    room.state.node_errors = dict(checkpoint.errors)
-                    await room.broadcast_pending()
-            if scope.cancelled_caught:
-                _LOGGER.warning("Workflow progress notification exceeded its timeout")
+            await shield_cleanup(_broadcast(), timeout=_LIVE_NOTIFICATION_TIMEOUT)
+        except TimeoutError:
+            _LOGGER.warning("Workflow progress notification exceeded its timeout")
         except Exception as exc:
             _LOGGER.warning("Workflow progress notification failed (%s)", type(exc).__name__, exc_info=True)
 
@@ -1038,5 +1040,4 @@ def _first_failure(failures: BaseExceptionGroup) -> BaseException:
             pending[:0] = failure.exceptions
         else:
             leaves.append(failure)
-    cancelled = anyio.get_cancelled_exc_class()
-    return next((leaf for leaf in leaves if isinstance(leaf, cancelled)), leaves[0])
+    return next((leaf for leaf in leaves if isinstance(leaf, asyncio.CancelledError)), leaves[0])

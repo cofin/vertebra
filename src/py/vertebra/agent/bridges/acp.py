@@ -1,11 +1,10 @@
 """Bridges between Vertebra agents, external ACP agents, Vertebra tools, and A2A 1.0 services."""
 
+import asyncio
 import logging
 from collections import OrderedDict
 from typing import Literal
 from uuid import uuid4
-
-import anyio
 
 from vertebra.agent.a2a.config import A2AConfig
 from vertebra.agent.a2a.models import AgentCard, AgentSkill, Artifact, Message, TaskStatus, TextPart
@@ -128,7 +127,7 @@ def acp_to_a2a(
     """Expose an external ``ACPClient`` as a standard A2A 1.0 ``A2AService``."""
     validated_max_sessions = require_positive_int(max_sessions, "max_sessions")
     context_sessions: OrderedDict[str, str] = OrderedDict()
-    sessions_lock = anyio.Lock()
+    sessions_lock = asyncio.Lock()
 
     async def execute(
         message: Message,

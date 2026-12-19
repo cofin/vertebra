@@ -10,13 +10,13 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import Any, Literal, Protocol, cast
 
-import anyio.to_thread
 import msgspec
 from msgspec.inspect import is_struct
 
 from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.cache import SyncCacheStore
 from vertebra.typing import VertebraError
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.serializers import decode_json, encode_json_bytes, to_json_builtins
 
 __all__ = (
@@ -859,7 +859,7 @@ class AsyncConfirmationGate:
     async def _run_gate_op[T](self, call: Callable[[], T]) -> T:
         if not self._has_store:
             return call()
-        return await anyio.to_thread.run_sync(call, abandon_on_cancel=False)
+        return await run_sync(call, abandon_on_cancel=False)
 
 
 class _StoredConfirmationRecord(msgspec.Struct, frozen=True, kw_only=True):

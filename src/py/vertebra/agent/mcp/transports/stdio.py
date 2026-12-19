@@ -10,9 +10,7 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Self
 
-import anyio
 import msgspec
-from anyio.streams.memory import MemoryObjectSendStream
 
 from vertebra import __version__
 from vertebra.agent.core.validation import require_positive_finite, require_positive_int
@@ -28,6 +26,16 @@ from vertebra.agent.mcp.client import (
 )
 from vertebra.agent.mcp.client.models import sanitize_tools_list_result
 from vertebra.agent.mcp.models import MCP_LOG_LEVELS, MCP_SESSION_PROTOCOL_VERSION
+from vertebra.utils.concurrency import (
+    BrokenResourceError,
+    ClosedResourceError,
+    MemoryReceiveStream,
+    MemorySendStream,
+    WouldBlock,
+    create_memory_channel,
+    fail_after,
+    shield_cleanup,
+)
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 __all__ = (
@@ -162,8 +170,8 @@ class StdioMCPTransport:
         self._progress_handler = progress_handler
         self._on_notification = on_notification
         self._id_counter = itertools.count(1)
-        self._write_lock = anyio.Lock()
-        self._start_lock = anyio.Lock()
+        self._write_lock = asyncio.Lock()
+        self._start_lock = asyncio.Lock()
         self._proc: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
@@ -171,7 +179,7 @@ class StdioMCPTransport:
         self._stderr_chunks: deque[bytes] = deque()
         self._stderr_bytes = 0
         self._pending: dict[_RequestKey, asyncio.Future[dict[str, Any]]] = {}
-        self._listen_queues: set[MemoryObjectSendStream[dict[str, Any]]] = set()
+        self._listen_queues: set[MemorySendStream[dict[str, Any]]] = set()
         self._initial_result: dict[str, Any] | None = None
         self._closed = False
 
@@ -353,7 +361,9 @@ class StdioMCPTransport:
         if target_uris:
             allowed_methods.add("notifications/resources/updated")
 
-        send_stream, recv_stream = anyio.create_memory_object_stream[dict[str, Any]](256)
+        send_stream: MemorySendStream[dict[str, Any]]
+        recv_stream: MemoryReceiveStream[dict[str, Any]]
+        send_stream, recv_stream = create_memory_channel(256)
         self._listen_queues.add(send_stream)
         subscribed_uris: list[str] = []
         try:
@@ -372,7 +382,7 @@ class StdioMCPTransport:
                     yield frame
         finally:
             self._listen_queues.discard(send_stream)
-            with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
+            with contextlib.suppress(ClosedResourceError, BrokenResourceError):
                 await send_stream.aclose()
             if not self._closed:
                 for uri in subscribed_uris:
@@ -386,7 +396,7 @@ class StdioMCPTransport:
         self._closed = True
         self._fail_all_pending(MCPClientError("MCP stdio transport closed"))
         for queue in tuple(self._listen_queues):
-            with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
+            with contextlib.suppress(ClosedResourceError, BrokenResourceError):
                 await queue.aclose()
         self._listen_queues.clear()
 
@@ -396,10 +406,7 @@ class StdioMCPTransport:
             if not task.done():
                 task.cancel()
         if callback_tasks:
-            with anyio.CancelScope(shield=True):
-                for task in callback_tasks:
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await task
+            await shield_cleanup(asyncio.gather(*callback_tasks, return_exceptions=True))
 
         proc, self._proc = self._proc, None
         reader_task, self._reader_task = self._reader_task, None
@@ -414,20 +421,18 @@ class StdioMCPTransport:
                 with contextlib.suppress(ProcessLookupError):
                     proc.terminate()
                 try:
-                    with anyio.CancelScope(shield=True), anyio.fail_after(self._shutdown_timeout_s):
-                        await proc.wait()
+                    await shield_cleanup(proc.wait(), timeout=self._shutdown_timeout_s)
                 except TimeoutError:
                     with contextlib.suppress(ProcessLookupError):
                         proc.kill()
-                    with anyio.CancelScope(shield=True), contextlib.suppress(OSError, ProcessLookupError):
-                        await proc.wait()
+                    with contextlib.suppress(OSError, ProcessLookupError):
+                        await shield_cleanup(proc.wait())
 
         for bg_task in (reader_task, stderr_task):
             if bg_task is not None and not bg_task.done():
                 bg_task.cancel()
-                with anyio.CancelScope(shield=True):
-                    with contextlib.suppress(asyncio.CancelledError, OSError):
-                        await bg_task
+                with contextlib.suppress(asyncio.CancelledError, OSError):
+                    await shield_cleanup(bg_task)
 
     def _is_closed(self) -> bool:
         return self._closed
@@ -452,7 +457,7 @@ class StdioMCPTransport:
         payload = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
         try:
             await self._write_frame(payload)
-            with anyio.fail_after(self._timeout_s):
+            async with fail_after(self._timeout_s):
                 return await future
         except TimeoutError as exc:
             raise MCPClientError(f"MCP stdio request {method!r} timed out after {self._timeout_s}s") from exc
@@ -522,7 +527,7 @@ class StdioMCPTransport:
             self._fail_all_pending(MCPClientError(f"MCP stdio reader failed: {exc}"))
         finally:
             for queue in tuple(self._listen_queues):
-                with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
+                with contextlib.suppress(ClosedResourceError, BrokenResourceError):
                     await queue.aclose()
 
     def _resolve_response(self, frame: dict[str, Any]) -> None:
@@ -568,7 +573,7 @@ class StdioMCPTransport:
 
     async def _handle_notification(self, frame: dict[str, Any]) -> None:
         for queue in tuple(self._listen_queues):
-            with contextlib.suppress(anyio.WouldBlock, anyio.ClosedResourceError, anyio.BrokenResourceError):
+            with contextlib.suppress(WouldBlock, ClosedResourceError, BrokenResourceError):
                 queue.send_nowait(dict(frame))
         await _dispatch_client_notification(
             frame,

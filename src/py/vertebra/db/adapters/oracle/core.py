@@ -1,6 +1,5 @@
 """Oracle Thin TNS/TTC packet framing and 26ai VECTOR/OSON binary codecs."""
 
-import asyncio
 import datetime
 import decimal
 import re
@@ -19,6 +18,7 @@ from vertebra.db.driver import DataError
 from vertebra.db.driver._common import ORACLE_DIALECT_TAG, normalize_tls_profile
 from vertebra.db.rls import TenantScopeConfig
 from vertebra.typing import VertebraError
+from vertebra.utils.concurrency import current_task_id
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.text import validate_identifier
@@ -589,12 +589,7 @@ class OracleCore:
     @staticmethod
     def current_execution_identity() -> tuple[int, int | None]:
         """Return `(thread_ident, current_asyncio_task_id)` for ContextVar transaction isolation."""
-        thread_id = threading.get_ident()
-        try:
-            task = asyncio.current_task()
-        except RuntimeError:
-            task = None
-        return (thread_id, id(task) if task is not None else None)
+        return (threading.get_ident(), current_task_id())
 
     @staticmethod
     def build_session_attr_acquire_kwargs(attrs: Any) -> dict[str, Any]:

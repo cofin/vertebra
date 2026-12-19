@@ -19,12 +19,12 @@ from typing import TYPE_CHECKING, Annotated, Any, Concatenate, Literal, Protocol
 from urllib.parse import urlsplit
 
 import msgspec
-from anyio import CancelScope, to_thread
 
 from vertebra.framework.di import Provider
 from vertebra.framework.expiring_store import ExpiringStore
 from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.security import Principal
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import decode_json
 
@@ -683,7 +683,7 @@ class PasskeyService:
         ):
             raise PasskeyError("Passkey assertion is invalid")
         try:
-            verified = await to_thread.run_sync(
+            verified = await run_sync(
                 partial(
                     self._webauthn.verify_authentication_response,
                     credential=msgspec.to_builtins(assertion),
@@ -748,16 +748,16 @@ class PasskeyService:
             self._store_or_discard_signup(provisional, principal, discard_account),
             name=f"passkey-signup:{principal.subject}",
         )
-        with self._signup_tasks_lock:
-            self._signup_tasks.add(task)
-        task.add_done_callback(self._forget_signup_task)
+        if not task.done():
+            with self._signup_tasks_lock:
+                self._signup_tasks.add(task)
+            task.add_done_callback(self._forget_signup_task)
         cancelled: asyncio.CancelledError | None = None
-        with CancelScope(shield=True):
-            while not task.done():
-                try:
-                    await asyncio.wait((task,))
-                except asyncio.CancelledError as error:
-                    cancelled = error
+        while not task.done():
+            try:
+                await asyncio.wait((task,))
+            except asyncio.CancelledError as error:
+                cancelled = error
         if cancelled is not None:
             if not task.cancelled():
                 task.exception()
@@ -893,7 +893,7 @@ class PasskeyService:
             sanitized_cbor = self._cbor2.dumps({"fmt": "none", "attStmt": {}, "authData": auth_data_bytes})
             payload["response"]["attestationObject"] = self._encode_base64url(sanitized_cbor)
         try:
-            verified = await to_thread.run_sync(
+            verified = await run_sync(
                 partial(
                     self._webauthn.verify_registration_response,
                     credential=payload,
@@ -909,7 +909,7 @@ class PasskeyService:
             raise PasskeyError("Passkey registration proof is invalid")
         if self._config.attestation == "none":
             return _VerifiedRegistration(verified=verified, attestation_format="none", attestation_type="none")
-        att_format, att_type = await to_thread.run_sync(
+        att_format, att_type = await run_sync(
             partial(
                 self._verify_attestation_statement,
                 fmt=fmt,

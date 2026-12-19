@@ -9,12 +9,12 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeGuard, cast
 
-import anyio.to_thread
 import msgspec
 
 import vertebra.agent.core.context as context_module
 from vertebra._vertebra import HttpClientError, SyncHttpClient
 from vertebra.framework.security import AuthenticatedPrincipal, JWKSConfig, JWKSVerifier
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json
 from vertebra.utils.validation import (
@@ -634,7 +634,7 @@ async def resolve_caller_identity(
     if callable(resolve_async):
         resolve = cast("Callable[[IdentityRequest], Awaitable[CallerIdentity | None]]", resolve_async)
         return await resolve(request)
-    return await anyio.to_thread.run_sync(source.resolve, request)
+    return await run_sync(source.resolve, request)
 
 
 def _validate_iap_audience(value: Any) -> str:

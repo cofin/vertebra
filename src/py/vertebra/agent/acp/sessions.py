@@ -1,12 +1,12 @@
 """Owner-scoped ACP session metadata index backends paired with AgentSessionStore."""
 
+import asyncio
 import base64
 from collections import OrderedDict
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-import anyio
 import msgspec
 
 from vertebra.agent.core.validation import require_positive_int
@@ -92,7 +92,7 @@ class MemoryACPSessionIndex:
     def __init__(self, *, max_sessions: int = 4096) -> None:
         self._max_sessions = require_positive_int(max_sessions, "max_sessions")
         self._entries_by_owner: dict[str, OrderedDict[str, ACPSessionMetadata]] = {}
-        self._lock = anyio.Lock()
+        self._lock = asyncio.Lock()
 
     async def put(self, metadata: ACPSessionMetadata) -> None:
         """Upsert ``metadata`` and bump recency within the owner's bounded bucket."""
@@ -150,7 +150,7 @@ class KVACPSessionIndex:
         self._store = store
         self._prefix = prefix
         self._ttl_seconds = require_positive_int(ttl_seconds, "ttl_seconds")
-        self._lock = anyio.Lock()
+        self._lock = asyncio.Lock()
 
     async def put(self, metadata: ACPSessionMetadata) -> None:
         """Persist session metadata, prune expired owner IDs, and refresh the owner index."""

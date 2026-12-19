@@ -10,8 +10,6 @@ from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any, BinaryIO, cast
 
-import anyio
-import anyio.to_thread
 import click
 import msgspec
 
@@ -51,6 +49,7 @@ from vertebra.server.mounts.spec import (
 )
 from vertebra.supervisor import build_server_command, resolve_shutdown_timeout_ms, run_supervisor
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
+from vertebra.utils.concurrency import run_async, run_sync, shield_cleanup
 from vertebra.utils.config_tools import get_env
 from vertebra.utils.serializers import decode_json
 
@@ -799,8 +798,7 @@ async def _run_app_bots_only(app: Any, app_path: str, platforms: tuple[str, ...]
         else:
             os.environ["VERTEBRA_BOT_LOOPS"] = prev_bot_loops
         if started and callable(shutdown_fn):
-            with anyio.CancelScope(shield=True):
-                await cast("Awaitable[Any]", shutdown_fn())
+            await shield_cleanup(cast("Awaitable[Any]", shutdown_fn()))
 
 
 def _run_bots_session(app_path: str, holder: list[Any], platforms: tuple[str, ...]) -> None:
@@ -810,7 +808,7 @@ def _run_bots_session(app_path: str, holder: list[Any], platforms: tuple[str, ..
             exit_code=EXIT_CONFIG_ERROR,
         )
     try:
-        anyio.run(_run_app_bots_only, holder[0], app_path, platforms)
+        run_async(_run_app_bots_only(holder[0], app_path, platforms))
     except* KeyboardInterrupt:
         console.info("Bot loop stopped.")
     except* CLIError as cli_exc_group:
@@ -874,7 +872,7 @@ def _build_protocol_stdout_writer(stream: BinaryIO) -> Callable[[bytes], Awaitab
             stream.write(b"\n")
             stream.flush()
 
-        await anyio.to_thread.run_sync(_write)
+        await run_sync(_write)
 
     return _write_frame
 
@@ -886,7 +884,7 @@ def _run_stdio_session(app_path: str, stdio_holder: list[Any], stdout_writer: An
             exit_code=EXIT_CONFIG_ERROR,
         )
     try:
-        return anyio.run(lambda: run_agent_stdio(stdio_holder[0], stdout=stdout_writer))
+        return run_async(run_agent_stdio(stdio_holder[0], stdout=stdout_writer))
     except ImproperConfigurationError as exc:
         raise CLIError(str(exc), exit_code=EXIT_CONFIG_ERROR) from exc
 

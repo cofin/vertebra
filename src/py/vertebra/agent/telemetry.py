@@ -637,7 +637,7 @@ class _Span:
         otel = recorder._otel
         start_ns = self._start_ns
         duration_ns = time.perf_counter_ns() - start_ns
-        outcome = "ok" if error is None else recorder._outcome(error)
+        outcome: _Outcome = "ok" if error is None else recorder._outcome(error)
         attributes = self._attributes
         try:
             try:

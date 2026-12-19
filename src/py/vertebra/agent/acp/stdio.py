@@ -5,10 +5,9 @@ import uuid
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
-import anyio.to_thread
-
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.validation import require_positive_int
+from vertebra.utils.concurrency import run_sync
 
 if TYPE_CHECKING:
     from vertebra.agent.acp.service import ACPService
@@ -55,7 +54,7 @@ class StdioACPTransport:
             return
 
         while not self._closed:
-            raw_line, truncated = await anyio.to_thread.run_sync(
+            raw_line, truncated = await run_sync(
                 _read_bounded_binary_line,
                 sys.stdin.buffer,
                 self._max_message_bytes,
@@ -117,4 +116,4 @@ async def _default_stdout_writer(data: bytes) -> None:
         sys.stdout.buffer.write(b"\n")
         sys.stdout.buffer.flush()
 
-    await anyio.to_thread.run_sync(_write)
+    await run_sync(_write)

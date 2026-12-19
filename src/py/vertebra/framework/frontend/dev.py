@@ -12,9 +12,9 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, ClassVar, Final, Protocol
 
-import anyio
 import msgspec
 
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.serializers import encode_json_bytes
 
 __all__ = ("HMR_BOOT_PATH", "ASGIApp", "DevMiddleware", "HmrNotifier", "TypeAssets", "TypeBridge")
@@ -330,7 +330,7 @@ class DevMiddleware:
             ):
                 await self.send_response(send, b"Forbidden", "text/plain", 403, head_only=head)
                 return
-            asset = await anyio.to_thread.run_sync(_client_asset, relative)
+            asset = await run_sync(_client_asset, relative)
             if asset is not None:
                 await self.send_response(send, *asset, head_only=head)
                 return

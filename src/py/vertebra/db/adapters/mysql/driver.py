@@ -7,7 +7,6 @@ from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, Self
 
 import msgspec
-from anyio import CancelScope
 
 from vertebra.db.adapters.mysql.change_stream import (
     AsyncMySQLChangeStreamSource,
@@ -33,6 +32,7 @@ from vertebra.db.driver import (
     SyncDatabaseDriver,
 )
 from vertebra.db.driver._common import MYSQL_DIALECT_TAG, CommonDriverMixin
+from vertebra.utils.concurrency import shield_cleanup
 
 if TYPE_CHECKING:
     from vertebra._mysql import (
@@ -786,9 +786,12 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
             try:
                 yield self
             except BaseException:
-                with CancelScope(shield=True):
+
+                async def _rollback_sp() -> None:
                     await self.rollback_to_savepoint(sp_name)
                     await self.release_savepoint(sp_name)
+
+                await shield_cleanup(_rollback_sp())
                 raise
             else:
                 await self.release_savepoint(sp_name)
@@ -797,8 +800,7 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
             try:
                 yield self
             except BaseException:
-                with CancelScope(shield=True):
-                    await self.rollback()
+                await shield_cleanup(self.rollback())
                 raise
             else:
                 await self.commit()
@@ -1168,8 +1170,7 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
         if client is not None:
             if self._has_broker:
                 client.release_lease()
-            with CancelScope(shield=True):
-                await client.close()
+            await shield_cleanup(client.close())
 
     async def _get_client_async(self, *, force_refresh: bool = False) -> "AsyncMySQLClient":
         self._ensure_open()

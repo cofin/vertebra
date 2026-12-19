@@ -13,6 +13,7 @@ from vertebra._vertebra import (
     drive_rsgi_batch,
 )
 from vertebra.server.protocols.detect import InterfaceMode, detect_interface, is_rsgi_app
+from vertebra.utils.concurrency import run_async
 
 __all__ = (
     "InterfaceMode",
@@ -99,7 +100,7 @@ class RsgiAdapter:
         if loop is not None and loop.is_running():
             fut = asyncio.run_coroutine_threadsafe(_gather(), loop)
             return fut.result()
-        return asyncio.run(_gather())
+        return run_async(_gather())
 
     def spawn_batch(
         self,

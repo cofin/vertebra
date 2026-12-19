@@ -5,8 +5,6 @@ import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, Literal, cast, overload
 
-import anyio
-
 from vertebra.agent.classifiers.types import (
     Binary,
     BinaryAnswer,
@@ -32,6 +30,7 @@ from vertebra.agent.workflow.graph import (
     WorkflowContext,
     route_token,
 )
+from vertebra.utils.concurrency import run_sync
 
 __all__ = (
     "ClassifierNode",
@@ -89,9 +88,9 @@ class FunctionNode:
                 return await self.fn(ctx, node_input)
             return await self.fn(ctx)
         if self._accepts_input:
-            outcome = await anyio.to_thread.run_sync(self.fn, ctx, node_input)
+            outcome = await run_sync(self.fn, ctx, node_input)
         else:
-            outcome = await anyio.to_thread.run_sync(self.fn, ctx)
+            outcome = await run_sync(self.fn, ctx)
         return await maybe_await(outcome)
 
     @staticmethod

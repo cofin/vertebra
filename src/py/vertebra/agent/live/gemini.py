@@ -1,5 +1,6 @@
 """ASGI 3.0 WebSocket bridge for Gemini Live API with server-side credentials and tool dispatch."""
 
+import asyncio
 import contextlib
 import logging
 import os
@@ -7,8 +8,6 @@ import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
-import anyio
-import anyio.abc
 import msgspec
 
 from vertebra._vertebra import AsyncGcpTokenCache
@@ -31,6 +30,7 @@ from vertebra.agent.core.validation import (
 )
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.framework.security.websocket import WebSocketSecurityConfig, extract_websocket_handshake
+from vertebra.utils.concurrency import CancelScope, CapacityLimiter, TaskGroup, shield_cleanup
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import (
     decode_json,
@@ -66,10 +66,10 @@ type LiveToolApprovalHandler = Callable[
 ]
 type _ContextUpdateProvider = Callable[
     [AgentContext],
-    Awaitable["LiveContextUpdate | None"] | "LiveContextUpdate | None",
+    Awaitable[LiveContextUpdate | None] | LiveContextUpdate | None,
 ]
 type _SessionStartHook = Callable[
-    ["GeminiLiveSession"],
+    [GeminiLiveSession],
     Awaitable[None] | None,
 ]
 
@@ -174,7 +174,7 @@ class GeminiLiveSession:
         context: AgentContext,
         config: GeminiLiveConfig,
         upstream: GeminiLiveUpstream,
-        upstream_write_lock: anyio.Lock,
+        upstream_write_lock: asyncio.Lock,
         tools: Mapping[str, Tool] | None = None,
         resumption_handle: str | None = None,
         resumable: bool = False,
@@ -189,7 +189,7 @@ class GeminiLiveSession:
         self._upstream = upstream
         self._upstream_write_lock = upstream_write_lock
         self._tools: dict[str, Tool] = dict(tools) if tools is not None else {}
-        self._update_lock = anyio.Lock()
+        self._update_lock = asyncio.Lock()
         self._applied_instruction: str | None = None
         self._applied_tools_snapshot: tuple[tuple[str, str, bytes], ...] | None = None
 
@@ -401,13 +401,13 @@ class GeminiLiveBridge:
         client_disconnected = False
         close_code = 1000
         close_reason = ""
-        upstream_write_lock = anyio.Lock()
-        client_write_lock = anyio.Lock()
+        upstream_write_lock = asyncio.Lock()
+        client_write_lock = asyncio.Lock()
         session_id = context.session_id or secrets.token_urlsafe(16)
         if not context.session_id:
             context.session_id = session_id
-        tool_limiter = anyio.CapacityLimiter(self.config.max_concurrent_tool_calls)
-        inflight_tools: dict[str, anyio.CancelScope] = {}
+        tool_limiter = CapacityLimiter(self.config.max_concurrent_tool_calls)
+        inflight_tools: dict[str, CancelScope] = {}
 
         try:
             upstream = await self._open_upstream(context)
@@ -431,7 +431,7 @@ class GeminiLiveBridge:
             if self.on_session_start is not None:
                 await maybe_await(self.on_session_start(session))
 
-            async def relay_client_to_upstream(tg: anyio.abc.TaskGroup) -> None:
+            async def relay_client_to_upstream(tg: TaskGroup) -> None:
                 nonlocal client_disconnected, close_code, close_reason
                 assert upstream is not None
                 try:
@@ -468,63 +468,67 @@ class GeminiLiveBridge:
                 except Exception:
                     logger.debug("Gemini Live browser reader exited with error", exc_info=True)
                 finally:
-                    tg.cancel_scope.cancel()
+                    tg.cancel()
 
-            async def relay_upstream_to_client(tg: anyio.abc.TaskGroup) -> None:
+            async def relay_upstream_to_client(tg: TaskGroup) -> None:
                 nonlocal close_code, close_reason
                 assert upstream is not None
                 try:
-                    async for raw_frame in upstream:
-                        decoded = self._decode_upstream_frame(raw_frame)
-                        if decoded is not None:
-                            if self._dispatch_decoded_tool_calls(
-                                decoded,
-                                tg=tg,
-                                session=session,
-                                upstream=upstream,
-                                upstream_write_lock=upstream_write_lock,
-                                tool_limiter=tool_limiter,
-                                inflight_tools=inflight_tools,
-                            ):
-                                continue
+                    async with TaskGroup() as tool_tg:
+                        try:
+                            async for raw_frame in upstream:
+                                decoded = self._decode_upstream_frame(raw_frame)
+                                if decoded is not None:
+                                    if self._dispatch_decoded_tool_calls(
+                                        decoded,
+                                        tg=tool_tg,
+                                        session=session,
+                                        upstream=upstream,
+                                        upstream_write_lock=upstream_write_lock,
+                                        tool_limiter=tool_limiter,
+                                        inflight_tools=inflight_tools,
+                                    ):
+                                        continue
 
-                            self._cancel_requested_tools(decoded, inflight_tools)
-                            self._capture_session_resumption(decoded, session)
+                                    self._cancel_requested_tools(decoded, inflight_tools)
+                                    self._capture_session_resumption(decoded, session)
 
-                            go_away_time_left = self._extract_go_away_time_left(decoded)
-                            if (
-                                go_away_time_left is not None
-                                or "goAway" in decoded
-                                and isinstance(decoded.get("goAway"), Mapping)
-                            ):
-                                session.go_away_time_left = go_away_time_left
-                                notification = encode_json(
-                                    {
-                                        "type": "live.go_away",
-                                        "timeLeft": go_away_time_left,
-                                        "resumptionHandle": session.resumption_handle,
-                                    }
-                                )
+                                    go_away_time_left = self._extract_go_away_time_left(decoded)
+                                    if (
+                                        go_away_time_left is not None
+                                        or "goAway" in decoded
+                                        and isinstance(decoded.get("goAway"), Mapping)
+                                    ):
+                                        session.go_away_time_left = go_away_time_left
+                                        notification = encode_json(
+                                            {
+                                                "type": "live.go_away",
+                                                "timeLeft": go_away_time_left,
+                                                "resumptionHandle": session.resumption_handle,
+                                            }
+                                        )
+                                        async with client_write_lock:
+                                            await send({"type": "websocket.send", "text": notification})
+                                        close_code = 1001
+                                        close_reason = "Server going away"
+                                        break
+
                                 async with client_write_lock:
-                                    await send({"type": "websocket.send", "text": notification})
-                                close_code = 1001
-                                close_reason = "Server going away"
-                                break
+                                    if isinstance(raw_frame, str):
+                                        await send({"type": "websocket.send", "text": raw_frame})
+                                    else:
+                                        await send({"type": "websocket.send", "bytes": bytes(raw_frame)})
 
-                        async with client_write_lock:
-                            if isinstance(raw_frame, str):
-                                await send({"type": "websocket.send", "text": raw_frame})
-                            else:
-                                await send({"type": "websocket.send", "bytes": bytes(raw_frame)})
-
-                        if decoded is not None:
-                            server_content = decoded.get("serverContent")
-                            if isinstance(server_content, Mapping) and server_content.get("turnComplete"):
-                                await self._apply_context_update_provider(session)
+                                if decoded is not None:
+                                    server_content = decoded.get("serverContent")
+                                    if isinstance(server_content, Mapping) and server_content.get("turnComplete"):
+                                        await self._apply_context_update_provider(session)
+                        finally:
+                            tool_tg.cancel()
                 except Exception:
                     logger.debug("Gemini Live upstream reader exited with error", exc_info=True)
                 finally:
-                    tg.cancel_scope.cancel()
+                    tg.cancel()
 
             system = "gcp.vertex_ai" if self.config.vertexai else "gcp.gemini"
             with self.telemetry.span_model(
@@ -533,7 +537,7 @@ class GeminiLiveBridge:
                 operation="bidi_live",
                 streaming=True,
             ):
-                async with anyio.create_task_group() as tg:
+                async with TaskGroup() as tg:
                     tg.start_soon(relay_client_to_upstream, tg)
                     tg.start_soon(relay_upstream_to_client, tg)
         except Exception:
@@ -542,7 +546,8 @@ class GeminiLiveBridge:
             close_reason = "Upstream connection failed"
         finally:
             self._active_sessions.pop(session_id, None)
-            with anyio.CancelScope(shield=True):
+
+            async def _cleanup_live_session() -> None:
                 if upstream is not None:
                     await self._close_upstream(upstream)
                 if not client_disconnected:
@@ -551,6 +556,8 @@ class GeminiLiveBridge:
                         if close_reason:
                             close_msg["reason"] = close_reason
                         await send(close_msg)
+
+            await shield_cleanup(_cleanup_live_session())
 
     async def _authenticate_websocket(
         self,
@@ -613,12 +620,12 @@ class GeminiLiveBridge:
         self,
         decoded: Mapping[str, Any],
         *,
-        tg: anyio.abc.TaskGroup,
+        tg: TaskGroup,
         session: GeminiLiveSession,
         upstream: GeminiLiveUpstream,
-        upstream_write_lock: anyio.Lock,
-        tool_limiter: anyio.CapacityLimiter,
-        inflight_tools: dict[str, anyio.CancelScope],
+        upstream_write_lock: asyncio.Lock,
+        tool_limiter: CapacityLimiter,
+        inflight_tools: dict[str, CancelScope],
     ) -> bool:
         tool_call_obj = decoded.get("toolCall")
         if not isinstance(tool_call_obj, Mapping):
@@ -633,7 +640,7 @@ class GeminiLiveBridge:
             name = str(entry.get("name") or "")
             raw_args = entry.get("args")
             args = dict(raw_args) if isinstance(raw_args, Mapping) else {}
-            tool_scope = anyio.CancelScope()
+            tool_scope = CancelScope()
             inflight_tools[call_id] = tool_scope
             tg.start_soon(
                 self._run_background_tool,
@@ -653,16 +660,16 @@ class GeminiLiveBridge:
         self,
         session: GeminiLiveSession,
         upstream: GeminiLiveUpstream,
-        upstream_write_lock: anyio.Lock,
-        tool_limiter: anyio.CapacityLimiter,
-        inflight_tools: dict[str, anyio.CancelScope],
+        upstream_write_lock: asyncio.Lock,
+        tool_limiter: CapacityLimiter,
+        inflight_tools: dict[str, CancelScope],
         call_id: str,
         name: str,
         args: dict[str, Any],
-        tool_scope: anyio.CancelScope,
+        tool_scope: CancelScope,
     ) -> None:
         try:
-            with tool_scope:
+            async with tool_scope:
                 async with tool_limiter:
                     response = await self._execute_single_tool(
                         session.tools,
@@ -684,7 +691,7 @@ class GeminiLiveBridge:
     @staticmethod
     def _cancel_requested_tools(
         decoded: Mapping[str, Any],
-        inflight_tools: Mapping[str, anyio.CancelScope],
+        inflight_tools: Mapping[str, CancelScope],
     ) -> None:
         cancellation_obj = decoded.get("toolCallCancellation")
         if not isinstance(cancellation_obj, Mapping):

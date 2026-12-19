@@ -4,11 +4,10 @@ from collections.abc import Mapping, Sequence
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
 
-from anyio import CancelScope
-
 from vertebra.db.adapters.oracle.core import OracleCore
 from vertebra.db.arrow import _hydrate_rows_with_schema
 from vertebra.db.driver import InterfaceError
+from vertebra.utils.concurrency import shield_cleanup
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.oracle.driver import AsyncOracleDriver, SyncOracleDriver
@@ -219,16 +218,14 @@ class AsyncOraclePipeline(_OraclePipelineBase["AsyncOracleDriver"]):
                         await self.results()
                     except BaseException:
                         self._pending_ops.clear()
-                        with CancelScope(shield=True):
-                            await self._rollback_scope()
+                        await shield_cleanup(self._rollback_scope())
                         raise
                 if self._owns_transaction:
                     self._owns_transaction = False
                     await self._driver.commit()
             else:
                 self._pending_ops.clear()
-                with CancelScope(shield=True):
-                    await self._rollback_scope()
+                await shield_cleanup(self._rollback_scope())
         finally:
             self._driver._pipeline_active = False
             self._entered = False

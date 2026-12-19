@@ -16,8 +16,6 @@ from functools import partial
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Union, cast, get_args, get_origin, get_type_hints
 from urllib.parse import unquote
 
-import anyio
-import anyio.to_thread
 import msgspec
 
 from vertebra.agent.core.context import AgentContext
@@ -30,6 +28,7 @@ from vertebra.agent.core.guards import authorize as authorize_guards
 from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.framework.di import Dependency, extract_dependency_marker
 from vertebra.typing import FrozenBaseStruct
+from vertebra.utils.concurrency import CapacityLimiter, TaskGroup, run_sync
 from vertebra.utils.serializers import schema_components
 
 try:
@@ -1017,7 +1016,7 @@ class Tool:
                     call_kwargs[k] = v
 
         if self._sync_to_thread and not self._is_async:
-            res = await anyio.to_thread.run_sync(self._invoke_sync, call_kwargs)
+            res = await run_sync(self._invoke_sync, call_kwargs)
         else:
             res = self._invoke_sync(call_kwargs)
 
@@ -1144,7 +1143,7 @@ async def execute_tool_calls(
     """Execute multiple tool calls concurrently and return structured ToolResult items."""
     require_positive_int(max_concurrency, "execute_tool_calls.max_concurrency")
     results: list[ToolResult | None] = [None] * len(calls)
-    limiter = anyio.CapacityLimiter(max_concurrency)
+    limiter = CapacityLimiter(max_concurrency)
 
     async def run_single(index: int, call: ToolCall) -> None:
         target_tool = tools.get(call.name)
@@ -1184,7 +1183,7 @@ async def execute_tool_calls(
                     is_error=True,
                 )
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         for idx, call in enumerate(calls):
             tg.start_soon(run_single, idx, call)
 

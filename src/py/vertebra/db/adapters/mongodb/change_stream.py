@@ -1,13 +1,12 @@
 """Adapter-owned MongoDB ``$changeStream`` CDC sources and optimistic CAS checkpoints."""
 
+import asyncio
 import contextlib
 import math
 import threading
 import time
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, runtime_checkable
-
-import anyio
 
 from vertebra._vertebra import OperationalError, SerializationFailure
 from vertebra.db.cdc import CDCConfig, ChangeEvent, ChangeFeed
@@ -839,7 +838,7 @@ class AsyncMongoDBChangeStreamSource(_BaseMongoDBChangeStreamSource[_AsyncAggreg
                     raise
                 delay = self._reconnect_delay(attempts)
                 if delay > 0.0:
-                    await anyio.sleep(delay)
+                    await asyncio.sleep(delay)
         events: list[ChangeEvent] = []
         for doc in docs:
             event, operation, resume_token = self._prepare_document(doc)
@@ -866,7 +865,7 @@ class AsyncMongoDBChangeStreamSource(_BaseMongoDBChangeStreamSource[_AsyncAggreg
                     raise
                 delay = self._reconnect_delay(attempts)
                 if delay > 0.0:
-                    await anyio.sleep(delay)
+                    await asyncio.sleep(delay)
                 continue
             if exhausted or doc is None:
                 await self._close_cursor()

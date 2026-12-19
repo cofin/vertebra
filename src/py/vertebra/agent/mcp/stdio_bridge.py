@@ -5,15 +5,13 @@ SSE relay with Last-Event-ID reconnection, EOF DELETE session teardown, and OIDC
 authentication backed by AsyncGcpIdTokenCache.
 """
 
+import asyncio
 import contextlib
 import os
 import sys
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from typing import Any, Protocol, TextIO, runtime_checkable
 
-import anyio
-import anyio.abc
-import anyio.to_thread
 import msgspec
 
 from vertebra import __version__
@@ -30,6 +28,7 @@ from vertebra.agent.mcp.protocol import (
     stateless_request_meta,
 )
 from vertebra.agent.mcp.sse_text import sse_events
+from vertebra.utils.concurrency import CancelScope, TaskGroup, run_async, run_sync, shield_cleanup
 from vertebra.utils.http_client import AsyncHttpClient, HttpClientError, HttpResponseStream
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -218,8 +217,8 @@ def run_stdio_http_bridge(
     else:
         resolved_source = StaticTokenSource(bearer_token or os.environ.get("VERTEBRA_MCP_TOKEN"))
 
-    return anyio.run(
-        lambda: _run_bridge_async(
+    return run_async(
+        _run_bridge_async(
             url=url,
             token_source=resolved_source,
             timeout_s=validated_timeout,
@@ -319,17 +318,17 @@ class _StdioRelay:
         self._transport = transport
         self._supports_full_http = isinstance(transport, BridgeTransport)
         self._reconnect_base_delay_s = reconnect_base_delay_s
-        self._write_lock = anyio.Lock()
+        self._write_lock = asyncio.Lock()
         self._active_session_id: str | None = None
         self._negotiated_version: str | None = None
         self._relay_started = False
-        self._relay_scope: anyio.CancelScope | None = None
-        self._active_posts: dict[str | int, anyio.CancelScope] = {}
+        self._relay_scope: CancelScope | None = None
+        self._active_posts: dict[str | int, CancelScope] = {}
         self._tool_headers: dict[str, MCPParameterHeaders] = {}
 
     async def run(self) -> int:
         """Relay frames between stdin/stdout and the remote MCP HTTP endpoint until EOF."""
-        async with anyio.create_task_group() as session_tg:
+        async with TaskGroup() as session_tg:
             if isinstance(self._in_stream, AsyncIterable):
                 async for raw_bytes in self._in_stream:
                     await self._handle_input_line(bytes(raw_bytes).decode("utf-8", errors="replace"), session_tg)
@@ -364,7 +363,7 @@ class _StdioRelay:
     async def _next_stdin_line(self) -> str | None:
         if isinstance(self._in_stream, AsyncIterable):
             return None
-        line = await anyio.to_thread.run_sync(self._in_stream.readline)
+        line = await run_sync(self._in_stream.readline)
         return line or None
 
     async def _emit_line(self, payload: bytes) -> None:
@@ -416,7 +415,7 @@ class _StdioRelay:
     async def _sse_relay_loop(self) -> None:
         last_event_id: str | None = None
         reconnect_attempts = 0
-        with anyio.CancelScope() as scope:
+        async with CancelScope() as scope:
             self._relay_scope = scope
             while True:
                 extra: dict[str, str] = {"Accept": "text/event-stream"}
@@ -433,7 +432,7 @@ class _StdioRelay:
                 except _TRANSPORT_ERRORS:
                     if reconnect_attempts >= _MAX_SSE_RECONNECTS:
                         return
-                    await anyio.sleep(self._reconnect_base_delay_s * (2**reconnect_attempts))
+                    await asyncio.sleep(self._reconnect_base_delay_s * (2**reconnect_attempts))
                     reconnect_attempts += 1
                     continue
 
@@ -447,7 +446,7 @@ class _StdioRelay:
                 if resp.status >= 400:
                     if reconnect_attempts >= _MAX_SSE_RECONNECTS:
                         return
-                    await anyio.sleep(self._reconnect_base_delay_s * (2**reconnect_attempts))
+                    await asyncio.sleep(self._reconnect_base_delay_s * (2**reconnect_attempts))
                     reconnect_attempts += 1
                     continue
 
@@ -465,7 +464,7 @@ class _StdioRelay:
                     reconnect_attempts = 0
                 if reconnect_attempts >= _MAX_SSE_RECONNECTS:
                     return
-                await anyio.sleep(self._reconnect_base_delay_s * (2**reconnect_attempts))
+                await asyncio.sleep(self._reconnect_base_delay_s * (2**reconnect_attempts))
                 reconnect_attempts += 1
 
     async def _emit_rpc_response(self, data: bytes, rpc_method: str | None, req_id: Any) -> None:
@@ -511,13 +510,13 @@ class _StdioRelay:
         response: BridgeResponse,
         rpc_method: str | None,
         req_id: str | int,
-        scope: anyio.CancelScope,
+        scope: CancelScope,
     ) -> None:
         async def emit(data: bytes) -> None:
             await self._emit_rpc_response(data, rpc_method, req_id)
 
         try:
-            with scope:
+            async with scope:
                 await self._consume_sse_stream(
                     response,
                     last_event_id=None,
@@ -568,7 +567,7 @@ class _StdioRelay:
                 payload = encode_json_bytes(frame)
         return payload, req_protocol_version, extra_headers
 
-    def _handle_initialize_response(self, resp: BridgeResponse, session_tg: anyio.abc.TaskGroup) -> None:
+    def _handle_initialize_response(self, resp: BridgeResponse, session_tg: TaskGroup) -> None:
         detected_ver = self._extract_protocol_version(resp)
         if detected_ver in SESSION_PROTOCOL_VERSIONS:
             self._negotiated_version = detected_ver
@@ -587,7 +586,7 @@ class _StdioRelay:
         resp: BridgeResponse,
         method_name: str | None,
         req_id: Any,
-        session_tg: anyio.abc.TaskGroup,
+        session_tg: TaskGroup,
     ) -> None:
         if len(resp.body) > self._max_message_bytes:
             await self._emit_line(
@@ -602,7 +601,7 @@ class _StdioRelay:
         c_type = _header_ci(resp.headers, "content-type") or ""
         if "text/event-stream" in c_type:
             if resp.stream is not None and isinstance(req_id, (str, int)) and req_id not in self._active_posts:
-                scope = anyio.CancelScope()
+                scope = CancelScope()
                 self._active_posts[req_id] = scope
                 session_tg.start_soon(self._relay_post, resp, method_name, req_id, scope)
             else:
@@ -622,7 +621,7 @@ class _StdioRelay:
         else:
             await self._emit_rpc_response(resp.body, method_name, req_id)
 
-    async def _handle_input_line(self, raw_text: str, session_tg: anyio.abc.TaskGroup) -> None:
+    async def _handle_input_line(self, raw_text: str, session_tg: TaskGroup) -> None:
         stripped = raw_text.strip()
         if not stripped:
             return
@@ -713,8 +712,7 @@ class _StdioRelay:
         finally:
             closer = getattr(resp.stream, "aclose", None)
             if closer is not None:
-                with anyio.CancelScope(shield=True):
-                    await closer()
+                await shield_cleanup(closer())
 
         return current_id, received_any
 
@@ -849,5 +847,4 @@ async def _run_bridge_async(
         ).run()
     finally:
         if transport is None and isinstance(resolved_transport, PooledBridgeTransport):
-            with anyio.CancelScope(shield=True):
-                await resolved_transport.aclose()
+            await shield_cleanup(resolved_transport.aclose())

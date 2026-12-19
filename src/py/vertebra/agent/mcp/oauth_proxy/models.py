@@ -12,8 +12,6 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Literal
 from urllib.parse import parse_qs, quote_plus, unquote_plus, urlencode, urlsplit, urlunsplit
 
-import anyio
-import anyio.to_thread
 import msgspec
 
 from vertebra._vertebra import AsyncHttpClient
@@ -22,6 +20,7 @@ from vertebra.agent.core.validation import is_disallowed_ip, parse_literal_ip, r
 from vertebra.agent.mcp.auth import MCPAuthError
 from vertebra.agent.mcp.models import MCPHttpResponse
 from vertebra.cache.keys import parse_url_scheme
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_bytes
 from vertebra.utils.validation import contains_control_or_whitespace, validate_https_url
@@ -533,7 +532,7 @@ async def _assert_safe_remote_url(
         resolved_ips = tuple(raw_ips)
     elif enforce_os_dns:
         try:
-            resolved_ips = await anyio.to_thread.run_sync(resolve_os_host_ips, host)
+            resolved_ips = await run_sync(resolve_os_host_ips, host)
         except OSError:
             raise MCPAuthError(f"{label} DNS resolution failed") from None
     else:

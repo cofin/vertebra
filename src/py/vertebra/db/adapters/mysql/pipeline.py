@@ -3,7 +3,7 @@
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Self
 
-from anyio import CancelScope
+from vertebra.utils.concurrency import shield_cleanup
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.mysql.driver import AsyncMySQLDriver, SyncMySQLDriver
@@ -180,16 +180,14 @@ class AsyncMySQLPipeline(_MySQLPipelineBase["AsyncMySQLDriver"]):
         """Flush queued operations and commit on clean exit, or discard and roll back on error."""
         if exc_type is not None or self._failed:
             self._ops.clear()
-            with CancelScope(shield=True):
-                await self._rollback_scope()
+            await shield_cleanup(self._rollback_scope())
             return
         if self._ops:
             try:
                 await self.results()
             except BaseException:
                 self._ops.clear()
-                with CancelScope(shield=True):
-                    await self._rollback_scope()
+                await shield_cleanup(self._rollback_scope())
                 raise
         await self._commit_scope()
 
@@ -203,8 +201,7 @@ class AsyncMySQLPipeline(_MySQLPipelineBase["AsyncMySQLDriver"]):
             return await self._run_ops(queued)
         except BaseException:
             self._failed = True
-            with CancelScope(shield=True):
-                await self._rollback_scope()
+            await shield_cleanup(self._rollback_scope())
             raise
 
     async def _begin_scope(self) -> None:

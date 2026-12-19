@@ -18,6 +18,7 @@ from vertebra.testing._common import (
 )
 from vertebra.testing._response import TestResponse
 from vertebra.testing._websocket import AsyncWebSocketTestSession, SyncWebSocketTestSession
+from vertebra.utils.concurrency import create_runner, run_async
 
 if TYPE_CHECKING:
     from vertebra.framework.app import Vertebra
@@ -82,7 +83,7 @@ class SyncTestClient(_BaseTestClient):
             msg = "Cannot enter synchronous SyncTestClient inside a running event loop; use AsyncTestClient instead"
             raise RuntimeError(msg)
         if self._runner is None:
-            runner = asyncio.Runner()
+            runner = create_runner()
             runner.__enter__()
             self._runner = runner
         if self._run_lifespan and not self._lifespan_entered:
@@ -126,7 +127,7 @@ class SyncTestClient(_BaseTestClient):
                     if runner is not None:
                         runner.run(self._shutdown_lifespans())
                     else:
-                        asyncio.run(self._shutdown_lifespans())
+                        run_async(self._shutdown_lifespans())
         finally:
             if runner is not None:
                 runner.close()
@@ -414,7 +415,7 @@ class SyncTestClient(_BaseTestClient):
         temp_runner: asyncio.Runner | None = None
         runner = self._runner
         if runner is None:
-            temp_runner = asyncio.Runner()
+            temp_runner = create_runner()
             temp_runner.__enter__()
             runner = temp_runner
         try:
@@ -447,7 +448,7 @@ class SyncTestClient(_BaseTestClient):
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            return asyncio.run(coro)
+            return run_async(coro)
         coro.close()
         msg = "Cannot run async handler via synchronous SyncTestClient inside an active event loop; use AsyncTestClient"
         raise RuntimeError(msg)

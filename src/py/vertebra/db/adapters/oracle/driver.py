@@ -7,8 +7,6 @@ from contextvars import ContextVar
 from operator import attrgetter
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, Self
 
-from anyio import CancelScope
-
 from vertebra.db.adapters.oracle.change_stream import (
     AsyncOracleChangeStreamSource,
     OracleChangeConfig,
@@ -41,6 +39,7 @@ from vertebra.db.driver import (
 from vertebra.db.driver._common import CommonDriverMixin
 from vertebra.db.rls import TenantScopeConfig
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.schema import to_value_type
 from vertebra.utils.text import validate_identifier
@@ -1839,8 +1838,8 @@ class AsyncOraclePool(_OraclePoolBase["NativeAsyncOraclePool"]):
         try:
             await self.invoke_session_callback(callback, client, eff_req_tag)
         except BaseException:
-            with CancelScope(shield=True), suppress(Exception):
-                await self._pool.release(client, discard=True)
+            with suppress(Exception):
+                await shield_cleanup(self._pool.release(client, discard=True))
             raise
 
 
@@ -2785,16 +2784,15 @@ class AsyncOracleDriver(
     async def _release_pool_client(self, lease: "NativeAsyncOracleClient", *, discard: bool = False) -> None:
         if self._pool is None:
             return
-        with CancelScope(shield=True):
-            self._capture_piggyback(lease)
-            if self._lease_at_checkout:
-                with suppress(Exception):
-                    lease.release_lease()
-            effective_tag = lease.connection_tag
-            if hasattr(self._pool, "release_to_pool"):
-                await self._pool.release_to_pool(lease, connection_tag=effective_tag, discard=discard)
-            else:
-                await self._pool.release(lease, connection_tag=effective_tag, discard=discard)
+        self._capture_piggyback(lease)
+        if self._lease_at_checkout:
+            with suppress(Exception):
+                lease.release_lease()
+        effective_tag = lease.connection_tag
+        if hasattr(self._pool, "release_to_pool"):
+            await shield_cleanup(self._pool.release_to_pool(lease, connection_tag=effective_tag, discard=discard))
+        else:
+            await shield_cleanup(self._pool.release(lease, connection_tag=effective_tag, discard=discard))
 
     @asynccontextmanager
     async def _checkout_client(self) -> "AsyncGenerator[NativeAsyncOracleClient]":

@@ -1,10 +1,10 @@
 """Dialect-aware synchronous and asynchronous SQL cache backends over ``vertebra.db``."""
 
+import asyncio
 import inspect
 import threading
 from typing import TYPE_CHECKING, Any, Literal
 
-import anyio
 import msgspec
 
 from vertebra._vertebra import IntegrityError
@@ -1087,7 +1087,7 @@ class _AsyncSqlBackend(_BaseSqlBackend):
             clock=clock,
             owns_driver=owns_driver,
         )
-        self._schema_lock: anyio.Lock | None = None
+        self._schema_lock: asyncio.Lock | None = None
 
     async def _ensure_schema(self) -> None:
         if not self._schema_ready:
@@ -1095,7 +1095,7 @@ class _AsyncSqlBackend(_BaseSqlBackend):
 
     async def _ensure_schema_locked(self) -> None:
         if self._schema_lock is None:
-            self._schema_lock = anyio.Lock()
+            self._schema_lock = asyncio.Lock()
         async with self._schema_lock:
             if self._schema_ready:
                 return

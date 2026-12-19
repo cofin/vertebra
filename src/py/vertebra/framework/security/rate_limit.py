@@ -1,5 +1,6 @@
 """Native Rust token-bucket rate limit guard, trusted-proxy client keys, and shared async RateLimitStore backends."""
 
+import asyncio
 import hashlib
 import hmac
 import inspect
@@ -12,13 +13,12 @@ from collections.abc import Callable, Mapping, Sequence
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
 from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
-import anyio
-
 from vertebra import _vertebra
 from vertebra.cache import AsyncCacheStore
 from vertebra.framework.security.operations import RateLimitDecision
 from vertebra.framework.security.surface import _forwarded_hop
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.text import validate_identifier
 
@@ -320,7 +320,7 @@ class KVRateLimitStore:
         self._store = store
         self._key_prefix = key_prefix.strip(":")
         self._clock: Callable[[], float] = clock or time.time
-        self._lock = anyio.Lock()
+        self._lock = asyncio.Lock()
 
     @property
     def store(self) -> "KeyValueStoreProtocol":
@@ -583,7 +583,7 @@ class SQLSpecRateLimitStore:
     async def create_table(self) -> None:
         """Create the backing rate-limit counter table and expiry index if absent."""
         if not self._is_async:
-            await anyio.to_thread.run_sync(self._create_table_sync)
+            await run_sync(self._create_table_sync)
             return
         async with self._config.provide_session() as driver:
             for statement in self.ddl():
@@ -605,7 +605,7 @@ class SQLSpecRateLimitStore:
         expires_at = (slot + 1) * window_seconds
         bucket_key = _hashed_bucket_key(self._key_prefix, slot, key)
         if not self._is_async:
-            count = await anyio.to_thread.run_sync(self._hit_sync, bucket_key, cost, expires_at, now)
+            count = await run_sync(self._hit_sync, bucket_key, cost, expires_at, now)
         else:
             count = await self._hit_async(bucket_key, cost, expires_at, now)
         if count <= limit:
@@ -617,7 +617,7 @@ class SQLSpecRateLimitStore:
         """Delete expired rate-limit bucket rows and return the number of rows removed."""
         now = float(self._clock())
         if not self._is_async:
-            return await anyio.to_thread.run_sync(self._purge_expired_sync, now)
+            return await run_sync(self._purge_expired_sync, now)
         sql = self._purge_sql()
         async with self._config.provide_session() as driver:
             result = await driver.execute(sql, now)

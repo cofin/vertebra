@@ -15,7 +15,6 @@ import re
 from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Any, Protocol, runtime_checkable
 
-import anyio.to_thread
 import msgspec
 
 from vertebra.agent.core.context import AgentContext
@@ -40,6 +39,7 @@ from vertebra.agent.mcp.models import (
     TextContent,
 )
 from vertebra.typing import FrozenBaseStruct
+from vertebra.utils.concurrency import run_sync
 
 __all__ = (
     "ComponentCatalog",
@@ -804,7 +804,7 @@ async def _invoke_reader(
         call_kwargs[context_param] = context
     if sync_offload:
         bound = functools.partial(fn, **call_kwargs)
-        result = await anyio.to_thread.run_sync(bound)
+        result = await run_sync(bound)
     else:
         result = fn(**call_kwargs)
     if inspect.isawaitable(result):

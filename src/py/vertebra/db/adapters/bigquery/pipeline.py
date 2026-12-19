@@ -3,7 +3,7 @@
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Self
 
-from anyio import CancelScope
+from vertebra.utils.concurrency import shield_cleanup
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.bigquery.driver import AsyncBigQueryDriver, SyncBigQueryDriver
@@ -127,8 +127,7 @@ class AsyncBigQueryPipeline(_BigQueryPipelineBase["AsyncBigQueryDriver"]):
             self._ops.clear()
             if self._opened_transaction:
                 self._opened_transaction = False
-                with CancelScope(shield=True):
-                    await self._driver.rollback()
+                await shield_cleanup(self._driver.rollback())
             return
 
         try:
@@ -138,8 +137,7 @@ class AsyncBigQueryPipeline(_BigQueryPipelineBase["AsyncBigQueryDriver"]):
             self._ops.clear()
             if self._opened_transaction:
                 self._opened_transaction = False
-                with CancelScope(shield=True):
-                    await self._driver.rollback()
+                await shield_cleanup(self._driver.rollback())
             raise
 
         if self._opened_transaction:

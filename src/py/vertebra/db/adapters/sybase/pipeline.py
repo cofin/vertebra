@@ -4,7 +4,7 @@ import itertools
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Self
 
-from anyio import CancelScope
+from vertebra.utils.concurrency import shield_cleanup
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.sybase.driver import AsyncSybaseDriver, SyncSybaseDriver
@@ -166,8 +166,7 @@ class AsyncSybasePipeline(_SybasePipelineBase["AsyncSybaseDriver"]):
         if exc_type is not None or self._failed:
             self._queue.clear()
             if self._tx_active:
-                with CancelScope(shield=True):
-                    await self._rollback_active()
+                await shield_cleanup(self._rollback_active())
             return
         if self._queue:
             try:
@@ -175,8 +174,7 @@ class AsyncSybasePipeline(_SybasePipelineBase["AsyncSybaseDriver"]):
             except BaseException:
                 self._queue.clear()
                 if self._tx_active:
-                    with CancelScope(shield=True):
-                        await self._rollback_active()
+                    await shield_cleanup(self._rollback_active())
                 raise
         if self._tx_active:
             await self._commit_active()
@@ -199,8 +197,7 @@ class AsyncSybasePipeline(_SybasePipelineBase["AsyncSybaseDriver"]):
         except BaseException:
             self._failed = True
             if self._tx_active:
-                with CancelScope(shield=True):
-                    await self._rollback_active()
+                await shield_cleanup(self._rollback_active())
             raise
         return out
 

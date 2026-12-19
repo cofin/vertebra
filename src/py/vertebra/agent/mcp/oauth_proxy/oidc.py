@@ -6,7 +6,6 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
-import anyio
 import msgspec
 
 from vertebra.agent.mcp.auth import MCPAuthError
@@ -62,7 +61,7 @@ class OIDCProxy(OAuthProxy):
         )
         self._oidc_config = config
         self._discovered: OIDCDiscoveryDocument | None = None
-        self._discovery_locks: dict[asyncio.AbstractEventLoop, anyio.Lock] = {}
+        self._discovery_locks: dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
 
     @property
     def oidc_config(self) -> OIDCProxyConfig:
@@ -207,11 +206,11 @@ class OIDCProxy(OAuthProxy):
         if self._discovered is None:
             await self.discover()
 
-    def _discovery_lock(self) -> anyio.Lock:
+    def _discovery_lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
         lock = self._discovery_locks.get(loop)
         if lock is None:
             for stale in [known for known in list(self._discovery_locks) if known.is_closed()]:
                 self._discovery_locks.pop(stale, None)
-            lock = self._discovery_locks.setdefault(loop, anyio.Lock())
+            lock = self._discovery_locks.setdefault(loop, asyncio.Lock())
         return lock

@@ -1,11 +1,10 @@
 """Event-driven graph scheduler, dynamic child replay, retries, and interrupt handling."""
 
+import asyncio
 import math
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any
-
-import anyio
 
 from vertebra.agent.workflow._runner import RunSession, node_worker
 from vertebra.agent.workflow._schema import validate_json_schema
@@ -31,6 +30,15 @@ from vertebra.agent.workflow.graph import (
     route_token,
 )
 from vertebra.agent.workflow.nodes import JoinNode
+from vertebra.utils.concurrency import (
+    CapacityLimiter,
+    MemoryReceiveStream,
+    MemorySendStream,
+    TaskGroup,
+    WouldBlock,
+    checkpoint,
+    create_memory_channel,
+)
 from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
@@ -57,7 +65,7 @@ async def drive(
         if workflow.max_concurrency is not None
         else engine.max_concurrent_steps
     )
-    limiter = anyio.CapacityLimiter(effective_limit)
+    limiter = CapacityLimiter(effective_limit)
     session = RunSession(engine, ctx, (limiter,), commit, _drive_graph)
     await _drive_graph(session, workflow, ctx, path=(), commit_fn=commit)
 
@@ -453,8 +461,7 @@ def _first_group_failure(failures: BaseExceptionGroup) -> BaseException:
             pending[:0] = failure.exceptions
         else:
             leaves.append(failure)
-    cancelled = anyio.get_cancelled_exc_class()
-    return next((leaf for leaf in leaves if isinstance(leaf, cancelled)), leaves[0])
+    return next((leaf for leaf in leaves if isinstance(leaf, asyncio.CancelledError)), leaves[0])
 
 
 async def _drive_graph(
@@ -490,12 +497,14 @@ async def _drive_graph(
         await _serialized_commit(ctx, ())
         return
 
-    send_stream, receive_stream = anyio.create_memory_object_stream[NodeCompletion](max_buffer_size=math.inf)
+    send_stream: MemorySendStream[NodeCompletion]
+    receive_stream: MemoryReceiveStream[NodeCompletion]
+    send_stream, receive_stream = create_memory_channel(max_buffer_size=math.inf)
     in_flight: set[str] = set()
 
     async with send_stream, receive_stream:
         try:
-            async with anyio.create_task_group() as tg:
+            async with TaskGroup() as tg:
                 while True:
                     if not driver.paused_requested and driver.ready_queue:
                         batch = sorted(
@@ -561,11 +570,12 @@ async def _drive_graph(
                         break
 
                     first = await receive_stream.receive()
+                    await checkpoint()
                     drained = [first]
                     while True:
                         try:
                             drained.append(receive_stream.receive_nowait())
-                        except anyio.WouldBlock:
+                        except WouldBlock:
                             break
 
                     for ev in drained:

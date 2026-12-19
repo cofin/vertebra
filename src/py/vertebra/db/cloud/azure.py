@@ -10,7 +10,6 @@ from collections.abc import Callable, Mapping
 from typing import Any, Final
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
-import anyio
 import msgspec
 
 from vertebra._vertebra import AzureEntraDialer
@@ -36,6 +35,7 @@ from vertebra.db.cloud._common import (
     validate_dialer_port,
 )
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.serializers import decode_json
 
 __all__ = (
@@ -482,7 +482,7 @@ class AzureEntraTokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict=Tr
             if inspect.isawaitable(raw):
                 raw = await raw
             return _normalize_entra_snapshot(raw, now_ts=now_ts)
-        return await anyio.to_thread.run_sync(self._acquire_ambient_sync, now_ts, scope)
+        return await run_sync(self._acquire_ambient_sync, now_ts, scope)
 
 
 def _parse_numeric_field(raw: Any, *, field_name: str) -> float:

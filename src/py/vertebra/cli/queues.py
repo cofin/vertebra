@@ -1,6 +1,5 @@
 """CLI commands for queue inspection, control, DLQ replay, and purging (vtb queues)."""
 
-import asyncio
 from typing import TYPE_CHECKING, Any
 
 import click
@@ -8,6 +7,7 @@ import msgspec
 
 from vertebra.cli.plugin_registry import VertebraEnv, VertebraGroup, app_options
 from vertebra.server.lanes import WorkerRunner
+from vertebra.utils.concurrency import run_async
 from vertebra.utils.serializers import format_json
 
 if TYPE_CHECKING:
@@ -273,7 +273,7 @@ def _run_queue_action[T](
         finally:
             await service.close()
 
-    return asyncio.run(_runner())
+    return run_async(_runner())
 
 
 def _dlq_entry_dict(entry: Any) -> dict[str, Any]:

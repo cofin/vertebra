@@ -5,8 +5,6 @@ from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, Protocol, Self
 
-from anyio import CancelScope
-
 from vertebra._vertebra import NotFoundError
 from vertebra.db.arrow import (
     ARROW_SHM_THRESHOLD_ROWS,
@@ -15,6 +13,7 @@ from vertebra.db.arrow import (
 )
 from vertebra.db.driver._common import BaseDatabaseConfig, CommonDriverMixin
 from vertebra.db.driver._sync import SyncDatabaseDriver
+from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.schema import to_value_type
 from vertebra.utils.text import quote_dialect_identifier, validate_identifier
 
@@ -65,8 +64,7 @@ class AsyncDatabaseDriver[ConfigT: BaseDatabaseConfig](CommonDriverMixin[ConfigT
         try:
             yield self
         except BaseException:
-            with CancelScope(shield=True):
-                await self.rollback()
+            await shield_cleanup(self.rollback())
             raise
         else:
             await self.commit()

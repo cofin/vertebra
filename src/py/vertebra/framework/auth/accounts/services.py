@@ -8,8 +8,6 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import Any, cast
 
-import anyio
-
 from vertebra.framework.auth._common import MAX_SECURITY_EPOCH, aware_utc, is_strict_text, utc_now, valid_security_epoch
 from vertebra.framework.auth.accounts.models import (
     DEFAULT_REAUTHENTICATION_TTL,
@@ -63,6 +61,7 @@ from vertebra.framework.security.operations import (
 )
 from vertebra.framework.security.policy import InvalidCredentials, VerificationUnavailable
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.concurrency import run_sync
 
 __all__ = ("PasswordChangeService", "RecoveryTokenService", "RegistrationService", "VerificationTokenService")
 
@@ -784,7 +783,7 @@ async def _hash_password(hasher: PasswordHasher, password: str) -> str:
         if inspect.isawaitable(async_result):
             return cast("str", await async_result)
         return cast("str", async_result)
-    sync_result: Any = await anyio.to_thread.run_sync(hasher.hash, password)
+    sync_result: Any = await run_sync(hasher.hash, password)
     if inspect.isawaitable(sync_result):
         return cast("str", await sync_result)
     return cast("str", sync_result)

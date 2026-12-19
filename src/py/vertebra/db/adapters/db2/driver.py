@@ -3,8 +3,6 @@
 from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, Self
 
-from anyio import CancelScope
-
 from vertebra._vertebra import InterfaceError
 from vertebra.db.adapters.db2.config import DB2Config, resolve_driver_config
 from vertebra.db.adapters.db2.core import DB2_DIALECT_TAG, DB2Core
@@ -13,6 +11,7 @@ from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor, _table_to_r
 from vertebra.db.driver._async import AsyncDatabaseDriver
 from vertebra.db.driver._common import CommonDriverMixin
 from vertebra.db.driver._sync import SyncDatabaseDriver
+from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.schema import to_value_type
 from vertebra.utils.text import validate_identifier
 
@@ -659,8 +658,7 @@ class AsyncDB2Pool:
             try:
                 await driver._attach_checkout_lease_async(client)
             except BaseException:
-                with CancelScope(shield=True):
-                    await self._pool.release(client)
+                await shield_cleanup(self._pool.release(client))
                 raise
         return driver
 
@@ -670,8 +668,7 @@ class AsyncDB2Pool:
 
     async def close(self) -> None:
         """Close the underlying native Db2 pool idempotently inside a shielded scope."""
-        with CancelScope(shield=True):
-            await self._pool.close()
+        await shield_cleanup(self._pool.close())
 
     async def _release_client(self, client: "AsyncDB2Client") -> None:
         """Return a native client back to the underlying pool."""
@@ -723,11 +720,12 @@ class AsyncDB2Driver(_DB2DriverBase["AsyncDB2Client"], AsyncDatabaseDriver[DB2Co
                 lease_attached = await self._attach_checkout_lease_async(client)
             await client.connect()
         except BaseException:
-            with CancelScope(shield=True):
-                if lease_attached:
-                    client.release_lease()
-                if created:
-                    await client.close()
+            if lease_attached:
+                client.release_lease()
+            if created:
+                try:
+                    await shield_cleanup(client.close())
+                finally:
                     self._client = None
             raise
         self._closed = False
@@ -748,13 +746,12 @@ class AsyncDB2Driver(_DB2DriverBase["AsyncDB2Client"], AsyncDatabaseDriver[DB2Co
         self._client = None
         if client is None:
             return
-        with CancelScope(shield=True):
-            if self._broker is not None:
-                client.release_lease()
-            if self._pool is not None:
-                await self._pool._release_client(client)
-            else:
-                await client.close()
+        if self._broker is not None:
+            client.release_lease()
+        if self._pool is not None:
+            await shield_cleanup(self._pool._release_client(client))
+        else:
+            await shield_cleanup(client.close())
 
     def cursor(self, *, lazy_begin: bool = False) -> "AsyncDB2Cursor":
         """Return a native PEP 249 ``AsyncDB2Cursor`` bound to this driver's client."""
@@ -935,8 +932,7 @@ class AsyncDB2Driver(_DB2DriverBase["AsyncDB2Client"], AsyncDatabaseDriver[DB2Co
             async for batch in stream:
                 yield _wrap_arrow_cursor(batch)
         finally:
-            with CancelScope(shield=True):
-                await stream.close()
+            await shield_cleanup(stream.close())
 
     async def stream_lob(
         self,
@@ -966,9 +962,8 @@ class AsyncDB2Driver(_DB2DriverBase["AsyncDB2Client"], AsyncDatabaseDriver[DB2Co
                 try:
                     await self._attach_checkout_lease_async(client)
                 except BaseException:
-                    with CancelScope(shield=True):
-                        await client.close()
-                        self._client = None
+                    self._client = None
+                    await shield_cleanup(client.close())
                     raise
             return client
         if client.closed:

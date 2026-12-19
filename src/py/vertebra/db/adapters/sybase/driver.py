@@ -6,8 +6,6 @@ from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterable, 
 from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, Self
 
-from anyio import CancelScope
-
 from vertebra._vertebra import NotFoundError, OperationalError
 from vertebra.db.adapters.sybase.config import SYBASE_DIALECT_TAG, SybaseConfig
 from vertebra.db.adapters.sybase.core import SybaseCore
@@ -16,6 +14,7 @@ from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor, _table_to_r
 from vertebra.db.driver._async import AsyncDatabaseDriver
 from vertebra.db.driver._common import CommonDriverMixin
 from vertebra.db.driver._sync import SyncDatabaseDriver
+from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.schema import to_value_type
 from vertebra.utils.text import validate_identifier
@@ -590,8 +589,8 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
                 with contextlib.suppress(Exception):
                     client.release_lease()
             if created:
-                with CancelScope(shield=True), contextlib.suppress(Exception):
-                    await client.close()
+                with contextlib.suppress(Exception):
+                    await shield_cleanup(client.close())
                 self._client = None
             raise
         self._closed = False
@@ -659,8 +658,7 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
         try:
             yield self
         except BaseException:
-            with CancelScope(shield=True):
-                await self.rollback()
+            await shield_cleanup(self.rollback())
             raise
         else:
             await self.commit()
@@ -852,8 +850,8 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
                 try:
                     await self._attach_checkout_lease_async(client)
                 except BaseException:
-                    with CancelScope(shield=True), contextlib.suppress(Exception):
-                        await client.close()
+                    with contextlib.suppress(Exception):
+                        await shield_cleanup(client.close())
                     self._client = None
                     raise
             return client

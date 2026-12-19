@@ -9,7 +9,6 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from typing import Any, Literal
 from urllib.parse import quote, unquote
 
-import anyio
 import msgspec
 
 from vertebra.agent.bots._http import header_value, json_webhook_response
@@ -23,6 +22,7 @@ from vertebra.agent.bots.types import (
     encode_hitl_action_id,
 )
 from vertebra.agent.core.validation import require_positive_finite, require_positive_int
+from vertebra.utils.concurrency import TaskGroup, shield_cleanup
 from vertebra.utils.http_client import AsyncHttpClient, AsyncHttpRequester
 from vertebra.utils.module_loader import MissingDependencyError, ensure_module, import_optional
 from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
@@ -447,7 +447,7 @@ class DiscordBotAdapter:
             body=encode_json_bytes(self._discord_message_payload(response)),
         )
 
-    async def run_dev_loop(self, router: BotRouter, *, stop_event: anyio.Event | None = None) -> None:
+    async def run_dev_loop(self, router: BotRouter, *, stop_event: asyncio.Event | None = None) -> None:
         """Connect to Discord Gateway over WebSocket, maintain heartbeats, and dispatch messages."""
         if not self.config.bot_token:
             raise ValueError("DiscordBotConfig.bot_token is required for Gateway dev loop")
@@ -462,7 +462,7 @@ class DiscordBotAdapter:
             raise BotError("Discord /gateway/bot response did not include a gateway URL", platform="discord")
 
         ws = await self._open_gateway_websocket(gateway_url)
-        send_lock = anyio.Lock()
+        send_lock = asyncio.Lock()
         last_seq: int | None = None
         heartbeat_started = False
 
@@ -474,16 +474,16 @@ class DiscordBotAdapter:
         async def _heartbeat_loop(interval_s: float) -> None:
             await _send_ws({"op": 1, "d": last_seq})
             while True:
-                await anyio.sleep(interval_s)
+                await asyncio.sleep(interval_s)
                 await _send_ws({"op": 1, "d": last_seq})
 
         try:
-            async with anyio.create_task_group() as tg:
+            async with TaskGroup() as tg:
                 if stop_event is not None:
 
                     async def _watch_stop() -> None:
                         await stop_event.wait()
-                        tg.cancel_scope.cancel()
+                        tg.cancel()
 
                     tg.start_soon(_watch_stop)
 
@@ -520,7 +520,7 @@ class DiscordBotAdapter:
                         if not heartbeat_started:
                             heartbeat_started = True
                             tg.start_soon(_heartbeat_loop, interval_s)
-                            await anyio.sleep(0)
+                            await asyncio.sleep(0)
                     elif op == 1:
                         await _send_ws({"op": 1, "d": last_seq})
                     elif op == 11:
@@ -529,10 +529,9 @@ class DiscordBotAdapter:
                         event = decoded.get("d")
                         if isinstance(event, Mapping):
                             await self._handle_gateway_message(event, router)
-                tg.cancel_scope.cancel()
+                tg.cancel()
         finally:
-            with anyio.CancelScope(shield=True):
-                await _close_websocket(ws)
+            await shield_cleanup(_close_websocket(ws))
 
     async def drain_pending(self) -> None:
         """Await all currently scheduled deferred interaction follow-up tasks."""
@@ -542,17 +541,16 @@ class DiscordBotAdapter:
 
     async def aclose(self) -> None:
         """Cancel tracked deferred follow-up tasks and close owned HTTP resources."""
-        with anyio.CancelScope(shield=True):
-            tasks = tuple(self._background_tasks)
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
-            self._background_tasks.clear()
-            owned, self._owned_client = self._owned_client, None
-            if owned is not None:
-                owned.close()
+        tasks = tuple(self._background_tasks)
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await shield_cleanup(asyncio.gather(*tasks, return_exceptions=True))
+        self._background_tasks.clear()
+        owned, self._owned_client = self._owned_client, None
+        if owned is not None:
+            owned.close()
 
     def _discord_message_payload(self, response: BotResponse) -> dict[str, Any]:
         self._cache_interrupt_metadata(response)

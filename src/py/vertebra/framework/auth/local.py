@@ -13,7 +13,6 @@ from collections.abc import Set as AbstractSet
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-import anyio
 import msgspec
 
 from vertebra.framework.auth._common import (
@@ -76,6 +75,7 @@ from vertebra.framework.security.revocation import (
     SecurityEpochStore,
 )
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
+from vertebra.utils.concurrency import CapacityLimiter, run_sync
 from vertebra.utils.module_loader import import_string
 from vertebra.utils.serializers import decode_json, encode_json_sorted
 
@@ -136,7 +136,7 @@ class ScryptPasswordHasher:
         self._p = p
         self._salt_len = salt_len
         self._dklen = dklen
-        self._limiter = anyio.CapacityLimiter(max_workers)
+        self._limiter = CapacityLimiter(max_workers)
         if dummy_hash is not None:
             parsed = _parse_scrypt_hash(dummy_hash)
             if parsed is None or not self._matches_params(parsed):
@@ -214,11 +214,11 @@ class ScryptPasswordHasher:
 
     async def ahash(self, password: str) -> str:
         """Compute a PHC-encoded Scrypt hash inside the bounded worker thread pool."""
-        return await anyio.to_thread.run_sync(self.hash, password, abandon_on_cancel=False, limiter=self._limiter)
+        return await run_sync(self.hash, password, abandon_on_cancel=False, limiter=self._limiter)
 
     async def averify(self, password: str, stored_hash: str | None) -> PasswordVerificationResult:
         """Verify ``password`` against ``stored_hash`` inside the bounded worker thread pool."""
-        return await anyio.to_thread.run_sync(
+        return await run_sync(
             self.verify,
             password,
             stored_hash,
@@ -326,7 +326,7 @@ class Argon2PasswordHasher:
         self._parallelism = parallelism
         self._salt_len = salt_len
         self._hash_len = hash_len
-        self._limiter = anyio.CapacityLimiter(max_workers)
+        self._limiter = CapacityLimiter(max_workers)
         self._argon2_exceptions = argon2_mod.exceptions
         self._engine: Any = argon2_mod.PasswordHasher(
             time_cost=time_cost,
@@ -384,11 +384,11 @@ class Argon2PasswordHasher:
 
     async def ahash(self, password: str) -> str:
         """Compute an Argon2id hash inside the bounded worker thread pool."""
-        return await anyio.to_thread.run_sync(self.hash, password, abandon_on_cancel=False, limiter=self._limiter)
+        return await run_sync(self.hash, password, abandon_on_cancel=False, limiter=self._limiter)
 
     async def averify(self, password: str, stored_hash: str | None) -> PasswordVerificationResult:
         """Verify an Argon2id hash inside the bounded worker thread pool."""
-        return await anyio.to_thread.run_sync(
+        return await run_sync(
             self.verify,
             password,
             stored_hash,
@@ -1506,7 +1506,7 @@ async def _verify_password(
         if inspect.isawaitable(async_result):
             return cast("PasswordVerificationResult", await async_result)
         return cast("PasswordVerificationResult", async_result)
-    sync_result: Any = await anyio.to_thread.run_sync(hasher.verify, password, stored_hash)
+    sync_result: Any = await run_sync(hasher.verify, password, stored_hash)
     if inspect.isawaitable(sync_result):
         return cast("PasswordVerificationResult", await sync_result)
     return cast("PasswordVerificationResult", sync_result)

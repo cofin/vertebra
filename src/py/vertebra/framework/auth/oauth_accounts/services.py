@@ -1,5 +1,6 @@
 """OAuth account linking, token refresh, and revocation."""
 
+import asyncio
 import logging
 import threading
 import uuid
@@ -7,7 +8,6 @@ from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Any
 
-import anyio
 import msgspec
 
 from vertebra._vertebra import HttpClientError
@@ -717,5 +717,5 @@ class _RefreshLockEntry:
     __slots__ = ("lock", "references")
 
     def __init__(self) -> None:
-        self.lock = anyio.Lock()
+        self.lock = asyncio.Lock()
         self.references = 0

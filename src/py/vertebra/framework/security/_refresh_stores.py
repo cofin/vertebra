@@ -1,5 +1,6 @@
 """SHA-256 refresh-token models, store protocol, and Memory, KV, and SQLSpec backends."""
 
+import asyncio
 import hashlib
 import math
 import threading
@@ -8,7 +9,6 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any, Final, Protocol, runtime_checkable
 
-import anyio
 import msgspec
 
 from vertebra.framework.stores import (
@@ -482,7 +482,7 @@ class KVRefreshTokenStore:
     ``NamespacedStore`` wrapping an atomic store), cross-process single-use rotation
     atomicity is enforced via ``set_if_absent`` on ``{key_prefix}:used:{token_hash}``
     before persisting the replacement record. Backing stores that do not implement
-    ``AtomicKeyValueStoreProtocol`` fall back to the in-process ``anyio.Lock``.
+    ``AtomicKeyValueStoreProtocol`` fall back to the in-process ``asyncio.Lock``.
     """
 
     __slots__ = ("_clock", "_default_ttl", "_key_prefix", "_lock", "_store")
@@ -516,7 +516,7 @@ class KVRefreshTokenStore:
         self._key_prefix = key_prefix.strip(":")
         self._default_ttl = default_ttl
         self._clock: Callable[[], datetime] = clock or _utc_now
-        self._lock = anyio.Lock()
+        self._lock = asyncio.Lock()
 
     @property
     def store(self) -> KeyValueStoreProtocol:

@@ -95,7 +95,7 @@ class CompiledRoute(CompiledRouteBase, frozen=True, kw_only=True):
     """Default response media type string."""
 
     sync_to_thread: bool = False
-    """Whether synchronous execution should offload to an AnyIO worker thread."""
+    """Whether synchronous execution should offload to a worker thread."""
 
     has_middleware: bool = False
     """Whether outer framework middleware wraps this route."""

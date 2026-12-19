@@ -11,7 +11,6 @@ from datetime import UTC, datetime
 from threading import Lock
 from typing import TYPE_CHECKING, Any, ClassVar
 
-import anyio
 import msgspec
 
 from vertebra.agent.a2a import config as _a2a_config
@@ -54,6 +53,7 @@ from vertebra.agent.core.sse_cache import CacheSseStreamBroker
 from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody
 from vertebra.agent.core.stream_host import StreamHostMixin
 from vertebra.agent.telemetry import AgentTelemetryRecorder
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
@@ -816,7 +816,7 @@ class A2AService(StreamHostMixin):
         """Run a task store call inline, or on a worker thread when the store does network I/O."""
         if not self.task_store.blocking_io:
             return operation(*args)
-        return await anyio.to_thread.run_sync(operation, *args)
+        return await run_sync(operation, *args)
 
     def _require_streaming(self) -> None:
         if not self.config.enable_streaming:

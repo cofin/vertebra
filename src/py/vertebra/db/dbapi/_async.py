@@ -6,8 +6,6 @@ from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from typing import Any, Protocol, Self, cast
 
-from anyio import CancelScope
-
 from vertebra.db.dbapi._sync import (
     InterfaceError,
     ProgrammingError,
@@ -17,6 +15,7 @@ from vertebra.db.dbapi._sync import (
 )
 from vertebra.db.driver._common import BaseDatabaseConfig
 from vertebra.db.registry import AnyDatabaseConfig, DatabaseRegistry
+from vertebra.utils.concurrency import shield_cleanup
 
 _logger = logging.getLogger(__name__)
 
@@ -225,8 +224,7 @@ class _DeferredBeginAsyncCursor:
             except BaseException:
                 if began:
                     try:
-                        with CancelScope(shield=True):
-                            await self._conn.rollback()
+                        await shield_cleanup(self._conn.rollback())
                     except Exception:
                         _logger.debug(
                             "Rollback failed after cursor creation error; preserving original exception",

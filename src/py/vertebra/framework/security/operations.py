@@ -1,5 +1,6 @@
 """Canonical local-account rate-limit operation constants, policies, and dual-bucket guard."""
 
+import asyncio
 import hashlib
 import hmac
 import logging
@@ -9,7 +10,6 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-import anyio
 import msgspec
 
 from vertebra.framework.security.events import (
@@ -260,7 +260,7 @@ class FixedWindowOperationRateLimiter:
         self._policies: FrozenDict[str, RateLimitPolicy] = FrozenDict(validated_policies)
         self._key_prefix = key_prefix.strip(":")
         self._clock: Callable[[], datetime] = clock or _utc_now
-        self._lock = anyio.Lock()
+        self._lock = asyncio.Lock()
 
     @property
     def policies(self) -> Mapping[str, RateLimitPolicy]:

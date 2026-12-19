@@ -1,12 +1,11 @@
 """In-memory LRU session store with monotonic TTL and scoped state."""
 
+import asyncio
 import time
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from typing import Any
-
-import anyio
 
 from vertebra.agent.agents import AgentMessage
 from vertebra.agent.core.validation import require_positive_finite, require_positive_int
@@ -43,7 +42,7 @@ class MemorySessionStore:
         self._app_state: dict[str, Any] = {}
         self._user_state: dict[str, dict[str, Any]] = {}
         self._locks = LockManager()
-        self._store_lock = anyio.Lock()
+        self._store_lock = asyncio.Lock()
 
     def lock(self, owner: str, session_id: str) -> AbstractAsyncContextManager[None]:
         """Acquire a per-session lock for mutual exclusion."""
@@ -93,7 +92,8 @@ class MemorySessionStore:
         async with self._store_lock:
             _, _, session_state, _ = self._read_unlocked(owner, session_id, now)
             app_state = dict(self._app_state)
-            user_state = dict(self._user_state.get(owner, ()))
+            raw_user_state = self._user_state.get(owner)
+            user_state = dict(raw_user_state) if raw_user_state is not None else {}
         return {**app_state, **user_state, **session_state}
 
     async def save_state(self, owner: str, session_id: str, state: Mapping[str, Any]) -> None:

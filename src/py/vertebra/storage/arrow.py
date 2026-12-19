@@ -18,8 +18,8 @@ from concurrent.futures import Future
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from vertebra.utils.concurrency import SyncPool
 from vertebra.utils.module_loader import ensure_module
-from vertebra.utils.sync_tools import SyncPool
 
 if TYPE_CHECKING:
     from vertebra.storage import (

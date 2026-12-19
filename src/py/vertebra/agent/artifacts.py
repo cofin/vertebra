@@ -8,7 +8,6 @@ from datetime import UTC, datetime
 from typing import Final, Self
 from urllib.parse import quote, unquote, urlsplit
 
-import anyio
 import msgspec
 
 from vertebra._vertebra import AsyncGcpTokenCache
@@ -16,6 +15,7 @@ from vertebra.agent.core.validation import require_non_negative_int, require_pos
 from vertebra.storage import AsyncObjectStore
 from vertebra.storage.config import ObjectMeta, StorageConfig
 from vertebra.storage.signing import SigningConfig
+from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 __all__ = (
@@ -199,8 +199,8 @@ class AgentArtifactService:
             )
         except BaseException:
             if payload_written:
-                with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
-                    await self.store.delete(payload_key)
+                with contextlib.suppress(Exception):
+                    await shield_cleanup(self.store.delete(payload_key))
             raise
         return artifact_meta
 

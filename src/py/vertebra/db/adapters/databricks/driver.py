@@ -6,7 +6,6 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, Self
 
 import msgspec
-from anyio import CancelScope
 
 from vertebra._vertebra import ArrowCursor as _RustArrowCursor
 from vertebra._vertebra import InterfaceError, NotSupportedError
@@ -26,6 +25,7 @@ from vertebra.db.driver._common import CommonDriverMixin
 from vertebra.db.driver._sync import SyncDatabaseDriver
 from vertebra.db.staging import ObjectStoreStaging
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.text import validate_identifier
 
@@ -1007,11 +1007,10 @@ class AsyncDatabricksDriver(_DatabricksDriverBase, AsyncDatabaseDriver[Databrick
         client = self._client
         try:
             if self._in_transaction and client is not None:
-                with CancelScope(shield=True), suppress(Exception):
-                    await self.rollback()
+                with suppress(Exception):
+                    await shield_cleanup(self.rollback())
             if client is not None:
-                with CancelScope(shield=True):
-                    await client.close()
+                await shield_cleanup(client.close())
         finally:
             self._in_transaction = False
             self._client = None
@@ -1297,8 +1296,8 @@ class AsyncDatabricksDriver(_DatabricksDriverBase, AsyncDatabaseDriver[Databrick
                 try:
                     await self._attach_checkout_lease_async(created)
                 except BaseException:
-                    with CancelScope(shield=True), suppress(Exception):
-                        await created.close()
+                    with suppress(Exception):
+                        await shield_cleanup(created.close())
                     raise
             self._client = created
         return self._client

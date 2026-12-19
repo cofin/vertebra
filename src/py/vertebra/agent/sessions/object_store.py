@@ -1,12 +1,11 @@
 """Object-storage backed agent session store with conditional ETag CAS."""
 
+import asyncio
 import inspect
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
-
-import anyio
 
 from vertebra.agent.agents import AgentMessage
 from vertebra.agent.sessions._codec import (
@@ -55,7 +54,7 @@ class ObjectStoreSessionStore:
         self.distributed = distributed
         self._supports_cas = supports_cas
         self._locks = LockManager()
-        self._write_lock = anyio.Lock()
+        self._write_lock = asyncio.Lock()
 
     def lock(self, owner: str, session_id: str) -> AbstractAsyncContextManager[None]:
         """Acquire a per-session lock for mutual exclusion."""

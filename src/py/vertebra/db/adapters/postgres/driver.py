@@ -20,8 +20,6 @@ from contextlib import asynccontextmanager, contextmanager
 from operator import attrgetter
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, cast
 
-from anyio import CancelScope
-
 from vertebra._vertebra import DataError, InterfaceError, RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.postgres.arrow import load_arrow_async, load_arrow_sync
 from vertebra.db.adapters.postgres.change_stream import (
@@ -45,6 +43,7 @@ from vertebra.db.driver._common import POSTGRES_DIALECT_TAG, CommonDriverMixin, 
 from vertebra.db.driver._sync import SyncDatabaseDriver
 from vertebra.db.rls import TenantScopeConfig
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.concurrency import run_async, shield_cleanup
 from vertebra.utils.schema import to_value_type
 
 if TYPE_CHECKING:
@@ -252,8 +251,8 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
             try:
                 await client.connect()
             except Exception as exc:
-                with CancelScope(shield=True), contextlib.suppress(Exception):
-                    await _maybe_await(client.close())
+                with contextlib.suppress(Exception):
+                    await shield_cleanup(_maybe_await(client.close()))
                 if attempt == 0 and direct_cfg.token_provider is not None and is_postgres_auth_rejection(exc):
                     invalidate_fn = getattr(direct_cfg.token_provider, "invalidate", None)
                     if callable(invalidate_fn):
@@ -281,8 +280,8 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
                 reconnect=reconnect,
             )
         except BaseException:
-            with CancelScope(shield=True), contextlib.suppress(Exception):
-                await _maybe_await(client.close())
+            with contextlib.suppress(Exception):
+                await shield_cleanup(_maybe_await(client.close()))
             raise
         self._events.register(listener, client)
         return listener
@@ -298,8 +297,8 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
             identity: PostgresReplicationIdentity = await client.replication_identity(slot, publication)
             return identity
         finally:
-            with CancelScope(shield=True), contextlib.suppress(Exception):
-                await _maybe_await(client.close())
+            with contextlib.suppress(Exception):
+                await shield_cleanup(_maybe_await(client.close()))
 
     async def _open_replication_stream(
         self,
@@ -321,8 +320,8 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
                 streaming=config.streaming,
             )
         except BaseException:
-            with CancelScope(shield=True), contextlib.suppress(Exception):
-                await _maybe_await(client.close())
+            with contextlib.suppress(Exception):
+                await shield_cleanup(_maybe_await(client.close()))
             raise
         self._events.register(stream, client)
         return stream
@@ -1098,7 +1097,7 @@ class SyncPostgreSQLDriver(
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            asyncio.run(self._events.close_all())
+            run_async(self._events.close_all())
             return
         loop.create_task(self._events.close_all())
 
@@ -1347,8 +1346,8 @@ class AsyncPostgreSQLDriver(
             await client.begin()
         except BaseException:
             if owns_conn:
-                with CancelScope(shield=True), contextlib.suppress(Exception):
-                    await self._release_pooled_client(client, evict=True)
+                with contextlib.suppress(Exception):
+                    await shield_cleanup(self._release_pooled_client(client, evict=True))
             raise
         self._tx_conn = client
         self._tx_owns_conn = owns_conn
@@ -1368,12 +1367,11 @@ class AsyncPostgreSQLDriver(
             await client.commit()
         except BaseException:
             if owns_conn:
-                with CancelScope(shield=True), contextlib.suppress(Exception):
-                    await self._release_pooled_client(client, evict=True)
+                with contextlib.suppress(Exception):
+                    await shield_cleanup(self._release_pooled_client(client, evict=True))
             raise
         if owns_conn:
-            with CancelScope(shield=True):
-                await self._release_pooled_client(client, evict=False)
+            await shield_cleanup(self._release_pooled_client(client, evict=False))
 
     async def rollback(self) -> None:
         """Roll back the active async transaction, shielding eviction if cancelled or reset fails."""
@@ -1385,7 +1383,8 @@ class AsyncPostgreSQLDriver(
         self._in_transaction = False
         if client is None:
             return
-        with CancelScope(shield=True):
+
+        async def _rollback() -> None:
             try:
                 await client.rollback()
             except BaseException:
@@ -1397,6 +1396,8 @@ class AsyncPostgreSQLDriver(
                 raise
             if owns_conn:
                 await self._release_pooled_client(client, evict=False)
+
+        await shield_cleanup(_rollback())
 
     async def savepoint(self, token: int | None = None) -> int:
         """Create a numeric savepoint inside the active async transaction."""
@@ -1452,8 +1453,7 @@ class AsyncPostgreSQLDriver(
         try:
             await self.execute(sql, params)
         except BaseException:
-            with CancelScope(shield=True):
-                await self.evict_connection()
+            await shield_cleanup(self.evict_connection())
             raise
         self._session_context[setting_name] = tenant_str
         return tenant_str
@@ -1470,8 +1470,7 @@ class AsyncPostgreSQLDriver(
             try:
                 await self.execute(sql, params)
             except BaseException:
-                with CancelScope(shield=True):
-                    await self.evict_connection()
+                await shield_cleanup(self.evict_connection())
                 raise
             return
         tenant_conn = self._tenant_conn
@@ -1480,19 +1479,16 @@ class AsyncPostgreSQLDriver(
         try:
             await self.execute(sql, params)
         except BaseException:
-            with CancelScope(shield=True):
-                await self.evict_connection()
+            await shield_cleanup(self.evict_connection())
             raise
         if not self._session_context:
             self._tenant_conn = None
-            with CancelScope(shield=True):
-                await self._release_pooled_client(tenant_conn, evict=False)
+            await shield_cleanup(self._release_pooled_client(tenant_conn, evict=False))
 
     async def evict_connection(self) -> None:
         """Clear session tenant context and discard any pinned physical connection."""
         self._session_context.clear()
-        with CancelScope(shield=True):
-            await self._evict_pinned_connections()
+        await shield_cleanup(self._evict_pinned_connections())
 
     async def cancel(self) -> None:
         """Interrupt an active async query or pinned transaction client idempotently."""
@@ -1510,7 +1506,9 @@ class AsyncPostgreSQLDriver(
         self._closed = True
         self._fast_pool = None
         self._pool_validated = False
-        with CancelScope(shield=True):
+
+        async def _close() -> None:
+            nonlocal tx_error, events_error, pool_error
             if was_in_tx:
                 try:
                     await self.rollback()
@@ -1535,6 +1533,8 @@ class AsyncPostgreSQLDriver(
                     if self._owns_pool:
                         self._pool = None
                         self._pool_token = None
+
+        await shield_cleanup(_close())
         first_error = tx_error or events_error or pool_error
         if first_error is not None:
             raise first_error
@@ -1729,13 +1729,12 @@ class AsyncPostgreSQLDriver(
                 self._active_client = prev_active
         except BaseException:
             if owns_client and client is not None:
-                with CancelScope(shield=True), contextlib.suppress(Exception):
-                    await self._release_pooled_client(client, evict=True)
+                with contextlib.suppress(Exception):
+                    await shield_cleanup(self._release_pooled_client(client, evict=True))
             raise
         else:
             if owns_client:
-                with CancelScope(shield=True):
-                    await self._release_pooled_client(client, evict=False)
+                await shield_cleanup(self._release_pooled_client(client, evict=False))
             return max(cursor.rowcount, 0)
 
     def pipeline(self) -> AsyncPostgresPipeline:
@@ -1787,13 +1786,12 @@ class AsyncPostgreSQLDriver(
                 self._active_client = prev_active
         except BaseException:
             if owns_client and client is not None:
-                with CancelScope(shield=True), contextlib.suppress(Exception):
-                    await self._release_pooled_client(client, evict=True)
+                with contextlib.suppress(Exception):
+                    await shield_cleanup(self._release_pooled_client(client, evict=True))
             raise
         else:
             if owns_client:
-                with CancelScope(shield=True):
-                    await self._release_pooled_client(client, evict=False)
+                await shield_cleanup(self._release_pooled_client(client, evict=False))
             return PostgreSQLCore.arrow_result_to_cursor(result)
 
     def stream_arrow_batches(
@@ -1836,13 +1834,16 @@ class AsyncPostgreSQLDriver(
                     )
                 completed = True
             finally:
-                with CancelScope(shield=True):
+
+                async def _cleanup() -> None:
                     if stream is not None:
                         with contextlib.suppress(Exception):
                             await stream.aclose()
                     if owns_client and client is not None:
                         with contextlib.suppress(Exception):
                             await self._release_pooled_client(client, evict=not completed)
+
+                await shield_cleanup(_cleanup())
 
         return _aiterate()
 
@@ -1879,13 +1880,12 @@ class AsyncPostgreSQLDriver(
                 self._active_client = prev_active
         except BaseException:
             if owns_client and client is not None:
-                with CancelScope(shield=True), contextlib.suppress(Exception):
-                    await self._release_pooled_client(client, evict=True)
+                with contextlib.suppress(Exception):
+                    await shield_cleanup(self._release_pooled_client(client, evict=True))
             raise
         else:
             if owns_client:
-                with CancelScope(shield=True):
-                    await self._release_pooled_client(client, evict=False)
+                await shield_cleanup(self._release_pooled_client(client, evict=False))
             return inserted
 
     @asynccontextmanager
@@ -1903,13 +1903,16 @@ class AsyncPostgreSQLDriver(
             failed = True
             raise
         finally:
-            with CancelScope(shield=True):
+
+            async def _cleanup() -> None:
                 if stream is not None:
                     with contextlib.suppress(Exception):
                         await stream.aclose()
                 if owns_client:
                     with contextlib.suppress(Exception):
                         await self._release_pooled_client(client, evict=failed)
+
+            await shield_cleanup(_cleanup())
 
     async def copy_from(
         self,
@@ -1943,13 +1946,13 @@ class AsyncPostgreSQLDriver(
         except BaseException:
             failed = True
             if copy_in is not None:
-                with CancelScope(shield=True), contextlib.suppress(Exception):
-                    await copy_in.aclose()
+                with contextlib.suppress(Exception):
+                    await shield_cleanup(copy_in.aclose())
             raise
         finally:
             if owns_client:
-                with CancelScope(shield=True), contextlib.suppress(Exception):
-                    await self._release_pooled_client(client, evict=failed)
+                with contextlib.suppress(Exception):
+                    await shield_cleanup(self._release_pooled_client(client, evict=failed))
 
     def listen_notifications(
         self,
@@ -2021,8 +2024,8 @@ class AsyncPostgreSQLDriver(
                 self._fast_pool = None
                 self._pool_validated = False
                 self._pool_token = None
-                with CancelScope(shield=True), contextlib.suppress(Exception):
-                    await _maybe_await(stale_pool.close())
+                with contextlib.suppress(Exception):
+                    await shield_cleanup(_maybe_await(stale_pool.close()))
             else:
                 self._publish_fast_pool()
                 return self._pool
@@ -2063,8 +2066,8 @@ class AsyncPostgreSQLDriver(
             try:
                 await self._attach_checkout_lease_async(client)
             except BaseException:
-                with CancelScope(shield=True), contextlib.suppress(Exception):
-                    await self._release_pooled_client(client, evict=False)
+                with contextlib.suppress(Exception):
+                    await shield_cleanup(self._release_pooled_client(client, evict=False))
                 raise
         return client
 
@@ -2154,12 +2157,11 @@ class AsyncPostgreSQLDriver(
                 raise
             finally:
                 if owns_client and client is not None:
-                    with CancelScope(shield=True):
-                        if failed:
-                            with contextlib.suppress(Exception):
-                                await self._release_pooled_client(client, evict=True)
-                        else:
-                            await self._release_pooled_client(client, evict=False)
+                    if failed:
+                        with contextlib.suppress(Exception):
+                            await shield_cleanup(self._release_pooled_client(client, evict=True))
+                    else:
+                        await shield_cleanup(self._release_pooled_client(client, evict=False))
         lease = await self._acquire_broker_lease_async() if self._lease_at_checkout else None
         try:
             pool = (
@@ -2211,8 +2213,7 @@ class _AsyncPipelineLease:
         try:
             return int(await client.pipeline_begin())
         except BaseException:
-            with CancelScope(shield=True):
-                await self.release(evict=True)
+            await shield_cleanup(self.release(evict=True))
             raise
 
     async def pipeline_results(
@@ -2237,8 +2238,7 @@ class _AsyncPipelineLease:
         try:
             await client.pipeline_finish(scope_id, success)
         except BaseException:
-            with CancelScope(shield=True):
-                await self.release(evict=True)
+            await shield_cleanup(self.release(evict=True))
             raise
 
     async def release(self, *, evict: bool = False) -> None:

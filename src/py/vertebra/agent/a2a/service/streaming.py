@@ -7,14 +7,12 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
-import anyio
-from anyio.streams.memory import MemoryObjectReceiveStream
-
 from vertebra.agent.a2a.models import A2ATaskUpdate, Task, TaskArtifactUpdateEvent, TaskStatusUpdateEvent
 from vertebra.agent.a2a.tasks import TaskReservation
 from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, JSONRPCError, JSONRPCException
 from vertebra.agent.core.sse import SseFrame, SseReplay, SseReplayGapError, SseSubscription
 from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, hub_stream_broker, hub_transport_ready
+from vertebra.utils.concurrency import CancelScope, ClosedResourceError, EndOfStream, MemoryReceiveStream
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
@@ -74,12 +72,13 @@ _EVENT_MEMO_SIZE = 1024
 class _SettlementWake:
     """Settlement signal that interrupts one stream reader on the reader's event loop."""
 
-    __slots__ = ("fired", "loop", "scope")
+    __slots__ = ("fired", "loop", "scope", "task")
 
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
         self.loop = loop
         self.fired = False
-        self.scope: anyio.CancelScope | None = None
+        self.scope: CancelScope | None = None
+        self.task: asyncio.Task[SseFrame] | None = None
 
     def notify(self, task: Task) -> None:
         """Schedule the wake on the reader's loop; callable from any thread."""
@@ -91,6 +90,8 @@ class _SettlementWake:
         self.fired = True
         if self.scope is not None:
             self.scope.cancel()
+        if self.task is not None and not self.task.done():
+            self.task.cancel()
 
 
 def resolve_hub_broker(service: "A2AService") -> HubStreamBroker | None:
@@ -255,16 +256,26 @@ async def follow_updates(
     while True:
         if not wake.fired:
             frame: SseFrame | None = None
-            with anyio.CancelScope() as scope:
-                wake.scope = scope
-                try:
-                    frame = await anext(subscription)
-                except StopAsyncIteration:
-                    return
-                except SseReplayGapError:
-                    raise replay_window_error(service, task_id, owner_id) from None
-                finally:
-                    wake.scope = None
+            try:
+                if asyncio.current_task() is not None:
+                    async with CancelScope() as scope:
+                        wake.scope = scope
+                        frame = await anext(subscription)
+                else:
+                    step_task: asyncio.Task[SseFrame] = asyncio.ensure_future(anext(subscription))
+                    wake.task = step_task
+                    try:
+                        frame = await step_task
+                    except asyncio.CancelledError:
+                        if not wake.fired:
+                            raise
+            except StopAsyncIteration:
+                return
+            except SseReplayGapError:
+                raise replay_window_error(service, task_id, owner_id) from None
+            finally:
+                wake.scope = None
+                wake.task = None
             if frame is not None:
                 cursor = frame.id or cursor
                 update = decode_update(service, frame)
@@ -293,7 +304,7 @@ async def poll_updates(
     service: "A2AService",
     task_id: str,
     owner_id: str,
-    stream: MemoryObjectReceiveStream[SseFrame],
+    stream: MemoryReceiveStream[SseFrame],
     cursor: str,
     *,
     stop_on_interrupt: bool,
@@ -315,10 +326,10 @@ async def poll_updates(
         if service._ends_stream(settled, stop_on_interrupt=stop_on_interrupt):
             yield service._status_frame(settled), settled
             return
-        with anyio.move_on_after(0.05):
+        with contextlib.suppress(TimeoutError):
             try:
-                await stream.receive()
-            except (anyio.EndOfStream, anyio.ClosedResourceError):
+                await stream.receive(timeout=0.05)
+            except (EndOfStream, ClosedResourceError):
                 return
 
 

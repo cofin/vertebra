@@ -5,7 +5,8 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, Self
 
 import msgspec
-from anyio import CancelScope
+
+from vertebra.utils.concurrency import shield_cleanup
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.db2.driver import AsyncDB2Driver, SyncDB2Driver
@@ -182,8 +183,7 @@ class AsyncDB2Pipeline(_DB2PipelineBase["AsyncDB2Driver"]):
         if exc_type is not None or self._failed:
             self._queue.clear()
             if self._tx_active:
-                with CancelScope(shield=True):
-                    await self._rollback_active()
+                await shield_cleanup(self._rollback_active())
             return
         if self._queue:
             try:
@@ -191,8 +191,7 @@ class AsyncDB2Pipeline(_DB2PipelineBase["AsyncDB2Driver"]):
             except BaseException:
                 self._queue.clear()
                 if self._tx_active:
-                    with CancelScope(shield=True):
-                        await self._rollback_active()
+                    await shield_cleanup(self._rollback_active())
                 raise
         if self._tx_active:
             await self._commit_active()
@@ -215,8 +214,7 @@ class AsyncDB2Pipeline(_DB2PipelineBase["AsyncDB2Driver"]):
         except BaseException:
             self._failed = True
             if self._tx_active:
-                with CancelScope(shield=True):
-                    await self._rollback_active()
+                await shield_cleanup(self._rollback_active())
             raise
         return out
 
