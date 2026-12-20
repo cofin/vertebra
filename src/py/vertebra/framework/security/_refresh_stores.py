@@ -1,6 +1,5 @@
 """SHA-256 refresh-token models, store protocol, and Memory, KV, and SQLSpec backends."""
 
-import asyncio
 import hashlib
 import math
 import threading
@@ -11,16 +10,23 @@ from typing import Any, Final, Protocol, runtime_checkable
 
 import msgspec
 
+from vertebra.framework.security.operations import _KeyedAsyncLocks
+from vertebra.framework.security.revocation import (
+    _aware_utc,
+    _ExpiryHeap,
+    _is_strict_text,
+    _resolve_sqlspec_store,
+    _utc_now,
+    _valid_security_epoch,
+)
 from vertebra.framework.stores import (
     AtomicKeyValueStoreProtocol,
     ExpirableStoreProtocol,
     KeyValueStoreProtocol,
     NamespacedStore,
     TableBackedStoreProtocol,
-    resolve_store_factory,
 )
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.module_loader import import_string
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 __all__ = (
@@ -40,7 +46,6 @@ _MAX_REFRESH_LIFETIME: Final[timedelta] = timedelta(days=365)
 _DEFAULT_REVOCATION_TTL: Final[timedelta] = timedelta(days=30)
 _MIN_TOKEN_BYTES: Final[int] = 32
 _MAX_TOKEN_BYTES: Final[int] = 64
-_MAX_SECURITY_EPOCH: Final[int] = 9_223_372_036_854_775_807
 _SHA256_HEX_LENGTH: Final[int] = 64
 _LOWER_HEX_DIGITS: Final[frozenset[str]] = frozenset("0123456789abcdef")
 
@@ -135,31 +140,20 @@ class RefreshTokenRecord(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     def __post_init__(self) -> None:
         """Validate identifiers, digest format, security epoch, metadata tuples, and UTC timestamps."""
-        if not _is_strict_text(self.token_id):
-            msg = "RefreshTokenRecord.token_id must be non-empty strict text"
-            raise ValueError(msg)
+        for field_name in ("token_id", "family_id", "subject"):
+            if not _is_strict_text(getattr(self, field_name)):
+                msg = f"RefreshTokenRecord.{field_name} must be non-empty strict text"
+                raise ValueError(msg)
         if not _is_sha256_hex(self.token_hash):
             msg = "RefreshTokenRecord.token_hash must be a 64-character lowercase SHA-256 hex digest"
             raise ValueError(msg)
-        if not _is_strict_text(self.family_id):
-            msg = "RefreshTokenRecord.family_id must be non-empty strict text"
-            raise ValueError(msg)
-        if not _is_strict_text(self.subject):
-            msg = "RefreshTokenRecord.subject must be non-empty strict text"
-            raise ValueError(msg)
-        if self.tenant_id is not None and not _is_strict_text(self.tenant_id):
-            msg = "RefreshTokenRecord.tenant_id must be non-empty strict text when set"
-            raise ValueError(msg)
-        if self.email is not None and not _is_strict_text(self.email):
-            msg = "RefreshTokenRecord.email must be non-empty strict text when set"
-            raise ValueError(msg)
-        if self.replaced_by_id is not None and not _is_strict_text(self.replaced_by_id):
-            msg = "RefreshTokenRecord.replaced_by_id must be non-empty strict text when set"
-            raise ValueError(msg)
-
-        raw_epoch: object = self.security_epoch
-        if type(raw_epoch) is not int or not (0 <= self.security_epoch <= _MAX_SECURITY_EPOCH):
-            msg = f"RefreshTokenRecord.security_epoch must be an integer between 0 and {_MAX_SECURITY_EPOCH}"
+        for field_name in ("tenant_id", "email", "replaced_by_id"):
+            val = getattr(self, field_name)
+            if val is not None and not _is_strict_text(val):
+                msg = f"RefreshTokenRecord.{field_name} must be non-empty strict text when set"
+                raise ValueError(msg)
+        if not _valid_security_epoch(self.security_epoch):
+            msg = "RefreshTokenRecord.security_epoch must be a non-negative 64-bit integer"
             raise ValueError(msg)
 
         issued_utc = _aware_utc(self.issued_at)
@@ -167,47 +161,21 @@ class RefreshTokenRecord(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         if expires_utc <= issued_utc:
             msg = "RefreshTokenRecord.expires_at must be strictly after issued_at"
             raise ValueError(msg)
-        auth_time_utc = _aware_utc(self.auth_time) if self.auth_time is not None else None
-        rotated_utc = _aware_utc(self.rotated_at) if self.rotated_at is not None else None
-        revoked_utc = _aware_utc(self.revoked_at) if self.revoked_at is not None else None
-
         msgspec.structs.force_setattr(self, "issued_at", issued_utc)
         msgspec.structs.force_setattr(self, "expires_at", expires_utc)
-        msgspec.structs.force_setattr(self, "auth_time", auth_time_utc)
-        msgspec.structs.force_setattr(self, "rotated_at", rotated_utc)
-        msgspec.structs.force_setattr(self, "revoked_at", revoked_utc)
+        for ts_field in ("auth_time", "rotated_at", "revoked_at"):
+            ts_val = getattr(self, ts_field)
+            if ts_val is not None:
+                msgspec.structs.force_setattr(self, ts_field, _aware_utc(ts_val))
 
-        raw_scopes: Any = self.scopes
-        if not isinstance(raw_scopes, tuple):
-            raw_scopes = tuple(raw_scopes)
-            msgspec.structs.force_setattr(self, "scopes", raw_scopes)
-        if any(not isinstance(item, str) or not _is_strict_text(item) for item in raw_scopes):
-            msg = "RefreshTokenRecord.scopes must contain non-empty strict text entries"
-            raise ValueError(msg)
-
-        raw_roles: Any = self.roles
-        if not isinstance(raw_roles, tuple):
-            raw_roles = tuple(raw_roles)
-            msgspec.structs.force_setattr(self, "roles", raw_roles)
-        if any(not isinstance(item, str) or not _is_strict_text(item) for item in raw_roles):
-            msg = "RefreshTokenRecord.roles must contain non-empty strict text entries"
-            raise ValueError(msg)
-
-        raw_amr: Any = self.amr
-        if not isinstance(raw_amr, tuple):
-            raw_amr = tuple(raw_amr)
-            msgspec.structs.force_setattr(self, "amr", raw_amr)
-        if any(not isinstance(item, str) or not _is_strict_text(item) for item in raw_amr):
-            msg = "RefreshTokenRecord.amr must contain non-empty strict text entries"
-            raise ValueError(msg)
-
-        raw_traits: Any = self.security_traits
-        if not isinstance(raw_traits, tuple):
-            raw_traits = tuple(raw_traits)
-            msgspec.structs.force_setattr(self, "security_traits", raw_traits)
-        if any(not isinstance(item, str) or not _is_strict_text(item) for item in raw_traits):
-            msg = "RefreshTokenRecord.security_traits must contain non-empty strict text entries"
-            raise ValueError(msg)
+        for seq_field in ("scopes", "roles", "amr", "security_traits"):
+            raw_seq: Any = getattr(self, seq_field)
+            if not isinstance(raw_seq, tuple):
+                raw_seq = tuple(raw_seq)
+                msgspec.structs.force_setattr(self, seq_field, raw_seq)
+            if any(not isinstance(item, str) or not _is_strict_text(item) for item in raw_seq):
+                msg = f"RefreshTokenRecord.{seq_field} must contain non-empty strict text entries"
+                raise ValueError(msg)
 
     def __repr__(self) -> str:
         """Return a redacted representation omitting the token digest."""
@@ -283,29 +251,32 @@ class RefreshTokenStore(Protocol):
 
 
 class MemoryRefreshTokenStore:
-    """Thread-safe in-memory ``RefreshTokenStore`` with atomic rotation and family revocation."""
+    """Thread-safe in-memory ``RefreshTokenStore`` with atomic rotation and heap-indexed expiry."""
 
-    __slots__ = ("_by_family", "_by_hash", "_by_subject", "_clock", "_lock", "_revoked_families")
+    __slots__ = (
+        "_by_family",
+        "_by_hash",
+        "_by_subject",
+        "_clock",
+        "_lock",
+        "_revoked_families",
+        "_revoked_heap",
+        "_token_heap",
+    )
 
     def __init__(self, *, clock: Callable[[], datetime] | None = None) -> None:
-        """Initialize an empty in-memory refresh-token store.
-
-        Args:
-            clock: Callable returning timezone-aware UTC ``datetime``; defaults to ``datetime.now(UTC)``.
-        """
+        """Initialize an empty in-memory refresh-token store."""
         self._clock: Callable[[], datetime] = clock or _utc_now
         self._lock = threading.Lock()
         self._by_hash: dict[str, RefreshTokenRecord] = {}
         self._by_family: dict[str, set[str]] = {}
         self._by_subject: dict[str, set[str]] = {}
         self._revoked_families: dict[str, datetime] = {}
+        self._token_heap: _ExpiryHeap[str, datetime] = _ExpiryHeap()
+        self._revoked_heap: _ExpiryHeap[str, datetime] = _ExpiryHeap()
 
     async def create(self, record: RefreshTokenRecord) -> None:
-        """Persist ``record`` after verifying digest uniqueness and active family state.
-
-        Raises:
-            ValueError: When ``record.token_hash`` already exists or ``record.family_id`` is revoked.
-        """
+        """Persist ``record`` after verifying digest uniqueness and active family state."""
         with self._lock:
             if record.token_hash in self._by_hash:
                 msg = "Refresh token hash already exists in store"
@@ -313,9 +284,7 @@ class MemoryRefreshTokenStore:
             if record.family_id in self._revoked_families:
                 msg = "Cannot create refresh token in a revoked family"
                 raise ValueError(msg)
-            self._by_hash[record.token_hash] = record
-            self._by_family.setdefault(record.family_id, set()).add(record.token_hash)
-            self._by_subject.setdefault(record.subject, set()).add(record.family_id)
+            self._index_token_locked(record)
 
     async def get_by_hash(self, token_hash: str) -> RefreshTokenRecord | None:
         """Return the stored record for ``token_hash``, or None if absent or malformed."""
@@ -375,9 +344,7 @@ class MemoryRefreshTokenStore:
                 replaced_by_id=replacement.token_id,
             )
             self._by_hash[token_hash] = updated_prior
-            self._by_hash[replacement.token_hash] = replacement
-            self._by_family.setdefault(replacement.family_id, set()).add(replacement.token_hash)
-            self._by_subject.setdefault(replacement.subject, set()).add(replacement.family_id)
+            self._index_token_locked(replacement)
             return RefreshRotationResult(
                 outcome=RefreshRotationOutcome.ROTATED,
                 record=replacement,
@@ -401,10 +368,7 @@ class MemoryRefreshTokenStore:
         now_utc = _aware_utc(now)
         with self._lock:
             family_ids = tuple(self._by_subject.get(subject, ()))
-            revoked = 0
-            for family_id in family_ids:
-                revoked += self._revoke_family_locked(family_id, now_utc)
-            return revoked
+            return sum(self._revoke_family_locked(family_id, now_utc) for family_id in family_ids)
 
     async def is_family_revoked(self, family_id: str) -> bool:
         """Return True when ``family_id`` has an active revocation entry."""
@@ -414,30 +378,56 @@ class MemoryRefreshTokenStore:
             return family_id in self._revoked_families
 
     async def purge_expired(self, *, now: datetime | None = None) -> int:
-        """Remove expired token records and expired family revocation markers under ``self._lock``."""
+        """Remove expired token records and expired family revocation markers via heap heads."""
         now_utc = _aware_utc(self._clock() if now is None else now)
         with self._lock:
-            expired_hashes = [token_hash for token_hash, rec in self._by_hash.items() if rec.expires_at <= now_utc]
-            for token_hash in expired_hashes:
-                rec = self._by_hash.pop(token_hash)
-                family_hashes = self._by_family.get(rec.family_id)
-                if family_hashes is not None:
-                    family_hashes.discard(token_hash)
-                    if not family_hashes:
-                        self._by_family.pop(rec.family_id, None)
-                        subject_families = self._by_subject.get(rec.subject)
-                        if subject_families is not None:
-                            subject_families.discard(rec.family_id)
-                            if not subject_families:
-                                self._by_subject.pop(rec.subject, None)
+            removed = self._token_heap.prune(
+                now_utc,
+                get_expiry=lambda h: rec.expires_at if (rec := self._by_hash.get(h)) is not None else None,
+                remove=self._remove_token_locked,
+            )
+            self._revoked_heap.prune(
+                now_utc,
+                get_expiry=self._revoked_families.get,
+                remove=self._revoked_families.pop,
+            )
+            return removed
 
-            expired_families = [
-                family_id for family_id, revoked_until in self._revoked_families.items() if revoked_until <= now_utc
-            ]
-            for family_id in expired_families:
-                self._revoked_families.pop(family_id, None)
+    def _index_token_locked(self, record: RefreshTokenRecord) -> None:
+        self._by_hash[record.token_hash] = record
+        self._by_family.setdefault(record.family_id, set()).add(record.token_hash)
+        self._by_subject.setdefault(record.subject, set()).add(record.family_id)
+        self._token_heap.push(record.expires_at, record.token_hash)
+        self._token_heap.compact_if_needed(
+            len(self._by_hash),
+            lambda: ((rec.expires_at, h) for h, rec in self._by_hash.items()),
+        )
 
-            return len(expired_hashes)
+    def _remove_token_locked(self, token_hash: str) -> None:
+        rec = self._by_hash.pop(token_hash, None)
+        if rec is None:
+            return
+        family_hashes = self._by_family.get(rec.family_id)
+        if family_hashes is not None:
+            family_hashes.discard(token_hash)
+            if not family_hashes:
+                self._by_family.pop(rec.family_id, None)
+                subject_families = self._by_subject.get(rec.subject)
+                if subject_families is not None:
+                    subject_families.discard(rec.family_id)
+                    if not subject_families:
+                        self._by_subject.pop(rec.subject, None)
+
+    def _record_revoked_family_locked(self, family_id: str, expires_at: datetime) -> None:
+        existing = self._revoked_families.get(family_id)
+        updated = expires_at if existing is None else max(existing, expires_at)
+        self._revoked_families[family_id] = updated
+        if existing is None or updated > existing:
+            self._revoked_heap.push(updated, family_id)
+            self._revoked_heap.compact_if_needed(
+                len(self._revoked_families),
+                lambda: ((exp, fid) for fid, exp in self._revoked_families.items()),
+            )
 
     def _revoke_family_locked(
         self,
@@ -447,10 +437,9 @@ class MemoryRefreshTokenStore:
         min_expires_at: datetime | None = None,
     ) -> int:
         """Mark all unrevoked records in ``family_id`` revoked and update ``_revoked_families``."""
-        family_hashes = tuple(self._by_family.get(family_id, ()))
         revoked = 0
         max_expires_at = min_expires_at
-        for token_hash in family_hashes:
+        for token_hash in tuple(self._by_family.get(family_id, ())):
             rec = self._by_hash.get(token_hash)
             if rec is None:
                 continue
@@ -459,8 +448,7 @@ class MemoryRefreshTokenStore:
                 self._by_hash[token_hash] = msgspec.structs.replace(rec, revoked_at=now_utc)
                 revoked += 1
         marker_expires_at = max_expires_at if max_expires_at is not None else now_utc + _DEFAULT_REVOCATION_TTL
-        existing = self._revoked_families.get(family_id)
-        self._revoked_families[family_id] = marker_expires_at if existing is None else max(existing, marker_expires_at)
+        self._record_revoked_family_locked(family_id, marker_expires_at)
         return revoked
 
     def _ensure_family_revoked_locked(self, family_id: str, fallback_expires_at: datetime) -> None:
@@ -470,8 +458,7 @@ class MemoryRefreshTokenStore:
             rec = self._by_hash.get(token_hash)
             if rec is not None and rec.expires_at > max_expires_at:
                 max_expires_at = rec.expires_at
-        existing = self._revoked_families.get(family_id)
-        self._revoked_families[family_id] = max_expires_at if existing is None else max(existing, max_expires_at)
+        self._record_revoked_family_locked(family_id, max_expires_at)
 
 
 class KVRefreshTokenStore:
@@ -481,11 +468,12 @@ class KVRefreshTokenStore:
     ``MemoryStore``, ``RedisStore``, ``ValkeyStore``, ``SQLSpecStore``, and
     ``NamespacedStore`` wrapping an atomic store), cross-process single-use rotation
     atomicity is enforced via ``set_if_absent`` on ``{key_prefix}:used:{token_hash}``
-    before persisting the replacement record. Backing stores that do not implement
-    ``AtomicKeyValueStoreProtocol`` fall back to the in-process ``asyncio.Lock``.
+    before persisting the replacement record. Per-family and per-subject async locks
+    serialize overlapping mutations for the same family/subject while allowing disjoint
+    families to rotate concurrently.
     """
 
-    __slots__ = ("_clock", "_default_ttl", "_key_prefix", "_lock", "_store")
+    __slots__ = ("_clock", "_default_ttl", "_key_prefix", "_locks", "_store")
 
     def __init__(
         self,
@@ -495,17 +483,7 @@ class KVRefreshTokenStore:
         default_ttl: timedelta = timedelta(days=30),
         clock: Callable[[], datetime] | None = None,
     ) -> None:
-        """Wrap ``store`` as a ``RefreshTokenStore`` with hashed family and subject indexes.
-
-        Args:
-            store: Underlying asynchronous key-value store.
-            key_prefix: Keyspace prefix for token, revocation, family, and subject keys.
-            default_ttl: Fallback TTL used when revoking an empty family or storing already-elapsed timestamps.
-            clock: Callable returning timezone-aware UTC ``datetime``; defaults to ``datetime.now(UTC)``.
-
-        Raises:
-            ImproperConfigurationError: When ``key_prefix`` or ``default_ttl`` is invalid.
-        """
+        """Wrap ``store`` as a ``RefreshTokenStore`` with hashed family and subject indexes."""
         if not _is_strict_text(key_prefix) or not key_prefix.strip(":"):
             msg = "KVRefreshTokenStore.key_prefix must be non-empty without control characters"
             raise ImproperConfigurationError(msg)
@@ -516,7 +494,7 @@ class KVRefreshTokenStore:
         self._key_prefix = key_prefix.strip(":")
         self._default_ttl = default_ttl
         self._clock: Callable[[], datetime] = clock or _utc_now
-        self._lock = asyncio.Lock()
+        self._locks = _KeyedAsyncLocks()
 
     @property
     def store(self) -> KeyValueStoreProtocol:
@@ -524,12 +502,8 @@ class KVRefreshTokenStore:
         return self._store
 
     async def create(self, record: RefreshTokenRecord) -> None:
-        """Persist ``record`` and update hashed family and subject indexes.
-
-        Raises:
-            ValueError: When ``record.token_hash`` already exists or ``record.family_id`` is revoked.
-        """
-        async with self._lock:
+        """Persist ``record`` and update hashed family and subject indexes."""
+        async with self._locks.lock_many((f"f:{record.family_id}", f"s:{record.subject}")):
             token_key = self._token_key(record.token_hash)
             if await self._store.exists(token_key):
                 msg = "Refresh token hash already exists in store"
@@ -558,37 +532,82 @@ class KVRefreshTokenStore:
         *,
         now: datetime,
     ) -> RefreshRotationResult:
-        """Atomically rotate ``token_hash`` into ``replacement`` under ``self._lock``."""
+        """Atomically rotate ``token_hash`` into ``replacement`` under a per-family lock."""
         now_utc = _aware_utc(now)
-        async with self._lock:
-            if not _is_sha256_hex(token_hash):
-                return RefreshRotationResult(outcome=RefreshRotationOutcome.INVALID)
+        if not _is_sha256_hex(token_hash):
+            return RefreshRotationResult(outcome=RefreshRotationOutcome.INVALID)
+        async with self._locks.lock(f"f:{replacement.family_id}"):
             record = await self._load_record(token_hash)
             if record is None:
                 return RefreshRotationResult(outcome=RefreshRotationOutcome.INVALID)
+            if record.family_id == replacement.family_id:
+                return await self._rotate_locked(token_hash, replacement, now_utc, record)
+            actual_family_id = record.family_id
+        async with self._locks.lock(f"f:{actual_family_id}"):
+            reloaded = await self._load_record(token_hash)
+            if reloaded is None:
+                return RefreshRotationResult(outcome=RefreshRotationOutcome.INVALID)
+            return await self._rotate_locked(token_hash, replacement, now_utc, reloaded)
 
-            family_revoked = await self._store.exists(self._family_revoked_key(record.family_id))
-            if record.revoked_at is not None or family_revoked:
-                if not family_revoked:
-                    await self._mark_family_revoked_locked(
-                        record.family_id,
-                        now_utc,
-                        min_expires_at=record.expires_at,
-                    )
-                if record.revoked_at is None:
-                    updated_revoked = msgspec.structs.replace(record, revoked_at=now_utc)
-                    await self._store.set(
-                        self._token_key(token_hash),
-                        encode_json_bytes(updated_revoked),
-                        expires_in=self._ttl_for(updated_revoked.expires_at, now=now_utc),
-                    )
-                return RefreshRotationResult(
-                    outcome=RefreshRotationOutcome.REVOKED,
-                    prior_record=record,
-                    family_revoked=True,
+    async def _rotate_locked(
+        self,
+        token_hash: str,
+        replacement: RefreshTokenRecord,
+        now_utc: datetime,
+        record: RefreshTokenRecord,
+    ) -> RefreshRotationResult:
+        family_revoked = await self._store.exists(self._family_revoked_key(record.family_id))
+        if record.revoked_at is not None or family_revoked:
+            if not family_revoked:
+                await self._mark_family_revoked_locked(
+                    record.family_id,
+                    now_utc,
+                    min_expires_at=record.expires_at,
                 )
+            if record.revoked_at is None:
+                updated_revoked = msgspec.structs.replace(record, revoked_at=now_utc)
+                await self._store.set(
+                    self._token_key(token_hash),
+                    encode_json_bytes(updated_revoked),
+                    expires_in=self._ttl_for(updated_revoked.expires_at, now=now_utc),
+                )
+            return RefreshRotationResult(
+                outcome=RefreshRotationOutcome.REVOKED,
+                prior_record=record,
+                family_revoked=True,
+            )
 
-            if record.rotated_at is not None or record.replaced_by_id is not None:
+        if record.rotated_at is not None or record.replaced_by_id is not None:
+            await self._revoke_family_locked(
+                record.family_id,
+                now_utc,
+                known_records={token_hash: record},
+            )
+            return RefreshRotationResult(
+                outcome=RefreshRotationOutcome.REPLAY_DETECTED,
+                prior_record=record,
+                family_revoked=True,
+            )
+
+        if record.expires_at <= now_utc:
+            return RefreshRotationResult(
+                outcome=RefreshRotationOutcome.EXPIRED,
+                prior_record=record,
+            )
+
+        _validate_replacement(record, replacement, token_hash)
+        replacement_key = self._token_key(replacement.token_hash)
+        if await self._store.exists(replacement_key):
+            msg = "Replacement refresh token hash already exists in store"
+            raise ValueError(msg)
+
+        if isinstance(self._store, AtomicKeyValueStoreProtocol) and _supports_atomic_claim(self._store):
+            claimed = await self._store.set_if_absent(
+                self._used_key(token_hash),
+                replacement.token_id.encode("utf-8"),
+                expires_in=self._ttl_for(record.expires_at, now=now_utc),
+            )
+            if not claimed:
                 await self._revoke_family_locked(
                     record.family_id,
                     now_utc,
@@ -600,68 +619,39 @@ class KVRefreshTokenStore:
                     family_revoked=True,
                 )
 
-            if record.expires_at <= now_utc:
-                return RefreshRotationResult(
-                    outcome=RefreshRotationOutcome.EXPIRED,
-                    prior_record=record,
-                )
-
-            _validate_replacement(record, replacement, token_hash)
-            replacement_key = self._token_key(replacement.token_hash)
-            if await self._store.exists(replacement_key):
-                msg = "Replacement refresh token hash already exists in store"
-                raise ValueError(msg)
-
-            if isinstance(self._store, AtomicKeyValueStoreProtocol) and _supports_atomic_claim(self._store):
-                claimed = await self._store.set_if_absent(
-                    self._used_key(token_hash),
-                    replacement.token_id.encode("utf-8"),
-                    expires_in=self._ttl_for(record.expires_at, now=now_utc),
-                )
-                if not claimed:
-                    await self._revoke_family_locked(
-                        record.family_id,
-                        now_utc,
-                        known_records={token_hash: record},
-                    )
-                    return RefreshRotationResult(
-                        outcome=RefreshRotationOutcome.REPLAY_DETECTED,
-                        prior_record=record,
-                        family_revoked=True,
-                    )
-
-            updated_prior = msgspec.structs.replace(
-                record,
-                rotated_at=now_utc,
-                replaced_by_id=replacement.token_id,
-            )
-            await self._store.set(
-                self._token_key(token_hash),
-                encode_json_bytes(updated_prior),
-                expires_in=self._ttl_for(updated_prior.expires_at, now=now_utc),
-            )
-            await self._store.set(
-                replacement_key,
-                encode_json_bytes(replacement),
-                expires_in=self._ttl_for(replacement.expires_at, now=now_utc),
-            )
-            await self._add_to_family_index(
-                replacement.family_id,
-                replacement.token_hash,
-                replacement.expires_at,
-                now=now_utc,
-            )
+        updated_prior = msgspec.structs.replace(
+            record,
+            rotated_at=now_utc,
+            replaced_by_id=replacement.token_id,
+        )
+        await self._store.set(
+            self._token_key(token_hash),
+            encode_json_bytes(updated_prior),
+            expires_in=self._ttl_for(updated_prior.expires_at, now=now_utc),
+        )
+        await self._store.set(
+            replacement_key,
+            encode_json_bytes(replacement),
+            expires_in=self._ttl_for(replacement.expires_at, now=now_utc),
+        )
+        await self._add_to_family_index(
+            replacement.family_id,
+            replacement.token_hash,
+            replacement.expires_at,
+            now=now_utc,
+        )
+        async with self._locks.lock(f"s:{replacement.subject}"):
             await self._add_to_subject_index(
                 replacement.subject,
                 replacement.family_id,
                 replacement.expires_at,
                 now=now_utc,
             )
-            return RefreshRotationResult(
-                outcome=RefreshRotationOutcome.ROTATED,
-                record=replacement,
-                prior_record=updated_prior,
-            )
+        return RefreshRotationResult(
+            outcome=RefreshRotationOutcome.ROTATED,
+            record=replacement,
+            prior_record=updated_prior,
+        )
 
     async def revoke_family(self, family_id: str, *, now: datetime) -> int:
         """Revoke every token in ``family_id`` and persist a family revocation marker."""
@@ -669,7 +659,7 @@ class KVRefreshTokenStore:
             msg = "family_id must be non-empty strict text"
             raise ValueError(msg)
         now_utc = _aware_utc(now)
-        async with self._lock:
+        async with self._locks.lock(f"f:{family_id}"):
             return await self._revoke_family_locked(family_id, now_utc)
 
     async def revoke_subject(self, subject: str, *, now: datetime) -> int:
@@ -678,12 +668,13 @@ class KVRefreshTokenStore:
             msg = "subject must be non-empty strict text"
             raise ValueError(msg)
         now_utc = _aware_utc(now)
-        async with self._lock:
-            subject_families = await self._load_index(self._subject_index_key(subject))
-            revoked = 0
-            for family_id in subject_families:
+        async with self._locks.lock(f"s:{subject}"):
+            subject_families = sorted(await self._load_index(self._subject_index_key(subject)))
+        revoked = 0
+        for family_id in subject_families:
+            async with self._locks.lock(f"f:{family_id}"):
                 revoked += await self._revoke_family_locked(family_id, now_utc)
-            return revoked
+        return revoked
 
     async def is_family_revoked(self, family_id: str) -> bool:
         """Return True when the family revocation marker key exists in the backing store."""
@@ -871,20 +862,8 @@ class SQLSpecRefreshTokenStore(KVRefreshTokenStore):
         default_ttl: timedelta = timedelta(days=30),
         clock: Callable[[], datetime] | None = None,
     ) -> None:
-        """Initialize a SQLSpec-backed refresh-token store for a sync or async SQLSpec config.
-
-        Args:
-            config: Sync or async SQLSpec configuration object.
-            table_name: Database table storing serialized refresh-token entries.
-            key_prefix: Keyspace prefix for hashed refresh-token keys.
-            default_ttl: Fallback TTL applied when no positive expiry window is available.
-            clock: Callable returning timezone-aware UTC ``datetime``.
-        """
-        try:
-            store_factory = resolve_store_factory("sqlspec")
-        except LookupError:
-            store_factory = import_string("vertebra.extensions.sqlspec.store.SQLSpecStore")
-        backing_store = store_factory(config, table_name=table_name)
+        """Initialize a SQLSpec-backed refresh-token store for a sync or async SQLSpec config."""
+        backing_store: TableBackedStoreProtocol = _resolve_sqlspec_store(config, table_name=table_name)
         super().__init__(
             backing_store,
             key_prefix=key_prefix,
@@ -905,27 +884,9 @@ def _supports_atomic_claim(store: KeyValueStoreProtocol) -> bool:
     return isinstance(current, AtomicKeyValueStoreProtocol)
 
 
-def _is_strict_text(value: str) -> bool:
-    """Return True when ``value`` is non-empty trimmed text without ASCII control characters."""
-    return bool(value) and value == value.strip() and all(ord(ch) >= 32 and ord(ch) != 127 for ch in value)
-
-
 def _is_sha256_hex(value: str) -> bool:
     """Return True when ``value`` is a 64-character lowercase hexadecimal string."""
     return len(value) == _SHA256_HEX_LENGTH and all(ch in _LOWER_HEX_DIGITS for ch in value)
-
-
-def _utc_now() -> datetime:
-    """Return the current timezone-aware UTC timestamp."""
-    return datetime.now(UTC)
-
-
-def _aware_utc(value: datetime) -> datetime:
-    """Validate that ``value`` is a timezone-aware datetime and normalize it to UTC."""
-    if value.tzinfo is None or value.utcoffset() is None:
-        msg = "Timestamp must be a timezone-aware datetime"
-        raise ValueError(msg)
-    return value.astimezone(UTC)
 
 
 def _validate_replacement(

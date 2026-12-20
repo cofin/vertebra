@@ -1,6 +1,5 @@
 """Native Rust token-bucket rate limit guard, trusted-proxy client keys, and shared async RateLimitStore backends."""
 
-import asyncio
 import hashlib
 import hmac
 import inspect
@@ -15,7 +14,8 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
 from vertebra import _vertebra
 from vertebra.cache import AsyncCacheStore
-from vertebra.framework.security.operations import RateLimitDecision
+from vertebra.framework.security.operations import RateLimitDecision, _KeyedAsyncLocks
+from vertebra.framework.security.revocation import _AMORTIZED_PRUNE_LIMIT, _ExpiryHeap
 from vertebra.framework.security.surface import _forwarded_hop
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import run_sync
@@ -246,9 +246,9 @@ class RateLimitStore(Protocol):
 
 
 class MemoryRateLimitStore:
-    """Thread-safe fixed-window in-memory ``RateLimitStore`` with bounded key retention."""
+    """Thread-safe fixed-window in-memory ``RateLimitStore`` with bounded O(log N) eviction."""
 
-    __slots__ = ("_buckets", "_clock", "_lock", "_max_keys")
+    __slots__ = ("_buckets", "_clock", "_expiry_heap", "_lock", "_max_keys")
 
     def __init__(
         self,
@@ -263,6 +263,7 @@ class MemoryRateLimitStore:
         self._max_keys = max_keys
         self._clock: Callable[[], float] = clock or time.monotonic
         self._buckets: dict[str, tuple[float, int, int]] = {}
+        self._expiry_heap: _ExpiryHeap[str, float] = _ExpiryHeap()
         self._lock = threading.Lock()
 
     async def hit(
@@ -281,30 +282,51 @@ class MemoryRateLimitStore:
         with self._lock:
             existing = self._buckets.get(key)
             if existing is None or existing[0] <= now or existing[1] != slot or existing[0] != expires_at:
+                self._prune_locked(now, limit=_AMORTIZED_PRUNE_LIMIT)
                 if key not in self._buckets and len(self._buckets) >= self._max_keys:
                     self._evict_locked(now)
                 count = cost
+                self._buckets[key] = (expires_at, slot, count)
+                self._expiry_heap.push(expires_at, key)
+                self._expiry_heap.compact_if_needed(
+                    len(self._buckets),
+                    lambda: ((entry[0], k) for k, entry in self._buckets.items()),
+                )
             else:
                 count = existing[2] + cost
-            self._buckets[key] = (expires_at, slot, count)
+                self._buckets[key] = (expires_at, slot, count)
         if count <= limit:
             return RateLimitDecision(allowed=True)
         retry_after = max(1, math.ceil(expires_at - now))
         return RateLimitDecision(allowed=False, retry_after=retry_after)
 
+    async def purge_expired(self) -> int:
+        """Remove expired rate-limit buckets and return the number pruned."""
+        now = float(self._clock())
+        with self._lock:
+            return self._prune_locked(now)
+
+    def _prune_locked(self, now: float, *, limit: int | None = None) -> int:
+        return self._expiry_heap.prune(
+            now,
+            get_expiry=lambda k: entry[0] if (entry := self._buckets.get(k)) is not None else None,
+            remove=self._buckets.pop,
+            limit=limit,
+        )
+
     def _evict_locked(self, now: float) -> None:
-        expired = [k for k, (expires_at, _slot, _count) in self._buckets.items() if expires_at <= now]
-        for k in expired:
-            del self._buckets[k]
+        self._prune_locked(now)
         if len(self._buckets) >= self._max_keys:
-            oldest = min(self._buckets.items(), key=lambda item: item[1][0])[0]
-            del self._buckets[oldest]
+            self._expiry_heap.pop_live(
+                get_expiry=lambda k: entry[0] if (entry := self._buckets.get(k)) is not None else None,
+                remove=self._buckets.pop,
+            )
 
 
 class KVRateLimitStore:
     """Fixed-window ``RateLimitStore`` backed by any ``KeyValueStoreProtocol``."""
 
-    __slots__ = ("_clock", "_key_prefix", "_lock", "_store")
+    __slots__ = ("_clock", "_key_prefix", "_locks", "_store")
 
     def __init__(
         self,
@@ -320,7 +342,7 @@ class KVRateLimitStore:
         self._store = store
         self._key_prefix = key_prefix.strip(":")
         self._clock: Callable[[], float] = clock or time.time
-        self._lock = asyncio.Lock()
+        self._locks = _KeyedAsyncLocks()
 
     @property
     def store(self) -> "KeyValueStoreProtocol":
@@ -335,9 +357,9 @@ class KVRateLimitStore:
         window_seconds: float,
         cost: int = 1,
     ) -> RateLimitDecision:
-        """Increment the hashed fixed-window counter in the backing store and return a ``RateLimitDecision``."""
+        """Increment the hashed fixed-window counter under a per-key lock and return a ``RateLimitDecision``."""
         _validate_hit_args(limit=limit, window_seconds=window_seconds, cost=cost)
-        async with self._lock:
+        async with self._locks.lock(key):
             now = float(self._clock())
             slot = int(now // window_seconds)
             storage_key = _hashed_bucket_key(self._key_prefix, slot, key)

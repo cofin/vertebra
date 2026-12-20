@@ -467,3 +467,84 @@ async def test_sqlspec_rate_limit_store_preformats_sql_and_uses_select_value(
             await cfg.close_pool()
         else:
             cfg.close_pool()
+
+
+async def test_kv_rate_limit_store_runs_disjoint_keys_concurrently_and_is_multiloop_safe() -> None:
+    """KVRateLimitStore overlaps disjoint keys in flight, serializes same-key hits, and works across loops."""
+    from vertebra.framework.security.rate_limit import KVRateLimitStore
+    from vertebra.framework.stores import MemoryStore
+
+    class _BarrierKVStore:
+        def __init__(self) -> None:
+            self._inner = MemoryStore()
+            self._entered = 0
+            self._both_in_flight = asyncio.Event()
+            self.gate_enabled = True
+
+        async def get(self, key: str, renew_for: Any = None) -> bytes | None:
+            if self.gate_enabled:
+                self._entered += 1
+                if self._entered >= 2:
+                    self._both_in_flight.set()
+                await asyncio.wait_for(self._both_in_flight.wait(), timeout=2.0)
+            return await self._inner.get(key, renew_for=renew_for)
+
+        async def set(self, key: str, value: str | bytes, expires_in: Any = None) -> None:
+            await self._inner.set(key, value, expires_in=expires_in)
+
+        async def delete(self, key: str) -> None:
+            await self._inner.delete(key)
+
+        async def delete_all(self) -> None:
+            await self._inner.delete_all()
+
+        async def exists(self, key: str) -> bool:
+            return await self._inner.exists(key)
+
+        async def expires_in(self, key: str) -> int | None:
+            return await self._inner.expires_in(key)
+
+    backend = _BarrierKVStore()
+    store = KVRateLimitStore(backend, clock=lambda: 1000.0)
+    d1, d2 = await asyncio.gather(
+        store.hit("k1", limit=2, window_seconds=60.0),
+        store.hit("k2", limit=2, window_seconds=60.0),
+    )
+    assert d1.allowed is True
+    assert d2.allowed is True
+
+    backend.gate_enabled = False
+    same_key_decisions = await asyncio.gather(
+        store.hit("same", limit=2, window_seconds=60.0),
+        store.hit("same", limit=2, window_seconds=60.0),
+        store.hit("same", limit=2, window_seconds=60.0),
+    )
+    assert sum(1 for item in same_key_decisions if item.allowed) == 2
+    assert sum(1 for item in same_key_decisions if not item.allowed) == 1
+
+    multiloop_store = KVRateLimitStore(MemoryStore(), clock=lambda: 1000.0)
+    r1 = await asyncio.to_thread(asyncio.run, multiloop_store.hit("ml", limit=2, window_seconds=60.0))
+    r2 = await asyncio.to_thread(asyncio.run, multiloop_store.hit("ml", limit=2, window_seconds=60.0))
+    r3 = await asyncio.to_thread(asyncio.run, multiloop_store.hit("ml", limit=2, window_seconds=60.0))
+    assert (r1.allowed, r2.allowed, r3.allowed) == (True, True, False)
+
+
+async def test_memory_rate_limit_store_bounded_heap_pruning_and_capacity_eviction() -> None:
+    """MemoryRateLimitStore prunes via heap heads, evicts earliest-expiring live key at capacity, and purges exact counts."""
+    now = [1000.0]
+    store = MemoryRateLimitStore(max_keys=5050, clock=lambda: now[0])
+    for idx in range(5000):
+        assert (await store.hit(f"live-{idx}", limit=5, window_seconds=600.0)).allowed is True
+    for idx in range(10):
+        assert (await store.hit(f"short-{idx}", limit=5, window_seconds=10.0)).allowed is True
+
+    now[0] = 1015.0
+    assert await store.purge_expired() == 10
+    assert len(store._buckets) == 5000
+
+    bounded = MemoryRateLimitStore(max_keys=2, clock=lambda: now[0])
+    await bounded.hit("earliest", limit=1, window_seconds=10.0)
+    await bounded.hit("later", limit=1, window_seconds=100.0)
+    await bounded.hit("newest", limit=1, window_seconds=100.0)
+    assert "earliest" not in bounded._buckets
+    assert set(bounded._buckets) == {"later", "newest"}

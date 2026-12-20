@@ -905,3 +905,172 @@ async def test_uniform_control_char_rejection_across_security_primitives(bad_cha
             last_seen_at=clock.current,
             expires_at=clock.current + timedelta(minutes=5),
         )
+
+
+def test_aes_gcm_secret_protector_caches_ciphers_per_key_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AESGCMSecretProtector constructs AESGCM once per key version at __init__ across 100 protect/unprotect calls."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    constructed_keys: list[bytes] = []
+
+    class _SpyAESGCM:
+        def __init__(self, key: bytes) -> None:
+            constructed_keys.append(key)
+            self._inner = AESGCM(key)
+
+        def encrypt(self, nonce: bytes, data: bytes, associated_data: bytes | None) -> bytes:
+            return self._inner.encrypt(nonce, data, associated_data)
+
+        def decrypt(self, nonce: bytes, data: bytes, associated_data: bytes | None) -> bytes:
+            return self._inner.decrypt(nonce, data, associated_data)
+
+    monkeypatch.setattr(crypto_mod, "_load_aesgcm_class", lambda: _SpyAESGCM)
+    key_v1 = SecretProtectorKey(key_version="v1", key=b"a" * 32)
+    key_v2 = SecretProtectorKey(key_version="v2", key=b"b" * 32)
+    protector = AESGCMSecretProtector(key_v2, retained_keys=(key_v1,))
+    assert len(constructed_keys) == 2
+
+    aad = b"tenant:1:secret"
+    for idx in range(100):
+        payload = f"secret-{idx}".encode()
+        env = protector.protect(payload, associated_data=aad)
+        assert protector.unprotect(env, associated_data=aad) == payload
+    assert len(constructed_keys) == 2
+
+    env_final = protector.protect(b"final", associated_data=aad)
+    with pytest.raises(InvalidTag):
+        protector.unprotect(env_final, associated_data=b"wrong-aad")
+
+
+async def test_fixed_window_operation_limiter_runs_disjoint_buckets_concurrently() -> None:
+    """FixedWindowOperationRateLimiter overlaps disjoint buckets, serializes identical ones, and supports multiple loops."""
+    import asyncio
+
+    class _BarrierStore:
+        def __init__(self) -> None:
+            self._inner = MemoryStore()
+            self._entered = 0
+            self._gate = asyncio.Event()
+            self.gate_enabled = True
+
+        async def get(self, key: str, renew_for: Any = None) -> bytes | None:
+            if self.gate_enabled:
+                self._entered += 1
+                if self._entered >= 2:
+                    self._gate.set()
+                await asyncio.wait_for(self._gate.wait(), timeout=2.0)
+            return await self._inner.get(key, renew_for=renew_for)
+
+        async def set(self, key: str, value: str | bytes, expires_in: Any = None) -> None:
+            await self._inner.set(key, value, expires_in=expires_in)
+
+        async def delete(self, key: str) -> None:
+            await self._inner.delete(key)
+
+        async def delete_all(self) -> None:
+            await self._inner.delete_all()
+
+        async def exists(self, key: str) -> bool:
+            return await self._inner.exists(key)
+
+        async def expires_in(self, key: str) -> int | None:
+            return await self._inner.expires_in(key)
+
+    clock = _MutableClock(datetime(2026, 6, 1, 12, 0, tzinfo=UTC))
+    backend = _BarrierStore()
+    limiter = FixedWindowOperationRateLimiter(
+        backend,
+        policies={LOGIN: RateLimitPolicy(limit=2, window=timedelta(minutes=5))},
+        clock=clock,
+    )
+    a1, a2 = await asyncio.gather(
+        limiter.acquire(RateLimitAttempt(operation=LOGIN, client_key="ip-a", subject_digest="sub-a")),
+        limiter.acquire(RateLimitAttempt(operation=LOGIN, client_key="ip-b", subject_digest="sub-b")),
+    )
+    assert a1.allowed is True
+    assert a2.allowed is True
+
+    backend.gate_enabled = False
+    same_results = await asyncio.gather(
+        limiter.acquire(RateLimitAttempt(operation=LOGIN, client_key="ip-same", subject_digest="sub-same")),
+        limiter.acquire(RateLimitAttempt(operation=LOGIN, client_key="ip-same", subject_digest="sub-same")),
+        limiter.acquire(RateLimitAttempt(operation=LOGIN, client_key="ip-same", subject_digest="sub-same")),
+    )
+    assert sum(1 for item in same_results if item.allowed) == 2
+    assert sum(1 for item in same_results if not item.allowed) == 1
+
+    multiloop = FixedWindowOperationRateLimiter(
+        MemoryStore(),
+        policies={LOGIN: RateLimitPolicy(limit=1, window=timedelta(minutes=5))},
+        clock=clock,
+    )
+    first = await asyncio.to_thread(
+        asyncio.run,
+        multiloop.acquire(RateLimitAttempt(operation=LOGIN, client_key="ml-ip", subject_digest="ml-sub")),
+    )
+    second = await asyncio.to_thread(
+        asyncio.run,
+        multiloop.acquire(RateLimitAttempt(operation=LOGIN, client_key="ml-ip", subject_digest="ml-sub")),
+    )
+    assert (first.allowed, second.allowed) == (True, False)
+
+
+async def test_memory_revocation_and_step_up_stores_bounded_heap_pruning() -> None:
+    """MemoryAccessTokenRevocationStore and MemoryStepUpStore prune via heap heads and honor max_entries."""
+    clock = _MutableClock(datetime(2026, 6, 1, 12, 0, tzinfo=UTC))
+    rev_store = MemoryAccessTokenRevocationStore(clock=clock)
+    for idx in range(5000):
+        await rev_store.revoke(
+            f"live-{idx}",
+            subject="u",
+            expires_at=clock.current + timedelta(hours=1),
+        )
+    for idx in range(5):
+        await rev_store.revoke(
+            f"exp-{idx}",
+            subject="u",
+            expires_at=clock.current + timedelta(seconds=10),
+        )
+    clock.advance(timedelta(seconds=20))
+    assert await rev_store.purge_expired() == 5
+    assert len(rev_store) == 5000
+
+    capped_rev = MemoryAccessTokenRevocationStore(clock=clock, max_entries=2)
+    await capped_rev.revoke("r1", subject="u", expires_at=clock.current + timedelta(seconds=5))
+    await capped_rev.revoke("r2", subject="u", expires_at=clock.current + timedelta(seconds=5))
+    with pytest.raises(RuntimeError, match="capacity"):
+        await capped_rev.revoke("r3", subject="u", expires_at=clock.current + timedelta(seconds=60))
+    clock.advance(timedelta(seconds=10))
+    await capped_rev.revoke("r3", subject="u", expires_at=clock.current + timedelta(seconds=60))
+    assert len(capped_rev) == 1
+
+    step_store = MemoryStepUpStore(clock=clock)
+    for idx in range(5000):
+        digest = idx.to_bytes(32, "big")
+        await step_store.put(
+            StepUpGrantState(
+                grant_digest=digest,
+                transport_digest=b"t" * 32,
+                principal_id="u",
+                security_epoch=1,
+                purpose="delete",
+                authenticated_at=clock.current,
+                expires_at=clock.current + timedelta(minutes=10),
+            )
+        )
+    for idx in range(5000, 5007):
+        digest = idx.to_bytes(32, "big")
+        await step_store.put(
+            StepUpGrantState(
+                grant_digest=digest,
+                transport_digest=b"t" * 32,
+                principal_id="u",
+                security_epoch=1,
+                purpose="delete",
+                authenticated_at=clock.current,
+                expires_at=clock.current + timedelta(seconds=15),
+            )
+        )
+    clock.advance(timedelta(seconds=20))
+    assert await step_store.purge_expired() == 7
+    assert len(step_store) == 5000

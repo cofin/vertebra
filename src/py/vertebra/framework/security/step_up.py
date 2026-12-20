@@ -9,12 +9,20 @@ import secrets
 import threading
 from collections.abc import Callable
 from collections.abc import Set as AbstractSet
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Protocol, runtime_checkable
 
 import msgspec
 
 from vertebra.framework.security.crypto import KeyRing
+from vertebra.framework.security.revocation import (
+    _AMORTIZED_PRUNE_LIMIT,
+    _aware_utc,
+    _ExpiryHeap,
+    _is_strict_text,
+    _utc_now,
+    _valid_security_epoch,
+)
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = (
@@ -40,10 +48,10 @@ class StepUpCredential(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     def __post_init__(self) -> None:
         """Validate non-empty token, strict purpose text, and timezone-aware UTC expiry."""
-        if not _is_strict_text(self.token):
+        if not _is_strict_text(self.token, max_bytes=_MAX_CONTEXT_TEXT_BYTES):
             msg = "StepUpCredential.token must be non-empty strict text"
             raise ValueError(msg)
-        if not _is_strict_text(self.purpose):
+        if not _is_strict_text(self.purpose, max_bytes=_MAX_CONTEXT_TEXT_BYTES):
             msg = "StepUpCredential.purpose must be non-empty strict text"
             raise ValueError(msg)
         utc_expiry = _aware_utc(self.expires_at)
@@ -76,10 +84,10 @@ class StepUpGrantState(msgspec.Struct, frozen=True, kw_only=True):
             msgspec.structs.force_setattr(self, "authenticated_at", auth_utc)
         if exp_utc is not self.expires_at:
             msgspec.structs.force_setattr(self, "expires_at", exp_utc)
-        if not _is_strict_text(self.principal_id):
+        if not _is_strict_text(self.principal_id, max_bytes=_MAX_CONTEXT_TEXT_BYTES):
             msg = "StepUpGrantState.principal_id must be non-empty strict text"
             raise ValueError(msg)
-        if not _is_strict_text(self.purpose):
+        if not _is_strict_text(self.purpose, max_bytes=_MAX_CONTEXT_TEXT_BYTES):
             msg = "StepUpGrantState.purpose must be non-empty strict text"
             raise ValueError(msg)
         if not _valid_security_epoch(self.security_epoch):
@@ -132,9 +140,9 @@ class StepUpStore(Protocol):
 
 
 class MemoryStepUpStore:
-    """Thread-safe in-memory ``StepUpStore`` with constant-time digest matching and atomic consumption."""
+    """Thread-safe in-memory ``StepUpStore`` with constant-time digest matching and bounded pruning."""
 
-    __slots__ = ("_clock", "_lock", "_max_entries", "_records")
+    __slots__ = ("_clock", "_expiry_heap", "_lock", "_max_entries", "_records")
 
     def __init__(
         self,
@@ -142,38 +150,38 @@ class MemoryStepUpStore:
         clock: Callable[[], datetime] | None = None,
         max_entries: int | None = None,
     ) -> None:
-        """Initialize an empty in-memory step-up grant store.
-
-        Args:
-            clock: Callable returning timezone-aware UTC ``datetime``.
-            max_entries: Optional upper bound on retained unconsumed grants.
-
-        Raises:
-            ImproperConfigurationError: When ``max_entries`` is non-positive or ``clock`` is not callable.
-        """
+        """Initialize an empty in-memory step-up grant store."""
         if max_entries is not None and (type(max_entries) is not int or max_entries < 1):
             msg = "MemoryStepUpStore.max_entries must be a positive integer"
             raise ImproperConfigurationError(msg)
         self._clock: Callable[[], datetime] = clock or _utc_now
         self._max_entries = max_entries
         self._records: dict[bytes, StepUpGrantState] = {}
+        self._expiry_heap: _ExpiryHeap[bytes, datetime] = _ExpiryHeap()
         self._lock = threading.Lock()
 
     async def put(self, record: StepUpGrantState) -> None:
-        """Store an unconsumed ``StepUpGrantState`` after purging expired entries."""
+        """Store an unconsumed ``StepUpGrantState`` with bounded amortized expiration pruning."""
         now = _aware_utc(self._clock())
+        if record.expires_at <= now:
+            return
         with self._lock:
-            self._prune_locked(now)
-            if record.expires_at <= now:
-                return
+            self._prune_locked(now, limit=_AMORTIZED_PRUNE_LIMIT)
             if (
                 record.grant_digest not in self._records
                 and self._max_entries is not None
                 and len(self._records) >= self._max_entries
             ):
-                msg = "MemoryStepUpStore capacity reached"
-                raise RuntimeError(msg)
+                self._prune_locked(now)
+                if len(self._records) >= self._max_entries:
+                    msg = "MemoryStepUpStore capacity reached"
+                    raise RuntimeError(msg)
             self._records[record.grant_digest] = record
+            self._expiry_heap.push(record.expires_at, record.grant_digest)
+            self._expiry_heap.compact_if_needed(
+                len(self._records),
+                lambda: ((rec.expires_at, digest) for digest, rec in self._records.items()),
+            )
 
     async def consume(
         self,
@@ -216,12 +224,14 @@ class MemoryStepUpStore:
         with self._lock:
             return len(self._records)
 
-    def _prune_locked(self, now: datetime) -> int:
-        """Delete expired records while holding ``self._lock``."""
-        expired = [digest for digest, rec in self._records.items() if rec.expires_at <= now]
-        for digest in expired:
-            del self._records[digest]
-        return len(expired)
+    def _prune_locked(self, now: datetime, *, limit: int | None = None) -> int:
+        """Pop expired heap heads while holding ``self._lock``."""
+        return self._expiry_heap.prune(
+            now,
+            get_expiry=lambda digest: rec.expires_at if (rec := self._records.get(digest)) is not None else None,
+            remove=self._records.pop,
+            limit=limit,
+        )
 
 
 class StepUpService:
@@ -306,13 +316,13 @@ class StepUpService:
         if effective_ttl <= timedelta(0) or effective_ttl > MAX_STEP_UP_TTL:
             msg = "Step-up grant ttl must be positive and at most 15 minutes"
             raise ValueError(msg)
-        if not _is_strict_text(principal_id):
+        if not _is_strict_text(principal_id, max_bytes=_MAX_CONTEXT_TEXT_BYTES):
             msg = "Step-up principal_id must be non-empty strict text"
             raise ValueError(msg)
         if not _valid_security_epoch(security_epoch):
             msg = "Step-up security_epoch must be a non-negative 64-bit integer"
             raise ValueError(msg)
-        if not _is_strict_text(purpose):
+        if not _is_strict_text(purpose, max_bytes=_MAX_CONTEXT_TEXT_BYTES):
             msg = "Step-up purpose must be non-empty strict text"
             raise ValueError(msg)
         if not transport_binding:
@@ -368,10 +378,10 @@ class StepUpService:
             expiry, replay, or backend failure.
         """
         if (
-            not _is_strict_text(token)
-            or not _is_strict_text(principal_id)
+            not _is_strict_text(token, max_bytes=_MAX_CONTEXT_TEXT_BYTES)
+            or not _is_strict_text(principal_id, max_bytes=_MAX_CONTEXT_TEXT_BYTES)
             or not _valid_security_epoch(security_epoch)
-            or not _is_strict_text(purpose)
+            or not _is_strict_text(purpose, max_bytes=_MAX_CONTEXT_TEXT_BYTES)
             or not transport_binding
         ):
             return None
@@ -401,36 +411,10 @@ class StepUpService:
 _SHA256_DIGEST_BYTES = 32
 _STEP_UP_TOKEN_BYTES = 32
 _MAX_CONTEXT_TEXT_BYTES = 512
-_MAX_SECURITY_EPOCH = 9_223_372_036_854_775_807
 _STEP_UP_HKDF_INFO = b"vertebra:step-up:hmac-v1"
 _GRANT_DIGEST_DOMAIN = b"vertebra:step-up:grant\x00"
 _TRANSPORT_DIGEST_DOMAIN = b"vertebra:step-up:transport\x00"
 _logger = logging.getLogger(__name__)
-
-
-def _utc_now() -> datetime:
-    """Return the current timezone-aware UTC timestamp."""
-    return datetime.now(UTC)
-
-
-def _aware_utc(value: datetime) -> datetime:
-    """Validate that ``value`` is timezone-aware and convert it to UTC."""
-    if value.tzinfo is None or value.utcoffset() is None:
-        msg = "Timestamp must be timezone-aware"
-        raise ValueError(msg)
-    return value.astimezone(UTC)
-
-
-def _is_strict_text(value: str) -> bool:
-    """Return True when ``value`` is bounded non-empty trimmed text without ASCII control characters."""
-    if not value or value != value.strip() or len(value.encode("utf-8")) > _MAX_CONTEXT_TEXT_BYTES:
-        return False
-    return all(ord(ch) >= 32 and ord(ch) != 127 for ch in value)
-
-
-def _valid_security_epoch(value: int) -> bool:
-    """Return True when ``value`` is a non-negative 64-bit signed integer (excluding bool)."""
-    return type(value) is int and 0 <= value <= _MAX_SECURITY_EPOCH
 
 
 def _encode_token(raw: bytes) -> str:
