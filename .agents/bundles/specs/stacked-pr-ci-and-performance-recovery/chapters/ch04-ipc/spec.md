@@ -1,0 +1,28 @@
+---
+title: "Rust IPC, concurrency and memory safety"
+description: "Implement and verify Rust IPC, concurrency and memory safety"
+status: stable
+type: Spec
+parent_flow: stacked-pr-ci-and-performance-recovery
+chapter_id: ch04-ipc
+state: planned
+planning_status: complete
+depends_on_chapters: []
+---
+
+# Rust IPC, concurrency and memory safety
+
+- Restore compatible ARM64 ring layouts.
+- Fix unsafe borrowing of mutable buffer exporters in vector and hashing operations.
+- Prevent queue message loss following spill-read failures.
+- Pin spilled record backing across concurrent reads, replacement and cancellation.
+- Correct cross-process Arrow fallback behavior.
+- Profile the SPSC hybrid wakeup regressions independently of thread creation and operating-system scheduling overhead.
+- Optimize wait-word contention, unnecessary atomic operations, cache-line traffic and wakeup frequency while preserving the required memory-ordering guarantees.
+
+Acceptance requires SPSC, MPMC, broker, queue and SHM benchmarks meet or exceed baseline. Fault injection and contention tests pass without missed wakeups, data loss or unsafe borrowing.
+
+
+## Tasks
+
+- [ ] [ch04:t01](tasks/t01-verify.md) Rust IPC, concurrency and memory safety
