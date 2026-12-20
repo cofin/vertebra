@@ -55,7 +55,7 @@ from vertebra.framework.queues import (
 from vertebra.framework.queues.backends.sqlite import SQLiteQueueBackend
 from vertebra.framework.queues.base import DeadLetterEntry
 from vertebra.framework.queues.runner import _detect_heartbeat_claim_loss
-from vertebra.framework.queues.scheduler import CronScheduler
+from vertebra.framework.queues.scheduler import CronExpression, CronScheduler, _get_zoneinfo
 from vertebra.server.lanes import LaneConfig, WorkerRunner
 from vertebra.server.platform import LameDuckController
 from vertebra.telemetry.otel import SpanExporter, TraceContext
@@ -1364,6 +1364,142 @@ async def test_worker_runner_prefers_store_renew_claims_over_heartbeat() -> None
         assert len(renew_calls) >= 1
         assert renew_calls[0][0] == (env.task_id,)
         assert heartbeat_calls == []
+    finally:
+        await runner.stop()
+        await backend.close()
+
+
+async def test_worker_runner_batched_heartbeat_and_selective_cancellation() -> None:
+    """Verify WorkerRunner batches heartbeats across 4 concurrent tasks and cancels only the targeted task."""
+    renew_calls: list[frozenset[str]] = []
+    cancel_target_id: list[str] = []
+    all_started = asyncio.Event()
+    release_remaining = asyncio.Event()
+    started_ids: set[str] = set()
+    cancelled_ids: set[str] = set()
+    completed_ids: set[str] = set()
+
+    class _BatchedHeartbeatStore(StatefulAsyncQueueStore):
+        async def renew_claims(
+            self,
+            job_ids: Sequence[str],
+            *,
+            worker_id: str,
+            lease_seconds: float,
+        ) -> QueueHeartbeatResult:
+            batch = frozenset(job_ids)
+            renew_calls.append(batch)
+            cancelled = frozenset(tid for tid in batch if tid in cancel_target_id)
+            return QueueHeartbeatResult(
+                touched_job_ids=batch,
+                cancel_requested_job_ids=cancelled,
+            )
+
+    store = _BatchedHeartbeatStore()
+    backend = PostgreSQLQueueBackend(store=cast("Any", store))
+    queue_service = QueueService(backend=backend)
+
+    @task(lane="io")
+    async def long_job(label: str) -> str:
+        from vertebra.framework.queues.events import require_current_task_context
+
+        ctx = require_current_task_context()
+        started_ids.add(ctx.task_id)
+        if len(started_ids) == 4:
+            all_started.set()
+        try:
+            await release_remaining.wait()
+        except asyncio.CancelledError:
+            cancelled_ids.add(ctx.task_id)
+            raise
+        completed_ids.add(ctx.task_id)
+        return label
+
+    queue_service.register(long_job)
+    runner = WorkerRunner(
+        lanes=(LaneConfig(queue_name="io", concurrency=4),),
+        queue_service=queue_service,
+        heartbeat_interval_seconds=0.05,
+    )
+    try:
+        envelopes = [await queue_service.enqueue("long_job", f"job-{idx}") for idx in range(4)]
+        cancel_target_id.append(envelopes[1].task_id)
+        process_task = asyncio.create_task(runner.process_once())
+        await asyncio.wait_for(all_started.wait(), timeout=2.0)
+
+        deadline = time.monotonic() + 2.0
+        while envelopes[1].task_id not in cancelled_ids and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+
+        assert envelopes[1].task_id in cancelled_ids
+        assert any(len(batch) == 4 for batch in renew_calls)
+
+        release_remaining.set()
+        with pytest.raises(asyncio.CancelledError):
+            await process_task
+
+        await runner.stop()
+        assert runner._heartbeat_task is None
+        assert runner._active_heartbeats == {}
+        assert cancelled_ids == {envelopes[1].task_id}
+        assert completed_ids == {envelopes[0].task_id, envelopes[2].task_id, envelopes[3].task_id}
+    finally:
+        await runner.stop()
+        await backend.close()
+
+
+async def test_worker_runner_scheduler_tick_gating_and_cached_cron_zoneinfo() -> None:
+    """Verify WorkerRunner gates CronScheduler.tick() and CronExpression/ZoneInfo lookups are cached."""
+    expr_a = CronExpression.parse("*/5 * * * *")
+    expr_b = CronExpression.parse(" */5 * * * * ")
+    assert expr_a is expr_b
+
+    tz_a = _get_zoneinfo("America/New_York")
+    tz_b = _get_zoneinfo("America/New_York")
+    assert tz_a is tz_b
+    assert expr_a.matches(datetime(2026, 10, 22, 12, 5, tzinfo=UTC), "America/New_York") is True
+
+    lease_calls = 0
+
+    class _CountingLeaseBackend(MemoryQueueBackend):
+        async def acquire_lease(
+            self,
+            lease_key: str,
+            owner_id: str,
+            ttl_seconds: float,
+            *,
+            slot: str | None = None,
+        ) -> Any:
+            nonlocal lease_calls
+            lease_calls += 1
+            return await super().acquire_lease(lease_key, owner_id, ttl_seconds, slot=slot)
+
+    backend = _CountingLeaseBackend(QueueConfig(backend_url="memory://"))
+    queue_service = QueueService(backend=backend)
+
+    @task(lane="io")
+    def tick_job() -> str:
+        return "ticked"
+
+    queue_service.register(tick_job)
+    scheduler = CronScheduler(queue_service)
+    scheduler.register("five_min", "*/5 * * * *", "tick_job")
+
+    runner = WorkerRunner(
+        lanes=(LaneConfig(queue_name="io", concurrency=1),),
+        queue_service=queue_service,
+        scheduler=scheduler,
+    )
+    run_task = asyncio.create_task(runner.run(poll_interval_s=0.02))
+    try:
+        await asyncio.sleep(0.25)
+        await runner.stop()
+        await asyncio.wait_for(run_task, timeout=2.0)
+        assert lease_calls == 1
+
+        before_direct = lease_calls
+        await scheduler.tick(now=datetime(2026, 10, 22, 12, 10, tzinfo=UTC))
+        assert lease_calls == before_direct + 1
     finally:
         await runner.stop()
         await backend.close()

@@ -56,7 +56,8 @@ from vertebra.framework.queues import (
     task,
     task_identity,
 )
-from vertebra.framework.queues.service import identity
+from vertebra.framework.queues.events import get_current_task_context
+from vertebra.framework.queues.service import execution, identity
 from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY, WorkerRunner
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -1073,3 +1074,61 @@ def test_task_enqueue_sync_on_async_only_backend(loop_mode: str) -> None:
     assert len(backend.items) == 1
     assert backend.items[0].task_id == result.task_id
     assert asyncio.run(service.run_next()) == "ok:alpha"
+
+
+async def test_queue_service_zero_di_fast_path_cached_metadata_and_bind_di_invalidation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 0-DI tasks skip DIContext allocation while DI tasks resolve normally and bind_di invalidates cache."""
+    registry = DIRegistry()
+    registry.register(_AppConfig, Provider(lambda: _AppConfig("prod"), scope="app"))
+    registry.freeze()
+
+    service = QueueService(backend=MemoryQueueBackend(QueueConfig()), di_registry=registry)
+    seen_task_ids: list[str] = []
+
+    @task(name="zero_di.fast", lane="io")
+    async def zero_di_task(value: int) -> int:
+        ctx = get_current_task_context()
+        assert ctx is not None
+        seen_task_ids.append(ctx.task_id)
+        return value * 2
+
+    @task(name="with_di.task", lane="io")
+    async def di_task(value: int, cfg: TypeDependency[_AppConfig]) -> str:
+        return f"{cfg.prefix}:{value}"
+
+    service.register(zero_di_task)
+    service.register(di_task)
+
+    di_ctx_creations = 0
+    real_di_context = execution.DIContext
+
+    class _CountingDIContext(real_di_context):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            nonlocal di_ctx_creations
+            di_ctx_creations += 1
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(execution, "DIContext", _CountingDIContext)
+
+    env0 = await service.enqueue("zero_di.fast", 21)
+    assert await service.run_next() == 42
+    assert seen_task_ids == [env0.task_id]
+    assert di_ctx_creations == 0
+    assert len(service._task_inspection_cache) == 1
+
+    await service.enqueue("with_di.task", 7)
+    assert await service.run_next() == "prod:7"
+    assert di_ctx_creations >= 1
+    assert len(service._task_inspection_cache) == 2
+
+    new_registry = DIRegistry()
+    new_registry.register(_AppConfig, Provider(lambda: _AppConfig("staging"), scope="app"))
+    new_registry.freeze()
+    service.bind_di(new_registry)
+    assert service._task_inspection_cache == {}
+
+    await service.enqueue("with_di.task", 9)
+    assert await service.run_next() == "staging:9"
+    await service.close()

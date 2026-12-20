@@ -1,6 +1,9 @@
 """Unit tests for TaskExecutionContext, NonRetryableError, JobCancelledError, events, introspection, and cron."""
 
 import asyncio
+import concurrent.futures
+import threading
+import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -59,7 +62,10 @@ from vertebra.framework.queues.base import (
     QueueRetryTaskCapable,
     QueueStatisticsCapable,
     TaskRecord,
+    TaskResultRecord,
 )
+from vertebra.framework.queues.events import QueueEventLog
+from vertebra.framework.queues.service import execution
 from vertebra.server.lanes import LaneConfig, WorkerRunner
 
 
@@ -1227,3 +1233,80 @@ async def test_memory_queue_backend_cancel_task_include_running_marks_cancel_req
         assert rec.status == "cancelled"
     finally:
         await backend.close()
+
+
+async def test_queue_service_bounded_results_cache_and_event_log_thread_safety_and_batching() -> None:
+    """Verify _results_cache stays bounded at cap and QueueEventLog handles 8-thread concurrency and batching."""
+    service = QueueService(backend=MemoryQueueBackend(QueueConfig()), max_results_cache=10_000)
+    try:
+        now = time.time()
+        for idx in range(12_000):
+            await execution.persist_result(
+                service,
+                TaskResultRecord(
+                    task_id=f"res-{idx}",
+                    status="completed",
+                    result=idx,
+                    completed_at=now,
+                ),
+            )
+        assert len(service._results_cache) == 10_000
+        assert "res-0" not in service._results_cache
+        assert "res-11999" in service._results_cache
+    finally:
+        await service.close()
+
+    event_log = QueueEventLog(max_events=2048)
+    barrier = threading.Barrier(8)
+
+    def _worker(worker_idx: int) -> None:
+        barrier.wait(timeout=5.0)
+        for item_idx in range(100):
+            event_log.emit_sync(
+                f"task-{worker_idx}-{item_idx}",
+                "progress",
+                {"worker": worker_idx, "item": item_idx},
+            )
+            if item_idx % 20 == 0:
+                asyncio.run(event_log.list_events(limit=25))
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(_worker, idx) for idx in range(8)]
+        for fut in futures:
+            fut.result()
+
+    all_events = await event_log.list_events(limit=2048)
+    assert len(all_events) == 800
+    assert len({evt.sequence for evt in all_events}) == 800
+
+    persisted_calls: list[tuple[str, str]] = []
+
+    class _RecordingEventBackend:
+        async def append_event(
+            self,
+            task_id: str,
+            event_type: str,
+            payload: dict[str, Any],
+            *,
+            event_id: str,
+            sequence: int | None,
+            created_at_ms: int,
+        ) -> dict[str, Any]:
+            persisted_calls.append((task_id, event_type))
+            return {"sequence": len(persisted_calls)}
+
+    disabled_log = QueueEventLog(backend=_RecordingEventBackend(), persist_events=False)
+    await disabled_log.emit("t-skip", "started", {})
+    assert persisted_calls == []
+
+    batched_log = QueueEventLog(backend=_RecordingEventBackend(), persist_events=True, persist_batch_size=3)
+    await batched_log.emit("t-b", "started", {})
+    await batched_log.emit("t-b", "progress", {"step": 1})
+    assert persisted_calls == []
+    await batched_log.emit("t-b", "progress", {"step": 2})
+    assert len(persisted_calls) == 3
+    await batched_log.emit("t-b", "progress", {"step": 3})
+    assert len(persisted_calls) == 3
+    flushed = await batched_log.flush()
+    assert flushed == 1
+    assert len(persisted_calls) == 4

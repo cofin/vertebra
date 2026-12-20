@@ -6,7 +6,7 @@ import inspect
 import logging
 import time
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import msgspec
 
@@ -70,10 +70,11 @@ async def process_envelope_with_outcome(
         else envelope
     )
     task_ctx = create_execution_context(service, exec_envelope)
-    service._running_contexts[envelope.task_id] = task_ctx
     current_async_task = asyncio.current_task()
-    if current_async_task is not None:
-        service._running_tasks[envelope.task_id] = current_async_task
+    with service._state_lock:
+        service._running_contexts[envelope.task_id] = task_ctx
+        if current_async_task is not None:
+            service._running_tasks[envelope.task_id] = current_async_task
 
     try:
         await service._event_log.emit(
@@ -244,9 +245,10 @@ async def process_envelope_with_outcome(
     else:
         return result
     finally:
-        if service._running_contexts.get(envelope.task_id) is task_ctx:
-            service._running_contexts.pop(envelope.task_id, None)
-            service._running_tasks.pop(envelope.task_id, None)
+        with service._state_lock:
+            if service._running_contexts.get(envelope.task_id) is task_ctx:
+                service._running_contexts.pop(envelope.task_id, None)
+                service._running_tasks.pop(envelope.task_id, None)
 
 
 async def drain_once(
@@ -335,7 +337,13 @@ async def invoke_task_body(
     if eff_registry is None and eff_app_ctx is not None:
         eff_registry = eff_app_ctx.registry
 
+    di_plugins = eff_registry.di_plugins if eff_registry is not None else ()
+    meta = identity.get_task_inspection_meta(service, tdef.fn, di_plugins)
+
     with bind_task_context(task_ctx):
+        if not meta.has_di_or_context:
+            return await call_task_callable(tdef, envelope.args, dict(envelope.kwargs))
+
         if eff_registry is not None:
             task_registry = get_task_registry(service, eff_registry)
             parent_app_ctx = eff_app_ctx
@@ -373,7 +381,14 @@ async def invoke_task_body(
                         allow_lazy_seeds=True,
                     ) as handler_ctx,
                 ):
-                    resolved_kwargs = await resolve_task_kwargs(tdef.fn, envelope, task_ctx, task_registry, handler_ctx)
+                    resolved_kwargs = await resolve_task_kwargs(
+                        tdef.fn,
+                        envelope,
+                        task_ctx,
+                        task_registry,
+                        handler_ctx,
+                        bindings=meta.bindings,
+                    )
                     return await call_task_callable(tdef, envelope.args, resolved_kwargs)
             if "request" in task_registry.scopes:
                 async with DIContext(
@@ -383,11 +398,25 @@ async def invoke_task_body(
                     seeds=request_seeds,
                     allow_lazy_seeds=True,
                 ) as request_ctx:
-                    resolved_kwargs = await resolve_task_kwargs(tdef.fn, envelope, task_ctx, task_registry, request_ctx)
+                    resolved_kwargs = await resolve_task_kwargs(
+                        tdef.fn,
+                        envelope,
+                        task_ctx,
+                        task_registry,
+                        request_ctx,
+                        bindings=meta.bindings,
+                    )
                     return await call_task_callable(tdef, envelope.args, resolved_kwargs)
             innermost_scope = task_registry.scopes[-1]
             if parent_app_ctx is not None and parent_app_ctx.scope == innermost_scope:
-                resolved_kwargs = await resolve_task_kwargs(tdef.fn, envelope, task_ctx, task_registry, parent_app_ctx)
+                resolved_kwargs = await resolve_task_kwargs(
+                    tdef.fn,
+                    envelope,
+                    task_ctx,
+                    task_registry,
+                    parent_app_ctx,
+                    bindings=meta.bindings,
+                )
                 return await call_task_callable(tdef, envelope.args, resolved_kwargs)
             async with DIContext(
                 task_registry,
@@ -395,10 +424,22 @@ async def invoke_task_body(
                 parent=parent_app_ctx,
                 allow_lazy_seeds=True,
             ) as active_ctx:
-                resolved_kwargs = await resolve_task_kwargs(tdef.fn, envelope, task_ctx, task_registry, active_ctx)
+                resolved_kwargs = await resolve_task_kwargs(
+                    tdef.fn,
+                    envelope,
+                    task_ctx,
+                    task_registry,
+                    active_ctx,
+                    bindings=meta.bindings,
+                )
                 return await call_task_callable(tdef, envelope.args, resolved_kwargs)
 
-        resolved_kwargs = inject_runtime_context_kwargs(tdef.fn, envelope, task_ctx)
+        resolved_kwargs = inject_runtime_context_kwargs(
+            tdef.fn,
+            envelope,
+            task_ctx,
+            runtime_context_params=meta.runtime_context_params,
+        )
         return await call_task_callable(tdef, envelope.args, resolved_kwargs)
 
 
@@ -467,7 +508,7 @@ async def settle_job_cancelled(
 
 async def persist_result(service: "QueueService", record: TaskResultRecord) -> None:
     """Cache a result locally and attempt durable storage when supported."""
-    service._results_cache[record.task_id] = record
+    service._cache_result(record)
     astore_fn: Callable[..., Any] | None = getattr(service._backend, "astore_result", None)
     if callable(astore_fn):
         try:
@@ -535,9 +576,17 @@ def inject_runtime_context_kwargs(
     fn: Callable[..., Any],
     envelope: TaskEnvelope,
     task_ctx: TaskExecutionContext,
+    *,
+    runtime_context_params: Sequence[tuple[str, Literal["envelope", "context"]]] | None = None,
 ) -> dict[str, Any]:
     """Supply runtime parameters to a task running without a dependency registry."""
     resolved_kwargs = dict(envelope.kwargs)
+    if runtime_context_params is not None:
+        for param_name, param_kind in runtime_context_params:
+            if param_name in resolved_kwargs:
+                continue
+            resolved_kwargs[param_name] = envelope if param_kind == "envelope" else task_ctx
+        return resolved_kwargs
     bindings = inspect_callable_bindings(fn)
     for binding in bindings:
         if binding.is_variadic or binding.name in resolved_kwargs:
@@ -556,11 +605,13 @@ async def resolve_task_kwargs(
     task_ctx: TaskExecutionContext,
     task_registry: "DIRegistry",
     active_ctx: DIContext,
+    *,
+    bindings: Sequence[Any] | None = None,
 ) -> dict[str, Any]:
     """Resolve explicit Dependency markers and typed TaskEnvelope/TaskExecutionContext seeds."""
-    bindings = task_registry.resolve_callable_bindings(fn)
+    resolved_bindings = bindings if bindings is not None else task_registry.resolve_callable_bindings(fn)
     resolved_kwargs = dict(envelope.kwargs)
-    for binding in bindings:
+    for binding in resolved_bindings:
         if binding.is_variadic:
             continue
         candidate = unwrap_optional_type(binding.annotation)

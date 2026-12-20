@@ -21,7 +21,6 @@ from vertebra.framework.queues.base import (
 )
 from vertebra.framework.queues.identity import arguments_identity, task_identity
 from vertebra.framework.queues.service import identity
-from vertebra.framework.queues.task import extract_task_dependency_parameter_names
 from vertebra.telemetry.otel import TraceContext
 from vertebra.typing import UnsupportedBackendError
 from vertebra.utils.concurrency import run_async
@@ -75,7 +74,8 @@ def prepare_envelope(
         raise KeyError(msg)
     tdef = service._tasks[task_name]
     di_plugins = service._di_registry.di_plugins if service._di_registry is not None else ()
-    di_params = extract_task_dependency_parameter_names(tdef.fn, di_plugins=di_plugins)
+    meta = identity.get_task_inspection_meta(service, tdef.fn, di_plugins)
+    di_params = meta.di_params
     forbidden = sorted(k for k in kwargs if k in di_params)
     if forbidden:
         msg = (
@@ -84,24 +84,18 @@ def prepare_envelope(
         )
         raise TypeError(msg)
 
-    payload_sig: inspect.Signature | None = None
-    if di_params:
-        payload_sig = identity.build_payload_signature(tdef.fn, di_params)
-        if args:
-            bound = payload_sig.bind(*args, **kwargs)
-            has_positional_special = any(
-                p.kind in {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.POSITIONAL_ONLY}
-                for p in payload_sig.parameters.values()
-            )
-            if not has_positional_special:
-                converted_kwargs: dict[str, Any] = {}
-                for pname, pval in bound.arguments.items():
-                    if payload_sig.parameters[pname].kind is inspect.Parameter.VAR_KEYWORD:
-                        converted_kwargs.update(pval)
-                    else:
-                        converted_kwargs[pname] = pval
-                args = ()
-                kwargs = converted_kwargs
+    payload_sig = meta.payload_sig
+    if di_params and args:
+        bound = payload_sig.bind(*args, **kwargs)
+        if not meta.has_positional_special:
+            converted_kwargs: dict[str, Any] = {}
+            for pname, pval in bound.arguments.items():
+                if payload_sig.parameters[pname].kind is inspect.Parameter.VAR_KEYWORD:
+                    converted_kwargs.update(pval)
+                else:
+                    converted_kwargs[pname] = pval
+            args = ()
+            kwargs = converted_kwargs
 
     effective_unique_by: UniqueBy | None = (
         options["unique_by"] if options.get("unique_by") is not None else tdef.unique_by
@@ -113,8 +107,6 @@ def prepare_envelope(
     if resolved_key is None and effective_unique_by == "task":
         resolved_key = task_identity(task_name)
     elif resolved_key is None and effective_unique_by == "arguments":
-        if payload_sig is None:
-            payload_sig = identity.build_payload_signature(tdef.fn, di_params)
         resolved_key = arguments_identity(task_name, payload_sig, args, kwargs)
 
     now = time.time()
