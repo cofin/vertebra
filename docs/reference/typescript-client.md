@@ -1,14 +1,12 @@
 # TypeScript Client SDK
 
-`@vertebra/client` (`src/ts/vertebra-client/`) provides typed HTTP requests, retries, SSE and WebSocket streams, binary `LiveState` sync, Oracle APEX island bridges, Apache Arrow streaming, WebAssembly loading, MCP and A2A clients, and framework adapters.
+The SDK includes HTTP, SSE, WebSocket, LiveState, Arrow and framework adapters.
 
 ## Distribution & Wheel Packaging
 
-`@vertebra/client` ships inside the `vertebra-core` Python wheel (`src/py/vertebra/server/_js/bundle/`), so projects do not need npm to install or serve it:
+The `vertebra-server` wheel bundles the ESM client under `src/py/vertebra/server/_js/bundle/`. Vertebra serves it at `/__vertebra/client/*` with cache headers and MIME types.
 
-- **Runtime Serving**: Vertebra serves ESM modules under `/__vertebra/client/*` (such as `/__vertebra/client/index.js` and `/__vertebra/client/react/index.js`) with cache headers and MIME types.
-- **Local Type Linking**: `vtb js install` links the bundled `.d.ts` files into `.vertebra/client` and writes `.vertebra/importmap.json` for editor autocomplete without Node or npm.
-- **External Bundlers**: The package keeps standard `package.json` subpath exports and ESM entry points for Vite, Webpack, or Node toolchains.
+Run `vtb js install` to link declarations into `.vertebra/client` and write `.vertebra/importmap.json`. External bundlers can resolve package exports directly.
 
 ## Package Subpath Exports
 
