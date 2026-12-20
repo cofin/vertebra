@@ -539,8 +539,8 @@ jobs:
         run: |
           rm -f .coverage .coverage.* coverage.xml coverage.json
           uv run --no-sync pytest -n auto --dist loadscope src/py/tests/unit --cov --cov-report= -q
-          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework --cov --cov-report= -q
-          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings --cov --cov-report= -q
+          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework --cov --cov-append --cov-report= -q
+          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings --cov --cov-append --cov-report= -q
           uv run --no-sync coverage combine
           uv run --no-sync coverage xml -i
           uv run --no-sync coverage json -o coverage.json
@@ -720,8 +720,8 @@ jobs:
         run: |
           rm -f .coverage .coverage.* coverage.xml coverage.json
           uv run --no-sync pytest -n auto --dist loadscope -m "not repo_meta" src/py/tests/unit --cov --cov-report= -q
-          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework --cov --cov-report= -q
-          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings --cov --cov-report= -q
+          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework --cov --cov-append --cov-report= -q
+          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings --cov --cov-append --cov-report= -q
           uv run --no-sync coverage combine
           uv run --no-sync coverage xml -i
           uv run --no-sync coverage json -o coverage.json
