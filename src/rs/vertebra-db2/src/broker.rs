@@ -14,20 +14,19 @@ use vertebra_core::broker::{
     LeaseGrant, LeaseTableStats, ShmLeaseTable, ShmStatementCache, StatementCacheStats,
 };
 use vertebra_core::shm::ShmRegion;
-use vertebra_db::py_async::block_on_db;
-use vertebra_db::py_broker::BrokerPoolRegistry;
-use vertebra_db::py_cursor::lock_state;
-use vertebra_db::{
-    BrokerDbrpcHandler, BrokerEngineBackend, BrokerPoolBackend, DbRpcDecodedRequest,
-    DbRpcEncodedResponse, DbRpcScalar, dispatch_dbrpc_request, encode_dbrpc_response_frame,
-    encode_stale_generation_err,
+use vertebra_db::broker_state::{
+    BrokerDialect, BrokerExecOutcome, BrokerPinnedOp, BrokerRequestContext, BrokerUnpinnedOp,
+    GenericBrokerEngine,
 };
+use vertebra_db::py_async::block_on_db;
+use vertebra_db::py_cursor::lock_state;
+use vertebra_db::{BrokerEngineBackend, BrokerPoolBackend, DbRpcScalar, PlaceholderStyle};
 
 use crate::codecs::{Db2CellValue, Db2Param, count_qmark_placeholders};
 use crate::config::parse_db2_dsn;
 use crate::errors::{Db2Error, Db2ErrorKind};
 use crate::pool::{Db2PoolCore, Db2PoolSettings, PooledDb2Connection};
-use crate::runner::Db2StatementRunner;
+use crate::runner::{Db2StatementOutcome, Db2StatementRunner};
 use crate::transport::Db2CancelHandle;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -118,563 +117,6 @@ impl Drop for ActiveCancelGuard {
     }
 }
 
-type PinnedDb2Conn = Arc<tokio::sync::Mutex<Option<(u64, PooledDb2Connection)>>>;
-
-#[derive(Clone, Copy)]
-struct LeaseTarget {
-    pool_id: u64,
-    slot: u32,
-    generation: u64,
-}
-
-enum PinnedOpControl {
-    Keep,
-    Take,
-}
-
-enum PinnedControlOp {
-    Commit,
-    Rollback,
-    Savepoint(String),
-    ReleaseSavepoint(String),
-    RollbackToSavepoint(String),
-}
-
-struct PinnedActionSpec {
-    op_name: &'static str,
-    allow_missing_or_unleased: bool,
-    control: PinnedOpControl,
-    op: PinnedControlOp,
-}
-
-#[derive(Default)]
-struct PinnedSlotState {
-    high_water_gen: u64,
-    begin_seq: u64,
-    entry: Option<PinnedDb2Conn>,
-}
-
-enum PinnedActionLookup {
-    Missing {
-        allow: bool,
-    },
-    Active {
-        pinned_conn: Option<PinnedDb2Conn>,
-        evicted: Option<PinnedDb2Conn>,
-        newer_evicted: bool,
-    },
-    Stale,
-}
-
-/// Shared-memory broker backend managing Db2 connection leases, statement plans, and
-/// broker-hosted Db2 connection pools.
-#[derive(Clone)]
-pub struct Db2BrokerBackend {
-    lease_table: Option<Arc<ShmLeaseTable>>,
-    stmt_cache: Option<Arc<ShmStatementCache>>,
-    pools: Arc<BrokerPoolRegistry<Db2PoolCore>>,
-    active_cancels: Arc<CancelRegistry>,
-    pinned: Arc<Mutex<HashMap<(u64, u32), PinnedSlotState>>>,
-}
-
-impl Db2BrokerBackend {
-    /// Initialize a new shared-memory [`Db2BrokerBackend`] with lease and statement cache slots.
-    pub fn new(pool_size: u32, max_overflow: u32, stmt_capacity: u32) -> Result<Self, Db2Error> {
-        let eff_pool = pool_size.max(1);
-        let req_size =
-            ShmLeaseTable::required_size_with_statements(eff_pool, max_overflow, stmt_capacity);
-        let region = ShmRegion::create(req_size).map_err(|err| {
-            Db2Error::config(format!("failed to allocate Db2 broker ShmRegion: {err}"))
-        })?;
-        let table = ShmLeaseTable::init_in_region_with_statements(
-            region,
-            eff_pool,
-            max_overflow,
-            stmt_capacity,
-        )?;
-        let cache = table.statement_cache().map(Arc::new);
-        Ok(Self {
-            lease_table: Some(Arc::new(table)),
-            stmt_cache: cache,
-            pools: Arc::new(BrokerPoolRegistry::new()),
-            active_cancels: Arc::new(CancelRegistry::default()),
-            pinned: Arc::new(Mutex::new(HashMap::new())),
-        })
-    }
-
-    /// Construct a lightweight capsule backend without eagerly allocating a client `ShmLeaseTable`.
-    #[must_use]
-    pub fn new_capsule_backend() -> Self {
-        Self {
-            lease_table: None,
-            stmt_cache: None,
-            pools: Arc::new(BrokerPoolRegistry::new()),
-            active_cancels: Arc::new(CancelRegistry::default()),
-            pinned: Arc::new(Mutex::new(HashMap::new())),
-        }
-    }
-
-    fn require_lease_table(&self) -> Result<&Arc<ShmLeaseTable>, Db2Error> {
-        self.lease_table.as_ref().ok_or_else(|| {
-            Db2Error::config("Db2BrokerBackend capsule instance has no client ShmLeaseTable")
-        })
-    }
-
-    /// Acquire a connection lease tagged with [`DIALECT_TAG_DB2`].
-    pub fn acquire_lease(
-        &self,
-        worker_pid: u32,
-        ttl_ns: u64,
-        timeout: Duration,
-    ) -> Result<LeaseGrant, Db2Error> {
-        self.require_lease_table()?
-            .acquire(worker_pid, ttl_ns, timeout, u64::from(DIALECT_TAG_DB2))
-            .map_err(Db2Error::from)
-    }
-
-    /// Release a previously acquired connection lease.
-    pub fn release_lease(&self, grant: LeaseGrant) -> Result<(), Db2Error> {
-        self.require_lease_table()?
-            .release(grant.slot_index, grant.generation)
-            .map_err(Db2Error::from)
-    }
-
-    /// Look up or compute the `?` placeholder count for `raw_sql`, caching under
-    /// `DIALECT_TAG_DB2 as u8` when the SQL fits within the SHM statement cache entry limit.
-    pub fn resolve_cached_qmark_count(&self, raw_sql: &str) -> usize {
-        let dialect = DIALECT_TAG_DB2 as u8;
-        if let Some(ref cache) = self.stmt_cache
-            && let Some(entry) = cache.lookup(dialect, raw_sql.as_bytes())
-        {
-            return usize::from(entry.param_count);
-        }
-
-        let count = count_qmark_placeholders(raw_sql);
-        if let Some(ref cache) = self.stmt_cache
-            && let Ok(param_count_u16) = u16::try_from(count)
-        {
-            let _ = cache.insert(
-                dialect,
-                raw_sql.as_bytes(),
-                param_count_u16,
-                raw_sql.as_bytes(),
-                &[],
-            );
-        }
-        count
-    }
-
-    /// Return current lease table telemetry counters.
-    pub fn lease_stats(&self) -> LeaseTableStats {
-        match self.lease_table.as_ref() {
-            Some(table) => table.stats(),
-            None => LeaseTableStats {
-                pool_size: 0,
-                max_overflow: 0,
-                active_leases: 0,
-                primary_in_use: 0,
-                overflow_in_use: 0,
-                waiting_threads: 0,
-                quarantined: 0,
-                total_acquired: 0,
-                total_released: 0,
-                total_expired: 0,
-                total_timeouts: 0,
-                total_reclaimed: 0,
-                total_quarantined: 0,
-                total_disposed: 0,
-            },
-        }
-    }
-
-    /// Return current statement cache telemetry counters, if enabled.
-    pub fn statement_cache_stats(&self) -> Option<StatementCacheStats> {
-        self.stmt_cache.as_ref().map(|c| c.stats())
-    }
-
-    /// Return the broker dialect tag (`DIALECT_TAG_DB2 = 15`).
-    pub const fn dialect_tag(&self) -> u16 {
-        DIALECT_TAG_DB2
-    }
-
-    /// Return the broker dialect name (`"db2"`).
-    pub const fn dialect(&self) -> &'static str {
-        "db2"
-    }
-
-    fn stale_generation_err() -> Db2Error {
-        Db2Error::config("stale lease generation for active pinned transaction")
-    }
-
-    fn encode_stale_generation(&self, pool_id: u64, req: &DbRpcDecodedRequest) -> Vec<u8> {
-        let expected = lock_state(&self.pinned)
-            .get(&(pool_id, req.lease_slot))
-            .map_or(req.lease_generation, |s| s.high_water_gen);
-        encode_stale_generation_err(
-            req.request_id,
-            req.lease_slot,
-            expected,
-            req.lease_generation,
-        )
-    }
-
-    fn has_pool(&self, pool_id: u64) -> bool {
-        self.pools.get(pool_id).is_some()
-    }
-
-    fn begin_pinned_slot(
-        &self,
-        pool_id: u64,
-        lease_slot: u32,
-        lease_generation: u64,
-    ) -> Result<(u64, Option<PinnedDb2Conn>), ()> {
-        let mut guard = lock_state(&self.pinned);
-        let state = guard.entry((pool_id, lease_slot)).or_default();
-        if lease_generation < state.high_water_gen {
-            return Err(());
-        }
-        state.high_water_gen = lease_generation;
-        state.begin_seq = state.begin_seq.wrapping_add(1);
-        Ok((state.begin_seq, state.entry.take()))
-    }
-
-    fn inspect_pinned_for_execute(
-        &self,
-        pool_id: u64,
-        lease_slot: u32,
-        lease_generation: u64,
-    ) -> Result<Option<(u64, PinnedDb2Conn)>, ()> {
-        let mut guard = lock_state(&self.pinned);
-        let Some(state) = guard.get_mut(&(pool_id, lease_slot)) else {
-            return Ok(None);
-        };
-        if lease_generation < state.high_water_gen {
-            return Err(());
-        }
-        if let Some(entry) = state.entry.as_ref() {
-            return Ok(Some((state.begin_seq, Arc::clone(entry))));
-        }
-        if lease_generation > state.high_water_gen {
-            state.high_water_gen = lease_generation;
-            state.begin_seq = state.begin_seq.wrapping_add(1);
-        }
-        Ok(None)
-    }
-
-    fn clear_stale_pinned_after_eviction(
-        &self,
-        pool_id: u64,
-        lease_slot: u32,
-        new_gen: u64,
-        target: &PinnedDb2Conn,
-    ) {
-        let mut guard = lock_state(&self.pinned);
-        if let Some(state) = guard.get_mut(&(pool_id, lease_slot)) {
-            state.high_water_gen = state.high_water_gen.max(new_gen);
-            state.begin_seq = state.begin_seq.wrapping_add(1);
-            if state
-                .entry
-                .as_ref()
-                .is_some_and(|existing| Arc::ptr_eq(existing, target))
-            {
-                state.entry = None;
-            }
-        }
-    }
-
-    fn error_on_drained_execute(
-        &self,
-        pool_id: u64,
-        lease_slot: u32,
-        lease_generation: u64,
-    ) -> Db2Error {
-        let guard = lock_state(&self.pinned);
-        if guard
-            .get(&(pool_id, lease_slot))
-            .is_some_and(|state| lease_generation < state.high_water_gen)
-        {
-            Self::stale_generation_err()
-        } else {
-            Db2Error::config("pinned transaction was closed or superseded")
-        }
-    }
-
-    fn take_pinned_if_same(
-        &self,
-        pool_id: u64,
-        lease_slot: u32,
-        target: &PinnedDb2Conn,
-    ) -> Option<PinnedDb2Conn> {
-        let mut guard = lock_state(&self.pinned);
-        let state = guard.get_mut(&(pool_id, lease_slot))?;
-        if state
-            .entry
-            .as_ref()
-            .is_some_and(|existing| Arc::ptr_eq(existing, target))
-        {
-            state.entry.take()
-        } else {
-            None
-        }
-    }
-
-    fn install_pinned_entry(
-        &self,
-        pool_id: u64,
-        lease_slot: u32,
-        lease_generation: u64,
-        begin_seq: u64,
-        entry: PinnedDb2Conn,
-    ) -> Result<Option<PinnedDb2Conn>, ()> {
-        let mut guard = lock_state(&self.pinned);
-        let Some(state) = guard.get_mut(&(pool_id, lease_slot)) else {
-            return Err(());
-        };
-        if state.high_water_gen > lease_generation || state.begin_seq != begin_seq {
-            return Err(());
-        }
-        Ok(state.entry.replace(entry))
-    }
-
-    fn drain_pool_pinned(&self, pool_id: u64) -> Vec<PinnedDb2Conn> {
-        let mut guard = lock_state(&self.pinned);
-        let keys: Vec<(u64, u32)> = guard
-            .keys()
-            .copied()
-            .filter(|(pid, _)| *pid == pool_id)
-            .collect();
-        keys.into_iter()
-            .filter_map(|k| guard.remove(&k).and_then(|state| state.entry))
-            .collect()
-    }
-
-    fn check_cancel_lease_generation(
-        &self,
-        pool_id: u64,
-        lease_slot: u32,
-        lease_generation: u64,
-    ) -> Result<(), ()> {
-        let guard = lock_state(&self.pinned);
-        if let Some(state) = guard.get(&(pool_id, lease_slot))
-            && lease_generation < state.high_water_gen
-        {
-            return Err(());
-        }
-        Ok(())
-    }
-
-    async fn rollback_and_return(
-        active_cancels: &Arc<CancelRegistry>,
-        pool_id: u64,
-        mut conn: PooledDb2Connection,
-    ) -> Result<(), Db2Error> {
-        let cancel_guard =
-            active_cancels.register(CancelScope::Unleased { pool_id }, conn.cancel.clone());
-        let rb_res = conn.rollback().await;
-        drop(cancel_guard);
-        if rb_res.is_err() {
-            conn.mark_broken();
-        }
-        conn.return_to_pool().await;
-        rb_res
-    }
-
-    async fn release_pinned_entry(
-        active_cancels: &Arc<CancelRegistry>,
-        pool_id: u64,
-        entry: Option<PinnedDb2Conn>,
-    ) -> Result<(), Db2Error> {
-        if let Some(pinned_conn) = entry {
-            let mut guard = pinned_conn.lock().await;
-            if let Some((_, conn)) = guard.take() {
-                drop(guard);
-                return Self::rollback_and_return(active_cancels, pool_id, conn).await;
-            }
-        }
-        Ok(())
-    }
-
-    fn lookup_pinned_action(
-        &self,
-        target: &LeaseTarget,
-        allow_missing_or_unleased: bool,
-        control: &PinnedOpControl,
-    ) -> PinnedActionLookup {
-        let mut guard = lock_state(&self.pinned);
-        let Some(state) = guard.get_mut(&(target.pool_id, target.slot)) else {
-            if allow_missing_or_unleased && target.generation > 0 {
-                guard.insert(
-                    (target.pool_id, target.slot),
-                    PinnedSlotState {
-                        high_water_gen: target.generation,
-                        begin_seq: 1,
-                        entry: None,
-                    },
-                );
-            }
-            return PinnedActionLookup::Missing {
-                allow: allow_missing_or_unleased,
-            };
-        };
-        if state.high_water_gen > 0 && target.generation == 0 && allow_missing_or_unleased {
-            return PinnedActionLookup::Missing { allow: true };
-        }
-        if target.generation < state.high_water_gen {
-            return PinnedActionLookup::Stale;
-        }
-        if state.entry.is_none() {
-            if allow_missing_or_unleased {
-                if target.generation >= state.high_water_gen && target.generation > 0 {
-                    state.high_water_gen = target.generation;
-                    state.begin_seq = state.begin_seq.wrapping_add(1);
-                }
-                return PinnedActionLookup::Missing { allow: true };
-            }
-            return PinnedActionLookup::Missing { allow: false };
-        }
-        if target.generation > state.high_water_gen && state.high_water_gen > 0 {
-            state.high_water_gen = target.generation;
-            state.begin_seq = state.begin_seq.wrapping_add(1);
-            let evicted = state.entry.take();
-            return PinnedActionLookup::Active {
-                pinned_conn: None,
-                evicted,
-                newer_evicted: true,
-            };
-        }
-        let pinned_conn = match control {
-            PinnedOpControl::Keep => state.entry.as_ref().map(Arc::clone),
-            PinnedOpControl::Take => state.entry.take(),
-        };
-        PinnedActionLookup::Active {
-            pinned_conn,
-            evicted: None,
-            newer_evicted: false,
-        }
-    }
-
-    async fn run_pinned_action(
-        &self,
-        target: LeaseTarget,
-        spec: PinnedActionSpec,
-    ) -> Result<(), Db2Error> {
-        let PinnedActionSpec {
-            op_name,
-            allow_missing_or_unleased,
-            control,
-            op,
-        } = spec;
-        let lookup = self.lookup_pinned_action(&target, allow_missing_or_unleased, &control);
-        match lookup {
-            PinnedActionLookup::Missing { allow: true } => Ok(()),
-            PinnedActionLookup::Missing { allow: false } => Err(Db2Error::config(format!(
-                "cannot {op_name}: no transaction is in progress"
-            ))),
-            PinnedActionLookup::Stale => Err(Self::stale_generation_err()),
-            PinnedActionLookup::Active {
-                evicted: Some(evicted),
-                newer_evicted: true,
-                ..
-            } => {
-                Self::release_pinned_entry(&self.active_cancels, target.pool_id, Some(evicted))
-                    .await?;
-                if allow_missing_or_unleased {
-                    Ok(())
-                } else {
-                    Err(Db2Error::config(format!(
-                        "cannot {op_name}: no transaction is in progress for lease generation"
-                    )))
-                }
-            }
-            PinnedActionLookup::Active {
-                pinned_conn: None, ..
-            } => {
-                if allow_missing_or_unleased {
-                    Ok(())
-                } else {
-                    Err(Db2Error::config(format!(
-                        "cannot {op_name}: no transaction is in progress"
-                    )))
-                }
-            }
-            PinnedActionLookup::Active {
-                pinned_conn: Some(pinned_conn),
-                ..
-            } => {
-                let mut guard = pinned_conn.lock().await;
-                let Some(pinned_gen) = guard.as_ref().map(|(g, _)| *g) else {
-                    return if allow_missing_or_unleased {
-                        Ok(())
-                    } else {
-                        Err(Db2Error::config(format!(
-                            "cannot {op_name}: no transaction is in progress"
-                        )))
-                    };
-                };
-                if target.generation < pinned_gen {
-                    return Err(Self::stale_generation_err());
-                }
-                let cancel_scope = CancelScope::Pinned {
-                    pool_id: target.pool_id,
-                    slot: target.slot,
-                    generation: pinned_gen,
-                };
-                match control {
-                    PinnedOpControl::Keep => {
-                        if let Some((_, conn)) = guard.as_mut() {
-                            Self::apply_pinned_control_op(
-                                &self.active_cancels,
-                                cancel_scope,
-                                conn,
-                                &op,
-                            )
-                            .await?;
-                        }
-                        Ok(())
-                    }
-                    PinnedOpControl::Take => {
-                        if let Some((_, mut conn)) = guard.take() {
-                            drop(guard);
-                            let out = Self::apply_pinned_control_op(
-                                &self.active_cancels,
-                                cancel_scope,
-                                &mut conn,
-                                &op,
-                            )
-                            .await;
-                            if out.is_err() {
-                                conn.mark_broken();
-                            }
-                            conn.return_to_pool().await;
-                            out
-                        } else {
-                            Ok(())
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    async fn apply_pinned_control_op(
-        active_cancels: &Arc<CancelRegistry>,
-        scope: CancelScope,
-        conn: &mut PooledDb2Connection,
-        op: &PinnedControlOp,
-    ) -> Result<(), Db2Error> {
-        let cancel_guard = active_cancels.register(scope, conn.cancel.clone());
-        let res = match op {
-            PinnedControlOp::Commit => conn.commit().await,
-            PinnedControlOp::Rollback => conn.rollback().await,
-            PinnedControlOp::Savepoint(sp) => conn.savepoint(sp).await,
-            PinnedControlOp::ReleaseSavepoint(sp) => conn.release_savepoint(sp).await,
-            PinnedControlOp::RollbackToSavepoint(sp) => conn.rollback_to_savepoint(sp).await,
-        };
-        drop(cancel_guard);
-        res
-    }
-}
-
 fn scalar_to_db2_param(scalar: &DbRpcScalar) -> Db2Param {
     match scalar {
         DbRpcScalar::Null => Db2Param::Null,
@@ -726,14 +168,65 @@ fn db2_error_class(kind: Db2ErrorKind) -> &'static str {
     }
 }
 
-fn encode_db2_err(request_id: u64, err: &Db2Error) -> Vec<u8> {
-    encode_dbrpc_response_frame(
-        &DbRpcEncodedResponse::error(request_id, db2_error_class(err.kind), err.to_string())
-            .with_sqlstate(err.sqlstate.clone()),
-    )
+fn db2_outcome_to_broker(outcome: Db2StatementOutcome) -> Result<BrokerExecOutcome, Db2Error> {
+    if outcome.has_result_set {
+        let cols = outcome.columns.into_iter().map(|c| c.name).collect();
+        let mut rows = Vec::with_capacity(outcome.rows.len());
+        for row in &outcome.rows {
+            let mut scalars = Vec::with_capacity(row.len());
+            for cell in row {
+                scalars.push(db2_cell_to_scalar(cell)?);
+            }
+            rows.push(scalars);
+        }
+        Ok(BrokerExecOutcome::Rows {
+            rowcount: outcome.rowcount,
+            columns: cols,
+            rows,
+        })
+    } else {
+        Ok(BrokerExecOutcome::Count {
+            rowcount: outcome.rowcount,
+            lastrowid: outcome.lastrowid.and_then(|id| u64::try_from(id).ok()),
+        })
+    }
 }
 
-impl BrokerEngineBackend for Db2BrokerBackend {
+struct Db2BrokerDialect {
+    stmt_cache: Option<Arc<ShmStatementCache>>,
+    active_cancels: Arc<CancelRegistry>,
+}
+
+impl Db2BrokerDialect {
+    fn resolve_cached_qmark_count(&self, raw_sql: &str) -> usize {
+        let dialect = DIALECT_TAG_DB2 as u8;
+        if let Some(ref cache) = self.stmt_cache
+            && let Some(entry) = cache.lookup(dialect, raw_sql.as_bytes())
+        {
+            return usize::from(entry.param_count);
+        }
+        let count = count_qmark_placeholders(raw_sql);
+        if let Some(ref cache) = self.stmt_cache
+            && let Ok(param_count_u16) = u16::try_from(count)
+        {
+            let _ = cache.insert(
+                dialect,
+                raw_sql.as_bytes(),
+                param_count_u16,
+                raw_sql.as_bytes(),
+                &[],
+            );
+        }
+        count
+    }
+}
+
+impl BrokerDialect for Db2BrokerDialect {
+    type Pool = Db2PoolCore;
+    type Conn = PooledDb2Connection;
+    type CancelToken = ();
+    type Error = Db2Error;
+
     fn dialect_tag(&self) -> u16 {
         DIALECT_TAG_DB2
     }
@@ -742,392 +235,189 @@ impl BrokerEngineBackend for Db2BrokerBackend {
         "db2"
     }
 
+    fn placeholder_style(&self) -> PlaceholderStyle {
+        PlaceholderStyle::QuestionMark
+    }
+
     fn normalize_statement(&self, sql: &str) -> (String, usize) {
         let count = self.resolve_cached_qmark_count(sql);
         (sql.to_string(), count)
     }
-}
 
-struct Db2DbrpcDispatch<'a> {
-    backend: &'a Db2BrokerBackend,
-    pool_id: u64,
-}
-
-impl Db2DbrpcDispatch<'_> {
-    fn require_pool(&self) -> Result<Arc<Db2PoolCore>, String> {
-        self.backend
-            .pools
-            .get(self.pool_id)
-            .ok_or_else(|| format!("unknown Db2 pool id {}", self.pool_id))
-    }
-
-    fn run_savepoint_op(
-        &self,
-        req: &DbRpcDecodedRequest,
-        op_name: &'static str,
-        op: PinnedControlOp,
-    ) -> Result<Vec<u8>, String> {
-        let _pool = self.require_pool()?;
-        let target = LeaseTarget {
-            pool_id: self.pool_id,
-            slot: req.lease_slot,
-            generation: req.lease_generation,
-        };
-        let res = block_on_db(async move {
-            self.backend
-                .run_pinned_action(
-                    target,
-                    PinnedActionSpec {
-                        op_name,
-                        allow_missing_or_unleased: false,
-                        control: PinnedOpControl::Keep,
-                        op,
-                    },
-                )
-                .await
-        });
-        match res {
-            Ok(()) => Ok(encode_dbrpc_response_frame(
-                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
-            )),
-            Err(err) => Ok(encode_db2_err(req.request_id, &err)),
+    fn open_pool(&self, dsn: &str, max_size: u32) -> Result<Arc<Self::Pool>, String> {
+        if max_size == 0 {
+            return Err("Db2 pool max_size must be >= 1".to_string());
         }
+        let mut cfg = parse_db2_dsn(dsn).map_err(|e| e.to_string())?;
+        cfg.pool_max_size = max_size;
+        cfg.pool_min_size = cfg.pool_min_size.min(max_size);
+        let settings = Db2PoolSettings::from_config(&cfg);
+        let pool = Db2PoolCore::new(cfg, settings).map_err(|e| e.to_string())?;
+        Ok(Arc::new(pool))
     }
-}
 
-impl BrokerDbrpcHandler for Db2DbrpcDispatch<'_> {
-    fn handle_execute(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
-        let pool = self.require_pool()?;
-        let req_id = req.request_id;
-        let raw_sql = req
-            .sql
-            .as_deref()
-            .ok_or_else(|| "DBRPC Execute frame missing SQL".to_string())?
-            .to_owned();
-        let params: Vec<Db2Param> = req.params.iter().map(scalar_to_db2_param).collect();
-        let pinned = if req.lease_generation > 0 {
-            match self.backend.inspect_pinned_for_execute(
-                self.pool_id,
-                req.lease_slot,
-                req.lease_generation,
-            ) {
-                Ok(found) => found,
-                Err(()) => {
-                    return Ok(self.backend.encode_stale_generation(self.pool_id, req));
-                }
+    fn close_pool(&self, pool: Arc<Self::Pool>) {
+        block_on_db(async move {
+            pool.close().await;
+        });
+    }
+
+    fn acquire_native(
+        &self,
+        pool: &Arc<Self::Pool>,
+        _ctx: BrokerRequestContext,
+    ) -> Result<Self::Conn, Self::Error> {
+        let pool = Arc::clone(pool);
+        block_on_db(async move { pool.acquire().await })
+    }
+
+    fn execute_pinned(
+        &self,
+        _pool: &Arc<Self::Pool>,
+        conn: &mut Self::Conn,
+        op: BrokerPinnedOp<'_>,
+        ctx: BrokerRequestContext,
+    ) -> Result<BrokerExecOutcome, Self::Error> {
+        let scope = CancelScope::for_request(ctx.pool_id, ctx.lease_slot, ctx.lease_generation);
+        let active_cancels = Arc::clone(&self.active_cancels);
+        match op {
+            BrokerPinnedOp::Begin(_) => {
+                block_on_db(async move {
+                    let _cancel = active_cancels.register(scope, conn.cancel.clone());
+                    conn.begin(None).await
+                })?;
+                Ok(BrokerExecOutcome::Count {
+                    rowcount: 0,
+                    lastrowid: None,
+                })
             }
-        } else {
-            None
-        };
-        let active_cancels = Arc::clone(&self.backend.active_cancels);
-        let pool_id = self.pool_id;
-        let exec_scope = CancelScope::for_request(pool_id, req.lease_slot, req.lease_generation);
-        let res = block_on_db(async move {
-            if let Some((_, pinned_conn)) = pinned {
-                let mut stale_to_evict: Option<PooledDb2Connection> = None;
-                {
-                    let mut guard = pinned_conn.lock().await;
-                    if let Some((pinned_gen, conn)) = guard.as_mut() {
-                        if *pinned_gen == req.lease_generation {
-                            let cancel_guard =
-                                active_cancels.register(exec_scope, conn.cancel.clone());
-                            let outcome = Db2StatementRunner::run_statement_materializing_lobs(
-                                conn, &raw_sql, &params, false,
-                            )
-                            .await;
-                            drop(cancel_guard);
-                            return outcome;
-                        }
-                        if req.lease_generation > *pinned_gen && *pinned_gen > 0 {
-                            if let Some((_, c)) = guard.take() {
-                                stale_to_evict = Some(c);
-                            }
-                        } else {
-                            return Err(Db2BrokerBackend::stale_generation_err());
-                        }
-                    } else {
-                        drop(guard);
-                        return Err(self.backend.error_on_drained_execute(
-                            pool_id,
-                            req.lease_slot,
-                            req.lease_generation,
-                        ));
+            BrokerPinnedOp::Execute { sql, params, .. } => {
+                let bound: Vec<Db2Param> = params.iter().map(scalar_to_db2_param).collect();
+                let outcome = block_on_db(async move {
+                    let _cancel = active_cancels.register(scope, conn.cancel.clone());
+                    Db2StatementRunner::run_statement_materializing_lobs(conn, sql, &bound, false)
+                        .await
+                })?;
+                db2_outcome_to_broker(outcome)
+            }
+            BrokerPinnedOp::ExecuteMany { .. } => Err(Db2Error::not_supported(
+                "EXECUTE_MANY is not supported in Db2 broker pool",
+            )),
+            BrokerPinnedOp::Commit => {
+                block_on_db(async move {
+                    let _cancel = active_cancels.register(scope, conn.cancel.clone());
+                    let res = conn.commit().await;
+                    if res.is_err() {
+                        conn.mark_broken();
                     }
-                }
-                if let Some(stale) = stale_to_evict {
-                    self.backend.clear_stale_pinned_after_eviction(
-                        pool_id,
-                        req.lease_slot,
-                        req.lease_generation,
-                        &pinned_conn,
-                    );
-                    let _ = Db2BrokerBackend::rollback_and_return(&active_cancels, pool_id, stale)
-                        .await;
-                }
+                    res
+                })?;
+                Ok(BrokerExecOutcome::Count {
+                    rowcount: 0,
+                    lastrowid: None,
+                })
             }
-            let mut conn = pool.acquire().await?;
-            let cancel_guard = active_cancels.register(exec_scope, conn.cancel.clone());
-            let outcome = Db2StatementRunner::run_statement_materializing_lobs(
-                &mut conn, &raw_sql, &params, false,
-            )
-            .await;
-            drop(cancel_guard);
-            conn.return_to_pool().await;
-            outcome
-        });
-        match res {
-            Ok(outcome) => {
-                if outcome.has_result_set {
-                    let cols = outcome.columns.into_iter().map(|c| c.name).collect();
-                    let mut rows = Vec::with_capacity(outcome.rows.len());
-                    for row in &outcome.rows {
-                        let mut scalars = Vec::with_capacity(row.len());
-                        for cell in row {
-                            match db2_cell_to_scalar(cell) {
-                                Ok(scalar) => scalars.push(scalar),
-                                Err(err) => return Ok(encode_db2_err(req_id, &err)),
-                            }
-                        }
-                        rows.push(scalars);
+            BrokerPinnedOp::Rollback => {
+                block_on_db(async move {
+                    let _cancel = active_cancels.register(scope, conn.cancel.clone());
+                    let res = conn.rollback().await;
+                    if res.is_err() {
+                        conn.mark_broken();
                     }
-                    Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::ok_rows(
-                        req_id,
-                        outcome.rowcount,
-                        cols,
-                        rows,
-                    )))
-                } else {
-                    Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(
-                            req_id,
-                            outcome.rowcount,
-                            outcome.lastrowid.and_then(|id| u64::try_from(id).ok()),
-                        ),
-                    ))
-                }
+                    res
+                })?;
+                Ok(BrokerExecOutcome::Count {
+                    rowcount: 0,
+                    lastrowid: None,
+                })
             }
-            Err(err) => Ok(encode_db2_err(req_id, &err)),
-        }
-    }
-
-    fn handle_execute_many(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
-        let _pool = self.require_pool()?;
-        Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
-            req.request_id,
-            "NotSupportedError",
-            "EXECUTE_MANY is not supported in Db2 broker pool",
-        )))
-    }
-
-    fn handle_begin(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
-        let pool = self.require_pool()?;
-        let req_id = req.request_id;
-        if req.lease_generation == 0 {
-            return Err("DBRPC Begin frame requires non-zero lease_generation".to_string());
-        }
-        let (begin_seq, previous) =
-            match self
-                .backend
-                .begin_pinned_slot(self.pool_id, req.lease_slot, req.lease_generation)
-            {
-                Ok(res) => res,
-                Err(()) => return Ok(self.backend.encode_stale_generation(self.pool_id, req)),
-            };
-        let active_cancels = Arc::clone(&self.backend.active_cancels);
-        let pool_id = self.pool_id;
-        let begin_scope = CancelScope::Pinned {
-            pool_id,
-            slot: req.lease_slot,
-            generation: req.lease_generation,
-        };
-        let outcome: Result<PooledDb2Connection, Db2Error> = block_on_db(async move {
-            let _ =
-                Db2BrokerBackend::release_pinned_entry(&active_cancels, pool_id, previous).await;
-            let mut conn = pool.acquire().await?;
-            let cancel_guard = active_cancels.register(begin_scope, conn.cancel.clone());
-            let begin_res = conn.begin(None).await;
-            drop(cancel_guard);
-            if let Err(err) = begin_res {
-                conn.mark_broken();
-                conn.return_to_pool().await;
-                return Err(err);
+            BrokerPinnedOp::Savepoint(sp) => {
+                block_on_db(async move {
+                    let _cancel = active_cancels.register(scope, conn.cancel.clone());
+                    conn.savepoint(sp).await
+                })?;
+                Ok(BrokerExecOutcome::Count {
+                    rowcount: 0,
+                    lastrowid: None,
+                })
             }
-            Ok(conn)
-        });
-        match outcome {
-            Ok(conn) => {
-                let entry = Arc::new(tokio::sync::Mutex::new(Some((req.lease_generation, conn))));
-                let pool_alive = self.backend.has_pool(pool_id);
-                let stale = if pool_alive {
-                    self.backend
-                        .install_pinned_entry(
-                            pool_id,
-                            req.lease_slot,
-                            req.lease_generation,
-                            begin_seq,
-                            Arc::clone(&entry),
-                        )
-                        .ok()
-                } else {
-                    None
-                };
-                let installed = stale.is_some();
-                let stale_entry = stale.flatten();
-                let pool_still_alive = installed && self.backend.has_pool(pool_id);
-                let raced = if installed && !pool_still_alive {
-                    self.backend
-                        .take_pinned_if_same(pool_id, req.lease_slot, &entry)
-                } else {
-                    None
-                };
-                let reject_entry = if !installed { Some(entry) } else { None };
-                if reject_entry.is_some() || raced.is_some() || stale_entry.is_some() {
-                    let active_cancels = Arc::clone(&self.backend.active_cancels);
-                    block_on_db(async move {
-                        let _ = Db2BrokerBackend::release_pinned_entry(
-                            &active_cancels,
-                            pool_id,
-                            reject_entry,
-                        )
-                        .await;
-                        let _ =
-                            Db2BrokerBackend::release_pinned_entry(&active_cancels, pool_id, raced)
-                                .await;
-                        let _ = Db2BrokerBackend::release_pinned_entry(
-                            &active_cancels,
-                            pool_id,
-                            stale_entry,
-                        )
-                        .await;
-                    });
-                }
-                if !pool_alive || (installed && !pool_still_alive) {
-                    return Err(format!("unknown Db2 pool id {pool_id}"));
-                }
-                if !installed {
-                    return Ok(self.backend.encode_stale_generation(pool_id, req));
-                }
-                Ok(encode_dbrpc_response_frame(
-                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                ))
+            BrokerPinnedOp::ReleaseSavepoint(sp) => {
+                block_on_db(async move {
+                    let _cancel = active_cancels.register(scope, conn.cancel.clone());
+                    conn.release_savepoint(sp).await
+                })?;
+                Ok(BrokerExecOutcome::Count {
+                    rowcount: 0,
+                    lastrowid: None,
+                })
             }
-            Err(err) => Ok(encode_db2_err(req_id, &err)),
+            BrokerPinnedOp::RollbackToSavepoint(sp) => {
+                block_on_db(async move {
+                    let _cancel = active_cancels.register(scope, conn.cancel.clone());
+                    conn.rollback_to_savepoint(sp).await
+                })?;
+                Ok(BrokerExecOutcome::Count {
+                    rowcount: 0,
+                    lastrowid: None,
+                })
+            }
         }
     }
 
-    fn handle_commit(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
-        let _pool = self.require_pool()?;
-        let target = LeaseTarget {
-            pool_id: self.pool_id,
-            slot: req.lease_slot,
-            generation: req.lease_generation,
-        };
-        let res = block_on_db(async move {
-            self.backend
-                .run_pinned_action(
-                    target,
-                    PinnedActionSpec {
-                        op_name: "COMMIT",
-                        allow_missing_or_unleased: false,
-                        control: PinnedOpControl::Take,
-                        op: PinnedControlOp::Commit,
-                    },
-                )
-                .await
-        });
-        match res {
-            Ok(()) => Ok(encode_dbrpc_response_frame(
-                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
-            )),
-            Err(err) => Ok(encode_db2_err(req.request_id, &err)),
-        }
-    }
-
-    fn handle_rollback(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
-        let _pool = self.require_pool()?;
-        let target = LeaseTarget {
-            pool_id: self.pool_id,
-            slot: req.lease_slot,
-            generation: req.lease_generation,
-        };
-        let res = block_on_db(async move {
-            self.backend
-                .run_pinned_action(
-                    target,
-                    PinnedActionSpec {
-                        op_name: "ROLLBACK",
-                        allow_missing_or_unleased: true,
-                        control: PinnedOpControl::Take,
-                        op: PinnedControlOp::Rollback,
-                    },
-                )
-                .await
-        });
-        match res {
-            Ok(()) => Ok(encode_dbrpc_response_frame(
-                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
-            )),
-            Err(err) => Ok(encode_db2_err(req.request_id, &err)),
-        }
-    }
-
-    fn handle_savepoint(&self, req: &DbRpcDecodedRequest, name: &str) -> Result<Vec<u8>, String> {
-        self.run_savepoint_op(
-            req,
-            "SAVEPOINT",
-            PinnedControlOp::Savepoint(name.to_owned()),
-        )
-    }
-
-    fn handle_release_savepoint(
+    fn execute_unpinned(
         &self,
-        req: &DbRpcDecodedRequest,
-        name: &str,
-    ) -> Result<Vec<u8>, String> {
-        self.run_savepoint_op(
-            req,
-            "RELEASE SAVEPOINT",
-            PinnedControlOp::ReleaseSavepoint(name.to_owned()),
-        )
-    }
-
-    fn handle_rollback_to_savepoint(
-        &self,
-        req: &DbRpcDecodedRequest,
-        name: &str,
-    ) -> Result<Vec<u8>, String> {
-        self.run_savepoint_op(
-            req,
-            "ROLLBACK TO SAVEPOINT",
-            PinnedControlOp::RollbackToSavepoint(name.to_owned()),
-        )
-    }
-
-    fn handle_fetch_chunk(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
-        let _pool = self.require_pool()?;
-        Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
-            req.request_id,
-            "DataError",
-            "unknown or exhausted cursor for FETCH_CHUNK",
-        )))
-    }
-
-    fn handle_cancel(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
-        let _pool = self.require_pool()?;
-        if req.lease_generation > 0
-            && self
-                .backend
-                .check_cancel_lease_generation(self.pool_id, req.lease_slot, req.lease_generation)
-                .is_err()
-        {
-            return Ok(self.backend.encode_stale_generation(self.pool_id, req));
+        pool: &Arc<Self::Pool>,
+        op: BrokerUnpinnedOp<'_>,
+        ctx: BrokerRequestContext,
+    ) -> Result<BrokerExecOutcome, Self::Error> {
+        match op {
+            BrokerUnpinnedOp::Execute { sql, params, .. } => {
+                let bound: Vec<Db2Param> = params.iter().map(scalar_to_db2_param).collect();
+                let scope =
+                    CancelScope::for_request(ctx.pool_id, ctx.lease_slot, ctx.lease_generation);
+                let active_cancels = Arc::clone(&self.active_cancels);
+                let pool = Arc::clone(pool);
+                let outcome = block_on_db(async move {
+                    let mut conn = pool.acquire().await?;
+                    let cancel_guard = active_cancels.register(scope, conn.cancel.clone());
+                    let res = Db2StatementRunner::run_statement_materializing_lobs(
+                        &mut conn, sql, &bound, false,
+                    )
+                    .await;
+                    drop(cancel_guard);
+                    conn.return_to_pool().await;
+                    res
+                })?;
+                db2_outcome_to_broker(outcome)
+            }
+            BrokerUnpinnedOp::ExecuteMany { .. } => Err(Db2Error::not_supported(
+                "EXECUTE_MANY is not supported in Db2 broker pool",
+            )),
         }
-        let scope = CancelScope::for_request(self.pool_id, req.lease_slot, req.lease_generation);
-        let handles = self.backend.active_cancels.snapshot(scope);
+    }
+
+    fn is_connection_broken(&self, _conn: &Self::Conn, err: &Self::Error) -> bool {
+        err.kind == Db2ErrorKind::ConnectionFailure
+    }
+
+    fn reset_connection(&self, _pool: &Arc<Self::Pool>, conn: Self::Conn) {
+        block_on_db(conn.return_to_pool());
+    }
+
+    fn discard_connection(&self, _pool: &Arc<Self::Pool>, mut conn: Self::Conn) {
+        conn.mark_broken();
+        block_on_db(conn.return_to_pool());
+    }
+
+    fn cancel_request(
+        &self,
+        _pool: &Arc<Self::Pool>,
+        ctx: BrokerRequestContext,
+    ) -> Result<(), Self::Error> {
+        let scope = CancelScope::for_request(ctx.pool_id, ctx.lease_slot, ctx.lease_generation);
+        let handles = self.active_cancels.snapshot(scope);
         if handles.is_empty() {
-            return Ok(encode_dbrpc_response_frame(
-                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
-            ));
+            return Ok(());
         }
         let err = block_on_db(async move {
             let mut first_err: Option<Db2Error> = None;
@@ -1141,58 +431,167 @@ impl BrokerDbrpcHandler for Db2DbrpcDispatch<'_> {
             first_err
         });
         match err {
-            Some(err) => Ok(encode_db2_err(req.request_id, &err)),
-            None => Ok(encode_dbrpc_response_frame(
-                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
-            )),
+            Some(err) => Err(err),
+            None => Ok(()),
         }
     }
 
-    fn handle_close(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
-        let _pool = self.require_pool()?;
-        Ok(encode_dbrpc_response_frame(
-            &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
-        ))
+    fn classify_error(&self, err: &Self::Error) -> (&'static str, Option<String>) {
+        (db2_error_class(err.kind), err.sqlstate.clone())
+    }
+}
+
+/// Shared-memory broker backend managing Db2 connection leases, statement plans, and
+/// broker-hosted Db2 connection pools.
+#[derive(Clone)]
+pub struct Db2BrokerBackend {
+    lease_table: Option<Arc<ShmLeaseTable>>,
+    stmt_cache: Option<Arc<ShmStatementCache>>,
+    active_cancels: Arc<CancelRegistry>,
+    engine: Arc<GenericBrokerEngine<Db2BrokerDialect>>,
+}
+
+impl Db2BrokerBackend {
+    /// Initialize a new shared-memory [`Db2BrokerBackend`] with lease and statement cache slots.
+    pub fn new(pool_size: u32, max_overflow: u32, stmt_capacity: u32) -> Result<Self, Db2Error> {
+        let eff_pool = pool_size.max(1);
+        let req_size =
+            ShmLeaseTable::required_size_with_statements(eff_pool, max_overflow, stmt_capacity);
+        let region = ShmRegion::create(req_size).map_err(|err| {
+            Db2Error::config(format!("failed to allocate Db2 broker ShmRegion: {err}"))
+        })?;
+        let table = ShmLeaseTable::init_in_region_with_statements(
+            region,
+            eff_pool,
+            max_overflow,
+            stmt_capacity,
+        )?;
+        let cache = table.statement_cache().map(Arc::new);
+        let active_cancels = Arc::new(CancelRegistry::default());
+        let engine = Arc::new(GenericBrokerEngine::new(Db2BrokerDialect {
+            stmt_cache: cache.clone(),
+            active_cancels: Arc::clone(&active_cancels),
+        }));
+        Ok(Self {
+            lease_table: Some(Arc::new(table)),
+            stmt_cache: cache,
+            active_cancels,
+            engine,
+        })
+    }
+
+    /// Construct a lightweight capsule backend without eagerly allocating a client `ShmLeaseTable`.
+    #[must_use]
+    pub fn new_capsule_backend() -> Self {
+        let active_cancels = Arc::new(CancelRegistry::default());
+        let engine = Arc::new(GenericBrokerEngine::new(Db2BrokerDialect {
+            stmt_cache: None,
+            active_cancels: Arc::clone(&active_cancels),
+        }));
+        Self {
+            lease_table: None,
+            stmt_cache: None,
+            active_cancels,
+            engine,
+        }
+    }
+
+    fn require_lease_table(&self) -> Result<&Arc<ShmLeaseTable>, Db2Error> {
+        self.lease_table.as_ref().ok_or_else(|| {
+            Db2Error::config("Db2BrokerBackend capsule instance has no client ShmLeaseTable")
+        })
+    }
+
+    /// Acquire a connection lease tagged with [`DIALECT_TAG_DB2`].
+    pub fn acquire_lease(
+        &self,
+        worker_pid: u32,
+        ttl_ns: u64,
+        timeout: Duration,
+    ) -> Result<LeaseGrant, Db2Error> {
+        self.require_lease_table()?
+            .acquire(worker_pid, ttl_ns, timeout, u64::from(DIALECT_TAG_DB2))
+            .map_err(Db2Error::from)
+    }
+
+    /// Release a previously acquired connection lease.
+    pub fn release_lease(&self, grant: LeaseGrant) -> Result<(), Db2Error> {
+        self.require_lease_table()?
+            .release(grant.slot_index, grant.generation)
+            .map_err(Db2Error::from)
+    }
+
+    /// Look up or compute the `?` placeholder count for `raw_sql`, caching under
+    /// `DIALECT_TAG_DB2 as u8` when the SQL fits within the SHM statement cache entry limit.
+    pub fn resolve_cached_qmark_count(&self, raw_sql: &str) -> usize {
+        self.engine.dialect().resolve_cached_qmark_count(raw_sql)
+    }
+
+    /// Return current lease table telemetry counters.
+    pub fn lease_stats(&self) -> LeaseTableStats {
+        match self.lease_table.as_ref() {
+            Some(table) => table.stats(),
+            None => LeaseTableStats {
+                pool_size: 0,
+                max_overflow: 0,
+                active_leases: 0,
+                primary_in_use: 0,
+                overflow_in_use: 0,
+                waiting_threads: 0,
+                quarantined: 0,
+                total_acquired: 0,
+                total_released: 0,
+                total_expired: 0,
+                total_timeouts: 0,
+                total_reclaimed: 0,
+                total_quarantined: 0,
+                total_disposed: 0,
+            },
+        }
+    }
+
+    /// Return current statement cache telemetry counters, if enabled.
+    pub fn statement_cache_stats(&self) -> Option<StatementCacheStats> {
+        self.stmt_cache.as_ref().map(|c| c.stats())
+    }
+
+    /// Return the broker dialect tag (`DIALECT_TAG_DB2 = 15`).
+    pub const fn dialect_tag(&self) -> u16 {
+        DIALECT_TAG_DB2
+    }
+
+    /// Return the broker dialect name (`"db2"`).
+    pub const fn dialect(&self) -> &'static str {
+        "db2"
+    }
+}
+
+impl BrokerEngineBackend for Db2BrokerBackend {
+    fn dialect_tag(&self) -> u16 {
+        self.engine.dialect_tag()
+    }
+
+    fn dialect_name(&self) -> &'static str {
+        self.engine.dialect_name()
+    }
+
+    fn normalize_statement(&self, sql: &str) -> (String, usize) {
+        self.engine.normalize_statement(sql)
     }
 }
 
 impl BrokerPoolBackend for Db2BrokerBackend {
     fn open_pool(&self, dsn: &str, max_size: u32) -> Result<u64, String> {
-        if max_size == 0 {
-            return Err("Db2 pool max_size must be >= 1".to_string());
-        }
-        let mut cfg = parse_db2_dsn(dsn).map_err(|e| e.to_string())?;
-        cfg.pool_max_size = max_size;
-        cfg.pool_min_size = cfg.pool_min_size.min(max_size);
-        let settings = Db2PoolSettings::from_config(&cfg);
-        let pool = Arc::new(Db2PoolCore::new(cfg, settings).map_err(|e| e.to_string())?);
-        Ok(self.pools.register(pool))
+        self.engine.open_pool(dsn, max_size)
     }
 
     fn execute(&self, pool_id: u64, frame: &[u8]) -> Result<Vec<u8>, String> {
-        let dispatch = Db2DbrpcDispatch {
-            backend: self,
-            pool_id,
-        };
-        dispatch_dbrpc_request(&dispatch, frame)
+        self.engine.execute(pool_id, frame)
     }
 
     fn close_pool(&self, pool_id: u64) {
-        let removed = self.pools.remove(pool_id);
-        let drained = self.drain_pool_pinned(pool_id);
-        if !drained.is_empty() {
-            let active_cancels = Arc::clone(&self.active_cancels);
-            block_on_db(async move {
-                for pinned in drained {
-                    let _ =
-                        Self::release_pinned_entry(&active_cancels, pool_id, Some(pinned)).await;
-                }
-            });
-        }
+        self.engine.close_pool(pool_id);
         self.active_cancels.clear_pool(pool_id);
-        if let Some(pool) = removed {
-            block_on_db(async move { pool.close().await });
-        }
     }
 }
 
@@ -1200,6 +599,7 @@ impl BrokerPoolBackend for Db2BrokerBackend {
 mod tests {
     use super::*;
     use crate::errors::Db2ErrorKind;
+    use vertebra_db::{DbRpcEncodedResponse, encode_dbrpc_response_frame};
 
     #[test]
     fn test_dialect_tag_db2_equals_15() {
@@ -1314,12 +714,11 @@ mod tests {
         let err_resp = broker
             .execute(pool_id, &make_dbrpc_frame(DbRpcOp::Cancel, 12, None, None))
             .expect("unsupported cancel encodes Db2Error");
-        let expected_err = encode_db2_err(
+        let expected_err = encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
             12,
-            &Db2Error::not_supported(
-                "Db2 server did not provide an RDB interrupt token; cancel is not supported",
-            ),
-        );
+            "NotSupportedError",
+            "Db2 server did not provide an RDB interrupt token; cancel is not supported",
+        ));
         assert_eq!(err_resp, expected_err);
 
         handle.mark_closed();
@@ -1338,7 +737,7 @@ mod tests {
         let missing_err = broker
             .execute(pool_id, &make_dbrpc_frame(DbRpcOp::Cancel, 14, None, None))
             .expect_err("unknown pool must err");
-        assert!(missing_err.contains("unknown Db2 pool id"));
+        assert!(missing_err.contains("unknown db2 broker pool id"));
     }
 
     #[test]
@@ -1466,55 +865,5 @@ mod tests {
         let err = db2_cell_to_scalar(&lob_cell).expect_err("unmaterialized LOB must fail");
         assert_eq!(err.kind, Db2ErrorKind::Data);
         assert!(err.message.contains("unmaterialized Db2 progressive LOB"));
-    }
-
-    #[test]
-    fn watermark_rejects_suspended_begin_cancelled_by_rollback_and_drained_execute() {
-        let backend = Db2BrokerBackend::new_capsule_backend();
-        let pool_id = 42u64;
-        let slot = 0u32;
-
-        let (seq_1, prev_1) = backend.begin_pinned_slot(pool_id, slot, 1).unwrap();
-        assert!(prev_1.is_none());
-
-        block_on_db(backend.run_pinned_action(
-            LeaseTarget {
-                pool_id,
-                slot,
-                generation: 2,
-            },
-            PinnedActionSpec {
-                op_name: "ROLLBACK",
-                allow_missing_or_unleased: true,
-                control: PinnedOpControl::Take,
-                op: PinnedControlOp::Rollback,
-            },
-        ))
-        .unwrap();
-
-        let dummy_conn: PinnedDb2Conn = Arc::new(tokio::sync::Mutex::new(None));
-        assert!(
-            backend
-                .install_pinned_entry(pool_id, slot, 1, seq_1, Arc::clone(&dummy_conn))
-                .is_err()
-        );
-
-        let (seq_2, prev_2) = backend.begin_pinned_slot(pool_id, slot, 2).unwrap();
-        assert!(prev_2.is_none());
-        let active_conn: PinnedDb2Conn = Arc::new(tokio::sync::Mutex::new(None));
-        assert!(
-            backend
-                .install_pinned_entry(pool_id, slot, 2, seq_2, Arc::clone(&active_conn))
-                .is_ok()
-        );
-        let (_, inspected) = backend
-            .inspect_pinned_for_execute(pool_id, slot, 2)
-            .unwrap()
-            .unwrap();
-        assert!(Arc::ptr_eq(&inspected, &active_conn));
-
-        backend.clear_stale_pinned_after_eviction(pool_id, slot, 3, &active_conn);
-        let err = backend.error_on_drained_execute(pool_id, slot, 2);
-        assert!(err.to_string().contains("stale lease generation"));
     }
 }

@@ -557,7 +557,11 @@ fn generic_broker_engine_pinning_fencing_savepoints_and_arrow_paging() {
             }))
         }
 
-        fn acquire_native(&self, pool: &Arc<Self::Pool>) -> Result<Self::Conn, Self::Error> {
+        fn acquire_native(
+            &self,
+            pool: &Arc<Self::Pool>,
+            _ctx: vertebra_db::broker_state::BrokerRequestContext,
+        ) -> Result<Self::Conn, Self::Error> {
             let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed) + 1;
             pool.log.lock().unwrap().push(format!("acquire:{id}"));
             Ok(MockConn {
@@ -568,11 +572,13 @@ fn generic_broker_engine_pinning_fencing_savepoints_and_arrow_paging() {
 
         fn execute_pinned(
             &self,
+            _pool: &Arc<Self::Pool>,
             conn: &mut Self::Conn,
             op: BrokerPinnedOp<'_>,
+            _ctx: vertebra_db::broker_state::BrokerRequestContext,
         ) -> Result<BrokerExecOutcome, Self::Error> {
             match op {
-                BrokerPinnedOp::Begin => Ok(BrokerExecOutcome::Count {
+                BrokerPinnedOp::Begin(_) => Ok(BrokerExecOutcome::Count {
                     rowcount: 0,
                     lastrowid: None,
                 }),
@@ -704,16 +710,18 @@ fn generic_broker_engine_pinning_fencing_savepoints_and_arrow_paging() {
     assert_eq!(page2[2], 0);
     assert_eq!(page2[page2.len() - 2], 0xc2); // has_more = false
 
-    // Exhausted cursor returns OperationalError.
+    // Exhausted cursor returns DataError.
     let exhausted = engine
         .execute(
             pool_id,
             &encode_req(DbRpcOp::FetchChunk, 9, 1, 2, None, None, 2),
         )
         .expect("exhausted cursor");
-    assert!(String::from_utf8_lossy(&exhausted).contains("no active Arrow chunk cursor"));
+    let exhausted_text = String::from_utf8_lossy(&exhausted);
+    assert!(exhausted_text.contains("DataError"));
+    assert!(exhausted_text.contains("exhausted Arrow cursor"));
 
-    // 5. Commit unpins and resets the connection; a second Commit fails with OperationalError.
+    // 5. Commit unpins and resets the connection; a second Commit fails with ProgrammingError.
     let commit = engine
         .execute(
             pool_id,
@@ -728,7 +736,7 @@ fn generic_broker_engine_pinning_fencing_savepoints_and_arrow_paging() {
             &encode_req(DbRpcOp::Commit, 11, 1, 2, None, None, 0),
         )
         .expect("second commit");
-    assert!(String::from_utf8_lossy(&second_commit).contains("no active pinned transaction"));
+    assert!(String::from_utf8_lossy(&second_commit).contains("cannot COMMIT: no transaction"));
 
     // 6. Close pool drains any remaining active SHM segments.
     engine.close_pool(pool_id);
