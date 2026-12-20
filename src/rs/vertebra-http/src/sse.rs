@@ -85,44 +85,25 @@ impl SseEvent {
     /// Encode this event into `dst`, substituting `override_id` when provided.
     fn encode_into_with_id(&self, dst: &mut BytesMut, override_id: Option<&str>) {
         if let Some(ref comment) = self.comment {
-            for_each_whatwg_line(comment, |line| {
-                dst.extend_from_slice(b": ");
-                dst.extend_from_slice(line.as_bytes());
-                dst.extend_from_slice(b"\r\n");
-            });
+            for_each_whatwg_line(comment, |line| push_sse_line(dst, b": ", line));
         }
-
         if let Some(id) = override_id.or(self.id.as_deref()) {
             let clean_id = sanitize_header_field(id);
             if !clean_id.is_empty() {
-                dst.extend_from_slice(b"id: ");
-                dst.extend_from_slice(clean_id.as_bytes());
-                dst.extend_from_slice(b"\r\n");
+                push_sse_line(dst, b"id: ", &clean_id);
             }
         }
-
         if let Some(ref event) = self.event {
             let clean_event = sanitize_header_field(event);
             if !clean_event.is_empty() {
-                dst.extend_from_slice(b"event: ");
-                dst.extend_from_slice(clean_event.as_bytes());
-                dst.extend_from_slice(b"\r\n");
+                push_sse_line(dst, b"event: ", &clean_event);
             }
         }
-
         if let Some(retry_ms) = self.retry_ms {
             let retry_buf = itoa_buf(retry_ms);
-            dst.extend_from_slice(b"retry: ");
-            dst.extend_from_slice(retry_buf.as_str().as_bytes());
-            dst.extend_from_slice(b"\r\n");
+            push_sse_line(dst, b"retry: ", retry_buf.as_str());
         }
-
-        for_each_whatwg_line(&self.data, |line| {
-            dst.extend_from_slice(b"data: ");
-            dst.extend_from_slice(line.as_bytes());
-            dst.extend_from_slice(b"\r\n");
-        });
-
+        for_each_whatwg_line(&self.data, |line| push_sse_line(dst, b"data: ", line));
         dst.extend_from_slice(b"\r\n");
     }
 
@@ -137,6 +118,13 @@ impl SseEvent {
     pub fn encode(&self) -> Bytes {
         self.encode_with_id(None)
     }
+}
+
+#[inline]
+fn push_sse_line(dst: &mut BytesMut, prefix: &[u8], value: &str) {
+    dst.extend_from_slice(prefix);
+    dst.extend_from_slice(value.as_bytes());
+    dst.extend_from_slice(b"\r\n");
 }
 
 /// Strip `\r`, `\n`, and `\0` from single-line SSE header fields (`id`, `event`)

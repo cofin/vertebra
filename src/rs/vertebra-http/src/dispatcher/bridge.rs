@@ -27,6 +27,42 @@ const BRIDGE_SHARDS: usize = 8;
 const BRIDGE_SHARD_MASK: usize = BRIDGE_SHARDS - 1;
 pub(super) const DEFAULT_BRIDGE_MAX_INFLIGHT: usize = 65_536;
 
+#[inline]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper builds InProcessRequest directly from PendingRequest fields without intermediate wrapper"
+)]
+fn build_inprocess_request(
+    method_tag: u8,
+    http_version_tag: u8,
+    handler_id: u64,
+    correlation_id: u64,
+    flags: u32,
+    path_and_query: http::uri::PathAndQuery,
+    headers_mp: Bytes,
+    body: Bytes,
+    path_params: Bytes,
+    peer_addr: Option<std::net::SocketAddr>,
+    custom_method: Bytes,
+) -> InProcessRequest {
+    let mut inproc_req = InProcessRequest::from_path_and_query(
+        method_tag,
+        http_version_tag,
+        handler_id,
+        correlation_id,
+        path_and_query,
+        headers_mp,
+        body,
+        path_params,
+    )
+    .with_peer_addr(peer_addr);
+    if method_tag == METHOD_TAG_CUSTOM {
+        inproc_req = inproc_req.with_custom_method(custom_method);
+    }
+    inproc_req.node.request_flags = node_request_flags(flags);
+    inproc_req
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingProbe {
     Open,
@@ -226,21 +262,19 @@ impl BridgeCorrelation {
             self.register_pending(req.reply)?
         };
 
-        let mut inproc_req = InProcessRequest::from_path_and_query(
+        let inproc_req = build_inprocess_request(
             req.method_tag,
             req.http_version_tag,
             req.handler_id,
             correlation_id,
+            req.flags,
             req.path_and_query,
             req.headers_mp,
             req.body,
             req.path_params,
-        )
-        .with_peer_addr(req.peer_addr);
-        if req.method_tag == METHOD_TAG_CUSTOM {
-            inproc_req = inproc_req.with_custom_method(req.custom_method);
-        }
-        inproc_req.node.request_flags = node_request_flags(req.flags);
+            req.peer_addr,
+            req.custom_method,
+        );
 
         if let Err(e) = bridge.submit_inprocess_batch(vec![inproc_req]) {
             error!(error = %e, "in-process single request submit failed");
@@ -296,6 +330,40 @@ impl BridgeCorrelation {
     }
 
     #[inline]
+    fn drain_shard_bucket(
+        &self,
+        shard_idx: usize,
+        items: impl IntoIterator<Item = (CorrelationId, PendingResponse)>,
+        ready: &mut Vec<(oneshot::Sender<PendingResponse>, PendingResponse)>,
+    ) {
+        ready.clear();
+        {
+            let mut slab = self.shards[shard_idx]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (cid, resp) in items {
+                if let Some(tx) = slab.take_completed(cid) {
+                    ready.push((tx, resp));
+                } else {
+                    debug!(
+                        id = cid.raw(),
+                        shard = shard_idx,
+                        "no pending bridge request for correlation ID"
+                    );
+                }
+            }
+        }
+        if !ready.is_empty() {
+            self.active_requests
+                .0
+                .fetch_sub(ready.len(), Ordering::Release);
+            for (tx, resp) in ready.drain(..) {
+                let _ = tx.send(resp);
+            }
+        }
+    }
+
+    #[inline]
     fn complete_many_inner<T, FId, FResp>(&self, responses: Vec<T>, get_id: FId, into_resp: FResp)
     where
         FId: Fn(&T) -> u64,
@@ -318,33 +386,14 @@ impl BridgeCorrelation {
         });
 
         if all_same_shard {
-            let mut ready: Vec<(oneshot::Sender<PendingResponse>, PendingResponse)> =
-                Vec::with_capacity(responses.len());
-            {
-                let mut slab = self.shards[first_shard]
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                for item in responses {
-                    let cid = CorrelationId::from_raw(get_id(&item));
-                    if let Some(tx) = slab.take_completed(cid) {
-                        ready.push((tx, into_resp(item)));
-                    } else {
-                        debug!(
-                            id = cid.raw(),
-                            shard = first_shard,
-                            "no pending bridge request for correlation ID"
-                        );
-                    }
-                }
-            }
-            if !ready.is_empty() {
-                self.active_requests
-                    .0
-                    .fetch_sub(ready.len(), Ordering::Release);
-                for (tx, resp) in ready {
-                    let _ = tx.send(resp);
-                }
-            }
+            let mut ready = Vec::with_capacity(responses.len());
+            self.drain_shard_bucket(
+                first_shard,
+                responses
+                    .into_iter()
+                    .map(|item| (CorrelationId::from_raw(get_id(&item)), into_resp(item))),
+                &mut ready,
+            );
             return;
         }
 
@@ -355,35 +404,10 @@ impl BridgeCorrelation {
             buckets[cid.shard() & BRIDGE_SHARD_MASK].push((cid, into_resp(item)));
         }
 
-        let mut ready: Vec<(oneshot::Sender<PendingResponse>, PendingResponse)> = Vec::new();
+        let mut ready = Vec::new();
         for (shard_idx, bucket) in buckets.into_iter().enumerate() {
-            if bucket.is_empty() {
-                continue;
-            }
-            ready.clear();
-            {
-                let mut slab = self.shards[shard_idx]
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                for (cid, resp) in bucket {
-                    if let Some(tx) = slab.take_completed(cid) {
-                        ready.push((tx, resp));
-                    } else {
-                        debug!(
-                            id = cid.raw(),
-                            shard = shard_idx,
-                            "no pending bridge request for correlation ID"
-                        );
-                    }
-                }
-            }
-            if !ready.is_empty() {
-                self.active_requests
-                    .0
-                    .fetch_sub(ready.len(), Ordering::Release);
-                for (tx, resp) in ready.drain(..) {
-                    let _ = tx.send(resp);
-                }
+            if !bucket.is_empty() {
+                self.drain_shard_bucket(shard_idx, bucket, &mut ready);
             }
         }
     }
@@ -521,22 +545,19 @@ pub(super) fn dispatch_bridge_vec(
             }
         };
 
-        let mut inproc_req = InProcessRequest::from_path_and_query(
+        inproc_reqs.push(build_inprocess_request(
             req.method_tag,
             req.http_version_tag,
             req.handler_id,
             correlation_id,
+            req.flags,
             req.path_and_query,
             req.headers_mp,
             req.body,
             req.path_params,
-        )
-        .with_peer_addr(req.peer_addr);
-        if req.method_tag == METHOD_TAG_CUSTOM {
-            inproc_req = inproc_req.with_custom_method(req.custom_method);
-        }
-        inproc_req.node.request_flags = node_request_flags(req.flags);
-        inproc_reqs.push(inproc_req);
+            req.peer_addr,
+            req.custom_method,
+        ));
     }
 
     drop(current_guard);

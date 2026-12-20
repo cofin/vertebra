@@ -40,6 +40,14 @@ pub(crate) const CLOSED_STREAM_PENDING_LIMIT: usize = 4096;
 type ClosedStreamBacklog = Arc<Mutex<VecDeque<(u32, u64)>>>;
 type StreamCreditBacklog = Arc<Mutex<VecDeque<(u32, u64, u64)>>>;
 
+#[inline]
+fn push_bounded<T>(backlog: &mut VecDeque<T>, item: T) {
+    if backlog.len() >= CLOSED_STREAM_PENDING_LIMIT {
+        backlog.pop_front();
+    }
+    backlog.push_back(item);
+}
+
 fn push_closed_stream(
     rings: &[Arc<RingPair>],
     backlog: &mut VecDeque<(u32, u64)>,
@@ -49,13 +57,9 @@ fn push_closed_stream(
     let Some(ring_pair) = rings.get(worker as usize) else {
         return;
     };
-    if ring_pair.push_closed_stream(request_id) {
-        return;
+    if !ring_pair.push_closed_stream(request_id) {
+        push_bounded(backlog, (worker, request_id));
     }
-    if backlog.len() >= CLOSED_STREAM_PENDING_LIMIT {
-        backlog.pop_front();
-    }
-    backlog.push_back((worker, request_id));
 }
 
 fn push_stream_credit(
@@ -71,13 +75,9 @@ fn push_stream_credit(
     let Some(ring_pair) = rings.get(worker as usize) else {
         return;
     };
-    if ring_pair.push_stream_credit(request_id, credits) {
-        return;
+    if !ring_pair.push_stream_credit(request_id, credits) {
+        push_bounded(backlog, (worker, request_id, credits));
     }
-    if backlog.len() >= CLOSED_STREAM_PENDING_LIMIT {
-        backlog.pop_front();
-    }
-    backlog.push_back((worker, request_id, credits));
 }
 
 /// Failure reason when dispatching a targeted single request to a specific SHM worker.
@@ -93,6 +93,79 @@ pub enum ShmTargetError {
     CorrelationFull,
     /// Serialized request exceeds ring payload capacity or failed ring transmission.
     SendFailed,
+}
+
+#[inline]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper populates TransportNode fields without intermediate wrapper allocation"
+)]
+fn build_transport_node(
+    method_tag: u8,
+    http_version_tag: u8,
+    req_flags: u32,
+    peer_addr_len: u8,
+    path_params_len: usize,
+    handler_id: u64,
+    correlation_id: u64,
+    path_str: &str,
+    query_str: Option<&str>,
+    headers_len: usize,
+    body_len: usize,
+    custom_method_len: usize,
+) -> TransportNode {
+    TransportNode {
+        method_tag,
+        http_version_tag,
+        request_flags: vertebra_core::transport::node_request_flags(req_flags),
+        peer_addr_len,
+        path_params_len: path_params_len as u32,
+        handler_id,
+        correlation_id,
+        path_offset: 0,
+        path_len: path_str.len() as u32,
+        query_offset: 0,
+        query_len: query_str.map_or(0, |q| q.len() as u32),
+        headers_offset: 0,
+        headers_len: headers_len as u32,
+        body_offset: 0,
+        body_len: body_len as u32,
+        custom_method_len: custom_method_len as u8,
+        _reserved: [0; 7],
+    }
+}
+
+#[inline]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper appends borrowed request payload slices directly into reusable scratch Vec"
+)]
+fn push_request_components<'a>(
+    components: &mut Vec<&'a [u8]>,
+    path_and_query: &'a http::uri::PathAndQuery,
+    headers_mp: &'a [u8],
+    body: &'a [u8],
+    path_params: &'a [u8],
+    peer_addr_raw: &'a [u8],
+    peer_addr_len: usize,
+    custom_method: &'a [u8],
+    custom_method_len: usize,
+) {
+    components.push(path_and_query.path().as_bytes());
+    if let Some(q) = path_and_query.query() {
+        components.push(q.as_bytes());
+    }
+    components.push(headers_mp);
+    components.push(body);
+    if !path_params.is_empty() {
+        components.push(path_params);
+    }
+    if peer_addr_len > 0 {
+        components.push(&peer_addr_raw[..peer_addr_len]);
+    }
+    if custom_method_len > 0 {
+        components.push(&custom_method[..custom_method_len]);
+    }
 }
 
 struct StagedShmRequest {
@@ -351,42 +424,33 @@ impl ShmDispatcher {
             cid_raw
         };
 
-        let node = TransportNode {
+        let node = build_transport_node(
             method_tag,
             http_version_tag,
-            request_flags: vertebra_core::transport::node_request_flags(req_flags),
+            req_flags,
             peer_addr_len,
-            path_params_len: path_params.len() as u32,
+            path_params.len(),
             handler_id,
             correlation_id,
-            path_offset: 0,
-            path_len: path_str.len() as u32,
-            query_offset: 0,
-            query_len: query_str.map_or(0, |q| q.len() as u32),
-            headers_offset: 0,
-            headers_len: headers_mp.len() as u32,
-            body_offset: 0,
-            body_len: body.len() as u32,
-            custom_method_len: custom_method_len as u8,
-            _reserved: [0; 7],
-        };
+            path_str,
+            query_str,
+            headers_mp.len(),
+            body.len(),
+            custom_method_len,
+        );
 
         let mut components = Vec::with_capacity(7);
-        components.push(path_str.as_bytes());
-        if let Some(q) = query_str {
-            components.push(q.as_bytes());
-        }
-        components.push(headers_mp.as_ref());
-        components.push(body.as_ref());
-        if !path_params.is_empty() {
-            components.push(path_params.as_ref());
-        }
-        if peer_addr_len > 0 {
-            components.push(&peer_addr_raw[..peer_addr_len as usize]);
-        }
-        if custom_method_len > 0 {
-            components.push(&custom_method[..custom_method_len]);
-        }
+        push_request_components(
+            &mut components,
+            &path_and_query,
+            headers_mp.as_ref(),
+            body.as_ref(),
+            path_params.as_ref(),
+            &peer_addr_raw,
+            peer_addr_len as usize,
+            custom_method.as_ref(),
+            custom_method_len,
+        );
 
         let mut writer = ShmBatchWriter {
             nodes: vec![node],
@@ -747,25 +811,20 @@ impl ShmDispatcher {
                     cid.raw()
                 };
 
-                let node = TransportNode {
+                let node = build_transport_node(
                     method_tag,
                     http_version_tag,
-                    request_flags: vertebra_core::transport::node_request_flags(req_flags),
+                    req_flags,
                     peer_addr_len,
-                    path_params_len: path_params.len() as u32,
+                    path_params.len(),
                     handler_id,
                     correlation_id,
-                    path_offset: 0,
-                    path_len: path_str.len() as u32,
-                    query_offset: 0,
-                    query_len: query_str.map_or(0, |q| q.len() as u32),
-                    headers_offset: 0,
-                    headers_len: headers_mp.len() as u32,
-                    body_offset: 0,
-                    body_len: body.len() as u32,
-                    custom_method_len: custom_method_len as u8,
-                    _reserved: [0; 7],
-                };
+                    path_str,
+                    query_str,
+                    headers_mp.len(),
+                    body.len(),
+                    custom_method_len,
+                );
                 scratch.staged.push(StagedShmRequest {
                     node,
                     flags: req_flags,
@@ -831,21 +890,17 @@ impl ShmDispatcher {
             components.reserve(slice.len() * 4);
             for item in slice {
                 nodes.push(item.node);
-                components.push(item.path_and_query.path().as_bytes());
-                if let Some(q) = item.path_and_query.query() {
-                    components.push(q.as_bytes());
-                }
-                components.push(item.headers_mp.as_ref());
-                components.push(item.body.as_ref());
-                if !item.path_params.is_empty() {
-                    components.push(item.path_params.as_ref());
-                }
-                if item.node.peer_addr_len > 0 {
-                    components.push(&item.peer_addr_raw[..item.node.peer_addr_len as usize]);
-                }
-                if item.node.custom_method_len > 0 {
-                    components.push(&item.custom_method[..item.node.custom_method_len as usize]);
-                }
+                push_request_components(
+                    &mut components,
+                    &item.path_and_query,
+                    item.headers_mp.as_ref(),
+                    item.body.as_ref(),
+                    item.path_params.as_ref(),
+                    &item.peer_addr_raw,
+                    item.node.peer_addr_len as usize,
+                    item.custom_method.as_ref(),
+                    item.node.custom_method_len as usize,
+                );
             }
             let mut writer = ShmBatchWriter {
                 nodes,
@@ -984,10 +1039,7 @@ impl ShmDispatcher {
                 if let Some(state) = self.workers.get(worker_id as usize)
                     && !state.ring_pair.push_closed_stream(cid.raw())
                 {
-                    if backlog.len() >= CLOSED_STREAM_PENDING_LIMIT {
-                        backlog.pop_front();
-                    }
-                    backlog.push_back((worker_id, cid.raw()));
+                    push_bounded(&mut backlog, (worker_id, cid.raw()));
                 }
             }
         }
@@ -1104,6 +1156,33 @@ impl ShmDispatcher {
         }
     }
 
+    #[inline]
+    fn drain_shard_completions(
+        &self,
+        shard_idx: usize,
+        items: impl IntoIterator<Item = (CorrelationId, PendingResponse)>,
+        ready: &mut Vec<(oneshot::Sender<PendingResponse>, PendingResponse, u32)>,
+    ) {
+        ready.clear();
+        {
+            let mut slab = self.correlation_shards[shard_idx]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (cid, response) in items {
+                if let Some((tx, worker_id)) = slab.take_completed_with_worker(cid) {
+                    ready.push((tx, response, worker_id));
+                } else {
+                    debug!(
+                        id = cid.raw(),
+                        shard = shard_idx,
+                        "no pending SHM request for correlation ID"
+                    );
+                }
+            }
+        }
+        self.flush_completed_ready(ready);
+    }
+
     /// Complete multiple requests with single-shard fast path or grouped per-shard locks, sending outside locks.
     pub fn complete_many(&self, mut responses: Vec<(u64, PendingResponse)>) {
         if responses.is_empty() {
@@ -1122,26 +1201,14 @@ impl ShmDispatcher {
             (CorrelationId::from_raw(*id).shard() & SHM_CORRELATION_MASK) == first_shard
         });
         if all_same_shard {
-            let mut ready: Vec<(oneshot::Sender<PendingResponse>, PendingResponse, u32)> =
-                Vec::with_capacity(responses.len());
-            {
-                let mut slab = self.correlation_shards[first_shard]
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                for (raw_id, response) in responses {
-                    let cid = CorrelationId::from_raw(raw_id);
-                    if let Some((tx, worker_id)) = slab.take_completed_with_worker(cid) {
-                        ready.push((tx, response, worker_id));
-                    } else {
-                        debug!(
-                            id = cid.raw(),
-                            shard = first_shard,
-                            "no pending SHM request for correlation ID"
-                        );
-                    }
-                }
-            }
-            self.flush_completed_ready(&mut ready);
+            let mut ready = Vec::with_capacity(responses.len());
+            self.drain_shard_completions(
+                first_shard,
+                responses
+                    .into_iter()
+                    .map(|(id, resp)| (CorrelationId::from_raw(id), resp)),
+                &mut ready,
+            );
             return;
         }
 
@@ -1154,29 +1221,11 @@ impl ShmDispatcher {
             buckets[shard_idx].push((cid, response));
         }
 
-        let mut ready: Vec<(oneshot::Sender<PendingResponse>, PendingResponse, u32)> = Vec::new();
+        let mut ready = Vec::new();
         for (shard_idx, bucket) in buckets.into_iter().enumerate() {
-            if bucket.is_empty() {
-                continue;
+            if !bucket.is_empty() {
+                self.drain_shard_completions(shard_idx, bucket, &mut ready);
             }
-            ready.clear();
-            {
-                let mut slab = self.correlation_shards[shard_idx]
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                for (cid, response) in bucket {
-                    if let Some((tx, worker_id)) = slab.take_completed_with_worker(cid) {
-                        ready.push((tx, response, worker_id));
-                    } else {
-                        debug!(
-                            id = cid.raw(),
-                            shard = shard_idx,
-                            "no pending SHM request for correlation ID"
-                        );
-                    }
-                }
-            }
-            self.flush_completed_ready(&mut ready);
         }
     }
 

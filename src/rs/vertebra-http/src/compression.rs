@@ -207,22 +207,32 @@ pub(crate) fn rank_accepted_encodings(accept_encoding: &str) -> ([ResponseCodec;
     (ranked, count)
 }
 
+#[inline]
+fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+#[inline]
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let n = needle.as_bytes();
+    let h = haystack.as_bytes();
+    !n.is_empty() && h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
 fn is_compressible_content_type(content_type: &str) -> bool {
-    let media = content_type
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    if media.is_empty() || media == "text/event-stream" {
+    let media = content_type.split(';').next().unwrap_or("").trim();
+    if media.is_empty() || media.eq_ignore_ascii_case("text/event-stream") {
         return false;
     }
-    media.starts_with("text/")
-        || media.contains("json")
-        || media.contains("javascript")
-        || media.contains("xml")
-        || media.contains("svg")
-        || media.contains("wasm")
+    starts_with_ignore_ascii_case(media, "text/")
+        || contains_ignore_ascii_case(media, "json")
+        || contains_ignore_ascii_case(media, "javascript")
+        || contains_ignore_ascii_case(media, "xml")
+        || contains_ignore_ascii_case(media, "svg")
+        || contains_ignore_ascii_case(media, "wasm")
 }
 
 fn weaken_strong_etag(headers: &mut HeaderMap) {
@@ -275,9 +285,10 @@ fn encode(
             let encoder = &mut slot.as_mut()?.1;
             // RFC 1952 member with no optional fields. reset transfers the entire
             // allocation to the response and retains only the deflate compressor.
-            encoder
-                .get_mut()
-                .extend_from_slice(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255]);
+            let initial_cap = body.len().min(256 * 1024).saturating_add(18);
+            let dst = encoder.get_mut();
+            *dst = Vec::with_capacity(initial_cap);
+            dst.extend_from_slice(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255]);
             let Ok(mut out) = encoder
                 .write_all(body)
                 .and_then(|()| encoder.reset(Vec::new()))
@@ -662,5 +673,37 @@ mod tests {
             &ranked_wildcard[..count_wildcard],
             &[ResponseCodec::Brotli, ResponseCodec::Gzip]
         );
+    }
+
+    #[test]
+    fn compressible_content_type_matches_mixed_case_and_rejects_binary_or_sse() {
+        for compressible in [
+            "TEXT/HTML; charset=utf-8",
+            "Application/JSON",
+            "application/problem+JSON; charset=utf-8",
+            "Application/JavaScript",
+            "image/SVG+xml",
+            "application/WASM",
+            "  TeXt/PlAiN  ",
+        ] {
+            assert!(
+                is_compressible_content_type(compressible),
+                "expected compressible: {compressible}"
+            );
+        }
+        for non_compressible in [
+            "",
+            "   ",
+            "text/event-stream",
+            "TEXT/EVENT-STREAM; charset=utf-8",
+            "image/png",
+            "application/octet-stream",
+            "video/mp4",
+        ] {
+            assert!(
+                !is_compressible_content_type(non_compressible),
+                "expected non-compressible: {non_compressible}"
+            );
+        }
     }
 }

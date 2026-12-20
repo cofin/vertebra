@@ -109,7 +109,7 @@ impl PubSubEnvelope {
 
 struct ShmSlot {
     seq: AtomicU64,
-    data: Mutex<Vec<u8>>,
+    data: Mutex<(u64, Vec<u8>)>,
 }
 
 /// Shared-memory style multi-reader broadcast slot ring for cross-worker Pub/Sub fan-out.
@@ -127,7 +127,7 @@ impl ShmBroadcastRing {
         for _ in 0..count {
             slots.push(ShmSlot {
                 seq: AtomicU64::new(0),
-                data: Mutex::new(Vec::with_capacity(slot_capacity)),
+                data: Mutex::new((0, Vec::with_capacity(slot_capacity))),
             });
         }
         Self {
@@ -145,12 +145,13 @@ impl ShmBroadcastRing {
         let seq = self.write_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let idx = (seq as usize) & (self.slots.len() - 1);
         let slot = &self.slots[idx];
-        {
-            let mut guard = slot.data.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.clear();
-            guard.extend_from_slice(frame);
+        let mut guard = slot.data.lock().unwrap_or_else(PoisonError::into_inner);
+        if seq > guard.0 {
+            guard.0 = seq;
+            guard.1.clear();
+            guard.1.extend_from_slice(frame);
+            slot.seq.store(seq, Ordering::Release);
         }
-        slot.seq.store(seq, Ordering::Release);
         true
     }
 
@@ -169,7 +170,9 @@ impl ShmBroadcastRing {
             let slot = &self.slots[idx];
             if slot.seq.load(Ordering::Acquire) == seq {
                 let guard = slot.data.lock().unwrap_or_else(PoisonError::into_inner);
-                out.push(guard.clone());
+                if guard.0 == seq {
+                    out.push(guard.1.clone());
+                }
             }
         }
         *cursor = head;
@@ -178,8 +181,8 @@ impl ShmBroadcastRing {
 }
 
 struct IdempotencyWindow {
-    order: VecDeque<String>,
-    set: HashSet<String>,
+    order: VecDeque<Arc<str>>,
+    set: HashSet<Arc<str>>,
 }
 
 impl IdempotencyWindow {
@@ -199,8 +202,8 @@ impl IdempotencyWindow {
         {
             self.set.remove(&evicted);
         }
-        let owned = key.to_owned();
-        self.set.insert(owned.clone());
+        let owned: Arc<str> = Arc::from(key);
+        self.set.insert(Arc::clone(&owned));
         self.order.push_back(owned);
         true
     }
@@ -646,5 +649,101 @@ impl PubSubBroker {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn shm_broadcast_ring_read_since_has_no_torn_reads_under_concurrent_wraparound() {
+        const WRITERS: usize = 4;
+        const WRITES_PER_WRITER: u64 = 3_000;
+        const READERS: usize = 3;
+
+        let ring = Arc::new(ShmBroadcastRing::new(8, 256));
+        let start = Arc::new(Barrier::new(WRITERS + READERS));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let mut writer_handles = Vec::with_capacity(WRITERS);
+        for w in 0..WRITERS {
+            let ring = Arc::clone(&ring);
+            let start = Arc::clone(&start);
+            writer_handles.push(std::thread::spawn(move || {
+                start.wait();
+                let mut frame = vec![0u8; 64];
+                for i in 0..WRITES_PER_WRITER {
+                    let tag = ((w as u64) << 32) | i;
+                    let fill = (tag.wrapping_mul(31) & 0xff) as u8;
+                    frame[0..8].copy_from_slice(&tag.to_le_bytes());
+                    frame[8..56].fill(fill);
+                    frame[56..64].copy_from_slice(&(!tag).to_le_bytes());
+                    assert!(ring.write_frame(&frame));
+                }
+            }));
+        }
+
+        let mut reader_handles = Vec::with_capacity(READERS);
+        for _ in 0..READERS {
+            let ring = Arc::clone(&ring);
+            let start = Arc::clone(&start);
+            let done = Arc::clone(&done);
+            reader_handles.push(std::thread::spawn(move || {
+                start.wait();
+                let mut cursor = 0u64;
+                let mut observed = 0usize;
+                let mut prev_cursor = 0u64;
+                while !done.load(Ordering::Acquire) {
+                    let frames = ring.read_since(&mut cursor);
+                    assert!(cursor >= prev_cursor);
+                    prev_cursor = cursor;
+                    for raw in frames {
+                        assert_eq!(raw.len(), 64, "torn frame length");
+                        let tag = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+                        let inv = u64::from_le_bytes(raw[56..64].try_into().unwrap());
+                        assert_eq!(inv, !tag, "torn frame header/trailer mismatch");
+                        let expected_fill = (tag.wrapping_mul(31) & 0xff) as u8;
+                        assert!(
+                            raw[8..56].iter().all(|&b| b == expected_fill),
+                            "torn frame payload body"
+                        );
+                        observed += 1;
+                    }
+                }
+                for raw in ring.read_since(&mut cursor) {
+                    assert_eq!(raw.len(), 64);
+                    let tag = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+                    let inv = u64::from_le_bytes(raw[56..64].try_into().unwrap());
+                    assert_eq!(inv, !tag);
+                    observed += 1;
+                }
+                observed
+            }));
+        }
+
+        for h in writer_handles {
+            h.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        let total_observed: usize = reader_handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert!(total_observed > 0);
+    }
+
+    #[test]
+    fn idempotency_window_deduplicates_and_evicts_oldest() {
+        let mut window = IdempotencyWindow::new();
+        for i in 0..MAX_IDEMPOTENCY_KEYS {
+            let key = format!("k-{i}");
+            assert!(window.check_and_insert(&key));
+            assert!(!window.check_and_insert(&key));
+        }
+        assert!(window.check_and_insert("k-overflow"));
+        assert!(!window.check_and_insert("k-1"));
+        assert!(window.check_and_insert("k-0"));
+        assert!(!window.check_and_insert("k-2"));
+        assert!(window.check_and_insert("k-1"));
     }
 }

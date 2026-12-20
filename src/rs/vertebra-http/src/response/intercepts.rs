@@ -38,6 +38,20 @@ use tokio::sync::oneshot;
 /// saturated or the circuit is open.
 const HEALTH_PATH: &str = "/__vertebra/health";
 
+fn apply_cors_if_present(
+    state: &ServerState,
+    req_headers: &http::HeaderMap,
+    resp_headers: &mut http::HeaderMap,
+) {
+    if let Some(cors) = &state.cors
+        && let Some(origin) = req_headers
+            .get(header::ORIGIN)
+            .and_then(|value| value.to_str().ok())
+    {
+        cors.apply_response_headers(origin, resp_headers);
+    }
+}
+
 fn static_asset_response(
     asset: StaticAssetResponse,
     request: &http::request::Parts,
@@ -57,14 +71,7 @@ fn static_asset_response(
             );
         }
     }
-    if let Some(cors) = &state.cors
-        && let Some(origin) = request
-            .headers
-            .get(header::ORIGIN)
-            .and_then(|value| value.to_str().ok())
-    {
-        cors.apply_response_headers(origin, &mut parts.headers);
-    }
+    apply_cors_if_present(state, &request.headers, &mut parts.headers);
     if is_frontend {
         state.config.cross_origin_isolation.apply(
             request.uri.path(),
@@ -563,14 +570,7 @@ pub(super) fn try_intercept_openapi(
     if status == StatusCode::OK {
         hdrs.insert(header::CONTENT_LENGTH, openapi.content_length.clone());
     }
-    if let Some(ref cors) = state.cors
-        && let Some(origin) = parts
-            .headers
-            .get(header::ORIGIN)
-            .and_then(|v| v.to_str().ok())
-    {
-        cors.apply_response_headers(origin, hdrs);
-    }
+    apply_cors_if_present(state, &parts.headers, hdrs);
     Some(resp)
 }
 
