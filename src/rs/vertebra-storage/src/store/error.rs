@@ -23,6 +23,8 @@ pub enum StorageError {
     InvalidUrl(String, String),
     #[error("signing error: {0}")]
     Signing(String),
+    #[error("operation not supported: {0}")]
+    NotSupported(String),
 }
 
 pub type ObjectStoreError = StorageError;

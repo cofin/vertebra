@@ -962,3 +962,281 @@ async fn test_oci_object_store_enforces_request_timeout_against_stalling_server(
         _storage::store::StorageError::ObjectStore(_)
     ));
 }
+
+#[tokio::test]
+async fn test_oci_parallel_get_ranges_preserves_order_and_cached_signing() {
+    use _storage::oci::{OciCavageCredentials, OciObjectStore, sign_oci_request_headers};
+    use _storage::signing::SigningError;
+    use _storage::store::{HttpTimeoutConfig, StorageError};
+    use object_store::ObjectStore;
+    use object_store::path::Path as StorePath;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let creds = OciCavageCredentials {
+        tenancy_ocid: "ocid1.tenancy.oc1..aaaa".to_string(),
+        user_ocid: "ocid1.user.oc1..bbbb".to_string(),
+        fingerprint: "12:34:56:78:90:ab:cd:ef".to_string(),
+        private_key_pem: TEST_OCI_RSA_PEM.to_string(),
+    };
+    let h1 = sign_oci_request_headers(
+        &creds,
+        "GET",
+        "https://objectstorage.us-ashburn-1.oraclecloud.com/n/ns1/b/bkt1/o/obj.bin",
+        None,
+        None,
+        1_700_000_000,
+    )
+    .expect("first sign");
+    let h2 = sign_oci_request_headers(
+        &creds,
+        "GET",
+        "https://objectstorage.us-ashburn-1.oraclecloud.com/n/ns1/b/bkt1/o/obj.bin",
+        None,
+        None,
+        1_700_000_000,
+    )
+    .expect("second sign");
+    assert_eq!(h1, h2);
+
+    let bad_creds = OciCavageCredentials {
+        private_key_pem: "invalid-pem".to_string(),
+        ..creds.clone()
+    };
+    assert!(matches!(
+        sign_oci_request_headers(
+            &bad_creds,
+            "GET",
+            "https://objectstorage.us-ashburn-1.oraclecloud.com/n/ns1/b/bkt1/o/obj.bin",
+            None,
+            None,
+            1_700_000_000,
+        ),
+        Err(SigningError::InvalidKey(_))
+    ));
+    assert!(matches!(
+        OciObjectStore::new(
+            "ns1".to_string(),
+            "bkt1".to_string(),
+            "us-ashburn-1".to_string(),
+            None,
+            Some(bad_creds),
+            vertebra_core::TlsProfile::Compatible,
+            HttpTimeoutConfig::default(),
+        ),
+        Err(StorageError::InvalidInput(_))
+    ));
+
+    let payload = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let active_srv = Arc::clone(&active);
+    let max_srv = Arc::clone(&max_active);
+
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let active = Arc::clone(&active_srv);
+            let max_active = Arc::clone(&max_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let range_val = req
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim().eq_ignore_ascii_case("range").then(|| v.trim())
+                    })
+                    .unwrap_or("bytes=0-0");
+                let span = range_val.strip_prefix("bytes=").unwrap_or("0-0");
+                let (s, e) = span.split_once('-').unwrap_or(("0", "0"));
+                let start: usize = s.parse().unwrap_or(0);
+                let end_inc: usize = e.parse().unwrap_or(0);
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(cur, Ordering::SeqCst);
+                let delay_ms = if start == 0 {
+                    90
+                } else if start == 10 {
+                    45
+                } else {
+                    10
+                };
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                let slice = &payload[start..=end_inc];
+                let resp = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end_inc}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len(),
+                    slice.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.write_all(slice).await;
+            });
+        }
+    });
+
+    let store = OciObjectStore::new(
+        "ns1".to_string(),
+        "bkt1".to_string(),
+        "us-ashburn-1".to_string(),
+        Some(format!("http://{addr}")),
+        Some(creds),
+        vertebra_core::TlsProfile::Compatible,
+        HttpTimeoutConfig::default(),
+    )
+    .expect("oci store");
+
+    let ranges = vec![0..10, 10..20, 20..30, 30..40];
+    let got = store
+        .get_ranges(&StorePath::parse("obj.bin").expect("path"), &ranges)
+        .await
+        .expect("parallel get_ranges");
+    server.abort();
+
+    assert_eq!(got.len(), 4);
+    assert_eq!(&got[0][..], &payload[0..10]);
+    assert_eq!(&got[1][..], &payload[10..20]);
+    assert_eq!(&got[2][..], &payload[20..30]);
+    assert_eq!(&got[3][..], &payload[30..40]);
+    assert!(
+        max_active.load(Ordering::SeqCst) >= 2,
+        "expected concurrent range requests, peak active was {}",
+        max_active.load(Ordering::SeqCst)
+    );
+}
+
+#[tokio::test]
+async fn test_oci_conditional_multipart_commit_headers_and_conflict_mapping() {
+    use _storage::store::{PutConditionalOptions, StorageError};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let commit_headers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let commit_srv = Arc::clone(&commit_headers);
+
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let commits = Arc::clone(&commit_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let mut total = 0usize;
+                loop {
+                    let n = socket.read(&mut buf[total..]).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    if let Some(hdr_end) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                        let cl = hdr_str
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        if total >= hdr_end + 4 + cl {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf[..total]).into_owned();
+                let first = req.lines().next().unwrap_or("");
+                let req_lower = req.to_ascii_lowercase();
+                let resp = if first.starts_with("POST /n/ns1/b/bkt1/u ") {
+                    let body = r#"{"uploadId":"oci-up-1"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if first.starts_with("PUT /n/ns1/b/bkt1/u/") {
+                    "HTTP/1.1 200 OK\r\netag: \"p1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else if first.starts_with("POST /n/ns1/b/bkt1/u/") {
+                    commits.lock().expect("lock").push(req_lower.clone());
+                    if req_lower.contains("if-none-match: *")
+                        || req_lower.contains("if-match: stale-etag")
+                    {
+                        "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    } else {
+                        "HTTP/1.1 200 OK\r\netag: \"committed\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    }
+                } else {
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let opts = HashMap::from([("endpoint".to_string(), format!("http://{addr}"))]);
+    let engine = ObjectStoreEngine::from_url("oci://bkt1@ns1", Some(&opts)).expect("oci engine");
+
+    let mut create_mp = engine
+        .create_multipart(
+            "race.bin",
+            PutConditionalOptions {
+                if_not_exists: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create_multipart if_not_exists");
+    assert!(create_mp.is_conditional());
+    create_mp
+        .write_chunk(Bytes::from_static(b"hello"))
+        .await
+        .expect("write");
+    let err = create_mp
+        .complete_with_meta()
+        .await
+        .expect_err("412 on create_only commit must map to AlreadyExists");
+    assert!(
+        err.is_already_exists(),
+        "expected AlreadyExists, got {err:?}"
+    );
+    let _ = create_mp.abort().await;
+
+    let mut match_mp = engine
+        .create_multipart(
+            "race.bin",
+            PutConditionalOptions {
+                if_match: Some("stale-etag".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create_multipart if_match");
+    match_mp
+        .write_chunk(Bytes::from_static(b"hello"))
+        .await
+        .expect("write");
+    let match_err = match_mp
+        .complete_with_meta()
+        .await
+        .expect_err("412 on if_match commit must map to Precondition");
+    assert!(
+        matches!(match_err, StorageError::Precondition { .. }),
+        "expected Precondition, got {match_err:?}"
+    );
+    let _ = match_mp.abort().await;
+
+    server.abort();
+    let seen = commit_headers.lock().expect("lock").clone();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].contains("if-none-match: *"));
+    assert!(seen[1].contains("if-match: stale-etag"));
+}

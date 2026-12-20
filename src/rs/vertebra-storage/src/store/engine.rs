@@ -37,7 +37,9 @@ use super::config::{
 use super::digest::{DigestAccumulator, VerifyingStream, validate_expected_hex};
 use super::error::{ObjectStoreError, StorageError};
 use super::gcs_compose::{DEFAULT_GCS_BASE_URL, GcsComposeContext};
-use super::multipart::{LocalCreateOnlyUpload, MemoryCreateOnlyUpload, MultipartUploadSession};
+use super::multipart::{
+    LocalCreateOnlyUpload, MemoryConditionalUpload, MultipartCondition, MultipartUploadSession,
+};
 
 /// Files larger than this stream through multipart uploads in chunks of the same size.
 const FILE_TRANSFER_CHUNK_SIZE: usize = 8 * 1024 * 1024;
@@ -781,9 +783,34 @@ impl ObjectStoreEngine {
                     timeouts,
                 })
             }
-            "az" | "azure" | "abfs" | "abfss" | "wasb" | "wasbs" => {
+            "az" | "azure" | "abfs" | "abfss" | "wasb" | "wasbs" | "adl" => {
                 let raw_host = parsed.host_str().unwrap_or_default();
-                let (container, host_account) = if !parsed.username().is_empty() {
+                let (container, host_account) = if parsed.scheme() == "adl" {
+                    let acct = raw_host
+                        .split('.')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let cnt = if !parsed.username().is_empty() {
+                        crate::signing::percent_decode_utf8(parsed.username())
+                            .unwrap_or_else(|_| parsed.username().to_string())
+                    } else {
+                        let first_segment = parsed
+                            .path()
+                            .split('/')
+                            .find(|seg| !seg.is_empty())
+                            .ok_or_else(|| {
+                                StorageError::InvalidUrl(
+                                    url_str.to_string(),
+                                    "adl:// URL must include a container as the first path segment"
+                                        .to_string(),
+                                )
+                            })?;
+                        crate::signing::percent_decode_utf8(first_segment)
+                            .unwrap_or_else(|_| first_segment.to_string())
+                    };
+                    (cnt, acct)
+                } else if !parsed.username().is_empty() {
                     let decoded_container = crate::signing::percent_decode_utf8(parsed.username())
                         .unwrap_or_else(|_| parsed.username().to_string());
                     let acct = raw_host
@@ -794,50 +821,6 @@ impl ObjectStoreEngine {
                     (decoded_container, acct)
                 } else {
                     (raw_host.to_string(), None)
-                };
-                let endpoint = opts.get("endpoint").cloned();
-                let allow_http = opts.get("allow_http").is_some_and(|v| v == "true")
-                    || endpoint
-                        .as_deref()
-                        .is_some_and(|ep| ep.starts_with("http://"));
-                Self::new(BackendConfig::Azure {
-                    container,
-                    account: opts.get("account").cloned().or(host_account),
-                    access_key: opts.get("access_key").cloned(),
-                    sas_token: opts.get("sas_token").cloned(),
-                    tenant_id: opts.get("tenant_id").cloned(),
-                    client_id: opts.get("client_id").cloned(),
-                    client_secret: opts.get("client_secret").cloned(),
-                    endpoint,
-                    allow_http,
-                    tls_profile,
-                    timeouts,
-                })
-            }
-            "adl" => {
-                let raw_host = parsed.host_str().unwrap_or_default();
-                let host_account = raw_host
-                    .split('.')
-                    .next()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let container = if !parsed.username().is_empty() {
-                    crate::signing::percent_decode_utf8(parsed.username())
-                        .unwrap_or_else(|_| parsed.username().to_string())
-                } else {
-                    let first_segment = parsed
-                        .path()
-                        .split('/')
-                        .find(|seg| !seg.is_empty())
-                        .ok_or_else(|| {
-                            StorageError::InvalidUrl(
-                                url_str.to_string(),
-                                "adl:// URL must include a container as the first path segment"
-                                    .to_string(),
-                            )
-                        })?;
-                    crate::signing::percent_decode_utf8(first_segment)
-                        .unwrap_or_else(|_| first_segment.to_string())
                 };
                 let endpoint = opts.get("endpoint").cloned();
                 let allow_http = opts.get("allow_http").is_some_and(|v| v == "true")
@@ -975,6 +958,56 @@ impl ObjectStoreEngine {
             .then(|| poll_inline(self.get_range(path, offset, length)))
     }
 
+    async fn verify_existing_etag(
+        &self,
+        location: &StorePath,
+        expected: &str,
+    ) -> Result<object_store::ObjectMeta, StorageError> {
+        match self.inner.head(location).await {
+            Ok(existing) if existing.e_tag.as_deref() == Some(expected) => Ok(existing),
+            Ok(existing) => Err(StorageError::Precondition {
+                path: location.to_string(),
+                message: format!(
+                    "ETag mismatch: expected {expected:?}, got {:?}",
+                    existing.e_tag
+                ),
+            }),
+            Err(object_store::Error::NotFound { .. }) => Err(StorageError::Precondition {
+                path: location.to_string(),
+                message: "object does not exist for if_match update".to_string(),
+            }),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn update_local_metadata(
+        &self,
+        key: &str,
+        content_type: Option<String>,
+        attributes: HashMap<String, String>,
+    ) {
+        let Some(ref registry) = self.local_metadata else {
+            return;
+        };
+        if content_type.is_some() || !attributes.is_empty() {
+            registry
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key.to_string(), (content_type, attributes));
+        } else {
+            let needs_remove = registry
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(key);
+            if needs_remove {
+                registry
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(key);
+            }
+        }
+    }
+
     fn resolve_kms_override(
         &self,
         kms_key_name: Option<&str>,
@@ -1020,36 +1053,18 @@ impl ObjectStoreEngine {
                         version: Some(trimmed.to_string()),
                     })
                 } else {
-                    match self.inner.head(&location).await {
-                        Ok(existing) if existing.e_tag.as_deref() == Some(etag.as_str()) => {
-                            let Some(ver) = existing.version else {
-                                return Err(StorageError::Precondition {
-                                    path: location.to_string(),
-                                    message: "GCS object has no generation version for conditional update".to_string(),
-                                });
-                            };
-                            PutMode::Update(UpdateVersion {
-                                e_tag: None,
-                                version: Some(ver),
-                            })
-                        }
-                        Ok(existing) => {
-                            return Err(StorageError::Precondition {
-                                path: location.to_string(),
-                                message: format!(
-                                    "ETag mismatch: expected {etag:?}, got {:?}",
-                                    existing.e_tag
-                                ),
-                            });
-                        }
-                        Err(object_store::Error::NotFound { .. }) => {
-                            return Err(StorageError::Precondition {
-                                path: location.to_string(),
-                                message: "object does not exist for if_match update".to_string(),
-                            });
-                        }
-                        Err(err) => return Err(err.into()),
-                    }
+                    let existing = self.verify_existing_etag(&location, etag).await?;
+                    let Some(ver) = existing.version else {
+                        return Err(StorageError::Precondition {
+                            path: location.to_string(),
+                            message: "GCS object has no generation version for conditional update"
+                                .to_string(),
+                        });
+                    };
+                    PutMode::Update(UpdateVersion {
+                        e_tag: None,
+                        version: Some(ver),
+                    })
                 }
             } else {
                 PutMode::Update(UpdateVersion {
@@ -1091,27 +1106,9 @@ impl ObjectStoreEngine {
             Ok(res) => res,
             Err(object_store::Error::NotImplemented { .. }) if self.scheme == "file" => {
                 if let PutMode::Update(ref uv) = mode {
-                    match self.inner.head(&location).await {
-                        Ok(existing) if existing.e_tag == uv.e_tag => {
-                            self.inner.put(&location, PutPayload::from(data)).await?
-                        }
-                        Ok(existing) => {
-                            return Err(StorageError::Precondition {
-                                path: location.to_string(),
-                                message: format!(
-                                    "ETag mismatch: expected {:?}, got {:?}",
-                                    uv.e_tag, existing.e_tag
-                                ),
-                            });
-                        }
-                        Err(object_store::Error::NotFound { .. }) => {
-                            return Err(StorageError::Precondition {
-                                path: location.to_string(),
-                                message: "object does not exist for if_match update".to_string(),
-                            });
-                        }
-                        Err(err) => return Err(err.into()),
-                    }
+                    let expected = uv.e_tag.as_deref().unwrap_or("");
+                    let _ = self.verify_existing_etag(&location, expected).await?;
+                    self.inner.put(&location, PutPayload::from(data)).await?
                 } else {
                     self.inner
                         .put_opts(
@@ -1128,24 +1125,11 @@ impl ObjectStoreEngine {
             Err(err) => return Err(err.into()),
         };
 
-        if let Some(ref registry) = self.local_metadata {
-            if opts.content_type.is_some() || !opts.attributes.is_empty() {
-                let mut guard = registry.write().unwrap_or_else(|e| e.into_inner());
-                guard.insert(
-                    location.to_string(),
-                    (opts.content_type.clone(), opts.attributes.clone()),
-                );
-            } else {
-                let needs_remove = registry
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains_key(location.as_ref());
-                if needs_remove {
-                    let mut guard = registry.write().unwrap_or_else(|e| e.into_inner());
-                    guard.remove(location.as_ref());
-                }
-            }
-        }
+        self.update_local_metadata(
+            location.as_ref(),
+            opts.content_type.clone(),
+            opts.attributes.clone(),
+        );
 
         Ok(StoredObjectMeta {
             path: location.to_string(),
@@ -1362,73 +1346,86 @@ impl ObjectStoreEngine {
             ));
         }
 
-        if create_only {
-            if self.exists(path).await? {
-                return Err(StorageError::AlreadyExists {
-                    path: location.to_string(),
-                    message: "object already exists".to_string(),
-                });
-            }
-        } else if let Some(ref expected_etag) = opts.if_match {
-            match self.inner.head(&location).await {
-                Ok(existing) if existing.e_tag.as_deref() == Some(expected_etag.as_str()) => {}
-                Ok(existing) => {
-                    return Err(StorageError::Precondition {
-                        path: location.to_string(),
-                        message: format!(
-                            "ETag mismatch: expected {expected_etag}, got {:?}",
-                            existing.e_tag
-                        ),
-                    });
-                }
-                Err(object_store::Error::NotFound { .. }) => {
-                    return Err(StorageError::Precondition {
-                        path: location.to_string(),
-                        message: "object does not exist for if_match update".to_string(),
-                    });
-                }
-                Err(err) => return Err(err.into()),
-            }
-        } else if let Some(ref none_etag) = opts.if_none_match {
-            match self.inner.head(&location).await {
-                Ok(existing) if existing.e_tag.as_deref() == Some(none_etag.as_str()) => {
-                    return Err(StorageError::Precondition {
-                        path: location.to_string(),
-                        message: format!("If-None-Match matched existing ETag {none_etag}"),
-                    });
-                }
-                Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
-                Err(err) => return Err(err.into()),
-            }
-        }
-
-        let upload: Box<dyn MultipartUpload> = if create_only
-            && let Some(ref local_fs) = self.local_fs
-        {
-            let dest = local_fs.path_to_filesystem(&location)?;
-            Box::new(LocalCreateOnlyUpload::open(location.clone(), dest).await?)
-        } else if create_only && self.scheme == "memory" {
-            let store_attributes =
-                build_store_attributes(opts.content_type.as_deref(), &opts.attributes);
-            Box::new(MemoryCreateOnlyUpload::new(
-                Arc::clone(&self.inner),
-                location.clone(),
-                store_attributes,
-            ))
+        let condition = if create_only {
+            Some(MultipartCondition::CreateOnly)
+        } else if let Some(ref etag) = opts.if_match {
+            Some(MultipartCondition::IfMatch(etag.clone()))
         } else {
-            let mut mp_opts = PutMultipartOptions {
-                attributes: build_store_attributes(opts.content_type.as_deref(), &opts.attributes),
-                ..Default::default()
-            };
-            if let Some(ov) = kms_override {
-                mp_opts.extensions.insert(ov);
-            }
-            match self.inner.put_multipart_opts(&location, mp_opts).await {
-                Ok(up) => up,
-                Err(object_store::Error::NotImplemented { .. }) if self.scheme == "file" => {
-                    self.inner.put_multipart(&location).await?
+            opts.if_none_match
+                .clone()
+                .map(MultipartCondition::IfNoneMatch)
+        };
+
+        let store_attributes =
+            build_store_attributes(opts.content_type.as_deref(), &opts.attributes);
+
+        let upload: Box<dyn MultipartUpload> = match condition.as_ref() {
+            Some(MultipartCondition::CreateOnly) if self.local_fs.is_some() => {
+                if self.exists(path).await? {
+                    return Err(StorageError::AlreadyExists {
+                        path: location.to_string(),
+                        message: "object already exists".to_string(),
+                    });
                 }
-                Err(err) => return Err(err.into()),
+                let local_fs = self.local_fs.as_ref().expect("checked Some above");
+                let dest = local_fs.path_to_filesystem(&location)?;
+                Box::new(LocalCreateOnlyUpload::open(location.clone(), dest).await?)
+            }
+            Some(MultipartCondition::CreateOnly) if self.scheme == "memory" => {
+                if self.exists(path).await? {
+                    return Err(StorageError::AlreadyExists {
+                        path: location.to_string(),
+                        message: "object already exists".to_string(),
+                    });
+                }
+                Box::new(MemoryConditionalUpload::new(
+                    Arc::clone(&self.inner),
+                    location.clone(),
+                    store_attributes,
+                    PutMode::Create,
+                ))
+            }
+            Some(MultipartCondition::IfMatch(expected_etag)) if self.scheme == "memory" => {
+                let _ = self.verify_existing_etag(&location, expected_etag).await?;
+                Box::new(MemoryConditionalUpload::new(
+                    Arc::clone(&self.inner),
+                    location.clone(),
+                    store_attributes,
+                    PutMode::Update(UpdateVersion {
+                        e_tag: Some(expected_etag.clone()),
+                        version: None,
+                    }),
+                ))
+            }
+            Some(cond) if self.scheme == "oci" => {
+                let mut mp_opts = PutMultipartOptions {
+                    attributes: store_attributes,
+                    ..Default::default()
+                };
+                mp_opts.extensions.insert(cond.clone());
+                self.inner.put_multipart_opts(&location, mp_opts).await?
+            }
+            Some(_) => {
+                return Err(StorageError::NotSupported(format!(
+                    "atomic conditional multipart upload is not supported for '{}' backend",
+                    self.scheme
+                )));
+            }
+            None => {
+                let mut mp_opts = PutMultipartOptions {
+                    attributes: store_attributes,
+                    ..Default::default()
+                };
+                if let Some(ov) = kms_override {
+                    mp_opts.extensions.insert(ov);
+                }
+                match self.inner.put_multipart_opts(&location, mp_opts).await {
+                    Ok(up) => up,
+                    Err(object_store::Error::NotImplemented { .. }) if self.scheme == "file" => {
+                        self.inner.put_multipart(&location).await?
+                    }
+                    Err(err) => return Err(err.into()),
+                }
             }
         };
 
@@ -1448,6 +1445,7 @@ impl ObjectStoreEngine {
             content_type: opts.content_type,
             attributes: opts.attributes,
             local_metadata: self.local_metadata.clone(),
+            condition,
             had_error: false,
         })
     }
@@ -1460,11 +1458,9 @@ impl ObjectStoreEngine {
         let mut session = self
             .create_multipart(path, PutConditionalOptions::default())
             .await?;
-        for chunk in parts {
-            if let Err(err) = session.write_chunk(chunk).await {
-                let _ = session.abort().await;
-                return Err(err);
-            }
+        if let Err(err) = session.write_chunks_concurrent(parts).await {
+            let _ = session.abort().await;
+            return Err(err);
         }
         session.complete_with_meta().await
     }

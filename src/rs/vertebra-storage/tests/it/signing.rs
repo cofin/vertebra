@@ -1434,3 +1434,58 @@ async fn test_gcs_v4_presigned_put_cmek_header_and_verification() {
         ));
     }
 }
+
+#[test]
+fn test_rsa_key_cache_repeated_gcs_and_invalid_pem_rejection() {
+    use _storage::signing::{
+        GcsSignConfig, GcsVerifyConfig, SigningError, sign_gcs_v4_url, verify_gcs_v4_url,
+    };
+
+    let now = 1_700_000_000;
+    let sign_cfg = GcsSignConfig {
+        bucket: "cache-bucket".to_string(),
+        service_account_email: "signer@project.iam.gserviceaccount.com".to_string(),
+        private_key_pem: Some(TEST_OCI_RSA_PEM.to_string()),
+        access_token: None,
+        endpoint: None,
+        kms_key_name: None,
+    };
+    let verify_cfg = GcsVerifyConfig {
+        bucket: "cache-bucket".to_string(),
+        service_account_email: "signer@project.iam.gserviceaccount.com".to_string(),
+        verify_key_pem: Some(TEST_OCI_RSA_PEM.to_string()),
+        access_key_id: None,
+        secret_access_key: None,
+        endpoint: None,
+        kms_key_name: None,
+    };
+
+    let first = sign_gcs_v4_url(&sign_cfg, "GET", "objects/a.bin", 600, now).expect("first sign");
+    let second = sign_gcs_v4_url(&sign_cfg, "GET", "objects/a.bin", 600, now).expect("second sign");
+    assert_eq!(first, second, "cached RSA signing must be deterministic");
+    assert!(verify_gcs_v4_url(&verify_cfg, "GET", &first, now + 10).expect("first verify"));
+    assert!(verify_gcs_v4_url(&verify_cfg, "GET", &second, now + 10).expect("second verify"));
+
+    for bad_pem in [
+        "",
+        "   ",
+        "-----BEGIN PRIVATE KEY-----\nnot-valid\n-----END PRIVATE KEY-----",
+    ] {
+        let bad_sign = GcsSignConfig {
+            private_key_pem: Some(bad_pem.to_string()),
+            ..sign_cfg.clone()
+        };
+        assert!(matches!(
+            sign_gcs_v4_url(&bad_sign, "GET", "objects/a.bin", 600, now),
+            Err(SigningError::InvalidKey(_))
+        ));
+        let bad_verify = GcsVerifyConfig {
+            verify_key_pem: Some(bad_pem.to_string()),
+            ..verify_cfg.clone()
+        };
+        assert!(matches!(
+            verify_gcs_v4_url(&bad_verify, "GET", &first, now + 10),
+            Err(SigningError::InvalidKey(_))
+        ));
+    }
+}
