@@ -20,7 +20,7 @@ from tools.benchmarks.adapters.base import (
     assert_free_threaded_gil_disabled,
     compare_adapter_reports,
     compute_adapter_case_stats,
-    format_adapter_report_bytes,
+    format_capture,
     parse_adapter_report_bytes,
     redact_target_uri,
     sample_async,
@@ -244,7 +244,7 @@ def main(argv: list[str] | None = None) -> int:
                 strict_free_threading=args.strict_free_threading,
             )
         )
-        encoded = format_adapter_report_bytes(report)
+        encoded = format_capture(report)
         if args.output is not None:
             args.output.parent.mkdir(parents=True, exist_ok=True)
             args.output.write_bytes(encoded + b"\n")

@@ -6,6 +6,7 @@ import math
 import os
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 import msgspec
@@ -157,6 +158,15 @@ def compare_baselines(
     return regressions
 
 
+def _newer(current: str, previous: str) -> bool:
+    try:
+        candidate = datetime.fromisoformat(current)
+        reference = datetime.fromisoformat(previous)
+    except (TypeError, ValueError):
+        return False
+    return candidate.tzinfo is not None and reference.tzinfo is not None and candidate > reference
+
+
 def compare_supplemental(reference: Path, candidate: Path, *, commit: str | None = None) -> list[str]:
     """Check each archived free-threaded and adapter workload with its original configuration."""
     failures: list[str] = []
@@ -178,7 +188,7 @@ def compare_supplemental(reference: Path, candidate: Path, *, commit: str | None
         metrics: tuple[str, ...]
         if commit is not None:
             timestamp = "timestamp" if path.name == "ft-summary.json" else "generated_at"
-            if after.get("commit") != commit or after.get(timestamp, "") <= before[timestamp]:
+            if after.get("commit") != commit or not _newer(after.get(timestamp, ""), before[timestamp]):
                 failures.append(f"Stale or mismatched report {current}")
                 continue
         if path.name == "ft-summary.json":
@@ -188,6 +198,11 @@ def compare_supplemental(reference: Path, candidate: Path, *, commit: str | None
             metrics = ("rps", "latency_p50_s", "latency_p95_s", "latency_p99_s")
         else:
             header = ("schema_version", "category", "engine", "gil_enabled")
+            if before.get("engine") == "local":
+                if not str(after.get("target_redacted", "")).startswith("file://"):
+                    failures.append(f"Incompatible storage backend {path.name}")
+            elif before.get("target_redacted") != after.get("target_redacted"):
+                failures.append(f"Incompatible target {path.name}")
             cases = "cases"
             identity = ("case", "driver", "driver_mode", "threads", "iterations", "gil_enabled")
             metrics = ("ops_per_sec", "median_ms", "p99_ms")
@@ -262,13 +277,14 @@ def check_command(args: argparse.Namespace, repo_root: Path) -> int:
 
     regressions = compare_baselines(baseline, current)
 
+    if current.commit in {"", "unknown", baseline.commit} or not _newer(current.timestamp, baseline.timestamp):
+        regressions.append("Expected a newer measurement from an independent candidate revision")
+
     supplemental = baseline_dir / args.baseline
     if supplemental.is_dir() or args.baseline == "pre-perf-20261219":
         candidate = (
             Path(args.current).with_suffix("") if args.current else repo_root / "tools/benchmarks/results/current"
         )
-        if baseline_file.resolve() == Path(args.current or ".").resolve() or current.commit == "unknown":
-            regressions.append("Expected an independent candidate revision")
         regressions.extend(compare_supplemental(supplemental, candidate, commit=current.commit))
 
     if regressions:

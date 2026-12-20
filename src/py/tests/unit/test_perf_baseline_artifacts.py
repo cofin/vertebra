@@ -1,5 +1,6 @@
 """Schema validation tests for pre-optimization release and free-threaded benchmark baselines."""
 
+import argparse
 import json
 import math
 import os
@@ -8,8 +9,14 @@ from typing import Final
 
 import msgspec
 import pytest
-from tools.benchmarks.adapters.base import parse_adapter_report_bytes
-from tools.benchmarks.baseline import BaselineRecord, compare_baselines, compare_supplemental, find_criterion_estimates
+from tools.benchmarks.adapters.base import format_adapter_report_bytes, parse_adapter_report_bytes
+from tools.benchmarks.baseline import (
+    BaselineRecord,
+    check_command,
+    compare_baselines,
+    compare_supplemental,
+    find_criterion_estimates,
+)
 
 REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[4]
 BASELINES_DIR: Final[Path] = REPO_ROOT / "tools" / "benchmarks" / "baselines"
@@ -152,3 +159,20 @@ def test_supplemental_reports_require_all_cases(tmp_path: Path) -> None:
     assert compare_supplemental(SUBDIR_BASELINES_PATH, tmp_path)
     assert compare_supplemental(SUBDIR_BASELINES_PATH, SUBDIR_BASELINES_PATH, commit="other")
     assert compare_supplemental(tmp_path, SUBDIR_BASELINES_PATH)
+
+
+def test_offline_check_rejects_reused_report(tmp_path: Path) -> None:
+    """Reject identical input even for a baseline without supplemental reports."""
+    directory = tmp_path / "tools/benchmarks/baselines"
+    directory.mkdir(parents=True)
+    report = directory / "ordinary.json"
+    report.write_bytes(CORE_BASELINE_PATH.read_bytes())
+    assert check_command(argparse.Namespace(baseline="ordinary", current=str(report)), tmp_path) == 1
+
+
+def test_adapter_roundtrip_preserves_measurement_revision() -> None:
+    """Loading old reports cannot attribute their measurements to this checkout."""
+    historic = parse_adapter_report_bytes((SUBDIR_BASELINES_PATH / "sql-sqlite.json").read_bytes())
+    assert historic.commit is None
+    for report in (historic, msgspec.structs.replace(historic, commit="original")):
+        assert parse_adapter_report_bytes(format_adapter_report_bytes(report)) == report

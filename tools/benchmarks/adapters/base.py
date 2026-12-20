@@ -40,6 +40,7 @@ __all__ = (
     "compute_adapter_case_stats",
     "detect_gil_enabled",
     "format_adapter_report_bytes",
+    "format_capture",
     "from_postgres_report",
     "parse_adapter_report_bytes",
     "redact_target_uri",
@@ -74,6 +75,7 @@ class AdapterBenchmarkReport(msgspec.Struct, frozen=True, gc=False):
     target_redacted: str
     gil_enabled: bool | None
     cases: tuple[AdapterBenchmarkCase, ...]
+    commit: str | None = None
 
 
 class AdapterComparisonOutcome(msgspec.Struct, frozen=True, gc=False):
@@ -248,12 +250,16 @@ def redact_target_uri(uri: str) -> str:
     return urlunsplit((parsed.scheme, redacted_netloc, parsed.path, "", ""))
 
 
+def format_capture(report: AdapterBenchmarkReport) -> bytes:
+    """Attach the current checkout revision only to newly captured measurements."""
+    commit = get_git_commit(Path(__file__).resolve().parents[3])
+    return format_adapter_report_bytes(msgspec.structs.replace(report, commit=commit))
+
+
 def format_adapter_report_bytes(report: AdapterBenchmarkReport) -> bytes:
     """Serialize `AdapterBenchmarkReport` as UTF-8 JSON bytes after strict schema validation."""
     _validate_adapter_report(report)
-    payload = msgspec.to_builtins(report)
-    payload["commit"] = get_git_commit(Path(__file__).resolve().parents[3])
-    return encode_json_bytes(payload)
+    return encode_json_bytes(report)
 
 
 def parse_adapter_report_bytes(payload: bytes | str) -> AdapterBenchmarkReport:

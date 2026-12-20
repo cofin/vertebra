@@ -12,7 +12,7 @@ from tools.benchmarks.adapters.base import (
     AdapterBenchmarkReport,
     DriverMode,
     compare_adapter_reports,
-    format_adapter_report_bytes,
+    format_capture,
     parse_adapter_report_bytes,
 )
 from tools.benchmarks.adapters.sql.advanced_alchemy import capture_advanced_alchemy_report
@@ -54,7 +54,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
         report = asyncio.run(_dispatch_capture(args))
-        encoded = format_adapter_report_bytes(report)
+        encoded = format_capture(report)
         if args.output is not None:
             args.output.parent.mkdir(parents=True, exist_ok=True)
             args.output.write_bytes(encoded + b"\n")
