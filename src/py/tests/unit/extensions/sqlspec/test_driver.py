@@ -3146,3 +3146,175 @@ def test_driver_exception_mapping_and_arrow_helpers() -> None:
     batch_out, batch_rows = _arrow_cursor_to_pyarrow(table, "batch")
     assert isinstance(batch_out, pa.RecordBatch)
     assert batch_rows == 3
+
+    empty_table = pa.table({"id": pa.array([], type=pa.int64())})
+    empty_batch, empty_rows = _arrow_cursor_to_pyarrow(empty_table, "batch")
+    assert isinstance(empty_batch, pa.Table)
+    assert empty_batch.num_rows == 0
+    assert empty_rows == 0
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_fused_provide_session_and_custom_context_fallback(mode: Literal["sync", "async"]) -> None:
+    """Standard session contexts fuse connection acquisition; custom __enter__ overrides fall back cleanly."""
+    cfg_cls = SQLiteSyncConfig if mode == "sync" else SQLiteAsyncConfig
+    cfg: Any = cfg_cls(path=":memory:", share_pool=False)
+    try:
+        session_cm = cfg.provide_session()
+        async with enter_context(mode, session_cm) as session:
+            assert session_cm._fused is True
+            assert session_cm._conn_ctx is None
+            assert await settle(mode, session.select_value("SELECT 1")) == 1
+    finally:
+        await settle(mode, cfg.close())
+
+    entered_custom = False
+    if mode == "sync":
+
+        class _CustomSyncConnCtx(_AdapterSyncConnectionContext[Any]):
+            def __enter__(self) -> Any:
+                nonlocal entered_custom
+                entered_custom = True
+                return super().__enter__()
+
+        class _CustomSyncSessionCtx(_AdapterSyncSessionContext[Any]):
+            _connection_context_type = _CustomSyncConnCtx
+
+        custom_cfg: Any = SQLiteSyncConfig(path=":memory:", share_pool=False)
+        custom_cm: Any = _CustomSyncSessionCtx(custom_cfg)
+    else:
+
+        class _CustomAsyncConnCtx(_AdapterAsyncConnectionContext[Any]):
+            async def __aenter__(self) -> Any:
+                nonlocal entered_custom
+                entered_custom = True
+                return await super().__aenter__()
+
+        class _CustomAsyncSessionCtx(_AdapterAsyncSessionContext[Any]):
+            _connection_context_type = _CustomAsyncConnCtx
+
+        custom_cfg = SQLiteAsyncConfig(path=":memory:", share_pool=False)
+        custom_cm = _CustomAsyncSessionCtx(custom_cfg)
+
+    try:
+        async with enter_context(mode, custom_cm) as session:
+            assert custom_cm._fused is False
+            assert custom_cm._conn_ctx is not None
+            assert entered_custom is True
+            assert await settle(mode, session.select_value("SELECT 2")) == 2
+    finally:
+        await settle(mode, custom_cfg.close())
+
+
+def test_initialized_connections_lock_free_concurrent_and_recycled_ids() -> None:
+    """Lock-free InitializedConnections handles concurrent adds and rejects recycled object addresses."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    class _WeakConn:
+        pass
+
+    tracker = InitializedConnections()
+    conns = [_WeakConn() for _ in range(64)]
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(tracker.add, conns))
+
+    assert len(tracker) == 64
+    assert all(conn in tracker for conn in conns)
+
+    ephemeral = _WeakConn()
+    tracker.add(ephemeral)
+    assert ephemeral in tracker
+    del ephemeral
+    gc.collect()
+    assert len(tracker) == 64
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_no_tx_commit_short_circuit_and_active_session_handle(mode: Literal["sync", "async"]) -> None:
+    """commit() skips FFI strictly when in_transaction is False and still runs when True or absent."""
+    from vertebra.extensions.sqlspec.native import _ActiveSessionHandle, _resolve_binding
+    from vertebra.framework.di import DIContext, DIRegistry
+
+    commit_calls: list[str] = []
+
+    class _ConnFlag:
+        def __init__(self, label: str, in_tx: Any) -> None:
+            self._label = label
+            if in_tx is not None:
+                self.in_transaction = in_tx
+
+        def commit(self) -> Any:
+            commit_calls.append(self._label)
+            if mode == "async":
+
+                async def _done() -> None:
+                    return None
+
+                return _done()
+            return None
+
+    driver_cls = BaseSyncDriver if mode == "sync" else BaseAsyncDriver
+    await settle(mode, driver_cls(_ConnFlag("false", False)).commit())
+    await settle(mode, driver_cls(_ConnFlag("true", True)).commit())
+    await settle(mode, driver_cls(_ConnFlag("absent", None)).commit())
+    assert commit_calls == ["true", "absent"]
+
+    handle_commits: list[bool] = []
+
+    class _StubSession:
+        def commit(self) -> Any:
+            handle_commits.append(True)
+            if mode == "async":
+
+                async def _done() -> None:
+                    return None
+
+                return _done()
+            return None
+
+        def rollback(self) -> Any:
+            return None
+
+    cfg: Any = (
+        SQLiteSyncConfig(path=":memory:", share_pool=False)
+        if mode == "sync"
+        else SQLiteAsyncConfig(path=":memory:", share_pool=False)
+    )
+    binding = _resolve_binding(cfg)
+
+    def _sync_exit(*_args: Any) -> None:
+        return None
+
+    async def _async_exit(*_args: Any) -> None:
+        return None
+
+    handle = _ActiveSessionHandle(
+        binding,
+        _StubSession(),
+        _sync_exit if mode == "sync" else _async_exit,
+        transactional=True,
+    )
+    scope = DIContext(DIRegistry())
+    if mode == "sync":
+        handle.close(scope, None)
+    else:
+        await handle.aclose(scope, None)
+    assert handle_commits == [True]
+
+
+def test_callable_accepts_param_var_keyword_and_on_error() -> None:
+    """BaseSyncDriver._callable_accepts_param honors allow_var_keyword and on_error."""
+
+    def _plain(a: int) -> int:
+        return a
+
+    def _with_kwargs(a: int, **kwargs: Any) -> Any:
+        return (a, kwargs)
+
+    assert BaseSyncDriver._callable_accepts_param(_plain, "a") is True
+    assert BaseSyncDriver._callable_accepts_param(_plain, "missing") is False
+    assert BaseSyncDriver._callable_accepts_param(_with_kwargs, "missing") is False
+    assert BaseSyncDriver._callable_accepts_param(_with_kwargs, "missing", allow_var_keyword=True) is True
+    assert BaseSyncDriver._callable_accepts_param(cast("Any", 123), "x", on_error=False) is False
+    assert BaseSyncDriver._callable_accepts_param(cast("Any", 123), "x", on_error=True) is True

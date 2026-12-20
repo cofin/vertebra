@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, Any, Literal, cast, overload
 import msgspec
 from msgspec.inspect import is_struct_type
 from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase, parameter_values_need_processing
+from sqlspec.driver._common import _CLOSED_CONNECTION
+from sqlspec.driver._stream import _CLOSED_CONNECTION_MESSAGE
 from sqlspec.exceptions import ImproperConfigurationError, MultipleResultsFoundError, NotFoundError
 from sqlspec.utils.type_guards import is_statement_filter
 
@@ -144,6 +146,13 @@ def _resolve_fast_seq_params(parameters: tuple[Any, ...]) -> tuple[Any, ...] | l
     return parameters
 
 
+def _is_fast_struct_type(schema_type: Any) -> bool:
+    """Return True for ``msgspec.Struct`` subclasses before falling back to ``is_struct_type``."""
+    if isinstance(schema_type, type) and issubclass(schema_type, msgspec.Struct):
+        return True
+    return is_struct_type(schema_type)
+
+
 def _driver_has_active_observability(driver: Any) -> bool:
     runtime = driver._observability
     if runtime is None:
@@ -152,6 +161,48 @@ def _driver_has_active_observability(driver: Any) -> bool:
         driver._has_active_observability = not runtime.is_idle
         driver._observability_generation = runtime.hook_generation
     return bool(driver._has_active_observability)
+
+
+def lookup_projection_cache_hit(
+    driver: Any,
+    statement: Any,
+    parameters: tuple[Any, ...],
+    statement_config: "StatementConfig | None",
+    kwargs: dict[str, Any],
+    *,
+    require_returns_rows: bool,
+) -> tuple[str, tuple[Any, ...] | list[Any], Any] | None:
+    """Look up a warm ``_stmt_cache`` entry for projection, wire, or Arrow fast paths."""
+    if (
+        not driver._stmt_cache_enabled
+        or type(statement) is not str
+        or bool(kwargs)
+        or (statement_config is not None and statement_config is not driver.statement_config)
+        or driver.statement_config.enable_sqlcommenter
+    ):
+        return None
+    seq_params = _resolve_fast_seq_params(parameters)
+    if seq_params is None:
+        return None
+    cached = driver._stmt_cache.get(statement)
+    if (
+        cached is None
+        or not cached.simple_wire_fast_path
+        or (require_returns_rows and not cached.operation_profile.returns_rows)
+        or cached.param_count != len(seq_params)
+    ):
+        return None
+    if seq_params:
+        passthrough = driver._cache_holder.passthrough_types
+        if (len(seq_params) != 1 or type(seq_params[0]) not in passthrough) and parameter_values_need_processing(
+            seq_params, driver.statement_config.parameter_config.type_coercion_map, passthrough_types=passthrough
+        ):
+            return None
+    if _driver_has_active_observability(driver):
+        return None
+    if driver.connection is _CLOSED_CONNECTION:
+        raise ImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
+    return (cached.compiled_sql, seq_params, cached)
 
 
 def _prepare_raw_select_hit(
@@ -163,7 +214,7 @@ def _prepare_raw_select_hit(
     kwargs: dict[str, Any],
 ) -> tuple[Callable[..., Any], tuple[Any, ...] | list[Any], Any, Any] | None:
     raw_executor = driver._raw_select_executor
-    raw_state = driver._raw_select_state
+    raw_state = driver._cache_hit_state
     if raw_executor is None or raw_state is None:
         return None
     if (
@@ -194,9 +245,8 @@ def _prepare_raw_select_hit(
             return None
     if _driver_has_active_observability(driver):
         return None
-    if type(driver.connection).__name__ == "_ClosedConnection":
-        msg = "Session connection is closed; open a new session or use a pooling config before executing queries."
-        raise ImproperConfigurationError(msg)
+    if driver.connection is _CLOSED_CONNECTION:
+        raise ImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
     return (raw_executor, seq_params, cached, raw_state)
 
 
@@ -204,7 +254,10 @@ class SyncProjection(SyncDriverAdapterBase):
     """Shared SQLSpec projections for native and broker sessions."""
 
     __slots__ = ()
-    _raw_select_state: Any = None
+
+    def _cache_hit_owner(self) -> type[SyncDriverAdapterBase]:
+        """Return the driver class whose ``execute`` identity guards raw-select fast paths."""
+        return SyncProjection
 
     @overload
     def execute(
@@ -278,7 +331,7 @@ class SyncProjection(SyncDriverAdapterBase):
         kwargs: dict[str, Any],
     ) -> tuple[list[Any], list[str], Literal["tuple"]] | None:
         prepared = _prepare_raw_select_hit(
-            self, SyncProjection.execute, statement, parameters, statement_config, kwargs
+            self, self._cache_hit_owner().execute, statement, parameters, statement_config, kwargs
         )
         if prepared is None:
             return None
@@ -337,7 +390,7 @@ class SyncProjection(SyncDriverAdapterBase):
         **kwargs: Any,
     ) -> list[Any]:
         """Select all matching rows."""
-        if schema_type is None or not is_struct_type(schema_type):
+        if schema_type is None or not _is_fast_struct_type(schema_type):
             return super().select(
                 statement,
                 *parameters,
@@ -392,7 +445,7 @@ class SyncProjection(SyncDriverAdapterBase):
         **kwargs: Any,
     ) -> Any:
         """Select exactly one row."""
-        if schema_type is None or not is_struct_type(schema_type):
+        if schema_type is None or not _is_fast_struct_type(schema_type):
             return super().select_one(
                 statement,
                 *parameters,
@@ -437,7 +490,7 @@ class SyncProjection(SyncDriverAdapterBase):
         **kwargs: Any,
     ) -> Any | None:
         """Select at most one row."""
-        if schema_type is None or not is_struct_type(schema_type):
+        if schema_type is None or not _is_fast_struct_type(schema_type):
             return super().select_one_or_none(
                 statement,
                 *parameters,
@@ -468,7 +521,10 @@ class AsyncProjection(AsyncDriverAdapterBase):
     """Shared SQLSpec projections for native and broker sessions."""
 
     __slots__ = ()
-    _raw_select_state: Any = None
+
+    def _cache_hit_owner(self) -> type[AsyncDriverAdapterBase]:
+        """Return the driver class whose ``execute`` identity guards raw-select fast paths."""
+        return AsyncProjection
 
     @overload
     async def execute(
@@ -542,7 +598,7 @@ class AsyncProjection(AsyncDriverAdapterBase):
         kwargs: dict[str, Any],
     ) -> tuple[list[Any], list[str], Literal["tuple"]] | None:
         prepared = _prepare_raw_select_hit(
-            self, AsyncProjection.execute, statement, parameters, statement_config, kwargs
+            self, self._cache_hit_owner().execute, statement, parameters, statement_config, kwargs
         )
         if prepared is None:
             return None
@@ -601,7 +657,7 @@ class AsyncProjection(AsyncDriverAdapterBase):
         **kwargs: Any,
     ) -> list[Any]:
         """Select all matching rows."""
-        if schema_type is None or not is_struct_type(schema_type):
+        if schema_type is None or not _is_fast_struct_type(schema_type):
             return await super().select(
                 statement,
                 *parameters,
@@ -656,7 +712,7 @@ class AsyncProjection(AsyncDriverAdapterBase):
         **kwargs: Any,
     ) -> Any:
         """Select exactly one row."""
-        if schema_type is None or not is_struct_type(schema_type):
+        if schema_type is None or not _is_fast_struct_type(schema_type):
             return await super().select_one(
                 statement,
                 *parameters,
@@ -701,7 +757,7 @@ class AsyncProjection(AsyncDriverAdapterBase):
         **kwargs: Any,
     ) -> Any | None:
         """Select at most one row."""
-        if schema_type is None or not is_struct_type(schema_type):
+        if schema_type is None or not _is_fast_struct_type(schema_type):
             return await super().select_one_or_none(
                 statement,
                 *parameters,

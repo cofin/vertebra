@@ -1725,6 +1725,166 @@ def test_routing_off_registers_no_middleware_hooks_or_routing_provider(
     assert not app_config.before_send
     assert not app_config.after_exception
     assert "db_routing" not in app_config.dependencies
+    if not disable_with_replicas:
+        assert cfg.supports_read_routing is False
+
+
+@pytest.mark.parametrize(
+    "config_factory",
+    [
+        pytest.param(
+            lambda: _import_adapter_config("sqlite", "SQLiteSyncConfig")(path=":memory:", share_pool=False),
+            id="sqlite-sync",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("sqlite", "SQLiteAsyncConfig")(path=":memory:", share_pool=False),
+            id="sqlite-async",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("duckdb", "DuckDBSyncConfig")(path=":memory:", share_pool=False),
+            id="duckdb-sync",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("duckdb", "DuckDBAsyncConfig")(path=":memory:", share_pool=False),
+            id="duckdb-async",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("postgres", "PostgresSyncConfig")(
+                dsn="postgresql://user@localhost:5432/app", share_pool=False
+            ),
+            id="postgres-sync",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("postgres", "PostgresAsyncConfig")(
+                dsn="postgresql://user@localhost:5432/app", share_pool=False
+            ),
+            id="postgres-async",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("mysql", "MySQLSyncConfig")(
+                dsn="mysql://user@localhost:3306/app", share_pool=False
+            ),
+            id="mysql-sync",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("mysql", "MySQLAsyncConfig")(
+                dsn="mysql://user@localhost:3306/app", share_pool=False
+            ),
+            id="mysql-async",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("mssql", "MSSQLSyncConfig")(
+                dsn="mssql://user@localhost:1433/app", share_pool=False
+            ),
+            id="mssql-sync",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("mssql", "MSSQLAsyncConfig")(
+                dsn="mssql://user@localhost:1433/app", share_pool=False
+            ),
+            id="mssql-async",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("oracle", "OracleSyncConfig")(
+                dsn="oracle://user@localhost:1521/orclpdb1", share_pool=False
+            ),
+            id="oracle-sync",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("oracle", "OracleAsyncConfig")(
+                dsn="oracle://user@localhost:1521/orclpdb1", share_pool=False
+            ),
+            id="oracle-async",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("db2", "DB2SyncConfig")(
+                dsn="db2://user:pass@localhost:50000/app", share_pool=False
+            ),
+            id="db2-sync",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("db2", "DB2AsyncConfig")(
+                dsn="db2://user:pass@localhost:50000/app", share_pool=False
+            ),
+            id="db2-async",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("sybase", "SybaseSyncConfig")(
+                dsn="sybase://user:pass@localhost:5000/app", share_pool=False
+            ),
+            id="sybase-sync",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("sybase", "SybaseAsyncConfig")(
+                dsn="sybase://user:pass@localhost:5000/app", share_pool=False
+            ),
+            id="sybase-async",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("databricks", "DatabricksSyncConfig")(
+                server_hostname="example.cloud.databricks.com",
+                http_path="/sql/1.0/warehouses/test",
+                access_token="dapi-placeholder",
+                share_pool=False,
+            ),
+            id="databricks-sync",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("databricks", "DatabricksAsyncConfig")(
+                server_hostname="example.cloud.databricks.com",
+                http_path="/sql/1.0/warehouses/test",
+                access_token="dapi-placeholder",
+                share_pool=False,
+            ),
+            id="databricks-async",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("bigquery", "BigQuerySyncConfig")(project_id="proj", share_pool=False),
+            id="bigquery-sync",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("bigquery", "BigQueryAsyncConfig")(project_id="proj", share_pool=False),
+            id="bigquery-async",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("spanner", "SpannerSyncConfig")(
+                project_id="proj", instance_id="inst", database_id="db", share_pool=False
+            ),
+            id="spanner-sync",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("spanner", "SpannerAsyncConfig")(
+                project_id="proj", instance_id="inst", database_id="db", share_pool=False
+            ),
+            id="spanner-async",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("datafusion", "DataFusionSyncConfig")(share_pool=False),
+            id="datafusion-sync",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("datafusion", "DataFusionAsyncConfig")(share_pool=False),
+            id="datafusion-async",
+        ),
+    ],
+)
+def test_all_vertebra_adapters_zero_replicas_register_no_routing_middleware(
+    config_factory: Any,
+) -> None:
+    """All 12 Vertebra sync/async adapters yield supports_read_routing=False and zero middleware without replicas."""
+    cfg = config_factory()
+    assert cfg.supports_read_routing is False
+    plugin = SQLSpecPlugin(cfg)
+    app_config = plugin.on_app_init(AppConfig())
+    assert not app_config.middleware
+    assert "db_routing" not in app_config.dependencies
+
+
+def _import_adapter_config(adapter: str, attr: str) -> Any:
+    import importlib
+
+    module = importlib.import_module(f"vertebra.extensions.sqlspec.adapters.{adapter}.config")
+    return getattr(module, attr)
 
 
 @pytest.mark.parametrize("is_async", [False, True])

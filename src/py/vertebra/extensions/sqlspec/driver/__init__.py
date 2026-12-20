@@ -1,5 +1,9 @@
 """Template-method SQLSpec dispatch bases and shared configuration wrappers over Vertebra drivers."""
 
+from vertebra.extensions.sqlspec.driver._helpers import (
+    callable_accepts_param,
+    map_native_database_exception,
+)
 from vertebra.extensions.sqlspec.driver.base import (
     BaseAsyncDriver,
     BaseSyncDriver,
@@ -82,5 +86,7 @@ __all__ = (
     "LazyStoreAttr",
     "SyncAdapterConfig",
     "build_cached_statement_config",
+    "callable_accepts_param",
+    "map_native_database_exception",
     "native_statement_config",
 )
