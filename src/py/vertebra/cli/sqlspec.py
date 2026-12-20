@@ -118,7 +118,7 @@ def _resolve_config_paths(raw_paths: str) -> list[Any]:
                 configs.append(resolved)
         return configs
     finally:
-        if cwd_added and cwd in sys.path and sys.path[0] == cwd:
+        if cwd_added and cwd in sys.path:
             sys.path.remove(cwd)
 
 

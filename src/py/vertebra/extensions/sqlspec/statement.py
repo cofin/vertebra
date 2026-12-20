@@ -1,10 +1,9 @@
 """Isolated statement configurations shared by adapter cores and drivers."""
 
-import threading
 from collections.abc import Callable, Collection, Mapping
 from copy import copy, deepcopy
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Final, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from sqlspec.core import ParameterStyle, ParameterStyleConfig, StatementConfig, build_statement_config_from_profile
 from sqlspec.core.cache import get_cache_config
@@ -15,9 +14,6 @@ if TYPE_CHECKING:
     from sqlspec.core import DriverParameterProfile
 
 __all__ = ("build_cached_statement_config", "native_statement_config")
-
-
-_STATEMENT_CONFIG_LOCK: Final = threading.RLock()
 
 
 class _StatementTemplate(NamedTuple):
@@ -74,9 +70,7 @@ def build_cached_statement_config(
         and not extra_overrides
         and _can_cache_key(profile)
     ):
-        with _STATEMENT_CONFIG_LOCK:
-            template = _profile_template(dialect, profile, caching)
-        return template.build()
+        return _profile_template(dialect, profile, caching).build()
 
     parameters: dict[str, Any] = {}
     if custom_type_coercions is not None:
@@ -156,19 +150,17 @@ def native_statement_config(
 
     coercions = tuple(type_coercion_map.items()) if type_coercion_map else ()
     if not overrides and _can_cache_key(coercions):
-        with _STATEMENT_CONFIG_LOCK:
-            template = _native_template(
-                dialect,
-                parameter_style,
-                default_style,
-                frozenset(supported_styles),
-                frozenset(supported_execution_styles),
-                preserve_parameter_format,
-                allow_mixed_parameter_styles,
-                coercions,
-                caching,
-            )
-        return template.build()
+        return _native_template(
+            dialect,
+            parameter_style,
+            default_style,
+            frozenset(supported_styles),
+            frozenset(supported_execution_styles),
+            preserve_parameter_format,
+            allow_mixed_parameter_styles,
+            coercions,
+            caching,
+        ).build()
     if "parameter_config" not in overrides:
         overrides["parameter_config"] = ParameterStyleConfig(
             default_parameter_style=default_style,

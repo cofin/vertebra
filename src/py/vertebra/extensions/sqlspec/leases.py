@@ -3,7 +3,7 @@
 import inspect
 import os
 from collections.abc import Awaitable
-from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, cast
 
 from vertebra.db.driver import InterfaceError
 from vertebra.extensions.broker import (
@@ -82,12 +82,18 @@ def extract_lease_coords(
         return (0, 0) if next_generation is None else (0, next_generation())
     if isinstance(lease, tuple) and len(lease) >= 2:
         return int(lease[0]), int(lease[1])
-    if isinstance(lease, (SyncConnectionLease, AsyncConnectionLease, _HasSlotGeneration)):
+    if isinstance(lease, (SyncConnectionLease, AsyncConnectionLease)):
         slot_idx = int(lease.slot_index)
         generation = int(lease.generation)
     else:
-        slot_idx = 0
-        generation = 0
+        raw_slot = getattr(lease, "slot_index", None)
+        raw_gen = getattr(lease, "generation", None)
+        if raw_slot is not None and raw_gen is not None:
+            slot_idx = int(raw_slot)
+            generation = int(raw_gen)
+        else:
+            slot_idx = 0
+            generation = 0
     if next_generation is not None:
         if generation <= 0:
             generation = next_generation()
@@ -133,10 +139,12 @@ async def acquire_lease_async(
         Acquired lease object or coordinate tuple.
     """
     pid = worker_pid if worker_pid > 0 else os.getpid()
-    if isinstance(broker, AsyncBrokerTransport) or _is_async_callable(broker.acquire):
-        return await cast("AsyncBrokerLeaseSource", broker).acquire(bind_key=pool_name, worker_id=pid)
+    if isinstance(broker, AsyncBrokerTransport):
+        return await broker.acquire(bind_key=pool_name, worker_id=pid)
     if isinstance(broker, SyncBrokerTransport):
         return await SyncPool.default().submit_async(broker.acquire, bind_key=pool_name, worker_id=pid)
+    if _is_async_callable(broker.acquire):
+        return await cast("AsyncBrokerLeaseSource", broker).acquire(bind_key=pool_name, worker_id=pid)
     res: Any = await SyncPool.default().submit_async(broker.acquire, bind_key=pool_name, worker_id=pid)
     return await res if isinstance(res, Awaitable) else res
 
@@ -189,7 +197,11 @@ async def quarantine_lease_async(
     if lease_arg is None or _is_lease_quarantined(lease) or broker is None:
         return
     try:
-        if isinstance(broker, AsyncBrokerTransport) or _is_async_callable(broker.quarantine):
+        if isinstance(broker, AsyncBrokerTransport):
+            await broker.quarantine(lease_arg)
+        elif isinstance(broker, SyncBrokerTransport):
+            await SyncPool.default().submit_async(broker.quarantine, lease_arg)
+        elif _is_async_callable(broker.quarantine):
             await cast("AsyncBrokerLeaseSource", broker).quarantine(lease_arg)
         else:
             res = await SyncPool.default().submit_async(broker.quarantine, lease_arg)
@@ -223,11 +235,13 @@ def release_lease(
     if isinstance(lease, AsyncConnectionLease):
         lease.release_sync()
         return
-    if isinstance(lease, _SyncTeardownLease):
-        lease.release_sync()
+    release_sync_fn = getattr(lease, "release_sync", None)
+    if callable(release_sync_fn):
+        release_sync_fn()
         return
-    if isinstance(lease, _ReleasableLease):
-        lease.release()
+    release_fn = getattr(lease, "release", None)
+    if callable(release_fn):
+        release_fn()
         return
     if broker is None:
         return
@@ -262,11 +276,16 @@ async def release_lease_async(
     if isinstance(lease, SyncConnectionLease):
         await SyncPool.default().submit_async(lease.release)
         return
-    if isinstance(lease, _ReleasableLease):
-        if _is_async_callable(lease.release):
-            await lease.release()
+    release_sync_fn: Any = getattr(lease, "release_sync", None)
+    if callable(release_sync_fn):
+        await SyncPool.default().submit_async(release_sync_fn)
+        return
+    release_fn: Any = getattr(lease, "release", None)
+    if callable(release_fn):
+        if _is_async_callable(release_fn):
+            await cast("Any", release_fn)()
             return
-        res = await SyncPool.default().submit_async(lease.release)
+        res = await SyncPool.default().submit_async(release_fn)
         if isinstance(res, Awaitable):
             await res
         return
@@ -279,37 +298,6 @@ async def release_lease_async(
         await SyncPool.default().submit_async(broker.release, f"{slot_idx}:{generation}")
 
 
-@runtime_checkable
-class _HasSlotGeneration(Protocol):
-    """Structural contract for custom leases exposing slot and generation coordinates."""
-
-    slot_index: int
-    generation: int
-
-
-@runtime_checkable
-class _QuarantinableLease(Protocol):
-    """Structural contract for custom leases exposing a ``quarantined`` state flag."""
-
-    quarantined: bool
-
-
-@runtime_checkable
-class _SyncTeardownLease(Protocol):
-    """Structural contract for custom leases exposing synchronous teardown via ``release_sync()``."""
-
-    def release_sync(self) -> Any:
-        """Release the lease synchronously."""
-
-
-@runtime_checkable
-class _ReleasableLease(Protocol):
-    """Structural contract for custom leases exposing ``release()``."""
-
-    def release(self) -> Any:
-        """Release the lease."""
-
-
 def _is_async_callable(fn: Any) -> bool:
     """Return True when ``fn`` is a coroutine function or callable with an async ``__call__``."""
     return inspect.iscoroutinefunction(fn) or (callable(fn) and inspect.iscoroutinefunction(type(fn).__call__))
@@ -317,6 +305,8 @@ def _is_async_callable(fn: Any) -> bool:
 
 def _is_lease_quarantined(lease: Any) -> bool:
     """Return True when ``lease`` is already marked quarantined."""
+    if lease is None:
+        return False
     if isinstance(lease, (SyncConnectionLease, AsyncConnectionLease)):
         return lease.quarantined
-    return isinstance(lease, _QuarantinableLease) and bool(lease.quarantined)
+    return bool(getattr(lease, "quarantined", False))

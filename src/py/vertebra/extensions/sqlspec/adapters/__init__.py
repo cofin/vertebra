@@ -1,6 +1,7 @@
 """Lazy PEP 562 public exports for Vertebra SQLSpec database adapters."""
 
-from typing import TYPE_CHECKING, Final
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, Final
 
 from vertebra.utils.module_loader import lazy_exports
 
@@ -534,81 +535,95 @@ __all__ = (
     "sqlspec_dialect_name",
 )
 
+def lazy_exports_from_submodules(
+    module_name: str,
+    exports: tuple[str, ...],
+    groups: Mapping[str, tuple[str, ...]],
+    *,
+    prefix_groups: tuple[tuple[str, str], ...] = (),
+) -> tuple[Any, Any]:
+    """Build PEP 562 ``(__getattr__, __dir__)`` hooks from submodule-grouped export tuples."""
+    export_map: dict[str, tuple[str, str]] = {}
+    if prefix_groups:
+        for name in exports:
+            for prefix, target in prefix_groups:
+                if name.startswith(prefix):
+                    resolved = f"{module_name}{target}" if target.startswith(".") else target
+                    export_map[name] = (resolved, name)
+                    break
+    for submodule, names in groups.items():
+        resolved = f"{module_name}{submodule}" if submodule.startswith(".") else submodule
+        for name in names:
+            export_map[name] = (resolved, name)
+    return lazy_exports(module_name, exports, export_map)
+
+
 _ENGINE_PREFIXES: Final[tuple[tuple[str, str], ...]] = (
-    ("BigQuery", "vertebra.extensions.sqlspec.adapters.bigquery"),
-    ("DB2", "vertebra.extensions.sqlspec.adapters.db2"),
-    ("DataFusion", "vertebra.extensions.sqlspec.adapters.datafusion"),
-    ("Databricks", "vertebra.extensions.sqlspec.adapters.databricks"),
-    ("DuckDB", "vertebra.extensions.sqlspec.adapters.duckdb"),
-    ("MSSQL", "vertebra.extensions.sqlspec.adapters.mssql"),
-    ("MySQL", "vertebra.extensions.sqlspec.adapters.mysql"),
-    ("Oracle", "vertebra.extensions.sqlspec.adapters.oracle"),
-    ("Postgres", "vertebra.extensions.sqlspec.adapters.postgres"),
-    ("SQLite", "vertebra.extensions.sqlspec.adapters.sqlite"),
-    ("Spanner", "vertebra.extensions.sqlspec.adapters.spanner"),
-    ("Spangres", "vertebra.extensions.sqlspec.adapters.spanner"),
-    ("Sybase", "vertebra.extensions.sqlspec.adapters.sybase"),
+    ("BigQuery", ".bigquery"),
+    ("DB2", ".db2"),
+    ("DataFusion", ".datafusion"),
+    ("Databricks", ".databricks"),
+    ("DuckDB", ".duckdb"),
+    ("MSSQL", ".mssql"),
+    ("MySQL", ".mysql"),
+    ("Oracle", ".oracle"),
+    ("Postgres", ".postgres"),
+    ("SQLite", ".sqlite"),
+    ("Spanner", ".spanner"),
+    ("Spangres", ".spanner"),
+    ("Sybase", ".sybase"),
 )
 
-_EXPLICIT_EXPORTS: Final[dict[str, str]] = {
-    "ARROW_MIN_ROWS": "vertebra.extensions.sqlspec.adapters.duckdb",
-    "ArrowCursor": "vertebra.db.arrow",
-    "AsyncAdapterConfig": "vertebra.extensions.sqlspec.driver",
-    "AsyncAlloyDBDialer": "vertebra.db.cloud.gcp",
-    "AsyncCloudSQLDialer": "vertebra.db.cloud.gcp",
-    "BIGQUERY_STATEMENT_CONFIG": "vertebra.extensions.sqlspec.adapters.bigquery",
-    "BaseAsyncDriver": "vertebra.extensions.sqlspec.driver",
-    "BaseSyncDriver": "vertebra.extensions.sqlspec.driver",
-    "DEFAULT_SPANNER_SCOPES": "vertebra.extensions.sqlspec.adapters.spanner",
-    "DUCKDB_COPY_FILENAME_FOLLOWS_QUERY": "vertebra.extensions.sqlspec.adapters.duckdb",
-    "SyncAdapterConfig": "vertebra.extensions.sqlspec.driver",
-    "SyncAlloyDBDialer": "vertebra.db.cloud.gcp",
-    "SyncCloudSQLDialer": "vertebra.db.cloud.gcp",
-    "TenantPredicate": "vertebra.db.rls",
-    "build_duality_etag_update_sql": "vertebra.extensions.sqlspec.adapters.oracle",
-    "build_duckdb_copy_sql": "vertebra.extensions.sqlspec.adapters.duckdb",
-    "coerce_table_registrations": "vertebra.extensions.sqlspec.adapters.datafusion",
-    "collect_rows": "vertebra.extensions.sqlspec.adapters.duckdb",
-    "compile_postgres_numeric_transport": "vertebra.extensions.sqlspec.adapters.postgres.core",
-    "datetime_to_julian": "vertebra.extensions.sqlspec.adapters.sqlite",
-    "description_has_arrow_divergent_types": "vertebra.extensions.sqlspec.adapters.duckdb",
-    "duckdb_copy_filename_follows_query": "vertebra.extensions.sqlspec.adapters.duckdb",
-    "encode_spanner_batch_parameters": "vertebra.extensions.sqlspec.adapters.spanner",
-    "encode_spanner_parameters": "vertebra.extensions.sqlspec.adapters.spanner",
-    "encode_typed_spanner_value": "vertebra.extensions.sqlspec.adapters.spanner",
-    "extract_duality_view_etag": "vertebra.extensions.sqlspec.adapters.oracle",
-    "farm_fingerprint_shard": "vertebra.extensions.sqlspec.adapters.spanner",
-    "inject_duality_view_etag": "vertebra.extensions.sqlspec.adapters.oracle",
-    "is_spanner_table_missing": "vertebra.extensions.sqlspec.adapters.spanner",
-    "julian_to_datetime": "vertebra.extensions.sqlspec.adapters.sqlite",
-    "map_bigquery_exception": "vertebra.extensions.sqlspec.adapters.bigquery",
-    "map_databricks_exception": "vertebra.extensions.sqlspec.adapters.databricks",
-    "map_datafusion_exception": "vertebra.extensions.sqlspec.adapters.datafusion",
-    "map_db2_exception": "vertebra.extensions.sqlspec.adapters.db2",
-    "map_duckdb_exception": "vertebra.extensions.sqlspec.adapters.duckdb",
-    "map_mssql_exception": "vertebra.extensions.sqlspec.adapters.mssql",
-    "map_mysql_exception": "vertebra.extensions.sqlspec.adapters.mysql",
-    "map_spanner_exception": "vertebra.extensions.sqlspec.adapters.spanner",
-    "map_sybase_exception": "vertebra.extensions.sqlspec.adapters.sybase",
-    "normalize_spanner_dialect": "vertebra.extensions.sqlspec.adapters.spanner",
-    "order_duckdb_copy_parameters": "vertebra.extensions.sqlspec.adapters.duckdb",
-    "parse_utc_timestamp": "vertebra.extensions.sqlspec.adapters.spanner",
-    "positive_int_or_none": "vertebra.extensions.sqlspec.adapters.spanner",
-    "resolve_spanner_config": "vertebra.extensions.sqlspec.adapters.spanner",
-    "resolve_storage_backend": "vertebra.extensions.sqlspec.adapters.spanner",
-    "rewrite_mssql_placeholders": "vertebra.extensions.sqlspec.adapters.mssql",
-    "rewrite_sybase_placeholders": "vertebra.extensions.sqlspec.adapters.sybase",
-    "sqlspec_dialect_name": "vertebra.extensions.sqlspec.adapters.spanner",
+_EXPLICIT_GROUPS: Final[dict[str, tuple[str, ...]]] = {
+    ".bigquery": ("BIGQUERY_STATEMENT_CONFIG", "map_bigquery_exception"),
+    ".databricks": ("map_databricks_exception",),
+    ".datafusion": ("coerce_table_registrations", "map_datafusion_exception"),
+    ".db2": ("map_db2_exception",),
+    ".duckdb": (
+        "ARROW_MIN_ROWS",
+        "DUCKDB_COPY_FILENAME_FOLLOWS_QUERY",
+        "build_duckdb_copy_sql",
+        "collect_rows",
+        "description_has_arrow_divergent_types",
+        "duckdb_copy_filename_follows_query",
+        "map_duckdb_exception",
+        "order_duckdb_copy_parameters",
+    ),
+    ".mssql": ("map_mssql_exception", "rewrite_mssql_placeholders"),
+    ".mysql": ("map_mysql_exception",),
+    ".oracle": ("build_duality_etag_update_sql", "extract_duality_view_etag", "inject_duality_view_etag"),
+    ".postgres.core": ("compile_postgres_numeric_transport",),
+    ".spanner": (
+        "DEFAULT_SPANNER_SCOPES",
+        "encode_spanner_batch_parameters",
+        "encode_spanner_parameters",
+        "encode_typed_spanner_value",
+        "farm_fingerprint_shard",
+        "is_spanner_table_missing",
+        "map_spanner_exception",
+        "normalize_spanner_dialect",
+        "parse_utc_timestamp",
+        "positive_int_or_none",
+        "resolve_spanner_config",
+        "resolve_storage_backend",
+        "sqlspec_dialect_name",
+    ),
+    ".sqlite": ("datetime_to_julian", "julian_to_datetime"),
+    ".sybase": ("map_sybase_exception", "rewrite_sybase_placeholders"),
+    "vertebra.db.arrow": ("ArrowCursor",),
+    "vertebra.db.cloud.gcp": ("AsyncAlloyDBDialer", "AsyncCloudSQLDialer", "SyncAlloyDBDialer", "SyncCloudSQLDialer"),
+    "vertebra.db.rls": ("TenantPredicate",),
+    "vertebra.extensions.sqlspec.driver": (
+        "AsyncAdapterConfig",
+        "BaseAsyncDriver",
+        "BaseSyncDriver",
+        "SyncAdapterConfig",
+    ),
 }
 
-_EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
-    **{
-        name: (module_path, name)
-        for name in __all__
-        for prefix, module_path in _ENGINE_PREFIXES
-        if name.startswith(prefix)
-    },
-    **{name: (module_path, name) for name, module_path in _EXPLICIT_EXPORTS.items()},
-}
-
-__getattr__, __dir__ = lazy_exports(__name__, __all__, _EXPORT_MAP)
+__getattr__, __dir__ = lazy_exports_from_submodules(
+    __name__,
+    __all__,
+    _EXPLICIT_GROUPS,
+    prefix_groups=_ENGINE_PREFIXES,
+)

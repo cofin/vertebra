@@ -286,7 +286,7 @@ class ObjectStoreBackend(ObjectStoreBase):
                 self._sync_store.delete_many(keys)
             return
         is_exact = bool(qualified) and self._sync_store.exists(qualified)
-        if not is_exact and self._sync_store.list(qualified):
+        if not is_exact and self._has_prefix_sync(qualified):
             msg = f"Cannot delete directory without recursive=True: {path}"
             raise IsADirectoryError(msg)
         if qualified:
@@ -302,10 +302,8 @@ class ObjectStoreBackend(ObjectStoreBase):
 
     def list_objects_sync(self, prefix: str = "", recursive: bool = True, **kwargs: Any) -> list[str]:
         """List relative object keys matching the optional prefix synchronously."""
-        qualified_prefix = self._qualify(prefix) if prefix else self._base_path
-        items = self._sync_store.list(qualified_prefix)
-        rel_paths = [self._unqualify(item.path) for item in items]
-        return self._filter_recursive(rel_paths, prefix=prefix, recursive=recursive)
+        items = self._sync_store.list(self._list_prefix(prefix))
+        return self._format_listed_objects(items, prefix=prefix, recursive=recursive)
 
     def glob_sync(self, pattern: str, **kwargs: Any) -> list[str]:
         """Match relative object keys against a shell-style or URI-qualified glob pattern synchronously.
@@ -325,20 +323,20 @@ class ObjectStoreBackend(ObjectStoreBase):
         """Return True when `path` acts as a non-empty key prefix."""
         prefix_str = (path.as_posix() if isinstance(path, Path) else str(path)).strip("/")
         if not prefix_str:
-            return bool(self.list_objects_sync("", recursive=True))
+            return self._has_prefix_sync(self._base_path)
+        qualified = self._qualify(prefix_str).rstrip("/")
+        if not qualified:
+            return self._has_prefix_sync(self._base_path)
+        list_page: Any = getattr(self._sync_store, "list_page", None)
+        if callable(list_page):
+            items, _ = cast("Any", list_page)(f"{qualified}/", limit=1)
+            return bool(items)
         probe = f"{prefix_str}/"
         return any(item.startswith(probe) for item in self.list_objects_sync(prefix_str, recursive=True))
 
     def get_metadata_sync(self, path: str | Path, **kwargs: Any) -> dict[str, object]:
         """Return metadata dictionary for a stored object synchronously."""
-        meta: ObjectMeta = self._sync_store.head(self._qualify(path))
-        return {
-            "path": self._unqualify(meta.path),
-            "size": meta.size,
-            "last_modified": meta.last_modified,
-            "etag": meta.etag,
-            "version": meta.version,
-        }
+        return self._format_metadata(self._sync_store.head(self._qualify(path)))
 
     def read_arrow_sync(self, path: str | Path, **kwargs: Any) -> "ArrowTable":
         """Read a Parquet, Arrow IPC, or CSV object into a `pyarrow.Table` synchronously."""
@@ -385,8 +383,7 @@ class ObjectStoreBackend(ObjectStoreBase):
         **kwargs: Any,
     ) -> Iterator[bytes]:
         """Stream fixed-size byte chunks from a stored object synchronously."""
-        step = chunk_size if chunk_size is not None and chunk_size > 0 else 65_536
-        for chunk in self.get_stream_sync(path, chunk_size=step):
+        for chunk in self.get_stream_sync(path, chunk_size=self._normalize_chunk_size(chunk_size)):
             yield bytes(chunk)
 
     def get_stream_sync(self, path: str | Path, *, chunk_size: int | None = None) -> "Iterator[StorageBuffer]":
@@ -490,8 +487,7 @@ class ObjectStoreBackend(ObjectStoreBase):
         **kwargs: Any,
     ) -> AsyncIterator[bytes]:
         """Return an asynchronous byte chunk iterator over a stored object."""
-        step = chunk_size if chunk_size is not None and chunk_size > 0 else 65_536
-        return self._iter_bytes_async(self._qualify(path), step)
+        return self._iter_bytes_async(self._qualify(path), self._normalize_chunk_size(chunk_size))
 
     async def exists_async(self, path: str | Path, **kwargs: Any) -> bool:
         """Return True if the object exists asynchronously."""
@@ -509,7 +505,7 @@ class ObjectStoreBackend(ObjectStoreBase):
                 await self._async_store.delete_many(keys)
             return
         is_exact = bool(qualified) and await self._async_store.exists(qualified)
-        if not is_exact and await self._async_store.list(qualified):
+        if not is_exact and await self._has_prefix_async(qualified):
             msg = f"Cannot delete directory without recursive=True: {path}"
             raise IsADirectoryError(msg)
         if qualified:
@@ -517,10 +513,8 @@ class ObjectStoreBackend(ObjectStoreBase):
 
     async def list_objects_async(self, prefix: str = "", recursive: bool = True, **kwargs: Any) -> list[str]:
         """List relative object keys matching the optional prefix asynchronously."""
-        qualified_prefix = self._qualify(prefix) if prefix else self._base_path
-        items = await self._async_store.list(qualified_prefix)
-        rel_paths = [self._unqualify(item.path) for item in items]
-        return self._filter_recursive(rel_paths, prefix=prefix, recursive=recursive)
+        items = await self._async_store.list(self._list_prefix(prefix))
+        return self._format_listed_objects(items, prefix=prefix, recursive=recursive)
 
     async def copy_async(self, source: str | Path, destination: str | Path, **kwargs: Any) -> None:
         """Copy an object within the store asynchronously."""
@@ -532,14 +526,7 @@ class ObjectStoreBackend(ObjectStoreBase):
 
     async def get_metadata_async(self, path: str | Path, **kwargs: Any) -> dict[str, object]:
         """Return metadata dictionary for a stored object asynchronously."""
-        meta: ObjectMeta = await self._async_store.head(self._qualify(path))
-        return {
-            "path": self._unqualify(meta.path),
-            "size": meta.size,
-            "last_modified": meta.last_modified,
-            "etag": meta.etag,
-            "version": meta.version,
-        }
+        return self._format_metadata(await self._async_store.head(self._qualify(path)))
 
     async def read_arrow_async(self, path: str | Path, **kwargs: Any) -> "ArrowTable":
         """Read a Parquet, Arrow IPC, or CSV object into a `pyarrow.Table` asynchronously."""
@@ -720,17 +707,62 @@ class ObjectStoreBackend(ObjectStoreBase):
             rel_path = ""
         return rel_path
 
+    def _has_prefix_sync(self, prefix: str) -> bool:
+        """Return True when at least one object exists under `prefix` using O(1) paging when available."""
+        list_page: Any = getattr(self._sync_store, "list_page", None)
+        if callable(list_page):
+            items, _ = cast("Any", list_page)(prefix, limit=1)
+            return bool(items)
+        return bool(self._sync_store.list(prefix))
+
+    async def _has_prefix_async(self, prefix: str) -> bool:
+        """Return True when at least one object exists under `prefix` asynchronously using O(1) paging."""
+        list_page: Any = getattr(self._async_store, "list_page", None)
+        if callable(list_page):
+            items, _ = await cast("Any", list_page)(prefix, limit=1)
+            return bool(items)
+        return bool(await self._async_store.list(prefix))
+
+    def _list_prefix(self, prefix: str) -> str:
+        """Resolve a listing prefix against `base_path`."""
+        return self._qualify(prefix) if prefix else self._base_path
+
+    def _format_listed_objects(self, items: Iterable[ObjectMeta], *, prefix: str, recursive: bool) -> list[str]:
+        """Unqualify listed object metadata entries and apply optional non-recursive filtering."""
+        rel_paths = [self._unqualify(item.path) for item in items]
+        return self._filter_recursive(rel_paths, prefix=prefix, recursive=recursive)
+
+    def _format_metadata(self, meta: ObjectMeta) -> dict[str, object]:
+        """Build the public SQLSpec metadata dictionary from native `ObjectMeta`."""
+        return {
+            "path": self._unqualify(meta.path),
+            "size": meta.size,
+            "last_modified": meta.last_modified,
+            "etag": meta.etag,
+            "version": meta.version,
+        }
+
+    @staticmethod
+    def _normalize_chunk_size(chunk_size: int | None) -> int:
+        """Return a positive stream chunk size defaulting to 64 KiB."""
+        return chunk_size if chunk_size is not None and chunk_size > 0 else 65_536
+
+    @staticmethod
+    def _is_glob_pattern(normalized: str) -> bool:
+        """Return True when `normalized` contains shell-style wildcard metacharacters."""
+        return any(ch in normalized for ch in ("*", "?", "["))
+
     def _resolve_pattern_matches_sync(self, pattern: str) -> list[str]:
         """Resolve either a glob wildcard pattern or an exact object key."""
         normalized = self._strip_matching_uri_prefix(pattern)
-        if any(ch in normalized for ch in ("*", "?", "[")):
+        if self._is_glob_pattern(normalized):
             return self.glob_sync(normalized)
         return [normalized] if self.exists_sync(normalized) else []
 
     async def _resolve_pattern_matches_async(self, pattern: str) -> list[str]:
         """Resolve URI-aware patterns through native asynchronous listing and metadata."""
         normalized = self._strip_matching_uri_prefix(pattern)
-        if any(ch in normalized for ch in ("*", "?", "[")):
+        if self._is_glob_pattern(normalized):
             return await self.glob_async(normalized)
         return [normalized] if await self.exists_async(normalized) else []
 

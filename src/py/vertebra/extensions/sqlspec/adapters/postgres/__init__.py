@@ -1,8 +1,8 @@
 """PostgreSQL SQLSpec adapter package with PEP 562 lazy exports."""
 
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING
 
-from vertebra.utils.module_loader import lazy_exports
+from vertebra.extensions.sqlspec.adapters import lazy_exports_from_submodules
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.postgres._typing import (
@@ -47,55 +47,23 @@ __all__ = (
     "PostgresSyncSessionContext",
 )
 
-_EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
-    "PostgresAsyncConfig": ("vertebra.extensions.sqlspec.adapters.postgres.config", "PostgresAsyncConfig"),
-    "PostgresAsyncConnectionContext": (
-        "vertebra.extensions.sqlspec.adapters.postgres._typing",
-        "PostgresAsyncConnectionContext",
-    ),
-    "PostgresAsyncDataDictionary": (
-        "vertebra.extensions.sqlspec.adapters.postgres.data_dictionary",
-        "PostgresAsyncDataDictionary",
-    ),
-    "PostgresAsyncDriver": ("vertebra.extensions.sqlspec.adapters.postgres.driver", "PostgresAsyncDriver"),
-    "PostgresAsyncEventsBackend": (
-        "vertebra.extensions.sqlspec.adapters.postgres.events",
-        "PostgresAsyncEventsBackend",
-    ),
-    "PostgresAsyncSessionContext": (
-        "vertebra.extensions.sqlspec.adapters.postgres._typing",
-        "PostgresAsyncSessionContext",
-    ),
-    "PostgresConnectionParams": (
-        "vertebra.extensions.sqlspec.adapters.postgres._typing",
-        "PostgresConnectionParams",
-    ),
-    "PostgresDriverFeatures": (
-        "vertebra.extensions.sqlspec.adapters.postgres._typing",
-        "PostgresDriverFeatures",
-    ),
-    "PostgresEventQueueStore": ("vertebra.extensions.sqlspec.adapters.postgres.events", "PostgresEventQueueStore"),
-    "PostgresLitestarStore": ("vertebra.extensions.sqlspec.adapters.postgres.litestar", "PostgresLitestarStore"),
-    "PostgresPoolParams": (
-        "vertebra.extensions.sqlspec.adapters.postgres._typing",
-        "PostgresPoolParams",
-    ),
-    "PostgresSyncConfig": ("vertebra.extensions.sqlspec.adapters.postgres.config", "PostgresSyncConfig"),
-    "PostgresSyncConnectionContext": (
-        "vertebra.extensions.sqlspec.adapters.postgres._typing",
-        "PostgresSyncConnectionContext",
-    ),
-    "PostgresSyncDataDictionary": (
-        "vertebra.extensions.sqlspec.adapters.postgres.data_dictionary",
-        "PostgresSyncDataDictionary",
-    ),
-    "PostgresSyncDriver": ("vertebra.extensions.sqlspec.adapters.postgres.driver", "PostgresSyncDriver"),
-    "PostgresSyncEventsBackend": ("vertebra.extensions.sqlspec.adapters.postgres.events", "PostgresSyncEventsBackend"),
-    "PostgresSyncSessionContext": (
-        "vertebra.extensions.sqlspec.adapters.postgres._typing",
-        "PostgresSyncSessionContext",
-    ),
-}
-
-
-__getattr__, __dir__ = lazy_exports(__name__, __all__, _EXPORT_MAP)
+__getattr__, __dir__ = lazy_exports_from_submodules(
+    __name__,
+    __all__,
+    {
+        "._typing": (
+            "PostgresAsyncConnectionContext",
+            "PostgresAsyncSessionContext",
+            "PostgresConnectionParams",
+            "PostgresDriverFeatures",
+            "PostgresPoolParams",
+            "PostgresSyncConnectionContext",
+            "PostgresSyncSessionContext",
+        ),
+        ".config": ("PostgresAsyncConfig", "PostgresSyncConfig"),
+        ".data_dictionary": ("PostgresAsyncDataDictionary", "PostgresSyncDataDictionary"),
+        ".driver": ("PostgresAsyncDriver", "PostgresSyncDriver"),
+        ".events": ("PostgresAsyncEventsBackend", "PostgresEventQueueStore", "PostgresSyncEventsBackend"),
+        ".litestar": ("PostgresLitestarStore",),
+    },
+)

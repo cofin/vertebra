@@ -1,8 +1,8 @@
 """DuckDB SQLSpec adapter package exports with PEP 562 lazy loading for Events, Litestar, and reconcile."""
 
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING
 
-from vertebra.utils.module_loader import lazy_exports
+from vertebra.extensions.sqlspec.adapters import lazy_exports_from_submodules
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.duckdb._typing import (
@@ -69,66 +69,38 @@ __all__ = (
     "order_duckdb_copy_parameters",
 )
 
-_EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
-    "ARROW_MIN_ROWS": ("vertebra.extensions.sqlspec.adapters.duckdb.core", "ARROW_MIN_ROWS"),
-    "DUCKDB_COPY_FILENAME_FOLLOWS_QUERY": (
-        "vertebra.extensions.sqlspec.adapters.duckdb.core",
-        "DUCKDB_COPY_FILENAME_FOLLOWS_QUERY",
-    ),
-    "DuckDBAsyncConfig": ("vertebra.extensions.sqlspec.adapters.duckdb.config", "DuckDBAsyncConfig"),
-    "DuckDBAsyncConnectionContext": (
-        "vertebra.extensions.sqlspec.adapters.duckdb._typing",
-        "DuckDBAsyncConnectionContext",
-    ),
-    "DuckDBAsyncDataDictionary": (
-        "vertebra.extensions.sqlspec.adapters.duckdb.data_dictionary",
-        "DuckDBAsyncDataDictionary",
-    ),
-    "DuckDBAsyncDriver": ("vertebra.extensions.sqlspec.adapters.duckdb.driver", "DuckDBAsyncDriver"),
-    "DuckDBAsyncSessionContext": (
-        "vertebra.extensions.sqlspec.adapters.duckdb._typing",
-        "DuckDBAsyncSessionContext",
-    ),
-    "DuckDBConnectionParams": ("vertebra.extensions.sqlspec.adapters.duckdb._typing", "DuckDBConnectionParams"),
-    "DuckDBDriverFeatures": ("vertebra.extensions.sqlspec.adapters.duckdb._typing", "DuckDBDriverFeatures"),
-    "DuckDBEventQueueStore": ("vertebra.extensions.sqlspec.adapters.duckdb.events", "DuckDBEventQueueStore"),
-    "DuckDBLitestarStore": ("vertebra.extensions.sqlspec.adapters.duckdb.litestar", "DuckDBLitestarStore"),
-    "DuckDBPoolParams": ("vertebra.extensions.sqlspec.adapters.duckdb._typing", "DuckDBPoolParams"),
-    "DuckDBSyncConfig": ("vertebra.extensions.sqlspec.adapters.duckdb.config", "DuckDBSyncConfig"),
-    "DuckDBSyncConnectionContext": (
-        "vertebra.extensions.sqlspec.adapters.duckdb._typing",
-        "DuckDBSyncConnectionContext",
-    ),
-    "DuckDBSyncDataDictionary": (
-        "vertebra.extensions.sqlspec.adapters.duckdb.data_dictionary",
-        "DuckDBSyncDataDictionary",
-    ),
-    "DuckDBSyncDriver": ("vertebra.extensions.sqlspec.adapters.duckdb.driver", "DuckDBSyncDriver"),
-    "DuckDBSyncSessionContext": (
-        "vertebra.extensions.sqlspec.adapters.duckdb._typing",
-        "DuckDBSyncSessionContext",
-    ),
-    "build_connection_config": ("vertebra.extensions.sqlspec.adapters.duckdb.core", "build_connection_config"),
-    "build_duckdb_copy_sql": ("vertebra.extensions.sqlspec.adapters.duckdb.core", "build_duckdb_copy_sql"),
-    "build_profile": ("vertebra.extensions.sqlspec.adapters.duckdb.core", "build_profile"),
-    "build_statement_config": ("vertebra.extensions.sqlspec.adapters.duckdb.core", "build_statement_config"),
-    "collect_rows": ("vertebra.extensions.sqlspec.adapters.duckdb.core", "collect_rows"),
-    "default_statement_config": ("vertebra.extensions.sqlspec.adapters.duckdb.core", "default_statement_config"),
-    "description_has_arrow_divergent_types": (
-        "vertebra.extensions.sqlspec.adapters.duckdb.core",
-        "description_has_arrow_divergent_types",
-    ),
-    "driver_profile": ("vertebra.extensions.sqlspec.adapters.duckdb.core", "driver_profile"),
-    "duckdb_copy_filename_follows_query": (
-        "vertebra.extensions.sqlspec.adapters.duckdb.core",
-        "duckdb_copy_filename_follows_query",
-    ),
-    "map_duckdb_exception": ("vertebra.extensions.sqlspec.adapters.duckdb.core", "map_duckdb_exception"),
-    "order_duckdb_copy_parameters": (
-        "vertebra.extensions.sqlspec.adapters.duckdb.core",
-        "order_duckdb_copy_parameters",
-    ),
-}
-
-
-__getattr__, __dir__ = lazy_exports(__name__, __all__, _EXPORT_MAP)
+__getattr__, __dir__ = lazy_exports_from_submodules(
+    __name__,
+    __all__,
+    {
+        "._typing": (
+            "DuckDBAsyncConnectionContext",
+            "DuckDBAsyncSessionContext",
+            "DuckDBConnectionParams",
+            "DuckDBDriverFeatures",
+            "DuckDBPoolParams",
+            "DuckDBSyncConnectionContext",
+            "DuckDBSyncSessionContext",
+        ),
+        ".config": ("DuckDBAsyncConfig", "DuckDBSyncConfig"),
+        ".core": (
+            "ARROW_MIN_ROWS",
+            "DUCKDB_COPY_FILENAME_FOLLOWS_QUERY",
+            "build_connection_config",
+            "build_duckdb_copy_sql",
+            "build_profile",
+            "build_statement_config",
+            "collect_rows",
+            "default_statement_config",
+            "description_has_arrow_divergent_types",
+            "driver_profile",
+            "duckdb_copy_filename_follows_query",
+            "map_duckdb_exception",
+            "order_duckdb_copy_parameters",
+        ),
+        ".data_dictionary": ("DuckDBAsyncDataDictionary", "DuckDBSyncDataDictionary"),
+        ".driver": ("DuckDBAsyncDriver", "DuckDBSyncDriver"),
+        ".events": ("DuckDBEventQueueStore",),
+        ".litestar": ("DuckDBLitestarStore",),
+    },
+)

@@ -1,8 +1,8 @@
 """Vertebra IBM Db2 LUW SQLSpec adapter package with PEP 562 lazy attribute loading."""
 
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING
 
-from vertebra.utils.module_loader import lazy_exports
+from vertebra.extensions.sqlspec.adapters import lazy_exports_from_submodules
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.db2._typing import (
@@ -59,49 +59,32 @@ __all__ = (
     "split_db2_table_name",
 )
 
-_EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
-    "DB2AsyncConfig": ("vertebra.extensions.sqlspec.adapters.db2.config", "DB2AsyncConfig"),
-    "DB2AsyncConnectionContext": (
-        "vertebra.extensions.sqlspec.adapters.db2._typing",
-        "DB2AsyncConnectionContext",
-    ),
-    "DB2AsyncDataDictionary": (
-        "vertebra.extensions.sqlspec.adapters.db2.data_dictionary",
-        "DB2AsyncDataDictionary",
-    ),
-    "DB2AsyncDriver": ("vertebra.extensions.sqlspec.adapters.db2.driver", "DB2AsyncDriver"),
-    "DB2AsyncSessionContext": (
-        "vertebra.extensions.sqlspec.adapters.db2._typing",
-        "DB2AsyncSessionContext",
-    ),
-    "DB2ConnectionParams": ("vertebra.extensions.sqlspec.adapters.db2._typing", "DB2ConnectionParams"),
-    "DB2DriverFeatures": ("vertebra.extensions.sqlspec.adapters.db2._typing", "DB2DriverFeatures"),
-    "DB2EventQueueStore": ("vertebra.extensions.sqlspec.adapters.db2.events", "DB2EventQueueStore"),
-    "DB2LitestarStore": ("vertebra.extensions.sqlspec.adapters.db2.litestar", "DB2LitestarStore"),
-    "DB2PoolParams": ("vertebra.extensions.sqlspec.adapters.db2._typing", "DB2PoolParams"),
-    "DB2SyncConfig": ("vertebra.extensions.sqlspec.adapters.db2.config", "DB2SyncConfig"),
-    "DB2SyncConnectionContext": (
-        "vertebra.extensions.sqlspec.adapters.db2._typing",
-        "DB2SyncConnectionContext",
-    ),
-    "DB2SyncDataDictionary": (
-        "vertebra.extensions.sqlspec.adapters.db2.data_dictionary",
-        "DB2SyncDataDictionary",
-    ),
-    "DB2SyncDriver": ("vertebra.extensions.sqlspec.adapters.db2.driver", "DB2SyncDriver"),
-    "DB2SyncSessionContext": (
-        "vertebra.extensions.sqlspec.adapters.db2._typing",
-        "DB2SyncSessionContext",
-    ),
-    "Db2VersionInfo": ("vertebra.extensions.sqlspec.adapters.db2.data_dictionary", "Db2VersionInfo"),
-    "build_connection_config": ("vertebra.extensions.sqlspec.adapters.db2.core", "build_connection_config"),
-    "build_statement_config": ("vertebra.extensions.sqlspec.adapters.db2.core", "build_statement_config"),
-    "default_statement_config": ("vertebra.extensions.sqlspec.adapters.db2.core", "default_statement_config"),
-    "driver_profile": ("vertebra.extensions.sqlspec.adapters.db2.core", "driver_profile"),
-    "map_db2_exception": ("vertebra.extensions.sqlspec.adapters.db2.core", "map_db2_exception"),
-    "quote_db2_identifier": ("vertebra.extensions.sqlspec.adapters.db2.core", "quote_db2_identifier"),
-    "split_db2_table_name": ("vertebra.extensions.sqlspec.adapters.db2.core", "split_db2_table_name"),
-}
-
-
-__getattr__, __dir__ = lazy_exports(__name__, __all__, _EXPORT_MAP)
+__getattr__, __dir__ = lazy_exports_from_submodules(
+    __name__,
+    __all__,
+    {
+        "._typing": (
+            "DB2AsyncConnectionContext",
+            "DB2AsyncSessionContext",
+            "DB2ConnectionParams",
+            "DB2DriverFeatures",
+            "DB2PoolParams",
+            "DB2SyncConnectionContext",
+            "DB2SyncSessionContext",
+        ),
+        ".config": ("DB2AsyncConfig", "DB2SyncConfig"),
+        ".core": (
+            "build_connection_config",
+            "build_statement_config",
+            "default_statement_config",
+            "driver_profile",
+            "map_db2_exception",
+            "quote_db2_identifier",
+            "split_db2_table_name",
+        ),
+        ".data_dictionary": ("DB2AsyncDataDictionary", "DB2SyncDataDictionary", "Db2VersionInfo"),
+        ".driver": ("DB2AsyncDriver", "DB2SyncDriver"),
+        ".events": ("DB2EventQueueStore",),
+        ".litestar": ("DB2LitestarStore",),
+    },
+)

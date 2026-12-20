@@ -1277,3 +1277,47 @@ def test_postgres_and_oracle_add_extension_migrations_discovery(engine: str, use
 
     assert any("discovered_sessions" in stmt for stmt in driver.scripts)
     assert any("discovered_events" in stmt for stmt in driver.scripts)
+
+
+def test_reconcile_runner_merges_nested_ctx_ext_override() -> None:
+    """Verify _resolve_extension_targets merges nested ctx_ext[runner_ext] overrides and validates mappings."""
+    from vertebra.extensions.sqlspec.reconcile import AdapterReconcilerSpec, _resolve_extension_targets
+
+    cfg = PostgresSyncConfig(
+        dsn="postgresql://localhost:5432/app",
+        share_pool=False,
+        extension_config={"litestar": {"session_table": "base_sessions", "manage_schema": True}},
+    )
+    runner_module = "_sqlspec_reconcile_litestar_" + ("a" * 32)
+    spec = AdapterReconcilerSpec(
+        label="PostgreSQL",
+        supported_adapters=frozenset({"vertebra_postgres", "postgres"}),
+        litestar_module="vertebra.extensions.sqlspec.adapters.postgres.litestar",
+        litestar_class="PostgresLitestarStore",
+        events_module="vertebra.extensions.sqlspec.adapters.postgres.events",
+        events_class="PostgresEventQueueStore",
+        fallback_extension_name="postgres",
+    )
+
+    ctx = MigrationContext(
+        config=cfg,
+        driver=cast("Any", _RecordingSyncMigrationDriver()),
+        extension_config={"litestar": {"manage_schema": False}},
+    )
+    targets = _resolve_extension_targets(spec, ctx, cfg, module_name=runner_module)
+    assert targets == [("litestar", {"session_table": "base_sessions", "manage_schema": False})]
+
+    versioned_ctx = MigrationContext(
+        config=cfg,
+        driver=cast("Any", _RecordingSyncMigrationDriver()),
+        extension_config={"litestar": {"migration_mode": "versioned"}},
+    )
+    assert _resolve_extension_targets(spec, versioned_ctx, cfg, module_name=runner_module) == []
+
+    bad_ctx = MigrationContext(
+        config=cfg,
+        driver=cast("Any", _RecordingSyncMigrationDriver()),
+        extension_config=cast("Any", {"litestar": "not-a-mapping"}),
+    )
+    with pytest.raises(MigrationError, match="must be a mapping"):
+        _resolve_extension_targets(spec, bad_ctx, cfg, module_name=runner_module)

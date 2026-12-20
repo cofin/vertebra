@@ -1,8 +1,8 @@
 """Apache DataFusion SQLSpec adapter package with PEP 562 lazy attribute loading."""
 
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING
 
-from vertebra.utils.module_loader import lazy_exports
+from vertebra.extensions.sqlspec.adapters import lazy_exports_from_submodules
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.datafusion._typing import (
@@ -55,62 +55,31 @@ __all__ = (
     "map_datafusion_exception",
 )
 
-_EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
-    "DataFusionAsyncConfig": ("vertebra.extensions.sqlspec.adapters.datafusion.config", "DataFusionAsyncConfig"),
-    "DataFusionAsyncConnectionContext": (
-        "vertebra.extensions.sqlspec.adapters.datafusion._typing",
-        "DataFusionAsyncConnectionContext",
-    ),
-    "DataFusionAsyncDataDictionary": (
-        "vertebra.extensions.sqlspec.adapters.datafusion.data_dictionary",
-        "DataFusionAsyncDataDictionary",
-    ),
-    "DataFusionAsyncDriver": ("vertebra.extensions.sqlspec.adapters.datafusion.driver", "DataFusionAsyncDriver"),
-    "DataFusionAsyncSessionContext": (
-        "vertebra.extensions.sqlspec.adapters.datafusion._typing",
-        "DataFusionAsyncSessionContext",
-    ),
-    "DataFusionConnectionParams": (
-        "vertebra.extensions.sqlspec.adapters.datafusion._typing",
-        "DataFusionConnectionParams",
-    ),
-    "DataFusionDriverFeatures": (
-        "vertebra.extensions.sqlspec.adapters.datafusion._typing",
-        "DataFusionDriverFeatures",
-    ),
-    "DataFusionEventQueueStore": (
-        "vertebra.extensions.sqlspec.adapters.datafusion.events",
-        "DataFusionEventQueueStore",
-    ),
-    "DataFusionLitestarStore": (
-        "vertebra.extensions.sqlspec.adapters.datafusion.litestar",
-        "DataFusionLitestarStore",
-    ),
-    "DataFusionPoolParams": ("vertebra.extensions.sqlspec.adapters.datafusion._typing", "DataFusionPoolParams"),
-    "DataFusionSyncConfig": ("vertebra.extensions.sqlspec.adapters.datafusion.config", "DataFusionSyncConfig"),
-    "DataFusionSyncConnectionContext": (
-        "vertebra.extensions.sqlspec.adapters.datafusion._typing",
-        "DataFusionSyncConnectionContext",
-    ),
-    "DataFusionSyncDataDictionary": (
-        "vertebra.extensions.sqlspec.adapters.datafusion.data_dictionary",
-        "DataFusionSyncDataDictionary",
-    ),
-    "DataFusionSyncDriver": ("vertebra.extensions.sqlspec.adapters.datafusion.driver", "DataFusionSyncDriver"),
-    "DataFusionSyncSessionContext": (
-        "vertebra.extensions.sqlspec.adapters.datafusion._typing",
-        "DataFusionSyncSessionContext",
-    ),
-    "build_connection_config": ("vertebra.extensions.sqlspec.adapters.datafusion.core", "build_connection_config"),
-    "build_statement_config": ("vertebra.extensions.sqlspec.adapters.datafusion.core", "build_statement_config"),
-    "coerce_table_registrations": (
-        "vertebra.extensions.sqlspec.adapters.datafusion.core",
-        "coerce_table_registrations",
-    ),
-    "default_statement_config": ("vertebra.extensions.sqlspec.adapters.datafusion.core", "default_statement_config"),
-    "driver_profile": ("vertebra.extensions.sqlspec.adapters.datafusion.core", "driver_profile"),
-    "map_datafusion_exception": ("vertebra.extensions.sqlspec.adapters.datafusion.core", "map_datafusion_exception"),
-}
-
-
-__getattr__, __dir__ = lazy_exports(__name__, __all__, _EXPORT_MAP)
+__getattr__, __dir__ = lazy_exports_from_submodules(
+    __name__,
+    __all__,
+    {
+        "._typing": (
+            "DataFusionAsyncConnectionContext",
+            "DataFusionAsyncSessionContext",
+            "DataFusionConnectionParams",
+            "DataFusionDriverFeatures",
+            "DataFusionPoolParams",
+            "DataFusionSyncConnectionContext",
+            "DataFusionSyncSessionContext",
+        ),
+        ".config": ("DataFusionAsyncConfig", "DataFusionSyncConfig"),
+        ".core": (
+            "build_connection_config",
+            "build_statement_config",
+            "coerce_table_registrations",
+            "default_statement_config",
+            "driver_profile",
+            "map_datafusion_exception",
+        ),
+        ".data_dictionary": ("DataFusionAsyncDataDictionary", "DataFusionSyncDataDictionary"),
+        ".driver": ("DataFusionAsyncDriver", "DataFusionSyncDriver"),
+        ".events": ("DataFusionEventQueueStore",),
+        ".litestar": ("DataFusionLitestarStore",),
+    },
+)
