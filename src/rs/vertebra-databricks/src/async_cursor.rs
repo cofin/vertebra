@@ -293,10 +293,14 @@ mod tests {
             assert!(stopped);
             assert!(is_closed);
 
-            let err = cursor
+            let awaitable = cursor
                 .get()
                 .fetchone(py)
-                .expect_err("fetchone after close raises InterfaceError");
+                .expect("fetchone after close returns ReadyAwaitable");
+            let err = awaitable
+                .bind(py)
+                .call_method0("__next__")
+                .expect_err("awaiting fetchone after close raises InterfaceError");
             assert!(err.is_instance(py, types.interface.bind(py)));
         });
     }
