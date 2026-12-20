@@ -417,7 +417,7 @@ fn mssql_concurrent_unpinned_slot_cancels_do_not_overwrite() {
 
     let (res_a, res_b) = std::thread::scope(|scope| {
         let h1 = scope.spawn(|| {
-            decode_response_status(
+            decode_response(
                 &backend
                     .execute(
                         pool_id,
@@ -434,7 +434,7 @@ fn mssql_concurrent_unpinned_slot_cancels_do_not_overwrite() {
             )
         });
         let h2 = scope.spawn(|| {
-            decode_response_status(
+            decode_response(
                 &backend
                     .execute(
                         pool_id,
@@ -463,8 +463,10 @@ fn mssql_concurrent_unpinned_slot_cancels_do_not_overwrite() {
         (h1.join().unwrap(), h2.join().unwrap())
     });
 
-    assert_ne!(res_a.0, 0, "first concurrent query must be cancelled");
-    assert_ne!(res_b.0, 0, "second concurrent query must be cancelled");
+    for response in [res_a, res_b] {
+        assert_eq!(response.status, 1);
+        assert_eq!(response.err_class.as_deref(), Some("QueryCancelledError"));
+    }
     let attn_cids: BTreeSet<usize> = fixture
         .server
         .events()

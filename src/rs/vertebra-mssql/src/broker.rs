@@ -32,13 +32,22 @@ use crate::errors::{MssqlError, MssqlErrorKind};
 use crate::params::MssqlParam;
 use crate::transport::{MssqlCancelHandle, MssqlSession};
 
+struct ActiveCancel {
+    lease: Option<(u32, u64)>,
+    handle: MssqlCancelHandle,
+}
+
+fn cancel_lease(ctx: BrokerRequestContext) -> Option<(u32, u64)> {
+    (ctx.lease_generation != 0).then_some((ctx.lease_slot, ctx.lease_generation))
+}
+
 struct MssqlBrokerPool {
     config: MssqlClientConfig,
     idle: AsyncMutex<VecDeque<MssqlSession>>,
     permits: Arc<Semaphore>,
     closed: AtomicBool,
     next_cancel_id: AtomicU64,
-    active_cancels: StdMutex<HashMap<u64, MssqlCancelHandle>>,
+    active_cancels: StdMutex<HashMap<u64, ActiveCancel>>,
 }
 
 struct PooledMssqlGuard {
@@ -147,32 +156,36 @@ impl MssqlBrokerPool {
         let _ = sess.close().await;
     }
 
-    fn register_unpinned_cancel(&self, handle: MssqlCancelHandle) -> u64 {
+    fn register_unpinned_cancel(
+        &self,
+        ctx: BrokerRequestContext,
+        handle: MssqlCancelHandle,
+    ) -> UnpinnedCancelGuard<'_> {
         let token = self.next_cancel_id.fetch_add(1, Ordering::Relaxed);
         self.active_cancels
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(token, handle);
-        token
+            .insert(
+                token,
+                ActiveCancel {
+                    lease: cancel_lease(ctx),
+                    handle,
+                },
+            );
+        UnpinnedCancelGuard { pool: self, token }
     }
 
-    fn unregister_unpinned_cancel(&self, token: u64) {
-        self.active_cancels
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&token);
-    }
-
-    fn cancel_unpinned(&self) {
-        let handles: Vec<MssqlCancelHandle> = self
+    fn cancel_unpinned(&self, ctx: BrokerRequestContext) {
+        let target = cancel_lease(ctx);
+        // Signal before unlocking so the guard cannot retire and recycle a session mid-cancel.
+        let active = self
             .active_cancels
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .cloned()
-            .collect();
-        for handle in handles {
-            handle.trigger_now();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for cancel in active.values() {
+            if cancel.lease == target {
+                cancel.handle.trigger_now();
+            }
         }
     }
 
@@ -200,7 +213,16 @@ struct UnpinnedCancelGuard<'a> {
 
 impl Drop for UnpinnedCancelGuard<'_> {
     fn drop(&mut self) {
-        self.pool.unregister_unpinned_cancel(self.token);
+        let registration = self
+            .pool
+            .active_cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.token);
+        if let Some(cancel) = registration {
+            // A cancellation racing a completed query must not arm the next borrower.
+            cancel.handle.disarm();
+        }
     }
 }
 
@@ -443,7 +465,7 @@ impl BrokerDialect for MssqlBrokerDialect {
         &self,
         pool: &Arc<Self::Pool>,
         op: BrokerUnpinnedOp<'_>,
-        _ctx: BrokerRequestContext,
+        ctx: BrokerRequestContext,
     ) -> Result<BrokerExecOutcome, Self::Error> {
         match op {
             BrokerUnpinnedOp::Execute { sql, params, .. } => {
@@ -453,9 +475,8 @@ impl BrokerDialect for MssqlBrokerDialect {
                 let pool = Arc::clone(pool);
                 block_on_db(async move {
                     let mut pooled = pool.acquire_session().await?;
-                    let token =
-                        pool.register_unpinned_cancel(pooled.session_mut().mssql_cancel_handle());
-                    let _guard = UnpinnedCancelGuard { pool: &pool, token };
+                    let guard = pool
+                        .register_unpinned_cancel(ctx, pooled.session_mut().mssql_cancel_handle());
                     let res = if returns_rows {
                         pooled
                             .session_mut()
@@ -472,6 +493,7 @@ impl BrokerDialect for MssqlBrokerDialect {
                                 lastrowid: None,
                             })
                     };
+                    drop(guard);
                     pooled.release().await;
                     res
                 })
@@ -511,9 +533,7 @@ impl BrokerDialect for MssqlBrokerDialect {
         pool: &Arc<Self::Pool>,
         ctx: BrokerRequestContext,
     ) -> Result<(), Self::Error> {
-        if ctx.lease_generation == 0 {
-            pool.cancel_unpinned();
-        }
+        pool.cancel_unpinned(ctx);
         Ok(())
     }
 
@@ -671,6 +691,42 @@ impl BrokerPoolBackend for MssqlBrokerBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unpinned_cancels_isolate_leases_and_retire_before_reuse() {
+        use crate::transport::MssqlCancelState;
+
+        let pool = MssqlBrokerPool::new(MssqlClientConfig::default());
+        let ctx = |lease_slot, lease_generation| BrokerRequestContext {
+            pool_id: 1,
+            lease_slot,
+            lease_generation,
+            request_id: 1,
+            chunk_rows: 0,
+        };
+        let leased = Arc::new(MssqlCancelState::new());
+        let unleased = Arc::new(MssqlCancelState::new());
+        let guard =
+            pool.register_unpinned_cancel(ctx(3, 2), MssqlCancelHandle::new(leased.clone()));
+        let _unleased =
+            pool.register_unpinned_cancel(ctx(0, 0), MssqlCancelHandle::new(unleased.clone()));
+
+        pool.cancel_unpinned(ctx(4, 2));
+        pool.cancel_unpinned(ctx(3, 1));
+        assert!(!leased.take_armed());
+        assert!(!unleased.take_armed());
+        pool.cancel_unpinned(ctx(3, 0));
+        assert!(unleased.take_armed());
+        assert!(!leased.take_armed());
+        pool.cancel_unpinned(ctx(3, 2));
+        assert!(leased.take_armed());
+        assert!(!unleased.take_armed());
+
+        pool.cancel_unpinned(ctx(3, 2));
+        drop(guard);
+        pool.cancel_unpinned(ctx(3, 2));
+        assert!(!leased.take_armed());
+    }
 
     #[test]
     fn broker_backend_caches_rewritten_mssql_statements_and_tracks_leases() {

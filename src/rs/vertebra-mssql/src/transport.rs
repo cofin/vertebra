@@ -73,6 +73,10 @@ impl MssqlCancelHandle {
     pub fn trigger_now(&self) {
         self.state.trigger();
     }
+
+    pub(crate) fn disarm(&self) {
+        self.state.take_armed();
+    }
 }
 
 impl CancelHandle for MssqlCancelHandle {
@@ -509,6 +513,8 @@ impl MssqlSession {
             &mut TiberiusClient<Compat<ResettableTdsStream<TransportStream>>>,
         ) -> BoxFuture<'_, Result<T, MssqlError>>,
     {
+        // Register before checking the flag so notify_waiters cannot fall between them.
+        let notified = self.cancel_state.notify.notified();
         if self.cancel_state.take_armed() {
             if !matches!(
                 tokio::time::timeout(Duration::from_secs(5), self.client.cancel_query()).await,
@@ -522,12 +528,11 @@ impl MssqlSession {
         }
 
         let timeout = self.query_timeout;
-        let cancel_state = Arc::clone(&self.cancel_state);
         let outcome = {
             let fut = op(&mut self.client);
             tokio::select! {
                 biased;
-                () = cancel_state.notify.notified() => {
+                () = notified => {
                     Err(CancelReason::Attention)
                 }
                 res = tokio::time::timeout(timeout, fut) => {
@@ -548,7 +553,7 @@ impl MssqlSession {
                 Err(err)
             }
             Err(reason) => {
-                cancel_state.take_armed();
+                self.cancel_state.take_armed();
                 if !matches!(
                     tokio::time::timeout(Duration::from_secs(5), self.client.cancel_query()).await,
                     Ok(Ok(())),
