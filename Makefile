@@ -236,8 +236,9 @@ rs-test:                                            ## Run Rust tests (all featu
 	echo "${OK} Rust tests passed"
 
 .PHONY: py-test
-py-test:                                            ## Run Python tests against already-built native extensions
-	@uv run --no-sync pytest $(PYTEST_ARGS) src/py/tests -q
+py-test:                                            ## Run Python tests in 2 parallel stages against already-built native extensions
+	@uv run --no-sync pytest -n auto --dist loadscope $(PYTEST_ARGS) src/py/tests/unit src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework -q
+	@uv run --no-sync pytest -n auto --dist loadscope $(PYTEST_ARGS) src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings -q
 	@echo "${OK} Python tests passed"
 
 .PHONY: stubtest
@@ -276,103 +277,105 @@ endif
 live-cloud-test:                                    ## Run opt-in live cloud and GCP integration tests
 	@uv run --no-sync pytest -m "live_cloud or live_gcp" -rs -v
 
-.PHONY: sqlite-test
-sqlite-test:                                        ## Run vertebra-sqlite Rust + Python unit and conformance tests
-	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@(cd src/rs && cargo test -p vertebra-sqlite --locked)
-	@uv run --no-sync python -m mypy.stubtest vertebra.db.adapters.sqlite._native
-	@uv run --no-sync pytest src/py/tests/unit/db/adapters/sqlite src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py -k sqlite -v
-	@echo "${OK} SQLite tests passed"
+TEST_ENGINES := sqlite duckdb mysql mssql oracle postgres redis valkey databricks mongodb db2 sybase bigquery spanner datafusion
 
-.PHONY: duckdb-test
-duckdb-test:                                        ## Run vertebra-duckdb Rust + Python unit and conformance tests
-	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@(cd src/rs && cargo test -p vertebra-duckdb --locked)
-	@uv run --no-sync python -m mypy.stubtest vertebra.db.adapters.duckdb._native
-	@uv run --no-sync pytest src/py/tests/unit/db/adapters/duckdb src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_duckdb_native.py src/py/tests/integration/db/test_driver_conformance.py -k duckdb -v
-	@echo "${OK} DuckDB tests passed"
+ENGINE_RS_ARGS_sqlite := -p vertebra-sqlite --locked
+ENGINE_STUB_sqlite := vertebra.db.adapters.sqlite._native
+ENGINE_PY_PATHS_sqlite := src/py/tests/unit/db/adapters/sqlite $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_sqlite*.py)
+ENGINE_PY_SHARED_sqlite := src/py/tests/unit/extensions/sqlspec/adapters src/py/tests/unit/extensions/sqlalchemy/test_dialects.py src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py
+ENGINE_PY_FILTER_sqlite := sqlite
 
-.PHONY: mysql-test
-mysql-test:                                         ## Run MySQL Rust crate tests, stubtest, and Python MySQL test suites
-	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@(cd src/rs && cargo test -p vertebra-mysql -p vertebra-db --features gcp,vertebra-mysql/test-server)
-	@uv run --no-sync python -m mypy.stubtest vertebra.db.adapters.mysql._native
-	@uv run --no-sync pytest src/py/tests/unit/db/adapters/mysql src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_mysql_native.py src/py/tests/integration/db/test_driver_conformance.py -k "mysql" -v
-	@echo "${OK} MySQL tests passed"
+ENGINE_RS_ARGS_duckdb := -p vertebra-duckdb --locked
+ENGINE_STUB_duckdb := vertebra.db.adapters.duckdb._native
+ENGINE_PY_PATHS_duckdb := src/py/tests/unit/db/adapters/duckdb $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_duckdb*.py) src/py/tests/unit/extensions/django/test_duckdb_backend.py src/py/tests/integration/db/test_duckdb_native.py
+ENGINE_PY_SHARED_duckdb := src/py/tests/unit/extensions/sqlspec/adapters src/py/tests/unit/extensions/sqlalchemy/test_dialects.py src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py
+ENGINE_PY_FILTER_duckdb := duckdb
 
-.PHONY: mssql-test
-mssql-test:                                         ## Run Rust and Python SQL Server (vertebra-mssql) tests
-	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@(cd src/rs && cargo test -p vertebra-mssql --locked)
-	@uv run --no-sync python -m mypy.stubtest vertebra.db.adapters.mssql._native
-	@uv run --no-sync pytest src/py/tests/unit/db/adapters/mssql src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_mssql_native.py src/py/tests/integration/db/test_driver_conformance.py -k "mssql" -v
-	@echo "${OK} MSSQL tests passed"
+ENGINE_RS_ARGS_mysql := -p vertebra-mysql -p vertebra-db --features gcp,vertebra-mysql/test-server
+ENGINE_STUB_mysql := vertebra.db.adapters.mysql._native
+ENGINE_PY_PATHS_mysql := src/py/tests/unit/db/adapters/mysql $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_mysql*.py) src/py/tests/integration/db/test_mysql_native.py
+ENGINE_PY_SHARED_mysql := src/py/tests/unit/extensions/sqlspec/adapters src/py/tests/unit/extensions/sqlalchemy/test_dialects.py src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py
+ENGINE_PY_FILTER_mysql := mysql
 
-.PHONY: oracle-test
-oracle-test:                                        ## Run Oracle Rust unit tests, stubtest, and Python unit tests
-	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@cargo test --manifest-path src/rs/Cargo.toml -p vertebra-oracle --locked
-	@uv run --no-sync python -m mypy.stubtest vertebra.db.adapters.oracle._native
-	@uv run --no-sync pytest src/py/tests/unit/db/adapters/oracle src/py/tests/integration/db/test_oracle_native.py -v
-	@echo "${OK} Oracle tests passed"
+ENGINE_RS_ARGS_mssql := -p vertebra-mssql --locked
+ENGINE_STUB_mssql := vertebra.db.adapters.mssql._native
+ENGINE_PY_PATHS_mssql := src/py/tests/unit/db/adapters/mssql $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_mssql*.py) src/py/tests/unit/extensions/django/test_mssql_backend.py src/py/tests/integration/db/test_mssql_native.py
+ENGINE_PY_SHARED_mssql := src/py/tests/unit/extensions/sqlspec/adapters src/py/tests/unit/extensions/sqlalchemy/test_dialects.py src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py
+ENGINE_PY_FILTER_mssql := mssql
 
-.PHONY: postgres-test
-postgres-test:                                      ## Run vertebra-postgres Rust tests and _postgres stubtest
-	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	(
-	$(rust_test_env)
-	cargo test --manifest-path src/rs/Cargo.toml -p vertebra-postgres --locked
-	)
-	@uv run --no-sync python -m mypy.stubtest vertebra.db.adapters.postgres._native
-	@echo "${OK} PostgreSQL extension tests passed"
+ENGINE_RS_ARGS_oracle := -p vertebra-oracle --locked
+ENGINE_STUB_oracle := vertebra.db.adapters.oracle._native
+ENGINE_PY_PATHS_oracle := src/py/tests/unit/db/adapters/oracle $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_oracle*.py) src/py/tests/integration/db/test_oracle_native.py
+ENGINE_PY_SHARED_oracle := src/py/tests/unit/extensions/sqlspec/adapters src/py/tests/unit/extensions/sqlalchemy/test_dialects.py src/py/tests/unit/db/test_optional_driver_wheels.py
+ENGINE_PY_FILTER_oracle := oracle
 
-.PHONY: redis-test
-redis-test:                                         ## Run vertebra-redis Rust unit tests, stubtest, and Python tests
-	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@cargo test --manifest-path src/rs/Cargo.toml -p vertebra-resp -p vertebra-redis --locked
-	@uv run --no-sync python -m mypy.stubtest vertebra.db.adapters.redis._native
-	@uv run --no-sync pytest src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/unit/db/adapters/redis_valkey src/py/tests/unit/framework/test_queue_backends_and_channels.py src/py/tests/integration/db/test_driver_conformance.py -k "redis and not docker" -v
-	@echo "${OK} Redis tests passed"
+ENGINE_RS_ARGS_postgres := -p vertebra-postgres --locked
+ENGINE_RS_PY_ENV_postgres := 1
+ENGINE_STUB_postgres := vertebra.db.adapters.postgres._native
+ENGINE_PY_PATHS_postgres := src/py/tests/unit/db/adapters/postgres $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_postgres*.py)
+ENGINE_PY_SHARED_postgres := src/py/tests/unit/extensions/sqlspec/adapters src/py/tests/unit/extensions/sqlalchemy/test_dialects.py src/py/tests/unit/db/test_optional_driver_wheels.py
+ENGINE_PY_FILTER_postgres := postgres
 
-.PHONY: valkey-test
-valkey-test:                                         ## Run vertebra-valkey Rust unit tests, stubtest, and Python tests
-	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@cargo test --manifest-path src/rs/Cargo.toml -p vertebra-resp -p vertebra-valkey --locked
-	@uv run --no-sync python -m mypy.stubtest vertebra.db.adapters.valkey._native
-	@uv run --no-sync pytest src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/unit/db/adapters/redis_valkey src/py/tests/unit/framework/test_queue_backends_and_channels.py src/py/tests/integration/db/test_driver_conformance.py -k "valkey and not docker" -v
-	@echo "${OK} Valkey tests passed"
+ENGINE_RS_ARGS_redis := -p vertebra-resp -p vertebra-redis --locked
+ENGINE_STUB_redis := vertebra.db.adapters.redis._native
+ENGINE_PY_PATHS_redis := src/py/tests/unit/db/adapters/redis_valkey
+ENGINE_PY_SHARED_redis := src/py/tests/unit/db/test_optional_driver_wheels.py $(wildcard src/py/tests/unit/framework/test_queue_*.py src/py/tests/unit/framework/test_channels.py) src/py/tests/integration/db/test_driver_conformance.py
+ENGINE_PY_FILTER_redis := redis and not docker
 
-.PHONY: databricks-test
-databricks-test:                                    ## Run vertebra-databricks Rust tests, stubtest, and Python unit tests
-	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@cargo test --manifest-path src/rs/Cargo.toml -p vertebra-databricks --quiet
-	@uv run --no-sync python -m mypy.stubtest vertebra.db.adapters.databricks._native
-	@uv run --no-sync pytest src/py/tests/unit/db/adapters/databricks/ -q --tb=short
-	@echo "${OK} Databricks tests passed"
+ENGINE_RS_ARGS_valkey := -p vertebra-resp -p vertebra-valkey --locked
+ENGINE_STUB_valkey := vertebra.db.adapters.valkey._native
+ENGINE_PY_PATHS_valkey := src/py/tests/unit/db/adapters/redis_valkey
+ENGINE_PY_SHARED_valkey := src/py/tests/unit/db/test_optional_driver_wheels.py $(wildcard src/py/tests/unit/framework/test_queue_*.py src/py/tests/unit/framework/test_channels.py) src/py/tests/integration/db/test_driver_conformance.py
+ENGINE_PY_FILTER_valkey := valkey and not docker
 
-.PHONY: mongodb-test
-mongodb-test:                                       ## Run vertebra-mongodb Rust tests, stubtest, and Python unit and document conformance tests
-	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@cargo test --manifest-path src/rs/Cargo.toml -p vertebra-mongodb --locked
-	@uv run --no-sync python -m mypy.stubtest vertebra.db.adapters.mongodb._native
-	@uv run --no-sync pytest src/py/tests/unit/db/adapters/mongodb/ src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py -k "mongodb or document" -q --tb=short
-	@echo "${OK} MongoDB tests passed"
+ENGINE_RS_ARGS_databricks := -p vertebra-databricks --locked
+ENGINE_STUB_databricks := vertebra.db.adapters.databricks._native
+ENGINE_PY_PATHS_databricks := src/py/tests/unit/db/adapters/databricks $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_databricks*.py) src/py/tests/unit/extensions/sqlalchemy/test_databricks_dialect.py
+ENGINE_PY_SHARED_databricks := src/py/tests/unit/extensions/sqlspec/adapters src/py/tests/unit/db/test_optional_driver_wheels.py
+ENGINE_PY_FILTER_databricks := databricks
 
-.PHONY: db2-test
-db2-test:                                           ## Run vertebra-db2 Rust tests, stubtest, and Python unit tests
-	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@cargo test --manifest-path src/rs/Cargo.toml -p vertebra-db2 --locked --quiet
-	@uv run --no-sync python -m mypy.stubtest vertebra.db.adapters.db2._native
-	@uv run --no-sync pytest src/py/tests/unit/db/adapters/db2/ -q
-	@echo "${OK} Db2 tests passed"
+ENGINE_RS_ARGS_mongodb := -p vertebra-mongodb --locked
+ENGINE_STUB_mongodb := vertebra.db.adapters.mongodb._native
+ENGINE_PY_PATHS_mongodb := src/py/tests/unit/db/adapters/mongodb
+ENGINE_PY_SHARED_mongodb := src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py
+ENGINE_PY_FILTER_mongodb := mongodb or document
 
-.PHONY: sybase-test
-sybase-test:                                        ## Run vertebra-sybase Rust tests, stubtest, and Python unit and conformance tests
-	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@cargo test --manifest-path src/rs/Cargo.toml -p vertebra-sybase --locked
-	@uv run --no-sync python -m mypy.stubtest vertebra.db.adapters.sybase._native
-	@uv run --no-sync pytest src/py/tests/unit/db/adapters/sybase/ src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_sybase_native.py src/py/tests/integration/db/test_driver_conformance.py -k sybase
-	@echo "${OK} Sybase tests passed"
+ENGINE_RS_ARGS_db2 := -p vertebra-db2 --locked
+ENGINE_STUB_db2 := vertebra.db.adapters.db2._native
+ENGINE_PY_PATHS_db2 := src/py/tests/unit/db/adapters/db2 $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_db2*.py) src/py/tests/unit/extensions/sqlalchemy/test_db2_dialect.py
+ENGINE_PY_SHARED_db2 := src/py/tests/unit/extensions/sqlspec/adapters src/py/tests/unit/db/test_optional_driver_wheels.py
+ENGINE_PY_FILTER_db2 := db2
+
+ENGINE_RS_ARGS_sybase := -p vertebra-sybase --locked
+ENGINE_STUB_sybase := vertebra.db.adapters.sybase._native
+ENGINE_PY_PATHS_sybase := src/py/tests/unit/db/adapters/sybase $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_sybase*.py) src/py/tests/unit/extensions/sqlalchemy/test_sybase_dialect.py src/py/tests/integration/db/test_sybase_native.py
+ENGINE_PY_SHARED_sybase := src/py/tests/unit/extensions/sqlspec/adapters src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py
+ENGINE_PY_FILTER_sybase := sybase
+
+ENGINE_RS_ARGS_bigquery := -p vertebra-bigquery --locked
+ENGINE_STUB_bigquery := vertebra.db.adapters.bigquery._native
+ENGINE_PY_PATHS_bigquery := src/py/tests/unit/db/adapters/bigquery $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_bigquery*.py) src/py/tests/unit/extensions/django/test_bigquery_backend.py
+ENGINE_PY_SHARED_bigquery := src/py/tests/unit/extensions/sqlspec/adapters src/py/tests/unit/extensions/sqlalchemy/test_gcp_dialects.py src/py/tests/unit/db/test_optional_driver_wheels.py
+ENGINE_PY_FILTER_bigquery := bigquery
+
+ENGINE_RS_ARGS_spanner := -p vertebra-spanner --locked
+ENGINE_STUB_spanner := vertebra.db.adapters.spanner._native
+ENGINE_PY_PATHS_spanner := src/py/tests/unit/db/adapters/spanner $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_spanner*.py) src/py/tests/unit/extensions/django/test_spanner_backend.py
+ENGINE_PY_SHARED_spanner := src/py/tests/unit/extensions/sqlspec/adapters src/py/tests/unit/extensions/sqlalchemy/test_gcp_dialects.py src/py/tests/unit/db/test_optional_driver_wheels.py
+ENGINE_PY_FILTER_spanner := spanner
+
+ENGINE_PY_PATHS_datafusion := src/py/tests/unit/db/adapters/datafusion $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_datafusion*.py)
+ENGINE_PY_SHARED_datafusion := src/py/tests/unit/extensions/sqlspec/adapters
+ENGINE_PY_FILTER_datafusion := datafusion
+
+.PHONY: $(addsuffix -test,$(TEST_ENGINES))
+$(addsuffix -test,$(TEST_ENGINES)): %-test: ## Run per-engine Rust, stubtest, and Python suites (ENGINE-test)
+	@set -euo pipefail
+	$(if $(strip $(ENGINE_RS_ARGS_$*)),if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi$(_NL)$(if $(filter 1,$(ENGINE_RS_PY_ENV_$*)),($(_NL)$(rust_test_env)$(_NL)cd src/rs && cargo test $(ENGINE_RS_ARGS_$*)$(_NL)),(cd src/rs && cargo test $(ENGINE_RS_ARGS_$*))))
+	$(if $(strip $(ENGINE_STUB_$*)),uv run --no-sync python -m mypy.stubtest $(ENGINE_STUB_$*))
+	$(if $(strip $(ENGINE_PY_PATHS_$*)),uv run --no-sync pytest -n auto --dist loadscope $(ENGINE_PY_PATHS_$*) -q --tb=short)
+	$(if $(strip $(ENGINE_PY_SHARED_$*)),uv run --no-sync pytest -n auto --dist loadscope $(ENGINE_PY_SHARED_$*) -k "$(ENGINE_PY_FILTER_$*)" -q --tb=short)
+	@echo "${OK} $* tests passed"
 
 .PHONY: core-wheel-check
 core-wheel-check:                                   ## Build lean vertebra-core wheel and verify slim core isolation
