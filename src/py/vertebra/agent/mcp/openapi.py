@@ -8,6 +8,7 @@ and private-network / DNS SSRF rules before dispatch.
 
 import inspect
 import ipaddress
+import posixpath
 import re
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from typing import Any, Literal
@@ -783,7 +784,7 @@ def _build_operation_tool(
                     param_name=param.name,
                     message=f"Missing required path parameter: {param.name}",
                 )
-            encoded_segment = quote(str(kwargs[param.name]), safe="")
+            encoded_segment = _validate_path_param_segment(param.name, kwargs[param.name])
             rendered_path = rendered_path.replace(f"{{{param.name}}}", encoded_segment)
 
         unresolved = _PATH_PARAM_RE.findall(rendered_path)
@@ -838,6 +839,13 @@ def _build_operation_tool(
                 )
 
         normalized_path = rendered_path if rendered_path.startswith("/") else f"/{rendered_path}"
+        if posixpath.normpath(normalized_path).startswith("/..") or any(
+            segment in (".", "..") for segment in normalized_path.split("/")
+        ):
+            raise ToolArgumentError(
+                param_name="path",
+                message="Rendered OpenAPI request path contains disallowed path traversal segments",
+            )
         target_url = f"{base_url}{normalized_path}"
         if query_pairs:
             target_url = f"{target_url}?{urlencode(query_pairs)}"
@@ -871,6 +879,27 @@ def _build_operation_tool(
         input_schema=operation.input_schema,
         annotations=operation.annotations,
     )
+
+
+def _validate_path_param_segment(param_name: str, raw_value: Any) -> str:
+    raw_str = str(raw_value)
+    decoded = unquote(raw_str)
+    if (
+        raw_str in (".", "..")
+        or decoded in (".", "..")
+        or "/" in raw_str
+        or "\\" in raw_str
+        or "/" in decoded
+        or "\\" in decoded
+        or "\x00" in raw_str
+        or "\x00" in decoded
+    ):
+        raise ToolArgumentError(
+            param_name=param_name,
+            message=f"Path parameter '{param_name}' contains disallowed path traversal characters",
+            pointer=f"/{param_name}",
+        )
+    return quote(raw_str, safe="")
 
 
 def _stringify_query_value(value: Any) -> str:

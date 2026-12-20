@@ -1357,3 +1357,98 @@ async def test_sparkpost_and_brevo_strip_angle_brackets_from_content_id(
     br_payload = decode_json(br_http.calls[0]["body"])
     assert br_payload["params"] == {"org": "vtb"}
     assert br_payload["attachment"][0]["contentId"] == expected_name
+
+
+@pytest.mark.parametrize(
+    "bad_message",
+    [
+        EmailMessage(
+            subject="Header Inject",
+            to=("user@example.com",),
+            from_email="sender@example.com",
+            text_body="hi",
+            headers={"X-Test\r\nInjected: 1": "val"},
+        ),
+        EmailMessage(
+            subject="Metadata Inject",
+            to=("user@example.com",),
+            from_email="sender@example.com",
+            text_body="hi",
+            metadata={"tenant\nX": "acme"},
+        ),
+        EmailMessage(
+            subject="Filename Inject",
+            to=("user@example.com",),
+            from_email="sender@example.com",
+            text_body="hi",
+            attachments=(
+                EmailAttachment(
+                    filename="evil.txt\r\nContent-Type: text/html",
+                    content=b"payload",
+                    content_type="text/plain",
+                ),
+            ),
+        ),
+        EmailMessage(
+            subject="Content-Type Inject",
+            to=("user@example.com",),
+            from_email="sender@example.com",
+            text_body="hi",
+            attachments=(
+                EmailAttachment(
+                    filename="doc.txt",
+                    content=b"payload",
+                    content_type="text/plain\r\nX-Injected: yes",
+                ),
+            ),
+        ),
+        EmailMessage(
+            subject="NUL Inject",
+            to=("user@example.com",),
+            from_email="sender@example.com",
+            text_body="hi",
+            attachments=(
+                EmailAttachment(
+                    filename="doc\x00.txt",
+                    content=b"payload",
+                    content_type="text/plain",
+                ),
+            ),
+        ),
+    ],
+    ids=["header-crlf", "metadata-lf", "filename-crlf", "content-type-crlf", "filename-nul"],
+)
+async def test_mailgun_multipart_rejects_mime_ctl_injection(bad_message: EmailMessage) -> None:
+    """MailgunEmailTransport._build_multipart raises ValueError on CR/LF/NUL in headers, filenames, or content types."""
+    config = EmailConfig(backend="mailgun", api_key="key-test", mailgun_domain="mg.example.com")
+    mock_http = MockHttpTransportClient()
+    transport = MailgunEmailTransport(config, client=mock_http)
+
+    with pytest.raises(ValueError, match="CR, LF, or NUL"):
+        await transport.send(bad_message)
+    assert mock_http.calls == []
+
+
+async def test_mailgun_multipart_escapes_quotes_and_backslashes_in_filename() -> None:
+    """MailgunEmailTransport escapes quotes and backslashes in Content-Disposition filename parameters per RFC 7578."""
+    config = EmailConfig(backend="mailgun", api_key="key-test", mailgun_domain="mg.example.com")
+    mock_http = MockHttpTransportClient([HttpResponseData(status_code=200, headers={}, body=b'{"id":"mg-esc"}')])
+    transport = MailgunEmailTransport(config, client=mock_http)
+
+    msg = EmailMessage(
+        subject="Escaped",
+        to=("user@example.com",),
+        from_email="sender@example.com",
+        text_body="hi",
+        attachments=(
+            EmailAttachment(
+                filename='report"2026\\q1.txt',
+                content=b"ok",
+                content_type="text/plain",
+            ),
+        ),
+    )
+    receipt = await transport.send(msg)
+    assert receipt.message_id == "mg-esc"
+    body_text = mock_http.calls[0]["body"].decode("utf-8")
+    assert 'Content-Disposition: form-data; name="attachment"; filename="report\\"2026\\\\q1.txt"\r\n' in body_text

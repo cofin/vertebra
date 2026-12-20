@@ -1215,7 +1215,10 @@ class ACPService:
                     continue
 
                 url, bearer_token = spec
-                http_client = AsyncHttpClient(follow_redirects=False)
+                http_client = AsyncHttpClient(
+                    follow_redirects=False,
+                    address_policy="any" if policy.allow_private_addresses else "public",
+                )
                 http_mcp_client = MCPStreamableHttpClient(
                     url,
                     bearer_token=bearer_token,

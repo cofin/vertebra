@@ -861,3 +861,62 @@ def _relay_upstream_app(acp_path: str, mount: Any, seen: list[dict[str, str]]) -
         await send({"type": "http.response.body", "body": b"not found"})
 
     return app
+
+
+def test_aistudio_web_export_serve_static_enforces_dist_dir_containment(tmp_path: Path) -> None:
+    """Exported server.ts serveStatic enforces resolve/relative containment against DIST_DIR and returns 403 on traversal."""
+    bundle_dir = tmp_path / "web_static_check"
+    export_aistudio_app(Vertebra(), bundle_dir, runtime="web", app_name="Containment Check")
+    server_ts = (bundle_dir / "server.ts").read_text(encoding="utf-8")
+
+    assert 'import { extname, isAbsolute, join, relative, resolve } from "node:path";' in server_ts
+    assert 'const candidate = resolve(DIST_DIR, safePath.replace(/^\\/+/, ""));' in server_ts
+    assert "const rel = relative(DIST_DIR, candidate);" in server_ts
+    assert 'if (rel.startsWith("..") || isAbsolute(rel))' in server_ts
+    assert "res.writeHead(403," in server_ts
+    assert server_ts.index("const rel = relative(DIST_DIR, candidate);") < server_ts.index("existsSync(candidate)")
+
+    node_cmd = _node_command()
+    if node_cmd is not None:
+        (bundle_dir / "dist").mkdir(parents=True, exist_ok=True)
+        (bundle_dir / "dist" / "index.html").write_text("<h1>ok</h1>", encoding="utf-8")
+        (bundle_dir / "secret.txt").write_text("top-secret", encoding="utf-8")
+        start_idx = server_ts.index("function serveStatic(")
+        end_idx = server_ts.index("\nasync function start()", start_idx)
+        serve_static_fn = server_ts[start_idx:end_idx]
+        harness = (
+            'import { existsSync, readFileSync } from "node:fs";\n'
+            'import { extname, isAbsolute, join, relative, resolve } from "node:path";\n'
+            'import type { ServerResponse } from "node:http";\n'
+            f"const DIST_DIR = resolve({str(bundle_dir / 'dist')!r});\n"
+            f"{serve_static_fn}\n"
+            "function probe(path: string): { status: number; body: string } {\n"
+            "  let status = 0;\n"
+            '  let body = "";\n'
+            "  const res = {\n"
+            "    writeHead(code: number) { status = code; },\n"
+            "    end(chunk: string | Buffer) { body = String(chunk); },\n"
+            "  } as unknown as ServerResponse;\n"
+            "  serveStatic(path, res);\n"
+            "  return { status, body };\n"
+            "}\n"
+            'const results = [probe("/../secret.txt"), probe("/%2e%2e/secret.txt"), probe("/")];\n'
+            "console.log(JSON.stringify(results));\n"
+        )
+        harness_path = bundle_dir / "_probe_static.ts"
+        harness_path.write_text(harness, encoding="utf-8")
+        completed = subprocess.run(
+            [*node_cmd, str(harness_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        assert completed.returncode == 0, completed.stderr
+        outcomes = decode_json(completed.stdout.encode("utf-8"))
+        assert outcomes[0]["status"] == 403
+        assert "top-secret" not in outcomes[0]["body"]
+        assert outcomes[1]["status"] == 403
+        assert "top-secret" not in outcomes[1]["body"]
+        assert outcomes[2]["status"] == 200
+        assert outcomes[2]["body"] == "<h1>ok</h1>"

@@ -960,7 +960,7 @@ import {{
 }} from "node:http";
 import {{ request as httpsRequest }} from "node:https";
 import type {{ AddressInfo, Socket }} from "node:net";
-import {{ extname, join, resolve }} from "node:path";
+import {{ extname, isAbsolute, join, relative, resolve }} from "node:path";
 import {{ type Duplex, Readable }} from "node:stream";
 import type {{ ReadableStream as NodeReadableStream }} from "node:stream/web";
 
@@ -1277,8 +1277,22 @@ function relayAcpUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): vo
 }}
 
 function serveStatic(reqPath: string, res: ServerResponse): void {{
-  const safePath = reqPath === "/" ? "/index.html" : reqPath;
-  const candidate = join(DIST_DIR, safePath);
+  let decodedPath: string;
+  try {{
+    decodedPath = decodeURIComponent(reqPath);
+  }} catch {{
+    res.writeHead(400, {{ "Content-Type": "text/plain" }});
+    res.end("Bad Request");
+    return;
+  }}
+  const safePath = decodedPath === "/" ? "/index.html" : decodedPath;
+  const candidate = resolve(DIST_DIR, safePath.replace(/^\\/+/, ""));
+  const rel = relative(DIST_DIR, candidate);
+  if (rel.startsWith("..") || isAbsolute(rel)) {{
+    res.writeHead(403, {{ "Content-Type": "text/plain" }});
+    res.end("Forbidden");
+    return;
+  }}
   const target = existsSync(candidate) ? candidate : join(DIST_DIR, "index.html");
   if (!existsSync(target)) {{
     res.writeHead(404, {{ "Content-Type": "text/plain" }});

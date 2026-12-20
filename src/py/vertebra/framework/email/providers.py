@@ -675,6 +675,20 @@ class MailgunEmailTransport(_RetryableRestTransport):
             receipts.append(receipt)
         return receipts
 
+    @staticmethod
+    def _reject_mime_ctl(value: str, label: str) -> str:
+        """Reject CR, LF, or NUL bytes in MIME part headers and parameters."""
+        if "\r" in value or "\n" in value or "\x00" in value:
+            msg = f"Invalid Mailgun {label}: must not contain CR, LF, or NUL characters"
+            raise ValueError(msg)
+        return value
+
+    @classmethod
+    def _escape_disposition_param(cls, value: str, label: str) -> str:
+        """Validate and escape a ``Content-Disposition`` parameter per RFC 7578."""
+        clean = cls._reject_mime_ctl(value, label)
+        return clean.replace("\\", "\\\\").replace('"', '\\"')
+
     def _build_multipart(
         self,
         message: EmailMessage,
@@ -684,7 +698,8 @@ class MailgunEmailTransport(_RetryableRestTransport):
         chunks: list[bytes] = []
 
         def append_field(name: str, val: str) -> None:
-            part = (f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{val}\r\n').encode()
+            safe_name = self._escape_disposition_param(name, "form field name")
+            part = (f'--{boundary}\r\nContent-Disposition: form-data; name="{safe_name}"\r\n\r\n{val}\r\n').encode()
             chunks.append(part)
 
         append_field("from", message.from_email)
@@ -713,10 +728,12 @@ class MailgunEmailTransport(_RetryableRestTransport):
 
         for att in message.attachments:
             disp_type = "inline" if att.content_id else "attachment"
+            safe_filename = self._escape_disposition_param(att.filename, "attachment filename")
+            safe_content_type = self._reject_mime_ctl(att.content_type, "attachment content_type")
             part_header = (
                 f"--{boundary}\r\n"
-                f'Content-Disposition: form-data; name="{disp_type}"; filename="{att.filename}"\r\n'
-                f"Content-Type: {att.content_type}\r\n\r\n"
+                f'Content-Disposition: form-data; name="{disp_type}"; filename="{safe_filename}"\r\n'
+                f"Content-Type: {safe_content_type}\r\n\r\n"
             ).encode()
             chunks.append(part_header)
             chunks.append(att.content)

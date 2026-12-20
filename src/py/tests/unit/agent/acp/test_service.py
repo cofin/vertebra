@@ -1024,3 +1024,56 @@ async def test_acp_service_stdio_mcp_closes_prior_subprocesses_on_partial_failur
     assert first_pid_file.exists()
     first_pid = int(first_pid_file.read_text(encoding="utf-8"))
     assert not _is_pid_running(first_pid)
+
+
+@pytest.mark.parametrize(
+    ("allow_private", "expected_policy"),
+    [(False, "public"), (True, "any")],
+    ids=["default-public", "allow-private-any"],
+)
+async def test_acp_service_attach_mcp_servers_sets_address_policy_from_policy(
+    monkeypatch: pytest.MonkeyPatch,
+    allow_private: bool,
+    expected_policy: str,
+) -> None:
+    """ACPService._attach_mcp_servers passes address_policy='public' by default and 'any' when private addresses are allowed."""
+    import vertebra.agent.acp.service as acp_service_mod
+
+    captured_kwargs: list[dict[str, Any]] = []
+
+    class _SpyAsyncHttpClient:
+        def __init__(self, **kwargs: Any) -> None:
+            self.follow_redirects = bool(kwargs.get("follow_redirects", False))
+            self.address_policy = kwargs.get("address_policy")
+            captured_kwargs.append(dict(kwargs))
+
+        def close(self) -> None:
+            return None
+
+    async def _noop_validate(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    async def _noop_discover(_client: Any) -> list[Tool]:
+        return []
+
+    monkeypatch.setattr(acp_service_mod, "AsyncHttpClient", _SpyAsyncHttpClient)
+    monkeypatch.setattr(acp_service_mod, "_validate_mcp_server_url", _noop_validate)
+    monkeypatch.setattr(acp_service_mod, "discover_mcp_tools", _noop_discover)
+
+    service = ACPService(
+        runtime=AgentRuntime(agent=Agent(name="acp-ssrf"), model_provider=_ScriptedProvider([])),
+        config=ACPConfig(
+            mcp_server_policy=ACPMCPServerPolicy(
+                allow_http=True,
+                allow_private_addresses=allow_private,
+            )
+        ),
+    )
+    attached = await service._attach_mcp_servers(
+        (ACPMCPServerConfig(name="remote-mcp", type="http", url="https://mcp.example.com/mcp"),)
+    )
+    try:
+        assert captured_kwargs == [{"follow_redirects": False, "address_policy": expected_policy}]
+    finally:
+        for item in attached:
+            await item.aclose()

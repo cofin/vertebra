@@ -861,9 +861,9 @@ async def test_from_openapi_refs_params_body_annotations_and_filters() -> None:
     put_res = await rpc_payload(
         server.core,
         "tools/call",
-        {"name": "replacePet", "arguments": {"pet_id": "../admin?x=1", "body": {"name": "Escaped"}}},
+        {"name": "replacePet", "arguments": {"pet_id": "cat?x=1", "body": {"name": "Escaped"}}},
     )
-    assert put_res["result"]["structuredContent"]["url"] == "https://api.example.com/v1/pets/..%2Fadmin%3Fx%3D1"
+    assert put_res["result"]["structuredContent"]["url"] == "https://api.example.com/v1/pets/cat%3Fx%3D1"
 
     del_res = await rpc_payload(server.core, "tools/call", {"name": "deletePet", "arguments": {"pet_id": "p-1"}})
     assert del_res["result"]["isError"] is True
@@ -1080,3 +1080,33 @@ async def test_client_proxy_enforces_include_and_exclude_tags_on_direct_call() -
     assert "error" in denied_exclude
     allowed_exclude = await rpc_payload(exclude_proxy.core, "tools/call", {"name": "public_tool", "arguments": {}})
     assert allowed_exclude["result"]["content"][0]["text"] == "called:public_tool"
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [".", "..", "%2e", "%2e%2e", "../admin", "a/b", "a\\b", "id\x00x"],
+)
+async def test_openapi_rejects_path_traversal_segments_before_dispatch(bad_id: str) -> None:
+    """OpenAPI path parameters equal to dot-segments or containing slashes fail with ToolArgumentError before dispatch."""
+    called: list[str] = []
+
+    def _spy_transport(
+        _method: str, url: str, _headers: Mapping[str, str], _body: bytes | None
+    ) -> tuple[int, dict[str, str], bytes]:
+        called.append(url)
+        return 200, {"content-type": "application/json"}, b'{"ok":true}'
+
+    server = MCPServer.from_openapi(
+        _sample_openapi_spec(),
+        base_url="https://api.example.com/v1",
+        allowed_hosts=("api.example.com",),
+        dns_resolver=lambda _h, _p: ["93.184.216.34"],
+        transport=_spy_transport,
+    )
+    resp = await _rpc_payload(
+        server.core,
+        "tools/call",
+        {"name": "deletePet", "arguments": {"pet_id": bad_id}},
+    )
+    assert resp["error"]["code"] == INVALID_PARAMS
+    assert called == []

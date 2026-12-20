@@ -2210,3 +2210,134 @@ async def test_oauth_proxy_consume_cached_record_clamps_subsecond_claim_ttl(
     finally:
         await proxy.aclose()
         store.close()
+
+
+@pytest.mark.parametrize("use_cache_store", [False, True], ids=["memory", "cache-store"])
+async def test_oauth_proxy_refresh_token_preserved_until_validation_and_upstream_succeed(
+    use_cache_store: bool,
+) -> None:
+    """Wrong client creds, invalid scope, or failed upstream refresh leave the refresh token intact; replay fails."""
+    clock = _Clock()
+    fail_upstream_refresh = {"value": True}
+
+    def _handler(req: _CapturedRequest) -> HttpResponse:
+        form = parse_qs(req.body.decode("utf-8"))
+        if form.get("grant_type") == ["refresh_token"] and fail_upstream_refresh["value"]:
+            return _json_reply(502, {"error": "temporarily_unavailable"})
+        return _upstream_token_handler(expires_in=60, scope="mcp:read")(req)
+
+    store = AsyncCacheStore("memory://", key_prefix="vtb:oauth-rt:", _clock=clock) if use_cache_store else None
+    proxy = OAuthProxy(
+        _proxy_config(default_scopes=("mcp:read",)),
+        client=_MockTransport(_handler),
+        clock=clock,
+        cache_store=store,
+    )
+    try:
+        reg_resp = await proxy.handle_request(
+            "POST",
+            "/oauth/register",
+            body=encode_json_bytes(
+                {
+                    "redirect_uris": [CLIENT_REDIRECT],
+                    "token_endpoint_auth_method": "client_secret_post",
+                }
+            ),
+        )
+        assert reg_resp.status == 201
+        reg_doc = decode_json(reg_resp.body)
+        client_id = reg_doc["client_id"]
+        client_secret = reg_doc["client_secret"]
+
+        verifier = generate_pkce_verifier()
+        auth_resp = await proxy.handle_request(
+            "GET",
+            "/oauth/authorize",
+            query_string=(
+                f"response_type=code&client_id={client_id}&redirect_uri={CLIENT_REDIRECT}"
+                f"&code_challenge={derive_pkce_challenge(verifier)}&code_challenge_method=S256"
+            ),
+        )
+        up_state = parse_qs(urlsplit(auth_resp.headers["Location"]).query)["state"][0]
+        cb_resp = await proxy.handle_request("GET", "/oauth/callback", query_string=f"code=up-rt&state={up_state}")
+        proxy_code = parse_qs(urlsplit(cb_resp.headers["Location"]).query)["code"][0]
+
+        tok_resp = await proxy.handle_request(
+            "POST",
+            "/oauth/token",
+            headers={"content-type": "application/x-www-form-urlencoded"},
+            body=(
+                f"grant_type=authorization_code&client_id={client_id}&client_secret={client_secret}"
+                f"&code={proxy_code}&redirect_uri={CLIENT_REDIRECT}&code_verifier={verifier}"
+            ).encode(),
+        )
+        assert tok_resp.status == 200
+        refresh_token = decode_json(tok_resp.body)["refresh_token"]
+
+        bad_auth = await proxy.handle_request(
+            "POST",
+            "/oauth/token",
+            headers={"content-type": "application/x-www-form-urlencoded"},
+            body=(
+                f"grant_type=refresh_token&client_id={client_id}&client_secret=wrong-secret"
+                f"&refresh_token={refresh_token}"
+            ).encode(),
+        )
+        assert bad_auth.status == 401
+        assert decode_json(bad_auth.body)["error"] == "invalid_client"
+
+        bad_scope = await proxy.handle_request(
+            "POST",
+            "/oauth/token",
+            headers={"content-type": "application/x-www-form-urlencoded"},
+            body=(
+                f"grant_type=refresh_token&client_id={client_id}&client_secret={client_secret}"
+                f"&refresh_token={refresh_token}&scope=mcp:read+admin:write"
+            ).encode(),
+        )
+        assert bad_scope.status == 400
+        assert decode_json(bad_scope.body)["error"] == "invalid_scope"
+
+        clock.now += 65.0
+        bad_upstream = await proxy.handle_request(
+            "POST",
+            "/oauth/token",
+            headers={"content-type": "application/x-www-form-urlencoded"},
+            body=(
+                f"grant_type=refresh_token&client_id={client_id}&client_secret={client_secret}"
+                f"&refresh_token={refresh_token}"
+            ).encode(),
+        )
+        assert bad_upstream.status == 400
+        assert decode_json(bad_upstream.body)["error"] == "invalid_grant"
+
+        fail_upstream_refresh["value"] = False
+        good_refresh = await proxy.handle_request(
+            "POST",
+            "/oauth/token",
+            headers={"content-type": "application/x-www-form-urlencoded"},
+            body=(
+                f"grant_type=refresh_token&client_id={client_id}&client_secret={client_secret}"
+                f"&refresh_token={refresh_token}"
+            ).encode(),
+        )
+        assert good_refresh.status == 200
+        good_doc = decode_json(good_refresh.body)
+        assert good_doc["access_token"]
+        assert good_doc["refresh_token"] != refresh_token
+
+        replay = await proxy.handle_request(
+            "POST",
+            "/oauth/token",
+            headers={"content-type": "application/x-www-form-urlencoded"},
+            body=(
+                f"grant_type=refresh_token&client_id={client_id}&client_secret={client_secret}"
+                f"&refresh_token={refresh_token}"
+            ).encode(),
+        )
+        assert replay.status == 400
+        assert decode_json(replay.body)["error"] == "invalid_grant"
+    finally:
+        await proxy.aclose()
+        if store is not None:
+            await store.aclose()

@@ -528,7 +528,10 @@ def a2a_to_tools(
         if client is not None:
             return client
         if owned_client is None:
-            owned_client = AsyncHttpClient(follow_redirects=False)
+            owned_client = AsyncHttpClient(
+                follow_redirects=False,
+                address_policy="any" if allow_private_endpoints else "public",
+            )
         return owned_client
 
     async def _close_owned_client() -> None:

@@ -990,13 +990,15 @@ class OAuthProxy:
             return _json_error(400, "invalid_request", "Missing refresh_token")
 
         now = self._clock()
+        token_digest = _sha256_digest(raw_refresh)
         if self._cache_store is not None:
-            record = await self._consume_cached_record("rt", raw_refresh, _RefreshTokenRecord, now)
+            record = await self._peek_cached_record("rt", raw_refresh, _RefreshTokenRecord, now)
         else:
             with self._lock:
-                record = self._refresh_tokens.pop(_sha256_digest(raw_refresh), None)
-            if record is not None and record.expires_at <= now:
-                record = None
+                record = self._refresh_tokens.get(token_digest)
+                if record is not None and record.expires_at <= now:
+                    self._refresh_tokens.pop(token_digest, None)
+                    record = None
         if record is None:
             return _json_error(400, "invalid_grant", "Invalid or expired refresh_token")
 
@@ -1037,15 +1039,26 @@ class OAuthProxy:
                 upstream_refresh = new_upstream_refresh
             upstream_expires_at = _parse_expires_at(refreshed_doc.get("expires_in"), now)
 
+        consume_now = self._clock()
+        if self._cache_store is not None:
+            consumed = await self._consume_cached_record("rt", raw_refresh, _RefreshTokenRecord, consume_now)
+        else:
+            with self._lock:
+                consumed = self._refresh_tokens.pop(token_digest, None)
+            if consumed is not None and consumed.expires_at <= consume_now:
+                consumed = None
+        if consumed is None:
+            return _json_error(400, "invalid_grant", "Invalid or expired refresh_token")
+
         return await self._issue_proxy_tokens(
             client_id=client.client_id,
-            subject=record.subject,
+            subject=consumed.subject,
             scopes=granted_scopes,
-            resource=record.resource,
+            resource=consumed.resource,
             upstream_access_token=upstream_access,
             upstream_refresh_token=upstream_refresh,
             upstream_expires_at=upstream_expires_at,
-            now=now,
+            now=consume_now,
         )
 
     async def _exchange_client_credentials(
@@ -1412,6 +1425,28 @@ class OAuthProxy:
             await self._cache_delete(key)
         except Exception:
             _logger.debug("Best-effort OAuth cache record deletion failed", exc_info=True)
+
+    async def _peek_cached_record[T: (_AuthTransaction, _ProxyAuthCode, _RefreshTokenRecord)](
+        self,
+        kind: str,
+        raw_value: str,
+        record_type: type[T],
+        now: float,
+    ) -> T | None:
+        record_key = self._cache_key(kind, raw_value)
+        raw = await self._cache_get(record_key)
+        if raw is None:
+            return None
+        try:
+            record = decode_json(raw, type=record_type)
+        except msgspec.DecodeError:
+            return None
+        if record.expires_at <= now:
+            await self._best_effort_cache_delete(record_key)
+            return None
+        if await self._cache_get(f"{record_key}:consumed") is not None:
+            return None
+        return record
 
     async def _consume_cached_record[T: (_AuthTransaction, _ProxyAuthCode, _RefreshTokenRecord)](
         self,
