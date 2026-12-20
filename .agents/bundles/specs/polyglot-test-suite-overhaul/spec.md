@@ -13,7 +13,7 @@ chapters:
   - ch02-xdist-isolation-and-runners
   - ch03-rust-binary-consolidation
   - ch04-contracts-monoliths-and-coverage
-current_chapter: ch01-fixtures-and-test-doubles
+current_chapter: ch02-xdist-isolation-and-runners
 current_task: null
 parent_flow: null
 chapter_id: null
@@ -22,9 +22,9 @@ depends_on_chapters: []
 replan_trigger: null
 plan_revision: 3
 plan_commit: f9db7db3
-last_verified_checkpoint: null
-last_reviewed_chapter: null
-last_reviewed_commit: null
+last_verified_checkpoint: 4f674f8e
+last_reviewed_chapter: ch01-fixtures-and-test-doubles
+last_reviewed_commit: 4f674f8e
 research:
   - research/polyglot-test-suite-overhaul_20261219.md
 generated:
@@ -181,8 +181,8 @@ Tracking `[0/8 files documented]`:
 
 ## 5. Implementation Plan
 
-- [~] `ch01-fixtures-and-test-doubles` — Move 22 Docker plugins to integration conftest, extract `Resp3FakeServer`, and unify `tests/_support/` protocol-verified doubles (`chapters/ch01-fixtures-and-test-doubles/spec.md`)
-- [ ] `ch02-xdist-isolation-and-runners` — Fix `ConformanceGate` xdist aggregation, isolate integration tables/schemas and unit globals, and unify Makefile runners (`chapters/ch02-xdist-isolation-and-runners/spec.md`)
+- [x] [4f674f8e] `ch01-fixtures-and-test-doubles` — Move 22 Docker plugins to integration conftest, extract `Resp3FakeServer`, and unify `tests/_support/` protocol-verified doubles (`chapters/ch01-fixtures-and-test-doubles/spec.md`)
+- [~] `ch02-xdist-isolation-and-runners` — Fix `ConformanceGate` xdist aggregation, isolate integration tables/schemas and unit globals, and unify Makefile runners (`chapters/ch02-xdist-isolation-and-runners/spec.md`)
 - [ ] `ch03-rust-binary-consolidation` — Merge 71 Cargo integration binaries into 17, create `vertebra-test-support` + generic broker pinning harness, and add `nextest` auto-detect (`chapters/ch03-rust-binary-consolidation/spec.md`)
 - [ ] `ch04-contracts-monoliths-and-coverage` — Parametrize sync/async & SQLSpec contracts, split monoliths, enable Python/Rust/TS line+branch coverage gates, and close low-coverage blind spots (`chapters/ch04-contracts-monoliths-and-coverage/spec.md`)
 
@@ -195,8 +195,9 @@ Tracking `[0/8 files documented]`:
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `planned` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`).
-- **Next step**: Execute approved `ch01` and `ch03` batches via `/flow implement`, followed by `ch02` and `ch04`.
+- **State**: `active` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`, `last_reviewed_chapter: ch01-fixtures-and-test-doubles`, `last_reviewed_commit: 4f674f8e`).
+- **Completed chapters**: `1/4` (`ch01-fixtures-and-test-doubles`).
+- **Next step**: Execute `ch02-xdist-isolation-and-runners` and `ch03-rust-binary-consolidation`, followed by `ch04-contracts-monoliths-and-coverage`.
 
 [^test-audit]: `research/polyglot-test-suite-overhaul_20261219.md`
 [^root-conftest]: `src/py/tests/conftest.py`

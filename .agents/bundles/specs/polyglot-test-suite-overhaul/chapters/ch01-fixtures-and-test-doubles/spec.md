@@ -5,7 +5,7 @@ chapter_id: ch01-fixtures-and-test-doubles
 title: "Chapter 1: Fixture Isolation and Unified Test Doubles"
 description: "Isolate 22 pytest_databases plugins to integration runs, extract Resp3FakeServer into opt-in _support/resp_server.py, and unify 20 *_doubles.py modules plus inline SQLSpec fakes into protocol-verified src/py/tests/_support/."
 status: stable
-state: active
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -14,8 +14,8 @@ replan_trigger: null
 plan_revision: 3
 plan_commit: f9db7db3
 current_task: null
-last_verified_checkpoint: null
-last_reviewed_commit: null
+last_verified_checkpoint: 4f674f8e
+last_reviewed_commit: 4f674f8e
 generated:
   by: "flow/0.30.1"
   at: "2026-12-19T20:50:00Z"
@@ -23,6 +23,9 @@ verified:
   - by: agent:spec-reviewer
     at: "2026-12-19T21:35:00Z"
     commit: f9db7db3
+  - by: agent:chapter-reviewer
+    at: "2026-12-20T01:00:00Z"
+    commit: 4f674f8e
 sources:
   - id: test-audit
     resource: ../../research/polyglot-test-suite-overhaul_20261219.md
@@ -204,9 +207,9 @@ uv run --no-sync ruff check src/py/tests/conftest.py src/py/tests/integration/co
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `active` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`).
-- **Completed tasks**: `11/11` completed (`ch01:t01` through `ch01:t11`), pending independent chapter review.
-- **Next step**: Complete independent chapter review over `7b949847..HEAD` and stamp `last_reviewed_commit`.
+- **State**: `completed` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`, `last_reviewed_commit: 4f674f8e`).
+- **Completed tasks**: `11/11` completed and independently reviewed (`ch01:t01` through `ch01:t11`).
+- **Next step**: Proceed to `ch02-xdist-isolation-and-runners` and `ch03-rust-binary-consolidation`.
 
 [^test-audit]: `../../research/polyglot-test-suite-overhaul_20261219.md`
 [^root-conftest]: `src/py/tests/conftest.py`
