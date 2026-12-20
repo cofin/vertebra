@@ -198,7 +198,9 @@ async def test_memory_operations_yield_before_commit_and_share_state() -> None:
     with pytest.raises(asyncio.CancelledError):
         await asyncio.create_task(cancelled_overwrite())
     assert sync.get("key") == b"original"
-    assert await asyncio.gather(store.get("key"), store.get_range("key", 2, 4)) == [b"original", b"igin"]
+    value, part = await asyncio.gather(store.get("key"), store.get_range("key", 2, 4))
+    assert value == b"original"
+    assert part == b"igin"
     result = await store.put("key", b"replacement")
     assert result.size == 11
     assert sync.get("key") == b"replacement"
