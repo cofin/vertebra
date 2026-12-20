@@ -15,6 +15,7 @@ use arrow_array::{
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema};
 use vertebra_db::arrow_ffi::{ArrowFfiInput, project_record_batch, unpack_dictionary_batch};
+use vertebra_db::civil::format_iso_date_ymd;
 
 use crate::errors::OracleError;
 use crate::types::{OracleCellValue, OracleColumn};
@@ -45,35 +46,24 @@ pub fn batches_to_arrow_ipc(
     batches: &[RecordBatch],
     lowercase_column_names: bool,
 ) -> Result<(Vec<u8>, usize), OracleError> {
-    if batches.is_empty() {
-        let empty_schema = Arc::new(Schema::empty());
-        let mut writer = StreamWriter::try_new(Vec::new(), &empty_schema).map_err(|e| {
-            OracleError::data_error(format!("Arrow 59 StreamWriter init error: {e}"))
-        })?;
-        writer.finish().map_err(|e| {
-            OracleError::data_error(format!("Arrow 59 StreamWriter finish error: {e}"))
-        })?;
-        let bytes = writer.into_inner().map_err(|e| {
-            OracleError::data_error(format!("Arrow 59 StreamWriter buffer error: {e}"))
-        })?;
-        return Ok((bytes, 0));
-    }
-
-    let norm_schema = normalize_arrow59_schema(&batches[0].schema(), lowercase_column_names);
+    let norm_schema = batches.first().map_or_else(
+        || Arc::new(Schema::empty()),
+        |first| normalize_arrow59_schema(&first.schema(), lowercase_column_names),
+    );
     let mut writer = StreamWriter::try_new(Vec::new(), &norm_schema)
         .map_err(|e| OracleError::data_error(format!("Arrow 59 StreamWriter init error: {e}")))?;
     let mut total_rows = 0usize;
 
     for batch in batches {
-        let rebou_batch = if lowercase_column_names {
+        let rebound = if lowercase_column_names {
             RecordBatch::try_new(Arc::clone(&norm_schema), batch.columns().to_vec()).map_err(
                 |e| OracleError::data_error(format!("Arrow 59 RecordBatch schema error: {e}")),
             )?
         } else {
             batch.clone()
         };
-        total_rows = total_rows.saturating_add(rebou_batch.num_rows());
-        writer.write(&rebou_batch).map_err(|e| {
+        total_rows = total_rows.saturating_add(rebound.num_rows());
+        writer.write(&rebound).map_err(|e| {
             OracleError::data_error(format!("Arrow 59 StreamWriter write error: {e}"))
         })?;
     }
@@ -219,7 +209,14 @@ fn build_record_batch_chunk(
                             b.append_value(if *v { "true" } else { "false" })
                         }
                         OracleCellValue::Date { year, month, day } => {
-                            b.append_value(format!("{year:04}-{month:02}-{day:02}"));
+                            b.append_value(
+                                format_iso_date_ymd(
+                                    i64::from(*year),
+                                    u32::from(*month),
+                                    u32::from(*day),
+                                )
+                                .as_str(),
+                            );
                         }
                         OracleCellValue::Timestamp {
                             year,
@@ -334,51 +331,31 @@ pub fn rows_to_arrow_ipc_chunked(
     batches_to_arrow_ipc(&batches, lowercase_column_names)
 }
 
+fn int64_field(field: &Field) -> Field {
+    Field::new(field.name(), DataType::Int64, field.is_nullable())
+        .with_metadata(field.metadata().clone())
+}
+
 fn try_promote_column_to_int64(field: &Field, col: &ArrayRef) -> Option<(Field, ArrayRef)> {
     let len = col.len();
+    macro_rules! promote_narrow_int {
+        ($arr_ty:ty) => {{
+            let arr = col.as_any().downcast_ref::<$arr_ty>()?;
+            let mut b = Int64Builder::with_capacity(len);
+            for i in 0..len {
+                if arr.is_null(i) {
+                    b.append_null();
+                } else {
+                    b.append_value(i64::from(arr.value(i)));
+                }
+            }
+            Some((int64_field(field), Arc::new(b.finish())))
+        }};
+    }
     match field.data_type() {
-        DataType::Int8 => {
-            let arr = col.as_any().downcast_ref::<Int8Array>()?;
-            let mut b = Int64Builder::with_capacity(len);
-            for i in 0..len {
-                if arr.is_null(i) {
-                    b.append_null();
-                } else {
-                    b.append_value(i64::from(arr.value(i)));
-                }
-            }
-            let new_field = Field::new(field.name(), DataType::Int64, field.is_nullable())
-                .with_metadata(field.metadata().clone());
-            Some((new_field, Arc::new(b.finish())))
-        }
-        DataType::Int16 => {
-            let arr = col.as_any().downcast_ref::<Int16Array>()?;
-            let mut b = Int64Builder::with_capacity(len);
-            for i in 0..len {
-                if arr.is_null(i) {
-                    b.append_null();
-                } else {
-                    b.append_value(i64::from(arr.value(i)));
-                }
-            }
-            let new_field = Field::new(field.name(), DataType::Int64, field.is_nullable())
-                .with_metadata(field.metadata().clone());
-            Some((new_field, Arc::new(b.finish())))
-        }
-        DataType::Int32 => {
-            let arr = col.as_any().downcast_ref::<Int32Array>()?;
-            let mut b = Int64Builder::with_capacity(len);
-            for i in 0..len {
-                if arr.is_null(i) {
-                    b.append_null();
-                } else {
-                    b.append_value(i64::from(arr.value(i)));
-                }
-            }
-            let new_field = Field::new(field.name(), DataType::Int64, field.is_nullable())
-                .with_metadata(field.metadata().clone());
-            Some((new_field, Arc::new(b.finish())))
-        }
+        DataType::Int8 => promote_narrow_int!(Int8Array),
+        DataType::Int16 => promote_narrow_int!(Int16Array),
+        DataType::Int32 => promote_narrow_int!(Int32Array),
         DataType::Decimal128(_, 0) => {
             let arr = col.as_any().downcast_ref::<Decimal128Array>()?;
             let mut b = Int64Builder::with_capacity(len);
@@ -390,9 +367,7 @@ fn try_promote_column_to_int64(field: &Field, col: &ArrayRef) -> Option<(Field, 
                     b.append_value(v);
                 }
             }
-            let new_field = Field::new(field.name(), DataType::Int64, field.is_nullable())
-                .with_metadata(field.metadata().clone());
-            Some((new_field, Arc::new(b.finish())))
+            Some((int64_field(field), Arc::new(b.finish())))
         }
         DataType::Float64
             if field
@@ -417,9 +392,7 @@ fn try_promote_column_to_int64(field: &Field, col: &ArrayRef) -> Option<(Field, 
                     b.append_value(v as i64);
                 }
             }
-            let new_field = Field::new(field.name(), DataType::Int64, field.is_nullable())
-                .with_metadata(field.metadata().clone());
-            Some((new_field, Arc::new(b.finish())))
+            Some((int64_field(field), Arc::new(b.finish())))
         }
         _ => None,
     }

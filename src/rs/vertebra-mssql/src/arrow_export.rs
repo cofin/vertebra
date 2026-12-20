@@ -12,7 +12,7 @@ use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use chrono::Datelike;
 use tiberius::ColumnType;
 use vertebra_core::shm::ShmRegion;
-use vertebra_db::arrow_shm::write_shm_arrow_region_unregistered;
+use vertebra_db::arrow_shm::{ArrowIpcDelivery, write_batches_to_shm_ipc};
 use vertebra_db::py_broker::next_shm_name;
 
 use crate::codecs::{MssqlCellValue, MssqlColumnMeta, MssqlQueryResult, format_numeric};
@@ -250,16 +250,34 @@ pub fn encode_batch_to_ipc_stream(batch: &RecordBatch) -> Result<Vec<u8>, MssqlE
     Ok(buf)
 }
 
+fn write_batch_to_shm(batch: &RecordBatch) -> Result<ShmArrowBatchPart, MssqlError> {
+    let shm_name = next_shm_name(MSSQL_SHM_PREFIX, MSSQL_SHM_SEP);
+    match write_batches_to_shm_ipc(
+        &shm_name,
+        batch.schema_ref(),
+        std::slice::from_ref(batch),
+        0,
+    )
+    .map_err(MssqlError::data)?
+    {
+        ArrowIpcDelivery::Shm {
+            shm_name,
+            byte_len,
+            row_count,
+            region,
+        } => Ok((shm_name, byte_len, row_count, region)),
+        ArrowIpcDelivery::Inline { .. } => {
+            unreachable!("inline_threshold == 0 always delivers Shm")
+        }
+    }
+}
+
 /// Materialize an [`MssqlQueryResult`] into an unregistered `VTBARROW` POSIX shared-memory
 /// [`ShmRegion`], returning `(shm_name, payload_len, row_count, Arc<ShmRegion>)`.
 pub fn query_result_to_shm_arrow(res: &MssqlQueryResult) -> Result<ShmArrowBatchPart, MssqlError> {
     let schema = build_arrow_schema(&res.columns, &res.rows);
     let batch = rows_to_record_batch(schema, &res.rows)?;
-    let ipc_bytes = encode_batch_to_ipc_stream(&batch)?;
-    let shm_name = next_shm_name(MSSQL_SHM_PREFIX, MSSQL_SHM_SEP);
-    let (norm_name, byte_len, region) =
-        write_shm_arrow_region_unregistered(&shm_name, &ipc_bytes).map_err(MssqlError::data)?;
-    Ok((norm_name, byte_len, res.rows.len(), region))
+    write_batch_to_shm(&batch)
 }
 
 /// Materialize an [`MssqlQueryResult`] into chunked `VTBARROW` shared-memory [`ShmRegion`]s
@@ -272,21 +290,13 @@ pub fn query_result_to_shm_arrow_batches(
     let schema = build_arrow_schema(&res.columns, &res.rows);
     if res.rows.is_empty() {
         let empty_batch = rows_to_record_batch(schema, &[])?;
-        let ipc_bytes = encode_batch_to_ipc_stream(&empty_batch)?;
-        let shm_name = next_shm_name(MSSQL_SHM_PREFIX, MSSQL_SHM_SEP);
-        let (norm_name, byte_len, region) =
-            write_shm_arrow_region_unregistered(&shm_name, &ipc_bytes).map_err(MssqlError::data)?;
-        return Ok(vec![(norm_name, byte_len, 0, region)]);
+        return Ok(vec![write_batch_to_shm(&empty_batch)?]);
     }
 
     let mut out = Vec::new();
     for chunk in res.rows.chunks(step) {
         let batch = rows_to_record_batch(Arc::clone(&schema), chunk)?;
-        let ipc_bytes = encode_batch_to_ipc_stream(&batch)?;
-        let shm_name = next_shm_name(MSSQL_SHM_PREFIX, MSSQL_SHM_SEP);
-        let (norm_name, byte_len, region) =
-            write_shm_arrow_region_unregistered(&shm_name, &ipc_bytes).map_err(MssqlError::data)?;
-        out.push((norm_name, byte_len, chunk.len(), region));
+        out.push(write_batch_to_shm(&batch)?);
     }
     Ok(out)
 }

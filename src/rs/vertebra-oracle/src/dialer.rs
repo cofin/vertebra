@@ -1,17 +1,18 @@
 //! TNS Connect Descriptor resolution, in-memory Autonomous Database Wallet mTLS, and IAM token dialer.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io::{Cursor, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use vertebra_core::gcp_auth::{DEFAULT_GCP_SCOPES, GcpAuthSource, GcpTokenCache};
 use vertebra_db::oracle::tns::{OracleConnectDescriptor, parse_tnsnames_ora, resolve_tns_alias};
+use vertebra_db::py_async::block_on_db;
 
 use crate::config::{DEFAULT_ORACLE_DSN, OracleAuthMode, OracleClientConfig, OracleProtocol};
 use crate::errors::OracleError;
@@ -343,6 +344,75 @@ fn lookup_alias_in_sources(
     Ok(None)
 }
 
+const ORACLE_TOKEN_CACHE_MAX_ENTRIES: usize = 64;
+
+type TokenCacheKey = Vec<(String, String)>;
+
+static ORACLE_TOKEN_CACHES: LazyLock<RwLock<HashMap<TokenCacheKey, Arc<GcpTokenCache>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn normalize_token_options(
+    opts_btree: &BTreeMap<String, String>,
+) -> (TokenCacheKey, BTreeMap<String, String>) {
+    let normalized: BTreeMap<String, String> = opts_btree
+        .iter()
+        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+        .collect();
+    let key = normalized
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    (key, normalized)
+}
+
+fn get_or_create_token_cache(opts_btree: &BTreeMap<String, String>) -> Option<Arc<GcpTokenCache>> {
+    let (key, normalized) = normalize_token_options(opts_btree);
+    if let Some(existing) = ORACLE_TOKEN_CACHES
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+    {
+        return Some(Arc::clone(existing));
+    }
+
+    let created = if let Some(tok) = normalized
+        .get("access_token")
+        .or_else(|| normalized.get("bearer_token"))
+        .filter(|s| !s.is_empty())
+    {
+        let source = GcpAuthSource::Static {
+            access_token: tok.clone(),
+            expires_at_unix_ms: None,
+            quota_project_id: normalized.get("quota_project_id").cloned(),
+        };
+        Arc::new(GcpTokenCache::new(source, 300_000))
+    } else {
+        let opts_map: HashMap<String, String> = normalized.into_iter().collect();
+        GcpTokenCache::from_options(&opts_map, DEFAULT_GCP_SCOPES)?
+    };
+
+    let mut guard = ORACLE_TOKEN_CACHES
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(existing) = guard.get(&key) {
+        return Some(Arc::clone(existing));
+    }
+    if guard.len() >= ORACLE_TOKEN_CACHE_MAX_ENTRIES
+        && let Some(evict_key) = guard.keys().next().cloned()
+    {
+        guard.remove(&evict_key);
+    }
+    guard.insert(key, Arc::clone(&created));
+    Some(created)
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 fn resolve_bearer_token(cfg: &OracleClientConfig) -> Result<Option<String>, OracleError> {
     if cfg.auth_mode != OracleAuthMode::Token {
         return Ok(None);
@@ -355,37 +425,14 @@ fn resolve_bearer_token(cfg: &OracleClientConfig) -> Result<Option<String>, Orac
     {
         return Ok(Some(tok.to_owned()));
     }
-    if let Some(ref opts_btree) = cfg.token_auth_options {
-        let opts_map: HashMap<String, String> = opts_btree
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        if let Some(tok) = opts_map
-            .get("access_token")
-            .or_else(|| opts_map.get("bearer_token"))
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-        {
-            let source = GcpAuthSource::Static {
-                access_token: tok.to_owned(),
-                expires_at_unix_ms: None,
-                quota_project_id: opts_map.get("quota_project_id").cloned(),
-            };
-            let cache = GcpTokenCache::new(source, 300_000);
-            let _ = cache.generation();
-            return Ok(Some(tok.to_owned()));
+    if let Some(ref opts_btree) = cfg.token_auth_options
+        && let Some(cache) = get_or_create_token_cache(opts_btree)
+    {
+        if let Some(snap) = cache.get_cached(unix_now_ms()) {
+            return Ok(Some(snap.access_token.clone()));
         }
-        if let Some(cache) = GcpTokenCache::from_options(&opts_map, DEFAULT_GCP_SCOPES) {
-            if let Some(snap) = cache.get_cached(0) {
-                return Ok(Some(snap.access_token.clone()));
-            }
-            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                && let Ok(snap) = rt.block_on(cache.get_or_refresh())
-            {
-                return Ok(Some(snap.access_token.clone()));
-            }
+        if let Ok(snap) = block_on_db(cache.get_or_refresh()) {
+            return Ok(Some(snap.access_token.clone()));
         }
     }
     Err(OracleError::Config(
@@ -1366,5 +1413,68 @@ lM2nO3pQ4rS5tU6v\n\
     fn relay_target_returns_none_for_multi_address_descriptor() {
         let address_list = "(DESCRIPTION=(ADDRESS_LIST=(ADDRESS=(PROTOCOL=TCP)(HOST=h1)(PORT=1521))(ADDRESS=(PROTOCOL=TCP)(HOST=h2)(PORT=1521)))(CONNECT_DATA=(SERVICE_NAME=s)))";
         assert!(relay_target(true, OracleProtocol::Tcp, address_list).is_none());
+    }
+
+    #[test]
+    fn token_cache_reuses_persistent_entry_and_works_inside_tokio_runtime() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let mut opts1 = BTreeMap::new();
+        opts1.insert("access_token".to_owned(), "cached-tok-1".to_owned());
+        opts1.insert("quota_project_id".to_owned(), "proj-a".to_owned());
+
+        let mut opts2 = BTreeMap::new();
+        opts2.insert(" quota_project_id ".to_owned(), "proj-a".to_owned());
+        opts2.insert("access_token".to_owned(), " cached-tok-1 ".to_owned());
+
+        let c1 = super::get_or_create_token_cache(&opts1).expect("cache 1");
+        let c2 = super::get_or_create_token_cache(&opts2).expect("cache 2");
+        assert!(
+            Arc::ptr_eq(&c1, &c2),
+            "normalized identical options must hit the same persistent GcpTokenCache"
+        );
+
+        let cfg = OracleClientConfig::validate(RawOracleOptions {
+            auth_mode: "token".to_owned(),
+            token_auth_options: Some(opts1),
+            ..Default::default()
+        })
+        .expect("valid cfg");
+
+        let resolved = resolve_endpoint(&cfg).expect("sync resolve");
+        assert_eq!(resolved.bearer_token.as_deref(), Some("cached-tok-1"));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let nested_resolved = rt
+            .block_on(async { resolve_endpoint(&cfg) })
+            .expect("nested resolve");
+        assert_eq!(
+            nested_resolved.bearer_token.as_deref(),
+            Some("cached-tok-1")
+        );
+    }
+
+    #[test]
+    fn token_cache_enforces_bounded_capacity() {
+        use std::collections::BTreeMap;
+
+        for idx in 0..(super::ORACLE_TOKEN_CACHE_MAX_ENTRIES + 12) {
+            let mut opts = BTreeMap::new();
+            opts.insert("access_token".to_owned(), format!("bounded-tok-{idx}"));
+            assert!(super::get_or_create_token_cache(&opts).is_some());
+        }
+        let len = super::ORACLE_TOKEN_CACHES
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        assert!(
+            len <= super::ORACLE_TOKEN_CACHE_MAX_ENTRIES,
+            "cache size {len} exceeded cap {}",
+            super::ORACLE_TOKEN_CACHE_MAX_ENTRIES
+        );
     }
 }

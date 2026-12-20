@@ -6,7 +6,7 @@ use pyo3::exceptions::PyOSError;
 use pyo3::prelude::*;
 use pyo3::types::{PyTuple, PyType};
 use vertebra_db::py_errors::{
-    DbPyExceptionTypes, instantiate_db_exc_str_vendor, resolve_db_exceptions,
+    DbPyExceptionTypes, classify_sqlstate, instantiate_db_exc_str_vendor, resolve_db_exceptions,
 };
 
 /// Sanitized PostgreSQL backend `ErrorResponse` record retaining 5-byte ASCII SQLSTATE and raw diagnostics.
@@ -211,19 +211,7 @@ pub fn postgres_error_to_py(py: Python<'_>, err: PostgresError) -> PyErr {
         }
         PostgresError::Server(srv) => {
             let code = srv.sqlstate.as_str();
-            let target_ty = match code {
-                "40001" | "40P01" => &types.serialization_failure,
-                "57014" => &types.query_cancelled,
-                "28000" | "28P01" => &types.database,
-                "08P01" | "26000" => &types.programming,
-                c if c.starts_with("0A") => &types.not_supported,
-                c if c.starts_with("08") => &types.connection_failure,
-                c if c.starts_with("22") => &types.data,
-                c if c.starts_with("23") => &types.integrity,
-                c if c.starts_with("42") => &types.programming,
-                c if c.starts_with("53") || c.starts_with("57P") => &types.operational,
-                _ => &types.database,
-            };
+            let target_ty = classify_sqlstate(code).exception_type(types);
             let py_err = instantiate_exc(py, target_ty, &srv.message, Some(code), transient);
             attach_server_diagnostics(py, py_err.value(py), &srv);
             py_err

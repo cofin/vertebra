@@ -5,7 +5,10 @@ use std::io;
 use pyo3::prelude::*;
 use pyo3::types::PyType;
 use vertebra_core::broker::BrokerError;
-use vertebra_db::py_errors::{DbPyExceptionTypes, instantiate_db_exc, resolve_db_exceptions};
+use vertebra_db::py_errors::{
+    DbPyExceptionTypes, SqlStateCategory, classify_sqlstate, instantiate_db_exc,
+    resolve_db_exceptions,
+};
 
 /// Canonical Vertebra database exception category for a Sybase failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,19 +234,26 @@ fn classify_by_sqlstate_or_severity(
     severity: u8,
 ) -> (SybaseErrorKind, &'static str, bool) {
     if let Some(code) = sqlstate {
-        if code == "57014" {
-            return (SybaseErrorKind::QueryCancelled, "57014", false);
+        let upper = code.to_ascii_uppercase();
+        if upper.starts_with("08") {
+            return (SybaseErrorKind::ConnectionFailure, "08006", true);
         }
-        if code.len() >= 2 {
-            match &code[..2] {
-                "08" => return (SybaseErrorKind::ConnectionFailure, "08006", true),
-                "22" => return (SybaseErrorKind::Data, "22000", false),
-                "23" => return (SybaseErrorKind::Integrity, "23000", false),
-                "40" => return (SybaseErrorKind::SerializationFailure, "40001", true),
-                "42" => return (SybaseErrorKind::Programming, "42000", false),
-                "0A" | "0a" => return (SybaseErrorKind::NotSupported, "0A000", false),
-                _ => {}
+        if upper.starts_with("40") {
+            return (SybaseErrorKind::SerializationFailure, "40001", true);
+        }
+        match classify_sqlstate(&upper) {
+            SqlStateCategory::QueryCancelled => {
+                return (SybaseErrorKind::QueryCancelled, "57014", false);
             }
+            SqlStateCategory::Data => return (SybaseErrorKind::Data, "22000", false),
+            SqlStateCategory::Integrity => return (SybaseErrorKind::Integrity, "23000", false),
+            SqlStateCategory::Programming if upper.starts_with("42") => {
+                return (SybaseErrorKind::Programming, "42000", false);
+            }
+            SqlStateCategory::NotSupported => {
+                return (SybaseErrorKind::NotSupported, "0A000", false);
+            }
+            _ => {}
         }
     }
     if severity >= 20 {

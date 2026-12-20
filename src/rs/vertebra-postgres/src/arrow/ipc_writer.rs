@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_array::RecordBatch;
 use arrow_ipc::writer::StreamWriter;
@@ -10,17 +9,15 @@ use pyo3::types::{PyBytes, PyTuple, PyType};
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_shm::{ARROW_IPC_EOS_MARKER, ShmArrowFrameHeader, ShmArrowStreamWriter};
 use vertebra_db::py_async::construct_py_arrow_cursor;
+use vertebra_db::py_broker::next_shm_name;
 
 use crate::errors::PostgresError;
 
-static PG_ARROW_SHM_COUNTER: AtomicU64 = AtomicU64::new(1);
 static POSTGRES_ARROW_RESULT_TYPE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 
 #[inline]
 fn next_postgres_arrow_shm_name() -> String {
-    let seq = PG_ARROW_SHM_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    format!("/vtb-pg-{pid:x}-{seq:x}")
+    next_shm_name("/vtb-pg", '-')
 }
 
 #[inline]
