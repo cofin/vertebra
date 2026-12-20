@@ -31,10 +31,8 @@ from vertebra.framework.queues.base import (
     QueueConfig,
     TaskEnvelope,
     TaskLane,
-    make_claim_id,
 )
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -107,18 +105,10 @@ RETURNING *
 """
 
 
-class SpannerQueueBackend(_SqlQueueBackendBase):
+class SpannerQueueBackend(_SqlQueueBackendBase[AsyncSpannerQueueStore, SyncSpannerQueueStore]):
     """Google Cloud Spanner queue backend over ``SyncSpannerQueueStore`` and ``AsyncSpannerQueueStore``."""
 
-    __slots__ = (
-        "_claim_id",
-        "_cleanup_on_ack",
-        "_config",
-        "_dialect",
-        "_shard_count",
-        "_store",
-        "_sync_store",
-    )
+    __slots__ = ("_cleanup_on_ack", "_dialect", "_shard_count")
 
     _async_store_label = "AsyncSpannerQueueStore"
     _sync_store_label = "SyncSpannerQueueStore"
@@ -138,11 +128,9 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
     ) -> None:
         """Initialize the Spanner queue backend with native queue stores, drivers, or a DSN."""
         store, sync_store, driver, sync_driver = unpack_queue_settings(config, store, sync_store, driver, sync_driver)
-
-        resolved_config = config or QueueConfig(backend_url="")
-        raw_url = resolved_config.backend_url
-        parsed = urllib.parse.urlparse(raw_url)
-        scheme = parsed.scheme.lower()
+        self._init_base(config, default_backend_url="")
+        raw_url = self._config.backend_url
+        scheme = urllib.parse.urlparse(raw_url).scheme.lower()
         if scheme and scheme not in _SPANNER_SCHEMES:
             msg = f"SpannerQueueBackend requires a spanner:// backend_url, got {raw_url!r}"
             raise ImproperConfigurationError(msg)
@@ -155,64 +143,46 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
         ):
             dialect = "spangres"
 
-        self._config = resolved_config
-        self._claim_id = make_claim_id(self._config.consumer_name)
         self._dialect: Literal["googlesql", "spangres"] = dialect
         self._shard_count = max(1, int(shard_count))
         self._cleanup_on_ack = cleanup_on_ack
 
-        if store is not None or sync_store is not None:
-            self._store: AsyncSpannerQueueStore | None = store
-            self._sync_store: SyncSpannerQueueStore | None = sync_store
-            return
+        def _resolve_config() -> SpannerConfig:
+            resolved = spanner_config
+            if resolved is None:
+                if not raw_url or raw_url in {"spanner://", "spangres://", "spanner+googlesql://", "spanner+spangres://"}:
+                    msg = "SpannerQueueBackend requires a configured spanner:// or spangres:// DSN, driver, or store"
+                    raise ImproperConfigurationError(msg)
+                resolved = SpannerConfig.from_dsn(raw_url)
+                if not (resolved.project_id or resolved.instance_id or resolved.database_id):
+                    msg = f"SpannerQueueBackend requires project, instance, and database in {raw_url!r}"
+                    raise ImproperConfigurationError(msg)
+            self._dialect = resolved.dialect
+            return resolved
 
-        if driver is not None or sync_driver is not None:
-            self._store = (
-                AsyncSpannerQueueStore(
-                    driver,
-                    dialect=self._dialect,
-                    shard_count=self._shard_count,
-                    cleanup_on_ack=cleanup_on_ack,
-                )
-                if driver is not None
-                else None
-            )
-            self._sync_store = (
-                SyncSpannerQueueStore(
-                    sync_driver,
-                    dialect=self._dialect,
-                    shard_count=self._shard_count,
-                    cleanup_on_ack=cleanup_on_ack,
-                )
-                if sync_driver is not None
-                else None
-            )
-            return
-
-        ensure_module("vertebra.db.adapters.spanner._native", package="vertebra-core[spanner]", extra="spanner")
-        if spanner_config is None:
-            if not raw_url or raw_url in {"spanner://", "spangres://", "spanner+googlesql://", "spanner+spangres://"}:
-                msg = "SpannerQueueBackend requires a configured spanner:// or spangres:// DSN, driver, or store"
-                raise ImproperConfigurationError(msg)
-            spanner_config = SpannerConfig.from_dsn(raw_url)
-            if not (spanner_config.project_id or spanner_config.instance_id or spanner_config.database_id):
-                msg = f"SpannerQueueBackend requires project, instance, and database in {raw_url!r}"
-                raise ImproperConfigurationError(msg)
-
-        async_drv = AsyncSpannerDriver(spanner_config)
-        sync_drv = SyncSpannerDriver(spanner_config)
-        self._dialect = spanner_config.dialect
-        self._store = AsyncSpannerQueueStore(
-            async_drv,
-            dialect=self._dialect,
-            shard_count=self._shard_count,
-            cleanup_on_ack=cleanup_on_ack,
-        )
-        self._sync_store = SyncSpannerQueueStore(
-            sync_drv,
-            dialect=self._dialect,
-            shard_count=self._shard_count,
-            cleanup_on_ack=cleanup_on_ack,
+        self._bind_remote_stores(
+            store=store,
+            sync_store=sync_store,
+            driver=driver,
+            sync_driver=sync_driver,
+            make_async_store=lambda drv: AsyncSpannerQueueStore(
+                drv,
+                dialect=self._dialect,
+                shard_count=self._shard_count,
+                cleanup_on_ack=self._cleanup_on_ack,
+            ),
+            make_sync_store=lambda drv: SyncSpannerQueueStore(
+                drv,
+                dialect=self._dialect,
+                shard_count=self._shard_count,
+                cleanup_on_ack=self._cleanup_on_ack,
+            ),
+            native_module="vertebra.db.adapters.spanner._native",
+            extra_package="vertebra-core[spanner]",
+            extra="spanner",
+            resolve_config=_resolve_config,
+            async_driver_factory=AsyncSpannerDriver,
+            sync_driver_factory=SyncSpannerDriver,
         )
 
     @property
@@ -225,44 +195,26 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
         """Number of hash shards partitioning queue primary keys."""
         return self._shard_count
 
-    @property
-    def store(self) -> AsyncSpannerQueueStore | None:
-        """Bound asynchronous Spanner queue store, or ``None`` if unset."""
-        return self._store
-
-    @property
-    def sync_store(self) -> SyncSpannerQueueStore | None:
-        """Bound synchronous Spanner queue store, or ``None`` if unset."""
-        return self._sync_store
-
     @staticmethod
     def compute_shard_id(task_id: str, shard_count: int = 16) -> int:
         """Compute a deterministic hash shard prefix to prevent monotonic key hotspots."""
         return compute_spanner_shard_id(task_id, shard_count)
 
-    def ddl_statements(
-        self,
-        dialect: Literal["googlesql", "spangres"] | None = None,
-    ) -> tuple[str, ...]:
+    def ddl_statements(self, dialect: Literal["googlesql", "spangres"] | None = None) -> tuple[str, ...]:
         """Return the Spanner DDL statements for queue, index, DLQ, and lease tables."""
-        target = dialect or self._dialect
-        if target == "spangres":
-            return SPANNER_QUEUE_DDL_SPANGRES
-        return SPANNER_QUEUE_DDL_GOOGLESQL
+        return SPANNER_QUEUE_DDL_SPANGRES if (dialect or self._dialect) == "spangres" else SPANNER_QUEUE_DDL_GOOGLESQL
 
     def claim_sql(self, dialect: Literal["googlesql", "spangres"] | None = None) -> str:
         """Return the ``SELECT ... FOR UPDATE`` SQL statement for ``dialect``."""
-        target = dialect or self._dialect
-        if target == "spangres":
-            return CLAIM_SPANNER_JOBS_SPANGRES_SQL
-        return CLAIM_SPANNER_JOBS_SQL
+        return CLAIM_SPANNER_JOBS_SPANGRES_SQL if (dialect or self._dialect) == "spangres" else CLAIM_SPANNER_JOBS_SQL
 
     def update_claim_sql(self, dialect: Literal["googlesql", "spangres"] | None = None) -> str:
         """Return the ``UPDATE ... THEN RETURN *`` / ``RETURNING *`` claim statement for ``dialect``."""
-        target = dialect or self._dialect
-        if target == "spangres":
-            return UPDATE_CLAIM_SPANNER_JOBS_SPANGRES_SQL
-        return UPDATE_CLAIM_SPANNER_JOBS_SQL
+        return (
+            UPDATE_CLAIM_SPANNER_JOBS_SPANGRES_SQL
+            if (dialect or self._dialect) == "spangres"
+            else UPDATE_CLAIM_SPANNER_JOBS_SQL
+        )
 
     async def dequeue(
         self,
@@ -278,12 +230,7 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
             visibility_timeout_s if visibility_timeout_s is not None else self._config.visibility_timeout_seconds
         )
         lane_names = [str(lane) for lane in lanes]
-        entries = await store.claim(
-            lane_names,
-            limit=batch_size,
-            worker_id=self._claim_id,
-            lease_seconds=vis_timeout,
-        )
+        entries = await store.claim(lane_names, limit=batch_size, worker_id=self._claim_id, lease_seconds=vis_timeout)
         if not entries and timeout_seconds > 0:
             due_delay = await store.next_due_delay(lane_names)
             poll_sleep = min(timeout_seconds, self._config.poll_interval_seconds)
@@ -291,10 +238,7 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
                 poll_sleep = min(poll_sleep, max(0.01, due_delay))
             await asyncio.sleep(poll_sleep)
             entries = await store.claim(
-                lane_names,
-                limit=batch_size,
-                worker_id=self._claim_id,
-                lease_seconds=vis_timeout,
+                lane_names, limit=batch_size, worker_id=self._claim_id, lease_seconds=vis_timeout
             )
         return [self._entry_to_envelope(e, self._shard_count) for e in entries]
 
@@ -312,10 +256,7 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
             return False
         return bool(
             await self._require_store().release(
-                task_id,
-                attempt=attempt,
-                worker_id=self._claim_id,
-                delay_seconds=delay_seconds,
+                task_id, attempt=attempt, worker_id=self._claim_id, delay_seconds=delay_seconds
             )
         )
 
@@ -391,12 +332,10 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
         ttl_s: float | None = None,
     ) -> CronLease | None:
         """Conditionally acquire or renew ``lease_key`` without stealing active foreign leases."""
-        effective_owner = holder_id or owner_id
-        effective_ttl = ttl_s if ttl_s is not None else ttl_seconds
         rec = await self._require_store().acquire_lease_record(
             lease_key,
-            owner_id=effective_owner,
-            ttl_seconds=effective_ttl,
+            owner_id=holder_id or owner_id,
+            ttl_seconds=ttl_s if ttl_s is not None else ttl_seconds,
             slot=slot,
         )
         if rec is None:
@@ -420,12 +359,7 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
     ) -> CronLease | None:
         """Acquire a distributed cron leader lease."""
         return await self.acquire_lease(
-            lease_key,
-            owner_id,
-            ttl_seconds,
-            slot=slot,
-            holder_id=holder_id,
-            ttl_s=ttl_s,
+            lease_key, owner_id, ttl_seconds, slot=slot, holder_id=holder_id, ttl_s=ttl_s
         )
 
     async def renew_lease(
@@ -438,15 +372,11 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
         ttl_s: float | None = None,
     ) -> CronLease | None:
         """Renew an active cron leader lease in ``vertebra_queue_leases``."""
-        if isinstance(lease_key, CronLease):
-            effective_ttl = ttl_s if ttl_s is not None else ttl_seconds
-            return await self.acquire_lease(
-                lease_key.lease_key,
-                lease_key.owner_id,
-                effective_ttl,
-                slot=slot or lease_key.last_slot,
-            )
         effective_ttl = ttl_s if ttl_s is not None else ttl_seconds
+        if isinstance(lease_key, CronLease):
+            return await self.acquire_lease(
+                lease_key.lease_key, lease_key.owner_id, effective_ttl, slot=slot or lease_key.last_slot
+            )
         return await self.acquire_lease(lease_key, owner_id, effective_ttl, slot=slot)
 
     async def renew_cron_lease(
@@ -470,9 +400,7 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
             shard_id = self.compute_shard_id(envelope_or_handle.task_id, self._shard_count)
             return shard_id, envelope_or_handle.task_id, max(1, int(envelope_or_handle.attempt))
         parsed = parse_spanner_receipt_handle(envelope_or_handle, self._shard_count)
-        if parsed is not None:
-            return parsed
-        return 0, "", 1
+        return parsed if parsed is not None else (0, "", 1)
 
     @staticmethod
     def _entry_to_envelope(entry: "QueueEntry", shard_count: int) -> TaskEnvelope:

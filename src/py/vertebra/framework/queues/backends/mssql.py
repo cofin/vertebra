@@ -12,13 +12,8 @@ from vertebra.framework.queues.backends.sql import (
     _SqlQueueBackendBase,
     unpack_queue_settings,
 )
-from vertebra.framework.queues.base import (
-    QueueBackendSettings,
-    QueueConfig,
-    make_claim_id,
-)
+from vertebra.framework.queues.base import QueueBackendSettings, QueueConfig
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.module_loader import ensure_module
 
 __all__ = (
     "CLAIM_MSSQL_JOBS_SQL",
@@ -52,18 +47,10 @@ INNER JOIN next_jobs ON u.job_id = next_jobs.job_id;
 """
 
 
-class MSSQLQueueBackend(_SqlQueueBackendBase):
+class MSSQLQueueBackend(_SqlQueueBackendBase[AsyncMSSQLQueueStore, SyncMSSQLQueueStore]):
     """SQL Server queue backend using UPDLOCK/READPAST/ROWLOCK over native stores."""
 
-    __slots__ = (
-        "_claim_id",
-        "_config",
-        "_mssql_config",
-        "_owned_driver",
-        "_owned_sync_driver",
-        "_store",
-        "_sync_store",
-    )
+    __slots__ = ("_mssql_config",)
 
     _async_store_label = "AsyncMSSQLQueueStore"
     _sync_store_label = "SyncMSSQLQueueStore"
@@ -80,19 +67,10 @@ class MSSQLQueueBackend(_SqlQueueBackendBase):
     ) -> None:
         """Bind the queue backend to native SQL Server queue stores, drivers, or a DSN."""
         store, sync_store, driver, sync_driver = unpack_queue_settings(config, store, sync_store, driver, sync_driver)
-        self._config = config or QueueConfig()
-        self._claim_id = make_claim_id(self._config.consumer_name)
+        self._init_base(config)
         self._mssql_config = mssql_config
-        self._owned_driver: AsyncMSSQLDriver | None = None
-        self._owned_sync_driver: SyncMSSQLDriver | None = None
-        if store is not None or sync_store is not None:
-            self._store: AsyncMSSQLQueueStore | None = store
-            self._sync_store: SyncMSSQLQueueStore | None = sync_store
-        elif driver is not None or sync_driver is not None:
-            self._store = AsyncMSSQLQueueStore(driver) if driver is not None else None
-            self._sync_store = SyncMSSQLQueueStore(sync_driver) if sync_driver is not None else None
-        else:
-            ensure_module("vertebra.db.adapters.mssql._native", package="vertebra-core[mssql]", extra="mssql")
+
+        def _resolve_config() -> MSSQLConfig:
             dsn = (self._mssql_config.dsn if self._mssql_config is not None else self._config.backend_url).strip()
             if (
                 not dsn
@@ -101,36 +79,24 @@ class MSSQLQueueBackend(_SqlQueueBackendBase):
             ):
                 msg = "MSSQLQueueBackend requires a configured SQL Server DSN, driver, or store"
                 raise ImproperConfigurationError(msg)
-            resolved_cfg = self._mssql_config or MSSQLConfig.from_url(dsn)
-            async_drv = AsyncMSSQLDriver(resolved_cfg)
-            sync_drv = SyncMSSQLDriver(resolved_cfg)
-            self._owned_driver = async_drv
-            self._owned_sync_driver = sync_drv
-            self._store = AsyncMSSQLQueueStore(async_drv)
-            self._sync_store = SyncMSSQLQueueStore(sync_drv)
+            return self._mssql_config or MSSQLConfig.from_url(dsn)
+
+        self._bind_remote_stores(
+            store=store,
+            sync_store=sync_store,
+            driver=driver,
+            sync_driver=sync_driver,
+            make_async_store=AsyncMSSQLQueueStore,
+            make_sync_store=SyncMSSQLQueueStore,
+            native_module="vertebra.db.adapters.mssql._native",
+            extra_package="vertebra-core[mssql]",
+            extra="mssql",
+            resolve_config=_resolve_config,
+            async_driver_factory=AsyncMSSQLDriver,
+            sync_driver_factory=SyncMSSQLDriver,
+        )
 
     @property
     def mssql_config(self) -> MSSQLConfig | None:
         """Optional explicit ``MSSQLConfig`` bound to this backend."""
         return self._mssql_config
-
-    @property
-    def store(self) -> AsyncMSSQLQueueStore | None:
-        """Active asynchronous native SQL Server queue store, or ``None`` if unset."""
-        return self._store
-
-    @property
-    def sync_store(self) -> SyncMSSQLQueueStore | None:
-        """Active synchronous native SQL Server queue store, or ``None`` if unset."""
-        return self._sync_store
-
-    async def close(self) -> None:
-        """Close SQL Server drivers owned by this backend, leaving caller-owned resources open."""
-        owned = self._owned_driver
-        owned_sync = self._owned_sync_driver
-        self._owned_driver = None
-        self._owned_sync_driver = None
-        if owned is not None:
-            await owned.close()
-        if owned_sync is not None:
-            owned_sync.close()

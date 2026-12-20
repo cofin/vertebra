@@ -1,10 +1,13 @@
-"""Shared store-backed helpers for SQL task queue backends."""
+"""Shared store-backed helpers for SQL and document task queue backends."""
 
 import asyncio
 import inspect
+import os
+import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
+from weakref import WeakKeyDictionary
 
 import msgspec
 
@@ -18,8 +21,10 @@ from vertebra.framework.queues.base import (
     TaskLane,
     TaskRecord,
     TaskResultRecord,
+    make_claim_id,
 )
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
@@ -133,11 +138,12 @@ def unpack_queue_settings(
 async def pop_dead_letter_entry(store: "AsyncQueueStore", dlq_id: str) -> QueueEntry | None:
     """Invoke ``pop_dead_letter`` when supported by ``store``, otherwise fall back to ``get_entry``."""
     if isinstance(store, _DeadLetterPopCapable):
-        result = store.pop_dead_letter(dlq_id)
-        if inspect.isawaitable(result):
-            return await result
-        return result
+        return cast("QueueEntry | None", await _maybe_await(store.pop_dead_letter(dlq_id)))
     return await store.get_entry(dlq_id)
+
+
+async def _maybe_await(value: Any) -> Any:
+    return await value if inspect.isawaitable(value) else value
 
 
 @runtime_checkable
@@ -149,43 +155,146 @@ class _DeadLetterPopCapable(Protocol):
         ...
 
 
-class _SqlQueueBackendBase:
-    """Shared store-backed operations across SQL task queue backends."""
+class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
+    """Shared store-backed operations across SQL and document task queue backends."""
 
-    __slots__ = ()
+    __slots__ = (
+        "_auto_create_schema",
+        "_claim_id",
+        "_config",
+        "_owns_store",
+        "_owns_sync_store",
+        "_schema_async_locks",
+        "_schema_ready",
+        "_schema_sync_lock",
+        "_store",
+        "_sync_store",
+        "_sync_store_factory",
+        "_sync_store_lock",
+    )
 
-    _claim_id: str
-    _config: QueueConfig | QueueBackendSettings
-    _store: Any
-    _sync_store: Any
     _async_store_label: str = "AsyncQueueStore"
     _sync_store_label: str = "SyncQueueStore"
+    _default_nack_delay_seconds: float = 1.0
+    _pass_dead_letter_to_nack: bool = False
+    _pass_now_ms_to_promote: bool = False
+    _owns_sync_store_on_lazy: bool = True
+
+    _auto_create_schema: bool
+    _claim_id: str
+    _config: QueueConfig | QueueBackendSettings
+    _owns_store: bool
+    _owns_sync_store: bool
+    _schema_async_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]
+    _schema_ready: bool
+    _schema_sync_lock: threading.Lock
+    _store: AsyncStoreT | None
+    _sync_store: SyncStoreT | None
+    _sync_store_factory: Callable[[], SyncStoreT] | None
+    _sync_store_lock: threading.Lock
+
+    def _init_base(
+        self,
+        config: QueueConfig | QueueBackendSettings | None,
+        *,
+        default_backend_url: str = "memory://",
+        auto_create_schema: bool = False,
+    ) -> None:
+        self._config = config or QueueConfig(backend_url=default_backend_url)
+        self._claim_id = make_claim_id(self._config.consumer_name)
+        self._store = None
+        self._sync_store = None
+        self._owns_store = False
+        self._owns_sync_store = False
+        self._sync_store_factory = None
+        self._sync_store_lock = threading.Lock()
+        self._auto_create_schema = bool(auto_create_schema)
+        self._schema_ready = not self._auto_create_schema
+        self._schema_sync_lock = threading.Lock()
+        self._schema_async_locks = WeakKeyDictionary()
+
+    def _bind_remote_stores(
+        self,
+        *,
+        store: AsyncStoreT | None,
+        sync_store: SyncStoreT | None,
+        driver: Any,
+        sync_driver: Any,
+        make_async_store: Callable[[Any], AsyncStoreT],
+        make_sync_store: Callable[[Any], SyncStoreT],
+        native_module: str,
+        extra_package: str,
+        extra: str,
+        resolve_config: Callable[[], Any],
+        async_driver_factory: Callable[[Any], Any],
+        sync_driver_factory: Callable[[Any], Any],
+    ) -> Any:
+        if store is not None or sync_store is not None:
+            self._store = store
+            self._sync_store = sync_store
+            return None
+        if driver is not None or sync_driver is not None:
+            self._store = make_async_store(driver) if driver is not None else None
+            self._sync_store = make_sync_store(sync_driver) if sync_driver is not None else None
+            return None
+        ensure_module(native_module, package=extra_package, extra=extra)
+        resolved_cfg = resolve_config()
+        async_drv = async_driver_factory(resolved_cfg)
+        self._store = make_async_store(async_drv)
+        self._owns_store = True
+        self._sync_store_factory = lambda: make_sync_store(sync_driver_factory(resolved_cfg))
+        return resolved_cfg
 
     @property
     def claim_id(self) -> str:
         """Unique per-instance worker claim identifier used for lease fencing."""
         return self._claim_id
 
+    @property
+    def store(self) -> AsyncStoreT | None:
+        """Active asynchronous native queue store, or ``None`` if unset."""
+        return self._store
+
+    @property
+    def sync_store(self) -> SyncStoreT | None:
+        """Active synchronous native queue store, lazily initialized on first access."""
+        return self._get_sync_store()
+
+    @property
+    def auto_create_schema(self) -> bool:
+        """Whether schema tables and indexes are lazily created on first operation."""
+        return self._auto_create_schema
+
+    async def ensure_schema(self) -> None:
+        """Ensure backing queue tables and indexes exist."""
+        store = self._require_store()
+        async with self._get_schema_async_lock():
+            ensure_fn = getattr(store, "ensure_schema", None)
+            if callable(ensure_fn):
+                await _maybe_await(ensure_fn())
+            self._schema_ready = True
+
     def enqueue_sync(self, envelope: TaskEnvelope) -> TaskEnvelope:
         """Enqueue a task envelope synchronously via the bound `SyncQueueStore`."""
-        if self._sync_store is None:
-            msg = f"Synchronous enqueue requires a configured {self._sync_store_label}"
-            raise ImproperConfigurationError(msg)
-        self._sync_store.enqueue(envelope_to_queue_entry(envelope))
+        sync_store: Any = self._ensure_ready_sync()
+        assigned_id = sync_store.enqueue(envelope_to_queue_entry(envelope))
+        if isinstance(assigned_id, str) and assigned_id and assigned_id != envelope.task_id:
+            return msgspec.structs.replace(envelope, task_id=assigned_id)
         return envelope
 
     async def enqueue(self, envelope: TaskEnvelope) -> TaskEnvelope:
         """Insert a task envelope into the backing native queue store."""
-        await self._ensure_ready()
-        await self._require_store().enqueue(envelope_to_queue_entry(envelope))
+        store: Any = await self._ensure_ready()
+        assigned_id = await store.enqueue(envelope_to_queue_entry(envelope))
+        if isinstance(assigned_id, str) and assigned_id and assigned_id != envelope.task_id:
+            return msgspec.structs.replace(envelope, task_id=assigned_id)
         return envelope
 
     async def dequeue(
         self, lanes: "Sequence[TaskLane]", *, batch_size: int = 1, timeout_seconds: float = 0.0
     ) -> list[TaskEnvelope]:
         """Claim ready task envelopes from the backing native queue store."""
-        await self._ensure_ready()
-        store = self._require_store()
+        store: Any = await self._ensure_ready()
         lane_names = [str(lane) for lane in lanes]
         entries = await store.claim(
             lane_names,
@@ -205,9 +314,9 @@ class _SqlQueueBackendBase:
 
     async def ack(self, envelope: TaskEnvelope) -> bool:
         """Acknowledge a claimed task envelope with attempt and worker fencing."""
-        await self._ensure_ready()
+        store: Any = await self._ensure_ready()
         return bool(
-            await self._require_store().ack(
+            await store.ack(
                 envelope.task_id,
                 attempt=envelope.attempt,
                 worker_id=self._claim_id,
@@ -222,8 +331,7 @@ class _SqlQueueBackendBase:
         lease_seconds: float | None = None,
     ) -> QueueHeartbeatResult:
         """Extend visibility leases for active claimed tasks and report cancel requests."""
-        await self._ensure_ready()
-        store = self._require_store()
+        store: Any = await self._ensure_ready()
         task_ids: Sequence[str] = (
             (envelope_or_ids.task_id,) if isinstance(envelope_or_ids, TaskEnvelope) else envelope_or_ids
         )
@@ -231,16 +339,19 @@ class _SqlQueueBackendBase:
         effective_lease = lease_seconds if lease_seconds is not None else self._config.visibility_timeout_seconds
         renew_fn = getattr(store, "renew_claims", None)
         if callable(renew_fn):
-            res = renew_fn(task_ids, worker_id=effective_worker_id, lease_seconds=effective_lease)
-            return cast("QueueHeartbeatResult", await res if inspect.isawaitable(res) else res)
+            return cast(
+                "QueueHeartbeatResult",
+                await _maybe_await(renew_fn(task_ids, worker_id=effective_worker_id, lease_seconds=effective_lease)),
+            )
         unique_ids = tuple(tid for tid in dict.fromkeys(task_ids) if tid)
         if not unique_ids:
             return QueueHeartbeatResult()
         hb_fn: Any = getattr(store, "heartbeat", None)
         if not callable(hb_fn):
             return QueueHeartbeatResult(missed_job_ids=frozenset(unique_ids))
-        hb_res: Any = hb_fn(unique_ids, worker_id=effective_worker_id, lease_seconds=effective_lease)
-        touched_count = int(await hb_res if inspect.isawaitable(hb_res) else hb_res)
+        touched_count = int(
+            await _maybe_await(hb_fn(unique_ids, worker_id=effective_worker_id, lease_seconds=effective_lease))
+        )
         if touched_count <= 0:
             return QueueHeartbeatResult(missed_job_ids=frozenset(unique_ids))
         if touched_count >= len(unique_ids):
@@ -252,8 +363,7 @@ class _SqlQueueBackendBase:
 
     async def release(self, envelope: TaskEnvelope, *, delay_seconds: float | None = None) -> bool:
         """Return a claimed task to ready status without incrementing attempt."""
-        await self._ensure_ready()
-        store = self._require_store()
+        store: Any = await self._ensure_ready()
         if isinstance(store, AsyncQueueReleaseCapable):
             return bool(
                 await store.release(
@@ -274,17 +384,17 @@ class _SqlQueueBackendBase:
         send_to_dlq: bool = False,
     ) -> DeadLetterEntry | None:
         """Route a failed task to dead-letter storage or reschedule with backoff."""
-        await self._ensure_ready()
-        store = self._require_store()
+        store: Any = await self._ensure_ready()
         err_type, err_msg = error_type_and_message(error)
+        nack_kwargs: dict[str, Any] = {
+            "attempt": envelope.attempt,
+            "error": f"{err_type}: {err_msg}",
+            "worker_id": self._claim_id,
+        }
         if send_to_dlq or envelope.attempt >= envelope.max_retries:
-            nacked = await store.nack(
-                envelope.task_id,
-                attempt=envelope.attempt,
-                error=f"{err_type}: {err_msg}",
-                retry_delay_s=None,
-                worker_id=self._claim_id,
-            )
+            if self._pass_dead_letter_to_nack:
+                nack_kwargs["dead_letter"] = True
+            nacked = await store.nack(envelope.task_id, retry_delay_s=None, **nack_kwargs)
             if not nacked:
                 return None
             return DeadLetterEntry(
@@ -294,25 +404,50 @@ class _SqlQueueBackendBase:
                 error_message=err_msg,
                 failed_at=time.time(),
             )
+        if self._pass_dead_letter_to_nack:
+            nack_kwargs["dead_letter"] = False
         await store.nack(
             envelope.task_id,
-            attempt=envelope.attempt,
-            error=f"{err_type}: {err_msg}",
-            retry_delay_s=1.0 if delay_seconds is None else delay_seconds,
-            worker_id=self._claim_id,
+            retry_delay_s=self._default_nack_delay_seconds if delay_seconds is None else delay_seconds,
+            **nack_kwargs,
         )
         return None
 
     async def promote_scheduled(self, *, now: float | None = None, batch_size: int = 100) -> int:
         """Promote due scheduled jobs in the backing native queue store."""
-        del now
-        await self._ensure_ready()
-        return int(await self._require_store().promote_scheduled(limit=batch_size))
+        store: Any = await self._ensure_ready()
+        if self._pass_now_ms_to_promote:
+            now_ms = int(now * 1000) if now is not None else None
+            return int(await store.promote_scheduled(limit=batch_size, now_ms=now_ms))
+        return int(await store.promote_scheduled(limit=batch_size))
+
+    async def reap_stale(self, *, lease_seconds: float | None = None, now_ms: int | None = None) -> int:
+        """Reap abandoned in-flight claims back to ready or dead-letter status."""
+        store: Any = await self._ensure_ready()
+        effective_lease = lease_seconds if lease_seconds is not None else self._config.visibility_timeout_seconds
+        if now_ms is not None:
+            return int(await store.reap_stale(lease_seconds=effective_lease, now_ms=now_ms))
+        return int(await store.reap_stale(lease_seconds=effective_lease))
 
     async def list_dlq(self, *, limit: int = 100) -> list[DeadLetterEntry]:
         """Fetch dead-letter entries from the backing native queue store."""
-        await self._ensure_ready()
-        store = self._require_store()
+        store: Any = await self._ensure_ready()
+        list_dlq_fn = getattr(store, "list_dlq", None)
+        if callable(list_dlq_fn):
+            rows: Sequence[Any] = await _maybe_await(list_dlq_fn(limit=limit))
+            entries: list[DeadLetterEntry] = []
+            for row in rows:
+                err_type, err_msg = _split_error_text(str(row.get("error") or ""))
+                entries.append(
+                    DeadLetterEntry(
+                        dlq_id=str(row["dlq_id"]),
+                        envelope=decode_envelope_bytes(row["payload"]),
+                        error_type=err_type,
+                        error_message=err_msg,
+                        failed_at=int(row["failed_at_ms"]) / 1000.0,
+                    )
+                )
+            return entries
         default_lane = str(getattr(self._config, "default_lane", "io"))
         lanes_to_scan = tuple(dict.fromkeys(("cpu", "io", "agent", default_lane)))
         dead_entries: list[QueueEntry] = []
@@ -322,29 +457,27 @@ class _SqlQueueBackendBase:
                 break
             dead_entries.extend(await store.list_entries(lane_name, status="dead_letter", limit=remaining))
         now = time.time()
-        entries: list[DeadLetterEntry] = []
-        for de in dead_entries:
-            if de.error and ": " in de.error:
-                err_type, err_msg = de.error.split(": ", 1)
-            elif de.error:
-                err_type, err_msg = "DeadLetterError", de.error
-            else:
-                err_type, err_msg = "DeadLetterError", "Job exceeded max retries"
-            entries.append(
-                DeadLetterEntry(
-                    dlq_id=de.job_id,
-                    envelope=decode_entry_envelope(de),
-                    error_type=err_type,
-                    error_message=err_msg,
-                    failed_at=(de.completed_at_ms / 1000.0) if de.completed_at_ms is not None else now,
-                )
+        return [
+            DeadLetterEntry(
+                dlq_id=de.job_id,
+                envelope=decode_entry_envelope(de),
+                error_type=(parts := _split_error_text(de.error))[0],
+                error_message=parts[1],
+                failed_at=(de.completed_at_ms / 1000.0) if de.completed_at_ms is not None else now,
             )
-        return entries
+            for de in dead_entries
+        ]
 
     async def replay_dlq(self, dlq_id: str) -> TaskEnvelope | None:
         """Replay a dead-letter task by re-enqueuing it with reset attempt count."""
-        await self._ensure_ready()
-        store = self._require_store()
+        store: Any = await self._ensure_ready()
+        replay_fn = getattr(store, "replay_dlq", None)
+        if callable(replay_fn):
+            payload = await _maybe_await(replay_fn(dlq_id))
+            if payload is None:
+                return None
+            env = decode_envelope_bytes(payload)
+            return msgspec.structs.replace(env, attempt=1, scheduled_at=None, receipt_handle=None)
         entry = await pop_dead_letter_entry(store, dlq_id)
         if entry is None:
             return None
@@ -359,8 +492,8 @@ class _SqlQueueBackendBase:
         self, lease_key: str, owner_id: str, ttl_seconds: float, *, slot: str | None = None
     ) -> CronLease | None:
         """Acquire or renew a cron leader lease in the backing native queue store."""
-        await self._ensure_ready()
-        if await self._require_store().acquire_lease(lease_key, owner_id=owner_id, ttl_seconds=ttl_seconds):
+        store: Any = await self._ensure_ready()
+        if await store.acquire_lease(lease_key, owner_id=owner_id, ttl_seconds=ttl_seconds):
             return CronLease(
                 lease_key=lease_key,
                 owner_id=owner_id,
@@ -373,20 +506,32 @@ class _SqlQueueBackendBase:
         self, lease_key: str, owner_id: str, ttl_seconds: float, *, slot: str | None = None
     ) -> CronLease | None:
         """Renew lease matching active owner."""
+        store: Any = await self._ensure_ready()
+        renew_fn = getattr(store, "renew_lease", None)
+        if callable(renew_fn):
+            if bool(await _maybe_await(renew_fn(lease_key, owner_id=owner_id, ttl_seconds=ttl_seconds))):
+                return CronLease(
+                    lease_key=lease_key,
+                    owner_id=owner_id,
+                    expires_at=time.time() + ttl_seconds,
+                    last_slot=slot,
+                )
+            return None
         return cast(
             "CronLease | None", await cast("Any", self).acquire_lease(lease_key, owner_id, ttl_seconds, slot=slot)
         )
 
+    async def release_lease(self, lease_key: str, owner_id: str) -> bool:
+        """Release a held cron leader lease matching ``owner_id``."""
+        store: Any = await self._ensure_ready()
+        return bool(await store.release_lease(lease_key, owner_id=owner_id))
+
     async def get_task(self, task_id: str) -> TaskRecord | dict[str, Any] | None:
         """Retrieve task metadata from the backing native queue store."""
-        await self._ensure_ready()
-        store = self._require_store()
+        store: Any = await self._ensure_ready()
         get_task_fn = getattr(store, "get_task", None)
         if callable(get_task_fn):
-            res = get_task_fn(task_id)
-            if inspect.isawaitable(res):
-                return cast("TaskRecord | dict[str, Any] | None", await res)
-            return cast("TaskRecord | dict[str, Any] | None", res)
+            return cast("TaskRecord | dict[str, Any] | None", await _maybe_await(get_task_fn(task_id)))
         entry = await store.get_entry(task_id)
         if entry is None:
             return None
@@ -403,22 +548,23 @@ class _SqlQueueBackendBase:
         offset: int = 0,
     ) -> tuple[list[Any], int]:
         """List task records with filtering, pagination, and exact total count."""
-        await self._ensure_ready()
-        store = self._require_store()
+        store: Any = await self._ensure_ready()
         list_tasks_fn = getattr(store, "list_tasks", None)
         if callable(list_tasks_fn):
-            res = list_tasks_fn(
-                status=status,
-                queue=queue,
-                lane=lane,
-                task_name=task_name,
-                key=key,
-                limit=limit,
-                offset=offset,
+            return cast(
+                "tuple[list[Any], int]",
+                await _maybe_await(
+                    list_tasks_fn(
+                        status=status,
+                        queue=queue,
+                        lane=lane,
+                        task_name=task_name,
+                        key=key,
+                        limit=limit,
+                        offset=offset,
+                    )
+                ),
             )
-            if inspect.isawaitable(res):
-                return cast("tuple[list[Any], int]", await res)
-            return cast("tuple[list[Any], int]", res)
         default_lane = str(getattr(self._config, "default_lane", "io"))
         lanes_to_scan = tuple(dict.fromkeys(("cpu", "io", "agent", default_lane)))
         if queue is not None:
@@ -444,14 +590,10 @@ class _SqlQueueBackendBase:
 
     async def get_statistics(self, queue: str | None = None) -> dict[str, int]:
         """Return aggregated per-status counts and DLQ count from the backing store."""
-        await self._ensure_ready()
-        store = self._require_store()
+        store: Any = await self._ensure_ready()
         stats_fn = getattr(store, "get_statistics", None)
         if callable(stats_fn):
-            res = stats_fn(queue=queue)
-            if inspect.isawaitable(res):
-                return cast("dict[str, int]", await res)
-            return cast("dict[str, int]", res)
+            return cast("dict[str, int]", await _maybe_await(stats_fn(queue=queue)))
         records, total = await self.list_tasks(queue=queue, limit=100_000, offset=0)
         counts: dict[str, int] = {}
         for rec in records:
@@ -464,43 +606,35 @@ class _SqlQueueBackendBase:
 
     async def request_cancel(self, task_id: str) -> bool:
         """Flag an active claimed task as cancel-requested in the backing store."""
-        await self._ensure_ready()
-        store = self._require_store()
+        store: Any = await self._ensure_ready()
         req_cancel_fn = getattr(store, "request_cancel", None)
         if callable(req_cancel_fn):
-            res = req_cancel_fn(task_id)
-            return bool(await res if inspect.isawaitable(res) else res)
+            return bool(await _maybe_await(req_cancel_fn(task_id)))
         return False
 
     async def cancel_task(self, task_id: str, include_running: bool = False) -> bool:
         """Cancel a queued task, or request cooperative cancellation for a running task."""
-        await self._ensure_ready()
-        store = self._require_store()
+        store: Any = await self._ensure_ready()
         cancel_task_fn = getattr(store, "cancel_task", None)
         if callable(cancel_task_fn):
-            res = cancel_task_fn(task_id, include_running=include_running)
-            if bool(await res if inspect.isawaitable(res) else res):
+            if bool(await _maybe_await(cancel_task_fn(task_id, include_running=include_running))):
                 return True
             if include_running:
                 return await self.request_cancel(task_id)
             return False
         cancel_fn = getattr(store, "cancel", None)
-        if callable(cancel_fn):
-            res = cancel_fn(task_id)
-            if bool(await res if inspect.isawaitable(res) else res):
-                return True
+        if callable(cancel_fn) and bool(await _maybe_await(cancel_fn(task_id))):
+            return True
         if include_running:
             return await self.request_cancel(task_id)
         return False
 
     async def retry_task(self, task_id: str) -> TaskEnvelope | None:
         """Re-enqueue a failed or dead-lettered task in the backing native queue store."""
-        await self._ensure_ready()
-        store = self._require_store()
+        store: Any = await self._ensure_ready()
         retry_fn = getattr(store, "retry_task", None)
         if callable(retry_fn):
-            res = retry_fn(task_id)
-            payload = await res if inspect.isawaitable(res) else res
+            payload = await _maybe_await(retry_fn(task_id))
             if payload is None:
                 return None
             if isinstance(payload, TaskEnvelope):
@@ -515,29 +649,23 @@ class _SqlQueueBackendBase:
         limit: int | None = None,
     ) -> int:
         """Purge terminal task records older than ``older_than_seconds`` up to ``limit``."""
-        await self._ensure_ready()
-        store = self._require_store()
+        store: Any = await self._ensure_ready()
         purge_fn: Any = getattr(store, "purge_terminal", None)
         if callable(purge_fn):
-            res: Any = purge_fn(older_than_seconds=older_than_seconds, limit=limit)
-            return int(await res if inspect.isawaitable(res) else res)
+            return int(await _maybe_await(purge_fn(older_than_seconds=older_than_seconds, limit=limit)))
         cleanup_fn: Any = getattr(store, "cleanup_terminal", None)
         if callable(cleanup_fn):
             before_ms = int((time.time() - (older_than_seconds or 0.0)) * 1000)
-            res = cleanup_fn(before_ms=before_ms, limit=limit)
-            return int(await res if inspect.isawaitable(res) else res)
+            return int(await _maybe_await(cleanup_fn(before_ms=before_ms, limit=limit)))
         return 0
 
     async def astore_result(self, record: TaskResultRecord) -> None:
         """Persist a task execution result in the backing native store when supported."""
-        await self._ensure_ready()
-        store = self._require_store()
+        store: Any = await self._ensure_ready()
         store_fn = getattr(store, "store_result", None)
         if callable(store_fn) and record.result is not None:
             payload = record.result if isinstance(record.result, bytes) else encode_json_bytes(record.result)
-            res = store_fn(record.task_id, payload)
-            if inspect.isawaitable(res):
-                await res
+            await _maybe_await(store_fn(record.task_id, payload))
 
     async def aget_result(self, task_id: str) -> TaskResultRecord | None:
         """Retrieve a durable ``TaskResultRecord`` from the backing store when supported."""
@@ -568,43 +696,135 @@ class _SqlQueueBackendBase:
         *,
         task_name: str = "",
         ttl_seconds: float | None = None,
+        expires_at_ms: int | None = None,
     ) -> bool:
         """Reserve the task identity unless another job owns it."""
-        await self._ensure_ready()
-        existing = await self._require_store().reserve_identity(
-            key, job_id=task_id, task_name=task_name, ttl_seconds=ttl_seconds
-        )
+        store: Any = await self._ensure_ready()
+        kwargs: dict[str, Any] = {"job_id": task_id, "task_name": task_name, "ttl_seconds": ttl_seconds}
+        if expires_at_ms is not None:
+            kwargs["expires_at_ms"] = expires_at_ms
+        existing = await store.reserve_identity(key, **kwargs)
         return existing is None
 
     async def has_identity(self, key: str) -> bool:
         """Return whether a reservation is active in the backing store."""
-        await self._ensure_ready()
-        return await self._require_store().get_reservation(key) is not None
+        store: Any = await self._ensure_ready()
+        has_fn = getattr(store, "has_identity", None)
+        if callable(has_fn):
+            return bool(await _maybe_await(has_fn(key)))
+        return await store.get_reservation(key) is not None
 
     async def reset_identity(self, key: str, *, expected_task_id: str | None = None) -> bool:
         """Release a reservation only if the requested owner still holds it."""
-        await self._ensure_ready()
-        return bool(await self._require_store().reset_identity(key, expected_job_id=expected_task_id))
+        store: Any = await self._ensure_ready()
+        return bool(await store.reset_identity(key, expected_job_id=expected_task_id))
 
     async def on_drain(self) -> None:
         """Optional drain lifecycle hook invoked when a worker enters lame-duck shutdown."""
         return
 
     async def close(self) -> None:
-        """Close backing queue stores."""
-        if self._store is not None:
-            await self._store.aclose()
+        """Close backing queue stores owned by this backend, leaving caller-owned resources open."""
+        self._sync_store_factory = None
+        if self._owns_store and self._store is not None:
+            self._owns_store = False
+            await cast("Any", self._store).aclose()
+        if self._owns_sync_store and self._sync_store is not None:
+            self._owns_sync_store = False
+            self._close_owned_sync_store()
+
+    def _close_owned_sync_store(self) -> None:
         if self._sync_store is not None:
-            self._sync_store.close()
+            cast("Any", self._sync_store).close()
 
-    async def _ensure_ready(self) -> Any:
-        return self._require_store()
+    def _get_sync_store(self) -> SyncStoreT | None:
+        if self._sync_store is not None:
+            return self._sync_store
+        factory = self._sync_store_factory
+        if factory is None:
+            return None
+        with self._sync_store_lock:
+            if self._sync_store is None:
+                pending_factory = self._sync_store_factory
+                if pending_factory is not None:
+                    self._sync_store = pending_factory()
+                    self._owns_sync_store = self._owns_sync_store_on_lazy
+                    self._sync_store_factory = None
+            return self._sync_store
 
-    def _require_store(self) -> Any:
+    def _get_schema_async_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        lock = self._schema_async_locks.get(loop)
+        if lock is None:
+            with self._schema_sync_lock:
+                lock = self._schema_async_locks.get(loop)
+                if lock is None:
+                    lock = asyncio.Lock()
+                    self._schema_async_locks[loop] = lock
+        return lock
+
+    async def _ensure_ready(self) -> AsyncStoreT:
+        store = self._require_store()
+        if not self._schema_ready:
+            async with self._get_schema_async_lock():
+                if not self._schema_ready:
+                    ensure_fn = getattr(store, "ensure_schema", None)
+                    if callable(ensure_fn):
+                        await _maybe_await(ensure_fn())
+                    self._schema_ready = True
+        return store
+
+    def _ensure_ready_sync(self) -> SyncStoreT:
+        sync_store = self._require_sync_store()
+        if not self._schema_ready:
+            with self._schema_sync_lock:
+                if not self._schema_ready:
+                    ensure_fn = getattr(sync_store, "ensure_schema", None)
+                    if callable(ensure_fn):
+                        ensure_fn()
+                    self._schema_ready = True
+        return sync_store
+
+    def _require_store(self) -> AsyncStoreT:
         if self._store is None:
             msg = f"Asynchronous queue operations require a configured {self._async_store_label}"
             raise ImproperConfigurationError(msg)
         return self._store
+
+    def _require_sync_store(self) -> SyncStoreT:
+        sync_store = self._get_sync_store()
+        if sync_store is None:
+            msg = f"Synchronous enqueue requires a configured {self._sync_store_label}"
+            raise ImproperConfigurationError(msg)
+        return sync_store
+
+
+    @staticmethod
+    def _normalize_embedded_init_config[ConfigT](
+        config: QueueConfig | QueueBackendSettings | ConfigT | str | os.PathLike[str] | None,
+        dsn: str | os.PathLike[str] | None,
+        embedded_config: ConfigT | None,
+        config_cls: type[ConfigT],
+        format_dsn: Callable[[Any], str],
+    ) -> tuple[QueueConfig | QueueBackendSettings | None, ConfigT | None, str | None]:
+        """Normalize positional config, DSN, and embedded DB config into canonical components."""
+        resolved_dsn = os.fspath(dsn) if dsn is not None else None
+        resolved_embedded = embedded_config
+        if isinstance(config, config_cls):
+            resolved_embedded = config
+            return None, resolved_embedded, resolved_dsn or format_dsn(config)
+        if isinstance(config, (str, os.PathLike)):
+            return None, resolved_embedded, resolved_dsn or os.fspath(config)
+        return cast("QueueConfig | QueueBackendSettings | None", config), resolved_embedded, resolved_dsn
+
+
+def _split_error_text(error: str | None) -> tuple[str, str]:
+    if error and ": " in error:
+        err_type, err_msg = error.split(": ", 1)
+        return err_type, err_msg
+    if error:
+        return "DeadLetterError", error
+    return "DeadLetterError", "Job exceeded max retries"
 
 
 def _entry_to_task_record(entry: QueueEntry, *, status_override: str | None = None) -> TaskRecord:

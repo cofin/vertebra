@@ -14,13 +14,8 @@ from vertebra.framework.queues.backends.sql import (
     _SqlQueueBackendBase,
     unpack_queue_settings,
 )
-from vertebra.framework.queues.base import (
-    QueueBackendSettings,
-    QueueConfig,
-    make_claim_id,
-)
+from vertebra.framework.queues.base import QueueBackendSettings, QueueConfig
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.module_loader import ensure_module
 
 __all__ = (
     "CLAIM_ORACLE_JOBS_SQL",
@@ -80,10 +75,10 @@ FOR UPDATE SKIP LOCKED
 """
 
 
-class OracleQueueBackend(_SqlQueueBackendBase):
+class OracleQueueBackend(_SqlQueueBackendBase[AsyncOracleQueueStore, SyncOracleQueueStore]):
     """Oracle Database queue backend using FOR UPDATE SKIP LOCKED over native stores."""
 
-    __slots__ = ("_claim_id", "_config", "_oracle_config", "_store", "_sync_store")
+    __slots__ = ("_oracle_config",)
 
     _async_store_label = "AsyncOracleQueueStore"
     _sync_store_label = "SyncOracleQueueStore"
@@ -100,44 +95,32 @@ class OracleQueueBackend(_SqlQueueBackendBase):
     ) -> None:
         """Bind the queue backend to native Oracle queue stores, drivers, or a DSN."""
         store, sync_store, driver, sync_driver = unpack_queue_settings(config, store, sync_store, driver, sync_driver)
-        self._config = config or QueueConfig()
-        self._claim_id = make_claim_id(self._config.consumer_name)
+        self._init_base(config)
         self._oracle_config = oracle_config
-        if store is not None or sync_store is not None:
-            self._store: AsyncOracleQueueStore | None = store
-            self._sync_store: SyncOracleQueueStore | None = sync_store
-        elif driver is not None or sync_driver is not None:
-            self._store = (
-                AsyncOracleQueueStore(driver, notification_source=AsyncOracleNotificationSource(driver))
-                if driver is not None
-                else None
-            )
-            self._sync_store = (
-                SyncOracleQueueStore(sync_driver, notification_source=SyncOracleNotificationSource(sync_driver))
-                if sync_driver is not None
-                else None
-            )
-        else:
-            ensure_module("vertebra.db.adapters.oracle._native", package="vertebra-core[oracle]", extra="oracle")
+
+        def _resolve_config() -> OracleConfig:
             dsn = self._config.backend_url
             if not dsn or dsn == "oracle://":
                 raise ImproperConfigurationError(
                     "OracleQueueBackend requires a configured Oracle DSN, driver, or store"
                 )
-            resolved_ora_cfg = self._oracle_config or OracleConfig(dsn=dsn)
-            async_drv = AsyncOracleDriver(resolved_ora_cfg)
-            sync_drv = SyncOracleDriver(resolved_ora_cfg)
-            self._store = AsyncOracleQueueStore(async_drv, notification_source=AsyncOracleNotificationSource(async_drv))
-            self._sync_store = SyncOracleQueueStore(
-                sync_drv, notification_source=SyncOracleNotificationSource(sync_drv)
-            )
+            return self._oracle_config or OracleConfig(dsn=dsn)
 
-    @property
-    def store(self) -> AsyncOracleQueueStore | None:
-        """Active asynchronous native Oracle queue store, or ``None`` if unset."""
-        return self._store
-
-    @property
-    def sync_store(self) -> SyncOracleQueueStore | None:
-        """Active synchronous native Oracle queue store, or ``None`` if unset."""
-        return self._sync_store
+        self._bind_remote_stores(
+            store=store,
+            sync_store=sync_store,
+            driver=driver,
+            sync_driver=sync_driver,
+            make_async_store=lambda drv: AsyncOracleQueueStore(
+                drv, notification_source=AsyncOracleNotificationSource(drv)
+            ),
+            make_sync_store=lambda drv: SyncOracleQueueStore(
+                drv, notification_source=SyncOracleNotificationSource(drv)
+            ),
+            native_module="vertebra.db.adapters.oracle._native",
+            extra_package="vertebra-core[oracle]",
+            extra="oracle",
+            resolve_config=_resolve_config,
+            async_driver_factory=AsyncOracleDriver,
+            sync_driver_factory=SyncOracleDriver,
+        )
