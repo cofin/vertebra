@@ -2,6 +2,7 @@
 
 import contextlib
 import inspect
+import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -23,16 +24,60 @@ from vertebra.embeddings._broker import (
 from vertebra.embeddings._models import get_model_spec
 from vertebra.utils.module_loader import ensure_module
 
-__all__ = (
-    "FastEmbedder",
-    "GemmaEmbedder",
-    "StaticEmbedder",
-)
+__all__ = ("FastEmbedder", "GemmaEmbedder", "StaticEmbedder")
 
 _FASTEMBED_BACKEND_TARGET = "vertebra.embeddings._local:FastEmbedder.build_backend"
 
 
-class GemmaEmbedder(Embedder):
+class _BrokeredEmbedder(Embedder):
+    """Shared base for local embedders backed by an `EmbeddingBroker`."""
+
+    def _init_broker(
+        self,
+        *,
+        dimensions: int,
+        broker: EmbeddingBroker | None,
+        broker_config: EmbeddingBrokerConfig | None,
+        backend_fn: BackendInferenceCallable | None,
+        factory_options: dict[str, Any],
+    ) -> None:
+        """Bind or create the underlying `EmbeddingBroker`."""
+        self._broker = broker or EmbeddingBroker(
+            backend_fn=backend_fn,
+            dimensions=dimensions,
+            config=broker_config,
+            backend_factory=BackendFactory(target=_FASTEMBED_BACKEND_TARGET, options=factory_options),
+        )
+
+    @property
+    def broker(self) -> EmbeddingBroker:
+        """Return the underlying `EmbeddingBroker`."""
+        return self._broker
+
+    def _format_text(self, text: str, *, task: str, title: str | None) -> str:
+        """Hook for subclasses to format input text prior to broker submission."""
+        _ = (task, title)
+        return text
+
+    async def _embed_single_impl(self, text: str, *, task: str = "query", title: str | None = None) -> VectorView:
+        """Format and submit a singular text to the `EmbeddingBroker`."""
+        self._record_usage((text,))
+        return await self._broker.submit_single(self._format_text(text, task=task, title=title))
+
+    async def _embed_batch_impl(
+        self,
+        texts: list[str],
+        *,
+        task: str = "document",
+        titles: list[str | None] | None = None,
+    ) -> VectorBatchView:
+        """Format and submit a batch of texts to the `EmbeddingBroker`."""
+        resolved_titles = titles if titles is not None else [None] * len(texts)
+        formatted = [self._format_text(txt, task=task, title=resolved_titles[i]) for i, txt in enumerate(texts)]
+        return await self._broker.submit_batch(formatted)
+
+
+class GemmaEmbedder(_BrokeredEmbedder):
     """Local EmbeddingGemma / EmbeddingGemma 2 embedder with `fp16` overflow guard and `EmbeddingBroker` pooling."""
 
     def __init__(
@@ -67,18 +112,12 @@ class GemmaEmbedder(Embedder):
         super().__init__(model=model, dimensions=dimensions, cache=cache)
         self._precision = norm_prec
         self._source = str(source) if source is not None else None
-        self._broker = broker or EmbeddingBroker(
-            backend_fn=backend_fn,
+        self._init_broker(
             dimensions=dimensions,
-            config=broker_config,
-            backend_factory=BackendFactory(
-                target=_FASTEMBED_BACKEND_TARGET,
-                options={
-                    "model_name": model,
-                    "specific_model_path": self._source,
-                    "precision": self._precision,
-                },
-            ),
+            broker=broker,
+            broker_config=broker_config,
+            backend_fn=backend_fn,
+            factory_options={"model_name": model, "specific_model_path": self._source, "precision": self._precision},
         )
 
     @property
@@ -91,37 +130,12 @@ class GemmaEmbedder(Embedder):
         """Return the optional local path, `/dev/shm` region, or `gs://` URI for model weights."""
         return self._source
 
-    @property
-    def broker(self) -> EmbeddingBroker:
-        """Return the shared `EmbeddingBroker` instance."""
-        return self._broker
-
-    async def _embed_single_impl(
-        self,
-        text: str,
-        *,
-        task: str = "query",
-        title: str | None = None,
-    ) -> VectorView:
-        """Format the Gemma task-steered prompt and submit to `EmbeddingBroker`."""
-        self._record_usage((text,))
-        formatted = format_gemma_prompt(task, text, title=title)
-        return await self._broker.submit_single(formatted)
-
-    async def _embed_batch_impl(
-        self,
-        texts: list[str],
-        *,
-        task: str = "document",
-        titles: list[str | None] | None = None,
-    ) -> VectorBatchView:
-        """Format a batch of Gemma task-steered prompts and submit to `EmbeddingBroker`."""
-        resolved_titles = titles if titles is not None else [None] * len(texts)
-        formatted_texts = [format_gemma_prompt(task, txt, title=resolved_titles[idx]) for idx, txt in enumerate(texts)]
-        return await self._broker.submit_batch(formatted_texts)
+    def _format_text(self, text: str, *, task: str, title: str | None) -> str:
+        """Format the Gemma task-steered prompt."""
+        return format_gemma_prompt(task, text, title=title)
 
 
-class FastEmbedder(Embedder):
+class FastEmbedder(_BrokeredEmbedder):
     """Local ONNX `fastembed.TextEmbedding` embedder pooled through `EmbeddingBroker`."""
 
     def __init__(
@@ -142,28 +156,20 @@ class FastEmbedder(Embedder):
         self._cache_dir = str(cache_dir) if cache_dir is not None else None
         self._specific_model_path = str(specific_model_path) if specific_model_path is not None else None
         self._threads = threads
-
         if backend_fn is None:
             ensure_module("fastembed", package="fastembed")
-        self._broker = broker or EmbeddingBroker(
-            backend_fn=backend_fn,
+        self._init_broker(
             dimensions=dimensions,
-            config=broker_config,
-            backend_factory=BackendFactory(
-                target=_FASTEMBED_BACKEND_TARGET,
-                options={
-                    "model_name": model,
-                    "cache_dir": self._cache_dir,
-                    "specific_model_path": self._specific_model_path,
-                    "threads": self._threads,
-                },
-            ),
+            broker=broker,
+            broker_config=broker_config,
+            backend_fn=backend_fn,
+            factory_options={
+                "model_name": model,
+                "cache_dir": self._cache_dir,
+                "specific_model_path": self._specific_model_path,
+                "threads": self._threads,
+            },
         )
-
-    @property
-    def broker(self) -> EmbeddingBroker:
-        """Return the underlying `EmbeddingBroker`."""
-        return self._broker
 
     @staticmethod
     def build_backend(
@@ -174,18 +180,17 @@ class FastEmbedder(Embedder):
         threads: int | None = None,
         precision: str | None = None,
     ) -> BackendInferenceCallable:
-        """Return an inference callable that lazily loads ``fastembed.TextEmbedding``.
-
-        The model loads on the first call, so building the callable never downloads weights.
-        Only options that are not ``None`` are passed to ``TextEmbedding``.
-        """
-        init_kwargs: dict[str, Any] = {"model_name": model_name}
-        if cache_dir is not None:
-            init_kwargs["cache_dir"] = cache_dir
-        if specific_model_path is not None:
-            init_kwargs["specific_model_path"] = specific_model_path
-        if threads is not None:
-            init_kwargs["threads"] = threads
+        """Return an inference callable that lazily loads ``fastembed.TextEmbedding`` under a thread lock."""
+        init_kwargs: dict[str, Any] = {
+            k: v
+            for k, v in (
+                ("model_name", model_name),
+                ("cache_dir", cache_dir),
+                ("specific_model_path", specific_model_path),
+                ("threads", threads),
+            )
+            if v is not None
+        }
         quantize_setting: bool | None = None
         if precision is not None:
             norm_prec = precision.lower().strip()
@@ -193,46 +198,32 @@ class FastEmbedder(Embedder):
                 quantize_setting = True
             elif norm_prec in ("bf16", "fp32", "fp16", "float16"):
                 quantize_setting = False
-        loaded: list[Any] = []
+        load_lock = threading.Lock()
+        loaded: Any = None
 
         def _infer(texts: list[str], dims: int) -> list[list[float]]:
-            if not loaded:
-                fe_mod = ensure_module("fastembed", package="fastembed")
-                call_kwargs = dict(init_kwargs)
-                if quantize_setting is not None:
-                    accepts_quantize = False
-                    with contextlib.suppress(TypeError, ValueError):
-                        params = inspect.signature(fe_mod.TextEmbedding).parameters.values()
-                        accepts_quantize = any(
-                            p.name == "quantize" or p.kind is inspect.Parameter.VAR_KEYWORD for p in params
-                        )
-                    if accepts_quantize:
-                        call_kwargs["quantize"] = quantize_setting
-                loaded.append(fe_mod.TextEmbedding(**call_kwargs))
-            return [[float(v) for v in row[:dims]] for row in loaded[0].embed(texts)]
+            nonlocal loaded
+            model = loaded
+            if model is None:
+                with load_lock:
+                    model = loaded
+                    if model is None:
+                        fe_mod = ensure_module("fastembed", package="fastembed")
+                        call_kwargs = dict(init_kwargs)
+                        if quantize_setting is not None:
+                            accepts_quantize = False
+                            with contextlib.suppress(TypeError, ValueError):
+                                params = inspect.signature(fe_mod.TextEmbedding).parameters.values()
+                                accepts_quantize = any(
+                                    p.name == "quantize" or p.kind is inspect.Parameter.VAR_KEYWORD for p in params
+                                )
+                            if accepts_quantize:
+                                call_kwargs["quantize"] = quantize_setting
+                        model = fe_mod.TextEmbedding(**call_kwargs)
+                        loaded = model
+            return [[float(v) for v in row[:dims]] for row in model.embed(texts)]
 
         return _infer
-
-    async def _embed_single_impl(
-        self,
-        text: str,
-        *,
-        task: str = "query",
-        title: str | None = None,
-    ) -> VectorView:
-        """Submit a singular text to the `EmbeddingBroker`."""
-        self._record_usage((text,))
-        return await self._broker.submit_single(text)
-
-    async def _embed_batch_impl(
-        self,
-        texts: list[str],
-        *,
-        task: str = "document",
-        titles: list[str | None] | None = None,
-    ) -> VectorBatchView:
-        """Submit a batch of texts to the `EmbeddingBroker`."""
-        return await self._broker.submit_batch(texts)
 
 
 class StaticEmbedder(Embedder):
@@ -254,39 +245,22 @@ class StaticEmbedder(Embedder):
         vocab_dict = {str(k): int(v) for k, v in vocab.items()} if vocab is not None else None
         weights_2d: list[list[float]] | None = None
         if weights is not None:
-            first = weights[0] if len(weights) > 0 else None
-            if isinstance(first, (int, float)):
-                flat_seq = cast("Sequence[float]", weights)
-                flat = [float(x) for x in flat_seq]
+            if len(weights) > 0 and isinstance(weights[0], (int, float)):
+                flat = [float(x) for x in cast("Sequence[float]", weights)]
                 weights_2d = [flat[i : i + dimensions] for i in range(0, len(flat), dimensions)]
             else:
-                nested_seq = cast("Sequence[Sequence[float]]", weights)
-                weights_2d = [[float(x) for x in row] for row in nested_seq]
+                weights_2d = [[float(x) for x in row] for row in cast("Sequence[Sequence[float]]", weights)]
         self._core = StaticTextEmbedder(
-            vocab=vocab_dict,
-            weights=weights_2d,
-            vocab_size=vocab_size,
-            dimensions=dimensions,
-            seed=seed,
+            vocab=vocab_dict, weights=weights_2d, vocab_size=vocab_size, dimensions=dimensions, seed=seed
         )
 
-    async def _embed_single_impl(
-        self,
-        text: str,
-        *,
-        task: str = "query",
-        title: str | None = None,
-    ) -> VectorView:
+    async def _embed_single_impl(self, text: str, *, task: str = "query", title: str | None = None) -> VectorView:
         """Compute a static embedding in pure Rust with GIL released."""
         self._record_usage((text,))
         return self._core.embed_text(text, dimensions=self._dimensions)
 
     async def _embed_batch_impl(
-        self,
-        texts: list[str],
-        *,
-        task: str = "document",
-        titles: list[str | None] | None = None,
+        self, texts: list[str], *, task: str = "document", titles: list[str | None] | None = None
     ) -> VectorBatchView:
         """Compute a batch of static embeddings in pure Rust with GIL released."""
         return self._core.embed_batch(texts, dimensions=self._dimensions)

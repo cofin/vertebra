@@ -1416,3 +1416,102 @@ async def test_gemini_embedder_uses_application_grpc_retries_unauthenticated_and
     assert calls[1]["content-type"] == "application/grpc"
     assert cache._invalidated_up_to == 1
     assert "https://www.googleapis.com/auth/generative-language" in GeminiEmbedder.DEFAULT_SCOPES
+
+
+async def test_remote_embedder_reuses_pooled_async_http_client_and_closes() -> None:
+    """RemoteEmbedder reuses one pooled AsyncHttpClient across RPCs and releases it on aclose()."""
+    batch = VectorBatchView.from_f32_rows([[1.0, 0.0, 0.0, 0.0]], normalize=True)
+    ok_payload = encode_lpm_frame(
+        encode_msgpack_bytes(
+            RemoteEmbedResponse(
+                packed_frame=encode_gemini_embed_grpc_response_frame(batch),
+                count=1,
+                dimensions=4,
+            )
+        )
+    )
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("content-length", "0"))
+            _ = self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("content-type", "application/grpc+msgpack")
+            self.send_header("grpc-status", "0")
+            self.send_header("content-length", str(len(ok_payload)))
+            self.end_headers()
+            self.wfile.write(ok_payload)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            _ = (format, args)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    remote = RemoteEmbedder(endpoint=f"http://127.0.0.1:{server.server_port}", dimensions=4)
+    try:
+        assert remote._http_client is None
+        out1 = await remote.embed_many(["first"])
+        client1 = remote._http_client
+        assert client1 is not None
+        assert not client1.closed
+        out2 = await remote.embed_many(["second"])
+        assert remote._http_client is client1
+        assert out1.count == 1
+        assert out2.count == 1
+        await remote.aclose()
+        assert remote._http_client is None
+        assert client1.closed
+    finally:
+        await remote.aclose()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+async def test_google_embedder_deque_micro_batch_preserves_per_task_fifo_for_500_items() -> None:
+    """Google embedder deque-backed micro-batcher drains 500 mixed-task items in per-task FIFO order."""
+    dispatched: list[tuple[str, list[str]]] = []
+
+    class _RecordingGoogleEmbedder(VertexEmbedder):
+        async def _embed_batch_impl(
+            self,
+            texts: list[str],
+            *,
+            task: str = "document",
+            titles: list[str | None] | None = None,
+        ) -> VectorBatchView:
+            _ = titles
+            dispatched.append((task, list(texts)))
+            rows = [[float(int(t.split(":", 1)[1])), 1.0, 0.0, 0.0] for t in texts]
+            return VectorBatchView.from_f32_rows(rows, normalize=False)
+
+    embedder = _RecordingGoogleEmbedder(
+        "gemini-embedding-001",
+        dimensions=4,
+        project="p1",
+        token_cache=_FakeTokenCache(),
+        max_batch_size=32,
+        max_batch_tokens=16_384,
+        coalesce_window_ms=10.0,
+    )
+    tasks_cycle = ("query", "document", "classification")
+    coros = []
+    expected_by_task: dict[str, list[str]] = {t: [] for t in tasks_cycle}
+    for idx in range(500):
+        task_name = tasks_cycle[idx % len(tasks_cycle)]
+        label = f"{task_name}:{idx}"
+        expected_by_task[task_name].append(label)
+        coros.append(embedder._embed_single_impl(label, task=task_name))
+
+    views = await asyncio.gather(*coros)
+    assert len(views) == 500
+    for idx, view in enumerate(views):
+        assert view.to_list()[0] == pytest.approx(float(idx))
+
+    observed_by_task: dict[str, list[str]] = {t: [] for t in tasks_cycle}
+    for task_name, texts in dispatched:
+        assert len(texts) <= 32
+        observed_by_task[task_name].extend(texts)
+    assert observed_by_task == expected_by_task
+    assert len(embedder._queues) == 0

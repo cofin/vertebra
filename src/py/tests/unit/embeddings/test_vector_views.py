@@ -1,6 +1,7 @@
 """Unit tests for shared-memory VectorSlab, VectorCache, SIMD kernels, and PEP 3118 VectorView/VectorBatchView."""
 
 import math
+from typing import Any, cast
 
 import pytest
 
@@ -186,3 +187,98 @@ def test_seqlock_vector_cache_and_static_embedder_and_gemma_splicer() -> None:
     out_batch = static_emb.embed_batch(["futex", "shm ring"], dimensions=4)
     assert out_batch.count == 2
     assert out_batch.dimensions == 4
+
+
+async def test_embed_many_zero_copy_cache_hit_assembly_skips_to_list() -> None:
+    """Embedder.embed_many assembles VectorCache hits via memoryview without calling .to_list()."""
+    from vertebra.embeddings._base import Embedder
+
+    class _NoToListVectorProxy:
+        """Proxy exposing PEP 3118 buffer protocol of a VectorView while failing if .to_list() is called."""
+
+        def __init__(self, inner: VectorView) -> None:
+            self._inner = inner
+
+        @property
+        def dimensions(self) -> int:
+            return self._inner.dimensions
+
+        @property
+        def dtype(self) -> str:
+            return self._inner.dtype
+
+        @property
+        def nbytes(self) -> int:
+            return self._inner.nbytes
+
+        def __buffer__(self, flags: int, /) -> memoryview:
+            return memoryview(self._inner)
+
+        def to_list(self) -> list[float]:
+            raise AssertionError("to_list() must not be called on float32 VectorView cache hits")
+
+    class _SpyCache:
+        def __init__(self, inner: VectorCache) -> None:
+            self._inner = inner
+
+        @property
+        def dimensions(self) -> int:
+            return self._inner.dimensions
+
+        def lookup(self, model: str, task: str, text: str) -> Any:
+            hit = self._inner.lookup(model, task, text)
+            return _NoToListVectorProxy(hit) if hit is not None else None
+
+        def insert(self, model: str, task: str, text: str, vec: VectorView) -> None:
+            self._inner.insert(model, task, text, vec)
+
+    class _DeterministicEmbedder(Embedder):
+        async def _embed_batch_impl(
+            self,
+            texts: list[str],
+            *,
+            task: str = "document",
+            titles: list[str | None] | None = None,
+        ) -> VectorBatchView:
+            _ = (task, titles)
+            rows = [[float(len(t)), float(idx + 1), 0.5, -0.25] for idx, t in enumerate(texts)]
+            return VectorBatchView.from_f32_rows(rows, normalize=False)
+
+    raw_cache = VectorCache(capacity=64, dimensions=4)
+    spy_cache: Any = _SpyCache(raw_cache)
+    embedder = _DeterministicEmbedder("test-zero-copy", dimensions=4, cache=spy_cache)
+
+    initial = await embedder.embed_many(["alpha", "beta-two"])
+    assert initial.to_list() == [
+        pytest.approx([5.0, 1.0, 0.5, -0.25]),
+        pytest.approx([8.0, 2.0, 0.5, -0.25]),
+    ]
+
+    all_hit = await embedder.embed_many(["beta-two", "alpha"])
+    assert all_hit.count == 2
+    assert all_hit.dimensions == 4
+    assert all_hit.to_list() == [
+        pytest.approx([8.0, 2.0, 0.5, -0.25]),
+        pytest.approx([5.0, 1.0, 0.5, -0.25]),
+    ]
+
+    partial = await embedder.embed_many(["alpha", "gamma", "beta-two", "delta-4"])
+    assert partial.count == 4
+    assert partial.dimensions == 4
+    assert partial.to_list() == [
+        pytest.approx([5.0, 1.0, 0.5, -0.25]),
+        pytest.approx([5.0, 1.0, 0.5, -0.25]),
+        pytest.approx([8.0, 2.0, 0.5, -0.25]),
+        pytest.approx([7.0, 2.0, 0.5, -0.25]),
+    ]
+
+    class _NonFloat32Stub:
+        dimensions = 4
+        dtype = "int8"
+        nbytes = 4
+
+        def to_list(self) -> list[float]:
+            return [1.0, 2.0, 3.0, 4.0]
+
+    fallback_batch = Embedder._assemble_vector_batch([cast("Any", _NonFloat32Stub())])
+    assert fallback_batch.to_list() == [pytest.approx([1.0, 2.0, 3.0, 4.0])]

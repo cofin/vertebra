@@ -1,15 +1,14 @@
 """Remote cluster gRPC embedder."""
 
-import asyncio
-import urllib.error
+import threading
 import urllib.parse
-import urllib.request
 from typing import TYPE_CHECKING
 
 import msgspec
 
 from vertebra._vertebra import (
     AsyncGcpIdTokenCache,
+    AsyncHttpClient,
     SyncGcpIdTokenCache,
     VectorBatchView,
     VectorCache,
@@ -22,11 +21,7 @@ from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
 if TYPE_CHECKING:
     from vertebra.embeddings._google import GrpcTransportCallable
 
-__all__ = (
-    "RemoteEmbedRequest",
-    "RemoteEmbedResponse",
-    "RemoteEmbedder",
-)
+__all__ = ("RemoteEmbedRequest", "RemoteEmbedResponse", "RemoteEmbedder")
 
 
 class RemoteEmbedRequest(msgspec.Struct, frozen=True):
@@ -87,7 +82,34 @@ class RemoteEmbedder(Embedder):
                         f"cannot derive ID token audience from endpoint {endpoint!r}: missing scheme or host"
                     )
                 self._audience = f"{parsed.scheme}://{parsed.netloc}"
+        self._http_client: AsyncHttpClient | None = None
+        self._http_client_lock = threading.Lock()
         self._transport = transport or self._default_http_transport
+
+    def _get_http_client(self, url: str) -> AsyncHttpClient:
+        """Lazily create and return the instance-level pooled `AsyncHttpClient`."""
+        client = self._http_client
+        if client is not None and not client.closed:
+            return client
+        with self._http_client_lock:
+            client = self._http_client
+            if client is None or client.closed:
+                host = (urllib.parse.urlsplit(url).hostname or "").lower()
+                client = AsyncHttpClient(trust_env=host not in {"127.0.0.1", "localhost", "::1"}, timeout_s=30.0)
+                self._http_client = client
+            return client
+
+    def close(self) -> None:
+        """Close the pooled HTTP client if initialized."""
+        with self._http_client_lock:
+            client = self._http_client
+            self._http_client = None
+        if client is not None and not client.closed:
+            client.close()
+
+    async def aclose(self) -> None:
+        """Asynchronously close the pooled HTTP client if initialized."""
+        self.close()
 
     async def _embed_batch_impl(
         self,
@@ -98,29 +120,24 @@ class RemoteEmbedder(Embedder):
     ) -> VectorBatchView:
         """Send a `/vertebra.EmbeddingService/BatchEmbed` RPC and decode into a `VectorBatchView`."""
         req_msg = RemoteEmbedRequest(
-            model=self._model,
-            texts=texts,
-            task=task,
-            titles=titles,
-            dimensions=self._dimensions,
+            model=self._model, texts=texts, task=task, titles=titles, dimensions=self._dimensions
         )
         wire_body = encode_lpm_frame(encode_msgpack_bytes(req_msg))
-        headers: dict[str, str] = {
-            "content-type": "application/grpc+msgpack",
-            "te": "trailers",
-        }
+        headers = {"content-type": "application/grpc+msgpack", "te": "trailers"}
         url = f"{self._endpoint}/vertebra.EmbeddingService/BatchEmbed"
 
+        resp_headers: dict[str, str] = {}
+        status, resp_body = 0, b""
         if self._id_token_cache is not None and self._audience is not None:
             audience = self._audience
-            snap = await self._id_token_cache.get_token(audience, force_refresh=False)
-            req_headers = {**headers, "authorization": f"Bearer {snap.id_token}"}
-            status, resp_headers, resp_body = await self._transport(url, req_headers, wire_body)
-            if status == 401:
+            for attempt in (0, 1):
+                snap = await self._id_token_cache.get_token(audience, force_refresh=False)
+                status, resp_headers, resp_body = await self._transport(
+                    url, {**headers, "authorization": f"Bearer {snap.id_token}"}, wire_body
+                )
+                if status != 401 or attempt == 1:
+                    break
                 self._id_token_cache.invalidate(audience, snap.generation)
-                snap2 = await self._id_token_cache.get_token(audience, force_refresh=False)
-                req_headers2 = {**headers, "authorization": f"Bearer {snap2.id_token}"}
-                status, resp_headers, resp_body = await self._transport(url, req_headers2, wire_body)
         else:
             if self._bearer_token:
                 headers["authorization"] = f"Bearer {self._bearer_token}"
@@ -139,38 +156,19 @@ class RemoteEmbedder(Embedder):
             raise EmbeddingError("RemoteEmbedder received empty gRPC response frame list")
         resp_msg = decode_msgpack(frames[0], type=RemoteEmbedResponse)
         batch = decode_gemini_embed_grpc_frame_to_batch(
-            resp_msg.packed_frame,
-            dimensions=self._dimensions,
-            normalize=True,
+            resp_msg.packed_frame, dimensions=self._dimensions, normalize=True
         )
         if batch.count != len(texts):
             raise EmbeddingError(f"RemoteEmbedder returned {batch.count} embedding vectors, expected {len(texts)}")
         return batch
 
-    @staticmethod
     async def _default_http_transport(
+        self,
         url: str,
         headers: dict[str, str],
         body: bytes,
     ) -> tuple[int, dict[str, str], bytes]:
-        """Execute an HTTP POST in a worker thread when no custom transport is supplied."""
-
-        def _sync_send() -> tuple[int, dict[str, str], bytes]:
-            req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-            host = (urllib.parse.urlsplit(url).hostname or "").lower()
-            try:
-                if host in {"127.0.0.1", "localhost", "::1"}:
-                    resp_ctx = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=30.0)
-                else:
-                    resp_ctx = urllib.request.urlopen(req, timeout=30.0)
-                with resp_ctx as resp:
-                    resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-                    return (resp.status, resp_headers, resp.read())
-            except urllib.error.HTTPError as exc:
-                try:
-                    resp_headers = {k.lower(): v for k, v in exc.headers.items()}
-                    return (exc.code, resp_headers, exc.read())
-                finally:
-                    exc.close()
-
-        return await asyncio.to_thread(_sync_send)
+        """Execute a pooled HTTP POST via `AsyncHttpClient` when no custom transport is supplied."""
+        client = self._get_http_client(url)
+        resp = await client.request("POST", url, headers=headers, body=body, timeout_s=30.0)
+        return (resp.status, {k.lower(): v for k, v in resp.headers}, resp.content)
