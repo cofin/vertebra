@@ -119,25 +119,7 @@ unsafe fn wrap_raw_header(py: Python<'_>, header: RawBytesCapsule) -> PyResult<B
     }
 }
 
-/// An encoded query outcome ready for delivery after Python reattaches.
-/// Empty arrays can represent zero selected rows or a write affecting many rows.
-pub struct WireResult {
-    pub payload: Result<Option<Vec<u8>>, String>,
-    pub format: WireOutputFormat,
-    pub row_count: u64,
-}
-
-impl WireResult {
-    pub fn into_response(self, py: Python<'_>, status: u16) -> PyResult<Py<PyAny>> {
-        let Some(data) = self
-            .payload
-            .map_err(pyo3::exceptions::PyValueError::new_err)?
-        else {
-            return Ok(py.None());
-        };
-        Ok(vec_to_raw_response(py, data, self.format, status, self.row_count)?.unbind())
-    }
-}
+pub use crate::wire_encode::WireResult;
 
 /// Construct the core response type through its named capsule ABI.
 pub fn vec_to_raw_response(
@@ -243,13 +225,18 @@ pub fn construct_py_arrow_cursor(
     row_count: usize,
     region: Arc<ShmRegion>,
 ) -> PyResult<Py<PyAny>> {
+    static FROM_SHM_CAPSULE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    let constructor = FROM_SHM_CAPSULE.get_or_try_init(py, || -> PyResult<_> {
+        Ok(py
+            .import("vertebra._vertebra")?
+            .getattr("ArrowCursor")?
+            .getattr("_from_shm_capsule")?
+            .unbind())
+    })?;
     let capsule = wrap_shm_region_capsule(py, region)?;
-    let core_mod = py.import("vertebra._vertebra")?;
-    let arrow_cls = core_mod.getattr("ArrowCursor")?;
-    let cursor = arrow_cls.call_method1(
-        "_from_shm_capsule",
-        (shm_name, byte_len, row_count, capsule),
-    )?;
+    let cursor = constructor
+        .bind(py)
+        .call1((shm_name, byte_len, row_count, capsule))?;
     Ok(cursor.unbind())
 }
 

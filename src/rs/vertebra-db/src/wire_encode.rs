@@ -1,15 +1,76 @@
 //! Encode database rows as arrays of named records without materializing Python objects.
 
+use std::fmt;
 use std::io::Write;
 
 use base64::{display::Base64Display, engine::general_purpose::STANDARD};
-use serde_json::{Value, value::RawValue};
+use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::value::RawValue;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireOutputFormat {
     JsonBytes,
     MsgPackBytes,
+}
+
+/// Pure-Rust query projection mode shared by all SQL driver crates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireQuery {
+    Rows(WireOutputFormat),
+    JsonValue,
+}
+
+/// An encoded query outcome ready for delivery after Python reattaches.
+/// Empty arrays can represent zero selected rows or a write affecting many rows.
+#[derive(Debug)]
+pub struct WireResult {
+    pub payload: Result<Option<Vec<u8>>, String>,
+    pub format: WireOutputFormat,
+    pub row_count: u64,
+}
+
+#[cfg(feature = "pyo3")]
+impl WireResult {
+    pub fn into_response(
+        self,
+        py: pyo3::Python<'_>,
+        status: u16,
+    ) -> pyo3::PyResult<pyo3::Py<pyo3::PyAny>> {
+        let Some(data) = self
+            .payload
+            .map_err(pyo3::exceptions::PyValueError::new_err)?
+        else {
+            return Ok(py.None());
+        };
+        Ok(
+            crate::py_async::vec_to_raw_response(py, data, self.format, status, self.row_count)?
+                .unbind(),
+        )
+    }
+}
+
+/// Encode a query result either as a row array (`JsonBytes` / `MsgPackBytes`) or a single raw JSON
+/// value extracted via `extract_json_value`.
+pub fn encode_rows_or_json<E, F>(
+    encoder: &E,
+    query: WireQuery,
+    row_count: u64,
+    extract_json_value: F,
+) -> WireResult
+where
+    E: RowWireEncoder,
+    F: FnOnce(&E) -> Result<Option<Vec<u8>>, String>,
+{
+    let (format, payload) = match query {
+        WireQuery::Rows(format) => (format, encode_rows(encoder, format).map(Some)),
+        WireQuery::JsonValue => (WireOutputFormat::JsonBytes, extract_json_value(encoder)),
+    };
+    WireResult {
+        payload,
+        format,
+        row_count,
+    }
 }
 
 /// A single database value, borrowed only for the duration of a write.
@@ -38,12 +99,26 @@ pub trait WireCellSink {
 /// A rectangular result. Emit one cell per column in projection order.
 pub trait RowWireEncoder {
     fn column_names(&self) -> &[String];
+
+    fn column_count(&self) -> usize {
+        self.column_names().len()
+    }
+
+    fn column_name(&self, idx: usize) -> &str {
+        self.column_names()[idx].as_str()
+    }
+
     fn row_count(&self) -> usize;
+
     fn encode_row(&self, row_idx: usize, sink: &mut dyn WireCellSink) -> Result<(), String>;
+
+    fn encode_row_into<S: WireCellSink>(&self, row_idx: usize, sink: &mut S) -> Result<(), String> {
+        self.encode_row(row_idx, sink)
+    }
 }
 
-pub fn encode_rows(
-    encoder: &dyn RowWireEncoder,
+pub fn encode_rows<E: RowWireEncoder>(
+    encoder: &E,
     format: WireOutputFormat,
 ) -> Result<Vec<u8>, String> {
     match format {
@@ -59,47 +134,62 @@ pub fn validate_json(raw: &[u8]) -> Result<&[u8], String> {
         .map_err(|error| format!("Invalid JSON value: {error}"))
 }
 
-/// Keys include the JSON separator and colon or the MessagePack string header.
+/// Keys include the JSON separator and colon or the MessagePack string header, packed into a
+/// single contiguous byte buffer to avoid per-column heap allocations.
 struct RowBuffer {
     output: Vec<u8>,
-    keys: Vec<Vec<u8>>,
+    key_bytes: Vec<u8>,
+    key_ranges: Vec<(usize, usize)>,
     next: usize,
 }
 
 impl RowBuffer {
-    fn new(keys: Vec<Vec<u8>>, rows: usize) -> Self {
+    fn new(key_bytes: Vec<u8>, key_ranges: Vec<(usize, usize)>, rows: usize) -> Self {
         const MAX_PREALLOC: usize = 16 * 1024 * 1024;
-        let estimate = keys.iter().map(|key| key.len() + 8).sum::<usize>() + 3;
+        let estimate = key_bytes
+            .len()
+            .saturating_add(key_ranges.len().saturating_mul(8))
+            .saturating_add(3);
         let capacity = rows
             .saturating_mul(estimate)
             .saturating_add(2)
             .min(MAX_PREALLOC);
         Self {
             output: Vec::with_capacity(capacity),
-            keys,
+            key_bytes,
+            key_ranges,
             next: 0,
         }
     }
 
+    #[inline]
     fn start_cell(&mut self, index: usize) -> Result<&mut Vec<u8>, String> {
-        if index != self.next || index >= self.keys.len() {
+        let Some(&(start, end)) = self.key_ranges.get(index) else {
             return Err(format!(
                 "Unexpected column index {index}, expected {} of {}",
                 self.next,
-                self.keys.len()
+                self.key_ranges.len()
+            ));
+        };
+        if index != self.next {
+            return Err(format!(
+                "Unexpected column index {index}, expected {} of {}",
+                self.next,
+                self.key_ranges.len()
             ));
         }
-        self.output.extend_from_slice(&self.keys[index]);
+        self.output.extend_from_slice(&self.key_bytes[start..end]);
         self.next += 1;
         Ok(&mut self.output)
     }
 
+    #[inline]
     fn finish_row(&mut self) -> Result<(), String> {
-        if self.next != self.keys.len() {
+        if self.next != self.key_ranges.len() {
             return Err(format!(
                 "Row has {} cells for {} columns",
                 self.next,
-                self.keys.len()
+                self.key_ranges.len()
             ));
         }
         self.next = 0;
@@ -107,31 +197,90 @@ impl RowBuffer {
     }
 }
 
+#[inline]
+fn write_json_str(out: &mut Vec<u8>, text: &str) {
+    let bytes = text.as_bytes();
+    let needs_escape = bytes
+        .iter()
+        .position(|&b| b < 0x20 || b == b'"' || b == b'\\');
+    let Some(mut idx) = needs_escape else {
+        out.reserve(bytes.len() + 2);
+        out.push(b'"');
+        out.extend_from_slice(bytes);
+        out.push(b'"');
+        return;
+    };
+    out.reserve(bytes.len() + 8);
+    out.push(b'"');
+    let mut start = 0usize;
+    loop {
+        if idx > start {
+            out.extend_from_slice(&bytes[start..idx]);
+        }
+        match bytes[idx] {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x0c => out.extend_from_slice(b"\\f"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            ctrl => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.extend_from_slice(&[
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(ctrl >> 4) as usize],
+                    HEX[(ctrl & 0x0f) as usize],
+                ]);
+            }
+        }
+        start = idx + 1;
+        match bytes[start..]
+            .iter()
+            .position(|&b| b < 0x20 || b == b'"' || b == b'\\')
+        {
+            Some(rel) => idx = start + rel,
+            None => {
+                if start < bytes.len() {
+                    out.extend_from_slice(&bytes[start..]);
+                }
+                break;
+            }
+        }
+    }
+    out.push(b'"');
+}
+
 /// Encode records as a JSON array. Non-finite floats and malformed JSON text fail the result.
-pub fn encode_rows_to_json(encoder: &dyn RowWireEncoder) -> Result<Vec<u8>, String> {
+pub fn encode_rows_to_json<E: RowWireEncoder>(encoder: &E) -> Result<Vec<u8>, String> {
     let rows = encoder.row_count();
     if rows == 0 {
         return Ok(b"[]".to_vec());
     }
-    let columns = encoder.column_names();
-    let mut keys = Vec::with_capacity(columns.len());
-    for (i, name) in columns.iter().enumerate() {
-        let mut prefix = Vec::with_capacity(name.len() + 4);
+    let col_count = encoder.column_count();
+    let mut key_bytes = Vec::with_capacity(col_count.saturating_mul(16));
+    let mut key_ranges = Vec::with_capacity(col_count);
+    for i in 0..col_count {
+        let name = encoder.column_name(i);
+        let start = key_bytes.len();
         if i != 0 {
-            prefix.push(b',');
+            key_bytes.push(b',');
         }
-        serde_json::to_writer(&mut prefix, name).map_err(|err| err.to_string())?;
-        prefix.push(b':');
-        keys.push(prefix);
+        write_json_str(&mut key_bytes, name);
+        key_bytes.push(b':');
+        key_ranges.push((start, key_bytes.len()));
     }
-    let mut buffer = RowBuffer::new(keys, rows);
+    let mut buffer = RowBuffer::new(key_bytes, key_ranges, rows);
     buffer.output.push(b'[');
     for row in 0..rows {
         if row != 0 {
             buffer.output.push(b',');
         }
         buffer.output.push(b'{');
-        encoder.encode_row(row, &mut JsonRowSink(&mut buffer))?;
+        encoder.encode_row_into(row, &mut JsonRowSink(&mut buffer))?;
         buffer.finish_row()?;
         buffer.output.push(b'}');
     }
@@ -142,6 +291,7 @@ pub fn encode_rows_to_json(encoder: &dyn RowWireEncoder) -> Result<Vec<u8>, Stri
 struct JsonRowSink<'a>(&'a mut RowBuffer);
 
 impl WireCellSink for JsonRowSink<'_> {
+    #[inline]
     fn write_cell(&mut self, col_idx: usize, cell: WireCell<'_>) -> Result<(), String> {
         write_json_cell(self.0.start_cell(col_idx)?, cell)
     }
@@ -152,16 +302,23 @@ pub fn write_json_cell(out: &mut Vec<u8>, cell: WireCell<'_>) -> Result<(), Stri
     match cell {
         WireCell::Null => out.extend_from_slice(b"null"),
         WireCell::Bool(value) => out.extend_from_slice(if value { b"true" } else { b"false" }),
-        WireCell::I64(value) => serde_json::to_writer(out, &value).map_err(|e| e.to_string())?,
-        WireCell::U64(value) => serde_json::to_writer(out, &value).map_err(|e| e.to_string())?,
+        WireCell::I64(value) => {
+            let mut buf = itoa::Buffer::new();
+            out.extend_from_slice(buf.format(value).as_bytes());
+        }
+        WireCell::U64(value) => {
+            let mut buf = itoa::Buffer::new();
+            out.extend_from_slice(buf.format(value).as_bytes());
+        }
         WireCell::F64(value) => {
             if !value.is_finite() {
                 return Err("Non-finite float cannot be encoded as JSON".into());
             }
-            serde_json::to_writer(out, &value).map_err(|e| e.to_string())?;
+            let mut buf = ryu::Buffer::new();
+            out.extend_from_slice(buf.format_finite(value).as_bytes());
         }
         WireCell::Str(text) | WireCell::DateIso(text) | WireCell::DecimalStr(text) => {
-            serde_json::to_writer(out, text).map_err(|e| e.to_string())?;
+            write_json_str(out, text);
         }
         WireCell::Bytes(data) => {
             write!(out, "\"{}\"", Base64Display::new(data, &STANDARD))
@@ -183,26 +340,28 @@ pub fn write_json_cell(out: &mut Vec<u8>, cell: WireCell<'_>) -> Result<(), Stri
 }
 
 /// Encode records as a MessagePack array, including nested JSON values as structured data.
-pub fn encode_rows_to_msgpack(encoder: &dyn RowWireEncoder) -> Result<Vec<u8>, String> {
+pub fn encode_rows_to_msgpack<E: RowWireEncoder>(encoder: &E) -> Result<Vec<u8>, String> {
     let rows = encoder.row_count();
     if rows == 0 {
         return Ok(vec![0x90]);
     }
-    let columns = encoder.column_names();
+    let col_count = encoder.column_count();
     check_mp_len(rows)?;
-    check_mp_len(columns.len())?;
-    let mut keys = Vec::with_capacity(columns.len());
-    for name in columns {
+    check_mp_len(col_count)?;
+    let mut key_bytes = Vec::with_capacity(col_count.saturating_mul(16));
+    let mut key_ranges = Vec::with_capacity(col_count);
+    for i in 0..col_count {
+        let name = encoder.column_name(i);
         check_mp_len(name.len())?;
-        let mut prefix = Vec::with_capacity(name.len() + 5);
-        write_mp_str(&mut prefix, name);
-        keys.push(prefix);
+        let start = key_bytes.len();
+        write_mp_str(&mut key_bytes, name);
+        key_ranges.push((start, key_bytes.len()));
     }
-    let mut buffer = RowBuffer::new(keys, rows);
+    let mut buffer = RowBuffer::new(key_bytes, key_ranges, rows);
     write_mp_array_hdr(&mut buffer.output, rows);
     for row in 0..rows {
-        write_mp_map_hdr(&mut buffer.output, columns.len());
-        encoder.encode_row(row, &mut MsgPackRowSink(&mut buffer))?;
+        write_mp_map_hdr(&mut buffer.output, col_count);
+        encoder.encode_row_into(row, &mut MsgPackRowSink(&mut buffer))?;
         buffer.finish_row()?;
     }
     Ok(buffer.output)
@@ -211,6 +370,7 @@ pub fn encode_rows_to_msgpack(encoder: &dyn RowWireEncoder) -> Result<Vec<u8>, S
 struct MsgPackRowSink<'a>(&'a mut RowBuffer);
 
 impl WireCellSink for MsgPackRowSink<'_> {
+    #[inline]
     fn write_cell(&mut self, col_idx: usize, cell: WireCell<'_>) -> Result<(), String> {
         let out = self.0.start_cell(col_idx)?;
         match cell {
@@ -233,9 +393,7 @@ impl WireCellSink for MsgPackRowSink<'_> {
             }
             WireCell::RawJson(raw) | WireCell::JsonText(raw) => {
                 check_mp_len(raw.len())?;
-                let value = serde_json::from_slice(raw)
-                    .map_err(|error| format!("Invalid JSON value: {error}"))?;
-                write_mp_json(out, &value, &mut Some(raw))?;
+                stream_json_to_msgpack(out, raw)?;
             }
         }
         Ok(())
@@ -272,47 +430,174 @@ fn check_mp_integers(mut raw: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-// The source document length bounds every nested string, array and map.
-fn write_mp_json(
-    out: &mut Vec<u8>,
-    value: &Value,
-    source: &mut Option<&[u8]>,
+fn patch_mp_container_hdr(
+    buf: &mut Vec<u8>,
+    hdr_pos: usize,
+    len: usize,
+    fix: u8,
+    tag16: u8,
+    tag32: u8,
 ) -> Result<(), String> {
-    match value {
-        Value::Null => out.push(0xc0),
-        Value::Bool(value) => out.push(if *value { 0xc3 } else { 0xc2 }),
-        Value::String(text) => write_mp_str(out, text),
-        Value::Number(n) => {
-            if let Some(v) = n.as_u64() {
-                write_mp_u64(out, v);
-            } else if let Some(v) = n.as_i64() {
-                write_mp_i64(out, v);
-            } else if let Some(v) = n.as_f64() {
-                if v.abs() >= i64::MAX as f64
-                    && let Some(raw) = source.take()
-                {
-                    check_mp_integers(raw)?;
-                }
-                write_mp_f64(out, v);
-            } else {
-                return Err("JSON number is out of range for MessagePack".into());
-            }
-        }
-        Value::Array(values) => {
-            write_mp_array_hdr(out, values.len());
-            for item in values {
-                write_mp_json(out, item, source)?;
-            }
-        }
-        Value::Object(fields) => {
-            write_mp_map_hdr(out, fields.len());
-            for (key, item) in fields {
-                write_mp_str(out, key);
-                write_mp_json(out, item, source)?;
-            }
-        }
+    if len <= 15 {
+        buf[hdr_pos] = fix | (len as u8);
+        return Ok(());
+    }
+    check_mp_len(len)?;
+    let old_len = buf.len();
+    if let Ok(n) = u16::try_from(len) {
+        buf.resize(old_len + 2, 0);
+        buf.copy_within(hdr_pos + 1..old_len, hdr_pos + 3);
+        buf[hdr_pos] = tag16;
+        buf[hdr_pos + 1..hdr_pos + 3].copy_from_slice(&n.to_be_bytes());
+    } else {
+        buf.resize(old_len + 4, 0);
+        buf.copy_within(hdr_pos + 1..old_len, hdr_pos + 5);
+        buf[hdr_pos] = tag32;
+        buf[hdr_pos + 1..hdr_pos + 5].copy_from_slice(&(len as u32).to_be_bytes());
     }
     Ok(())
+}
+
+struct MsgPackKeySeed<'a> {
+    out: &'a mut Vec<u8>,
+}
+
+impl<'de> DeserializeSeed<'de> for MsgPackKeySeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct KeyVisitor<'a>(&'a mut Vec<u8>);
+
+        impl Visitor<'_> for KeyVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object key string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<(), E> {
+                write_mp_str(self.0, v);
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_str(KeyVisitor(self.out))
+    }
+}
+
+struct MsgPackJsonSeed<'a, 'raw> {
+    out: &'a mut Vec<u8>,
+    source: &'a mut Option<&'raw [u8]>,
+}
+
+impl<'de> DeserializeSeed<'de> for MsgPackJsonSeed<'_, '_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(MsgPackJsonVisitor {
+            out: self.out,
+            source: self.source,
+        })
+    }
+}
+
+struct MsgPackJsonVisitor<'a, 'raw> {
+    out: &'a mut Vec<u8>,
+    source: &'a mut Option<&'raw [u8]>,
+}
+
+impl<'de> Visitor<'de> for MsgPackJsonVisitor<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<(), E> {
+        self.out.push(if v { 0xc3 } else { 0xc2 });
+        Ok(())
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<(), E> {
+        write_mp_i64(self.out, v);
+        Ok(())
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<(), E> {
+        write_mp_u64(self.out, v);
+        Ok(())
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<(), E> {
+        if v.abs() >= i64::MAX as f64
+            && let Some(raw) = self.source.take()
+        {
+            check_mp_integers(raw).map_err(E::custom)?;
+        }
+        write_mp_f64(self.out, v);
+        Ok(())
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<(), E> {
+        write_mp_str(self.out, v);
+        Ok(())
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+        self.out.push(0xc0);
+        Ok(())
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<(), E> {
+        self.out.push(0xc0);
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let hdr_pos = self.out.len();
+        self.out.push(0);
+        let mut len = 0usize;
+        while seq
+            .next_element_seed(MsgPackJsonSeed {
+                out: self.out,
+                source: self.source,
+            })?
+            .is_some()
+        {
+            len += 1;
+        }
+        patch_mp_container_hdr(self.out, hdr_pos, len, 0x90, 0xdc, 0xdd)
+            .map_err(serde::de::Error::custom)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let hdr_pos = self.out.len();
+        self.out.push(0);
+        let mut len = 0usize;
+        while let Some(()) = map.next_key_seed(MsgPackKeySeed { out: self.out })? {
+            map.next_value_seed(MsgPackJsonSeed {
+                out: self.out,
+                source: self.source,
+            })?;
+            len += 1;
+        }
+        patch_mp_container_hdr(self.out, hdr_pos, len, 0x80, 0xde, 0xdf)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Stream a JSON byte slice directly into MessagePack bytes without allocating an intermediate
+/// `serde_json::Value` DOM tree.
+fn stream_json_to_msgpack(out: &mut Vec<u8>, raw: &[u8]) -> Result<(), String> {
+    let mut de = serde_json::Deserializer::from_slice(raw);
+    let mut source = Some(raw);
+    de.deserialize_any(MsgPackJsonVisitor {
+        out,
+        source: &mut source,
+    })
+    .map_err(|error| format!("Invalid JSON value: {error}"))?;
+    de.end()
+        .map_err(|error| format!("Invalid JSON value: {error}"))
 }
 
 pub(crate) fn write_mp_f64(buf: &mut Vec<u8>, v: f64) {
@@ -413,6 +698,8 @@ fn write_mp_container(buf: &mut Vec<u8>, len: usize, fix: u8, tag16: u8, tag32: 
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
+
     use super::*;
 
     #[test]
@@ -635,5 +922,61 @@ mod tests {
                 [bin, value.as_bytes()].concat()
             );
         }
+    }
+
+    #[test]
+    fn streaming_msgpack_handles_wide_nested_json_arrays_and_objects() {
+        let mut arr_json = String::from("[");
+        let mut obj_json = String::from("{");
+        for i in 0..20 {
+            if i != 0 {
+                arr_json.push(',');
+                obj_json.push(',');
+            }
+            arr_json.push_str(&i.to_string());
+            obj_json.push_str(&format!("\"k{i}\":{i}"));
+        }
+        arr_json.push(']');
+        obj_json.push('}');
+
+        let arr_mp = packed(WireCell::JsonText(arr_json.as_bytes()));
+        assert_eq!(&arr_mp[..3], &[0xdc, 0, 20]);
+        assert_eq!(arr_mp.len(), 3 + 20);
+        for i in 0u8..20 {
+            assert_eq!(arr_mp[3 + usize::from(i)], i);
+        }
+
+        let obj_mp = packed(WireCell::RawJson(obj_json.as_bytes()));
+        assert_eq!(&obj_mp[..3], &[0xde, 0, 20]);
+    }
+
+    #[test]
+    fn wire_query_encode_rows_or_json_dispatches_all_modes() {
+        let data = rows(&[WireCell::I64(7), WireCell::Str("ok")]);
+
+        let json_res = encode_rows_or_json(
+            &data,
+            WireQuery::Rows(WireOutputFormat::JsonBytes),
+            1,
+            |_| unreachable!(),
+        );
+        assert_eq!(json_res.format, WireOutputFormat::JsonBytes);
+        assert_eq!(json_res.row_count, 1);
+        assert_eq!(json_res.payload.unwrap().unwrap(), br#"[{"0":7,"1":"ok"}]"#);
+
+        let mp_res = encode_rows_or_json(
+            &data,
+            WireQuery::Rows(WireOutputFormat::MsgPackBytes),
+            1,
+            |_| unreachable!(),
+        );
+        assert_eq!(mp_res.format, WireOutputFormat::MsgPackBytes);
+        assert!(mp_res.payload.unwrap().is_some());
+
+        let raw_res = encode_rows_or_json(&data, WireQuery::JsonValue, 1, |_| {
+            Ok(Some(b"{\"raw\":true}".to_vec()))
+        });
+        assert_eq!(raw_res.format, WireOutputFormat::JsonBytes);
+        assert_eq!(raw_res.payload.unwrap().unwrap(), b"{\"raw\":true}");
     }
 }

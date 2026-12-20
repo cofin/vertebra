@@ -122,6 +122,12 @@ opt-level = 3
 [profile.dev.package.rsa]
 opt-level = 3
 
+[profile.dev.package.libduckdb-sys]
+opt-level = 3
+
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
 [profile.release]
 lto = true
 codegen-units = 1

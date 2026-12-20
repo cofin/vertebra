@@ -218,6 +218,69 @@ pub fn write_shm_arrow_frame(shm_name: &str, ipc_bytes: &[u8]) -> Result<(String
     Ok((name, len))
 }
 
+/// Delivery representation of a serialized Arrow IPC result set.
+#[derive(Clone, Debug)]
+pub enum ArrowIpcDelivery {
+    /// Zero-copy `VTBARROW` shared-memory region (named POSIX SHM or in-process `EPERM` fallback).
+    Shm {
+        shm_name: String,
+        byte_len: usize,
+        row_count: usize,
+        region: Arc<ShmRegion>,
+    },
+    /// Inline Arrow IPC stream bytes reserved strictly for explicit below-threshold inline paths.
+    Inline {
+        ipc_bytes: Vec<u8>,
+        row_count: usize,
+        columns: Vec<String>,
+    },
+}
+
+/// Serialize `batches` conforming to `schema` into an Arrow IPC stream and write it into an
+/// unregistered `VTBARROW` shared-memory region, or return [`ArrowIpcDelivery::Inline`] strictly
+/// when `row_count < inline_threshold`.
+///
+/// Named POSIX SHM permission errors (`EPERM`/`EACCES`/`EROFS`/`ENOSYS`) fall back transparently
+/// to [`ShmRegion::create_in_process`] inside [`allocate_shm_region`], keeping delivery in
+/// [`ArrowIpcDelivery::Shm`].
+#[cfg(all(feature = "arrow-shm", feature = "arrow-ffi"))]
+pub fn write_batches_to_shm_ipc(
+    shm_name: &str,
+    schema: &arrow_schema::SchemaRef,
+    batches: &[arrow_array::RecordBatch],
+    inline_threshold: usize,
+) -> Result<ArrowIpcDelivery, String> {
+    let row_count: usize = batches.iter().map(arrow_array::RecordBatch::num_rows).sum();
+    let mut ipc_bytes = Vec::new();
+    {
+        let mut writer = arrow_ipc::writer::StreamWriter::try_new(&mut ipc_bytes, schema.as_ref())
+            .map_err(|e| format!("failed to initialize Arrow IPC stream writer: {e}"))?;
+        for batch in batches {
+            writer
+                .write(batch)
+                .map_err(|e| format!("failed to write Arrow IPC record batch: {e}"))?;
+        }
+        writer
+            .finish()
+            .map_err(|e| format!("failed to finish Arrow IPC stream writer: {e}"))?;
+    }
+    if row_count < inline_threshold {
+        let columns = schema.fields().iter().map(|f| f.name().clone()).collect();
+        return Ok(ArrowIpcDelivery::Inline {
+            ipc_bytes,
+            row_count,
+            columns,
+        });
+    }
+    let (norm_name, byte_len, region) = write_shm_arrow_region_unregistered(shm_name, &ipc_bytes)?;
+    Ok(ArrowIpcDelivery::Shm {
+        shm_name: norm_name,
+        byte_len,
+        row_count,
+        region,
+    })
+}
+
 #[inline]
 fn checked_header_frame_bounds(
     header: &ShmArrowFrameHeader,

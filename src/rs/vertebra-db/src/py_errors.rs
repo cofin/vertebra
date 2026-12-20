@@ -301,3 +301,210 @@ pub fn cursor_not_supported_err(py: Python<'_>, message: &str) -> PyErr {
         Err(err) => err,
     }
 }
+
+/// Canonical PEP 249 / Vertebra exception category derived from a 5-character SQLSTATE code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SqlStateCategory {
+    SerializationFailure,
+    QueryCancelled,
+    NotSupported,
+    ConnectionFailure,
+    Data,
+    Integrity,
+    Programming,
+    Operational,
+    Database,
+}
+
+impl SqlStateCategory {
+    /// Select the matching cached Python exception class from [`DbPyExceptionTypes`].
+    #[must_use]
+    pub fn exception_type(self, types: &DbPyExceptionTypes) -> &Py<PyType> {
+        match self {
+            Self::SerializationFailure => &types.serialization_failure,
+            Self::QueryCancelled => &types.query_cancelled,
+            Self::NotSupported => &types.not_supported,
+            Self::ConnectionFailure => &types.connection_failure,
+            Self::Data => &types.data,
+            Self::Integrity => &types.integrity,
+            Self::Programming => &types.programming,
+            Self::Operational => &types.operational,
+            Self::Database => &types.database,
+        }
+    }
+
+    /// Canonical Python exception class name for structured broker DBRPC error responses.
+    #[must_use]
+    pub const fn class_name(self) -> &'static str {
+        match self {
+            Self::SerializationFailure => "SerializationFailure",
+            Self::QueryCancelled => "QueryCancelledError",
+            Self::NotSupported => "NotSupportedError",
+            Self::ConnectionFailure => "ConnectionFailure",
+            Self::Data => "DataError",
+            Self::Integrity => "IntegrityError",
+            Self::Programming => "ProgrammingError",
+            Self::Operational => "OperationalError",
+            Self::Database => "DatabaseError",
+        }
+    }
+}
+
+/// Classify a 5-character SQLSTATE code into a canonical [`SqlStateCategory`].
+#[must_use]
+pub fn classify_sqlstate(code: &str) -> SqlStateCategory {
+    match code {
+        "40001" | "40P01" => SqlStateCategory::SerializationFailure,
+        "57014" => SqlStateCategory::QueryCancelled,
+        "28000" | "28P01" => SqlStateCategory::Database,
+        "08P01" | "26000" => SqlStateCategory::Programming,
+        c if c.starts_with("0A") => SqlStateCategory::NotSupported,
+        c if c.starts_with("08") => SqlStateCategory::ConnectionFailure,
+        c if c.starts_with("22") => SqlStateCategory::Data,
+        c if c.starts_with("23") => SqlStateCategory::Integrity,
+        c if c.starts_with("42") => SqlStateCategory::Programming,
+        c if c.starts_with("53") || c.starts_with("57P") => SqlStateCategory::Operational,
+        _ => SqlStateCategory::Database,
+    }
+}
+
+/// Attach canonical Google Cloud error metadata attributes (`.code`, `.code_name`, `.message`,
+/// `.http_status`, `.retry_delay_ms`, `.reason`) onto a Python exception instance.
+pub fn attach_gcp_error_attrs(
+    py: Python<'_>,
+    err: PyErr,
+    code: i32,
+    code_name: &str,
+    message: &str,
+    http_status: Option<u16>,
+    retry_delay_ms: Option<u64>,
+    reason: Option<&str>,
+) -> PyErr {
+    let val = err.value(py);
+    if let Err(attr_err) = val
+        .setattr("code", code)
+        .and_then(|()| val.setattr("code_name", code_name))
+        .and_then(|()| val.setattr("message", message))
+        .and_then(|()| val.setattr("http_status", http_status))
+        .and_then(|()| val.setattr("retry_delay_ms", retry_delay_ms))
+        .and_then(|()| val.setattr("reason", reason))
+    {
+        return attr_err;
+    }
+    err
+}
+
+/// Instantiate a Google Cloud Python exception carrying SQLSTATE/vendor metadata and GCP attributes.
+#[cfg(feature = "gcp")]
+pub fn instantiate_gcp_exc(
+    py: Python<'_>,
+    ty: &Py<PyType>,
+    info: &crate::gcp::GcpErrorInfo,
+) -> PyErr {
+    let is_transient = matches!(info.code, 4 | 8 | 10 | 14);
+    let sqlstate = (info.code == 10).then_some("40001");
+    let err = instantiate_db_exc(
+        py,
+        ty,
+        &info.message,
+        sqlstate,
+        Some(i64::from(info.code)),
+        is_transient,
+    );
+    attach_gcp_error_attrs(
+        py,
+        err,
+        info.code,
+        crate::gcp::code_name(info.code),
+        &info.message,
+        info.http_status,
+        info.retry_delay_ms,
+        info.reason.as_deref(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use pyo3::prelude::*;
+
+    use super::{
+        SqlStateCategory, attach_gcp_error_attrs, classify_sqlstate, instantiate_db_exc,
+        resolve_db_exceptions,
+    };
+
+    #[test]
+    fn classify_sqlstate_routes_standard_classes() {
+        assert_eq!(
+            classify_sqlstate("40001"),
+            SqlStateCategory::SerializationFailure
+        );
+        assert_eq!(
+            classify_sqlstate("40P01"),
+            SqlStateCategory::SerializationFailure
+        );
+        assert_eq!(classify_sqlstate("57014"), SqlStateCategory::QueryCancelled);
+        assert_eq!(classify_sqlstate("0A000"), SqlStateCategory::NotSupported);
+        assert_eq!(
+            classify_sqlstate("08006"),
+            SqlStateCategory::ConnectionFailure
+        );
+        assert_eq!(classify_sqlstate("08P01"), SqlStateCategory::Programming);
+        assert_eq!(classify_sqlstate("22012"), SqlStateCategory::Data);
+        assert_eq!(classify_sqlstate("23505"), SqlStateCategory::Integrity);
+        assert_eq!(classify_sqlstate("42601"), SqlStateCategory::Programming);
+        assert_eq!(classify_sqlstate("53300"), SqlStateCategory::Operational);
+        assert_eq!(classify_sqlstate("57P01"), SqlStateCategory::Operational);
+        assert_eq!(classify_sqlstate("28P01"), SqlStateCategory::Database);
+        assert_eq!(classify_sqlstate("XX000"), SqlStateCategory::Database);
+    }
+
+    #[test]
+    fn attach_gcp_error_attrs_sets_expected_python_attributes() {
+        Python::initialize();
+        Python::attach(|py| {
+            let types = resolve_db_exceptions(py).expect("resolve db exceptions");
+            let base =
+                instantiate_db_exc(py, &types.bigquery, "quota exceeded", None, Some(8), true);
+            let err = attach_gcp_error_attrs(
+                py,
+                base,
+                8,
+                "RESOURCE_EXHAUSTED",
+                "quota exceeded",
+                Some(429),
+                Some(1500),
+                Some("rateLimitExceeded"),
+            );
+            let val = err.value(py);
+            assert_eq!(val.getattr("code").unwrap().extract::<i32>().unwrap(), 8);
+            assert_eq!(
+                val.getattr("code_name")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "RESOURCE_EXHAUSTED"
+            );
+            assert_eq!(
+                val.getattr("http_status")
+                    .unwrap()
+                    .extract::<Option<u16>>()
+                    .unwrap(),
+                Some(429)
+            );
+            assert_eq!(
+                val.getattr("retry_delay_ms")
+                    .unwrap()
+                    .extract::<Option<u64>>()
+                    .unwrap(),
+                Some(1500)
+            );
+            assert_eq!(
+                val.getattr("reason")
+                    .unwrap()
+                    .extract::<Option<String>>()
+                    .unwrap(),
+                Some("rateLimitExceeded".to_string())
+            );
+        });
+    }
+}

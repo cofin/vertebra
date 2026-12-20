@@ -30,11 +30,13 @@ half = { version = "=2.7.1", optional = true }
 hex = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
+itoa = "1"
 pyo3 = { workspace = true, optional = true }
 rcgen = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 rustls-pemfile = { workspace = true, optional = true }
-serde = { workspace = true, optional = true }
+ryu = "1"
+serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true, optional = true }
 socket2 = { version = "=0.6.5", features = ["all"], optional = true }
@@ -57,11 +59,11 @@ tokio = { workspace = true }
 default = []
 arrow-ffi = ["dep:arrow-array", "dep:arrow-buffer", "dep:arrow-data", "dep:arrow-ipc", "dep:arrow-schema"]
 arrow-shm = ["dep:dashmap"]
-broker = []
-codecs-duckdb = ["arrow-shm", "dep:serde"]
+broker = ["arrow-shm"]
+codecs-duckdb = ["arrow-shm"]
 codecs-mssql = []
-codecs-oracle = ["dep:bytes", "dep:serde"]
-codecs-pg = ["dep:bytes", "dep:half", "dep:serde"]
+codecs-oracle = ["dep:bytes"]
+codecs-pg = ["dep:bytes", "dep:half"]
 dialer = [
     "dep:bytes",
     "dep:chrono",
@@ -70,7 +72,6 @@ dialer = [
     "dep:rcgen",
     "dep:rustls",
     "dep:rustls-pemfile",
-    "dep:serde",
     "dep:sha2",
     "dep:tokio",
 ]
@@ -94,7 +95,6 @@ transport = [
     "dep:rcgen",
     "dep:rustls",
     "dep:rustls-pemfile",
-    "dep:serde",
     "dep:socket2",
     "dep:thiserror",
     "dep:tokio",
