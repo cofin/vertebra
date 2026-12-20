@@ -52,9 +52,19 @@ __all__ = (
 
 _DEFAULT_LOCK: Final[threading.Lock] = threading.Lock()
 _MAX_TYPED_DECODERS: Final[int] = 1024
-_CUSTOM_ENCODER_LOCK: Final[threading.Lock] = threading.Lock()
 _MAX_CUSTOM_ENCODERS: Final[int] = 256
-_CUSTOM_ENCODERS: "dict[tuple[tuple[Any, Callable[[Any], Any]], ...], Encoder]" = {}
+
+
+class _ThreadCustomEncoders(threading.local):
+    """Per-thread cache of custom-type msgspec JSON encoders."""
+
+    encoders: "dict[tuple[tuple[Any, Callable[[Any], Any]], ...], Encoder]"
+
+    def __init__(self) -> None:
+        self.encoders = {}
+
+
+_THREAD_CUSTOM_ENCODERS: Final[_ThreadCustomEncoders] = _ThreadCustomEncoders()
 
 
 class JSONSerializer:
@@ -280,27 +290,20 @@ def encode_json_bytes_with_encoders(
     type_encoders: "Mapping[Any, Callable[[Any], Any]] | None" = None,
 ) -> bytes:
     """Encode Python data into UTF-8 JSON bytes using custom type encoders with default fallback."""
-    global _CUSTOM_ENCODERS
     if not type_encoders:
         return encode_json_bytes(data)
+    cache = _THREAD_CUSTOM_ENCODERS.encoders
     try:
         cache_key = tuple(type_encoders.items())
-        encoder = _CUSTOM_ENCODERS.get(cache_key)
+        encoder = cache.get(cache_key)
     except TypeError:
         return _build_custom_encoder(type_encoders).encode(data)
-    if encoder is not None:
-        return encoder.encode(data)
-    with _CUSTOM_ENCODER_LOCK:
-        current = _CUSTOM_ENCODERS
-        encoder = current.get(cache_key)
-        if encoder is None:
-            frozen_map = dict(cache_key)
-            encoder = _build_custom_encoder(frozen_map)
-            updated = dict(current)
-            if len(updated) >= _MAX_CUSTOM_ENCODERS:
-                del updated[next(iter(updated))]
-            updated[cache_key] = encoder
-            _CUSTOM_ENCODERS = updated
+    if encoder is None:
+        frozen_map = dict(cache_key)
+        encoder = _build_custom_encoder(frozen_map)
+        if len(cache) >= _MAX_CUSTOM_ENCODERS:
+            del cache[next(iter(cache))]
+        cache[cache_key] = encoder
     return encoder.encode(data)
 
 

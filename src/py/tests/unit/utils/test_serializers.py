@@ -602,7 +602,7 @@ def test_encode_json_bytes_with_encoders_empty_fallback(empty_encoders: dict[Any
 
 
 def test_encode_json_bytes_with_encoders_caches_mro_and_isolates_mutations() -> None:
-    """Verify custom encoder caching, lock-free hit path, MRO fallback, and caller dict mutation isolation."""
+    """Verify per-thread custom encoder caching, MRO fallback, and caller dict mutation isolation."""
 
     def _encode_v1(val: _CustomBaseValue) -> str:
         return f"v1:{val.label}"
@@ -610,6 +610,7 @@ def test_encode_json_bytes_with_encoders_caches_mro_and_isolates_mutations() -> 
     def _encode_v2(val: _CustomBaseValue) -> str:
         return f"v2:{val.label}"
 
+    assert not hasattr(_json_mod, "_CUSTOM_ENCODER_LOCK")
     encoders: dict[Any, Any] = {_CustomBaseValue: _encode_v1}
     cache_key = tuple(encoders.items())
 
@@ -618,25 +619,21 @@ def test_encode_json_bytes_with_encoders_caches_mro_and_isolates_mutations() -> 
         encoders,
     )
     assert decode_json(first) == {"base": "v1:a", "sub": "v1:b", "dec": "1.5"}
-    cached_encoder = _json_mod._CUSTOM_ENCODERS[cache_key]
+    cached_encoder = _json_mod._THREAD_CUSTOM_ENCODERS.encoders[cache_key]
 
     second = encode_json_bytes_with_encoders({"base": _CustomBaseValue("c")}, {_CustomBaseValue: _encode_v1})
     assert decode_json(second) == {"base": "v1:c"}
-    assert _json_mod._CUSTOM_ENCODERS[cache_key] is cached_encoder
+    assert _json_mod._THREAD_CUSTOM_ENCODERS.encoders[cache_key] is cached_encoder
 
-    pool = ThreadPoolExecutor(max_workers=1)
-    try:
-        with _json_mod._CUSTOM_ENCODER_LOCK:
-            future = pool.submit(
-                encode_json_bytes_with_encoders,
-                {"base": _CustomBaseValue("lockfree")},
-                encoders,
-            )
-            locked_hit = future.result(timeout=2.0)
-    finally:
-        pool.shutdown(wait=True)
+    def _encode_in_other_thread() -> tuple[bytes, int]:
+        out = encode_json_bytes_with_encoders({"base": _CustomBaseValue("thread")}, encoders)
+        return out, id(_json_mod._THREAD_CUSTOM_ENCODERS.encoders[cache_key])
 
-    assert locked_hit == b'{"base":"v1:lockfree"}'
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        other_out, other_encoder_id = pool.submit(_encode_in_other_thread).result(timeout=2.0)
+
+    assert other_out == b'{"base":"v1:thread"}'
+    assert other_encoder_id != id(cached_encoder)
 
     encoders[_CustomBaseValue] = _encode_v2
     mutated = encode_json_bytes_with_encoders({"base": _CustomBaseValue("d")}, encoders)
@@ -647,7 +644,7 @@ def test_encode_json_bytes_with_encoders_caches_mro_and_isolates_mutations() -> 
         {_CustomBaseValue: _encode_v1},
     )
     assert decode_json(original_still_intact) == {"base": "v1:e"}
-    assert _json_mod._CUSTOM_ENCODERS[cache_key] is cached_encoder
+    assert _json_mod._THREAD_CUSTOM_ENCODERS.encoders[cache_key] is cached_encoder
 
 
 @pytest.mark.parametrize(
@@ -668,10 +665,10 @@ def test_encode_json_bytes_with_encoders_unhashable_callable_fallback(
 
 
 def test_encode_json_bytes_with_encoders_enforces_cap() -> None:
-    """Verify _CUSTOM_ENCODERS enforces the 256-entry FIFO eviction cap."""
-    original_cache = _json_mod._CUSTOM_ENCODERS
+    """Verify per-thread custom encoder cache enforces the 256-entry FIFO eviction cap."""
+    original_cache = dict(_json_mod._THREAD_CUSTOM_ENCODERS.encoders)
     try:
-        _json_mod._CUSTOM_ENCODERS = {}
+        _json_mod._THREAD_CUSTOM_ENCODERS.encoders.clear()
         keys: list[tuple[tuple[Any, Any], ...]] = []
         for idx in range(260):
 
@@ -683,13 +680,46 @@ def test_encode_json_bytes_with_encoders_enforces_cap() -> None:
             encoded = encode_json_bytes_with_encoders({"v": _CustomBaseValue("x")}, mapping)
             assert encoded == f'{{"v":"{idx}:x"}}'.encode()
 
-        assert len(_json_mod._CUSTOM_ENCODERS) == 256
-        assert keys[0] not in _json_mod._CUSTOM_ENCODERS
-        assert keys[3] not in _json_mod._CUSTOM_ENCODERS
-        assert keys[4] in _json_mod._CUSTOM_ENCODERS
-        assert keys[-1] in _json_mod._CUSTOM_ENCODERS
+        thread_cache = _json_mod._THREAD_CUSTOM_ENCODERS.encoders
+        assert len(thread_cache) == 256
+        assert keys[0] not in thread_cache
+        assert keys[3] not in thread_cache
+        assert keys[4] in thread_cache
+        assert keys[-1] in thread_cache
     finally:
-        _json_mod._CUSTOM_ENCODERS = original_cache
+        _json_mod._THREAD_CUSTOM_ENCODERS.encoders.clear()
+        _json_mod._THREAD_CUSTOM_ENCODERS.encoders.update(original_cache)
+
+
+def test_encode_json_bytes_with_encoders_uses_distinct_per_thread_instances() -> None:
+    """Verify 8 threads concurrently encoding with custom encoders get distinct per-thread Encoder instances."""
+    thread_count = 8
+    barrier = threading.Barrier(thread_count)
+
+    def _shared_encoder(val: _CustomBaseValue) -> str:
+        return f"enc:{val.label}"
+
+    shared_encoders: dict[Any, Any] = {_CustomBaseValue: _shared_encoder}
+    cache_key = tuple(shared_encoders.items())
+
+    def _worker(tid: int) -> int:
+        barrier.wait(timeout=5.0)
+        for iteration in range(60):
+            payload = {
+                "tid": tid,
+                "iter": iteration,
+                "val": _CustomBaseValue(f"t{tid}-{iteration}"),
+            }
+            encoded = encode_json_bytes_with_encoders(payload, shared_encoders)
+            expected = f'{{"tid":{tid},"iter":{iteration},"val":"enc:t{tid}-{iteration}"}}'.encode()
+            assert encoded == expected
+        return id(_json_mod._THREAD_CUSTOM_ENCODERS.encoders[cache_key])
+
+    with ThreadPoolExecutor(max_workers=thread_count) as pool:
+        futures = [pool.submit(_worker, idx) for idx in range(thread_count)]
+        encoder_ids = [future.result(timeout=15.0) for future in futures]
+
+    assert len(set(encoder_ids)) == thread_count
 
 
 def test_serializers_concurrent_barrier_reads_and_writes() -> None:

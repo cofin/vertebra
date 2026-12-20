@@ -1505,3 +1505,128 @@ def test_specialized_scoped_invokers_enforce_guards_and_close_scopes() -> None:
     with pytest.raises(PermissionDeniedError):
         asyncio.run(by_path["/async-guarded"].invoker(deny_req))
     assert events == []
+
+
+def test_worker_handle_sigterm_is_lock_free_and_defers_zpages_update() -> None:
+    """Verify handle_sigterm does not acquire zpages._lock and defers draining state to worker loop ticks."""
+    validated: list[bool] = []
+
+    class TrackingShmPolicy(SHMAllocationPolicy, frozen=True):
+        def validate_environment(self) -> bool:
+            result = super().validate_environment()
+            validated.append(result)
+            return result
+
+    stop_event = threading.Event()
+    worker = Worker({}, shm_policy=TrackingShmPolicy(), stop_event=stop_event)
+
+    with worker.zpages._lock:
+        worker.handle_sigterm()
+        assert worker.lame_duck.is_lame_duck is True
+        assert validated == []
+        assert stop_event.is_set() is False
+
+    assert worker._should_stop(0) is True
+    assert validated == [True]
+    assert stop_event.is_set() is True
+    _, varz_body = worker.zpages.handle_zpage("/varz")
+    assert msgspec.json.decode(varz_body)["worker_state"] == "draining"
+
+
+async def test_lame_duck_tracks_async_batch_tasks_until_completion_and_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify LameDuckController keeps in_flight >= 1 across yielding async dispatches until done or cancelled."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import vertebra.server.worker as worker_mod
+    from vertebra.utils.lifecycle import LameDuckController
+
+    submitted: list[Any] = []
+    monkeypatch.setattr(worker_mod.runner, "submit_response", submitted.append)
+    monkeypatch.setattr(worker_mod.runner, "submit_response_raw", lambda *args: submitted.append(args))
+
+    loop = asyncio.get_running_loop()
+    pool = EventLoopPool(size=1, inline_single_loop=True)
+    original_loop = pool._loops[0]
+    pool._loops[0] = loop
+    pool._close_on_exit = False
+    original_loop.close()
+    try:
+
+        def _make_slow_handler(
+            gate_event: asyncio.Event,
+            started_event: asyncio.Event,
+        ) -> Any:
+            async def slow_handler() -> bytes:
+                started_event.set()
+                await gate_event.wait()
+                return b"done"
+
+            return slow_handler
+
+        for use_drive_native in (False, True):
+            gate = asyncio.Event()
+            started = asyncio.Event()
+            handler = _make_slow_handler(gate, started)
+
+            worker = Worker({1: handler})
+            compiled = compile_handler_table({1: handler})
+            req = Request.from_parts("GET", "/slow", b"", request_id=301, handler_id=1)
+
+            worker._process_batch(
+                [req],
+                compiled_handlers=compiled,
+                mount_runners=[],
+                mount_lookup={},
+                all_sync_native=False,
+                native_only=True,
+                can_use_drive_native=use_drive_native,
+                loop_pool=pool,
+                contexts_premerged=True,
+            )
+
+            assert worker.lame_duck.in_flight == 1
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+            assert worker.lame_duck.in_flight == 1
+
+            gate.set()
+            for _ in range(50):
+                if worker.lame_duck.in_flight == 0:
+                    break
+                await asyncio.sleep(0.01)
+            assert worker.lame_duck.in_flight == 0
+    finally:
+        pool.stop()
+
+    controller = LameDuckController()
+    cancel_gate = asyncio.Event()
+
+    async def _cancellable() -> None:
+        await cancel_gate.wait()
+
+    task = asyncio.create_task(_cancellable())
+    controller.track_task(task)
+    assert controller.in_flight == 1
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0)
+    assert controller.in_flight == 0
+    controller.release_request(5)
+    assert controller.in_flight == 0
+
+    thread_count = 8
+    barrier = threading.Barrier(thread_count)
+
+    def _contend() -> None:
+        barrier.wait(timeout=5.0)
+        for _ in range(200):
+            controller.acquire_request(1)
+            controller.release_request(1)
+
+    with ThreadPoolExecutor(max_workers=thread_count) as executor:
+        futures = [executor.submit(_contend) for _ in range(thread_count)]
+        for future in futures:
+            future.result(timeout=10.0)
+    assert controller.in_flight == 0

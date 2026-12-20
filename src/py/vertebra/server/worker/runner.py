@@ -142,6 +142,7 @@ class Worker:
         "_queue_service",
         "_realtime",
         "_shm_policy",
+        "_sigterm_pending",
         "_stop_event",
         "_worker_count",
         "_ws_bridge",
@@ -218,6 +219,7 @@ class Worker:
             )
         )
         self._shm_policy = shm_policy if shm_policy is not None else SHMAllocationPolicy()
+        self._sigterm_pending = False
         self._lame_duck = resolved_lame_duck
         self._zpages = resolved_zpages
         self._stop_event = stop_event
@@ -261,8 +263,16 @@ class Worker:
         return self._gil_report
 
     def handle_sigterm(self, signum: int = signal.SIGTERM, frame: Any = None) -> None:
-        """Enter lame-duck draining mode and validate SHM policy on SIGTERM/SIGINT."""
+        """Record a pending SIGTERM/SIGINT transition without acquiring locks."""
         del signum, frame
+        self._sigterm_pending = True
+        self._lame_duck.enter_lame_duck()
+
+    def _process_pending_sigterm(self) -> None:
+        """Finalize deferred SIGTERM/SIGINT draining work outside signal-handler context."""
+        if not self._sigterm_pending:
+            return
+        self._sigterm_pending = False
         self._shm_policy.validate_environment()
         self._lame_duck.enter_lame_duck()
         self._zpages.set_worker_state(self._loop_pool_name, "draining")
@@ -376,6 +386,7 @@ class Worker:
         return resolve_colocated_queue_service(self, lifespan_states=lifespan_states, resolved_mounts=resolved_mounts)
 
     def _should_stop(self, batches_processed: int) -> bool:
+        self._process_pending_sigterm()
         if self._stop_event is not None and self._stop_event.is_set():
             return True
         if self._lame_duck.is_draining and self._lame_duck.in_flight == 0:
@@ -634,7 +645,7 @@ class Worker:
                     )
                 )
             if mw_coros:
-                _schedule_coros(loop_pool, mw_coros)
+                _schedule_coros(loop_pool, [self._lame_duck.track_coro(coro) for coro in mw_coros])
             return
         raw_items: list[tuple[int, int, Any] | tuple[int, int, Any, bytes]] = []
         append_raw = raw_items.append
@@ -806,9 +817,19 @@ class Worker:
         if raw_items:
             submit_batch_raw(raw_items)
         if async_native_items:
-            drive_native_batch(async_native_items, loop_obj=loop_pool.primary_loop)
+            tracked_native_items: list[
+                tuple[int, Any, int, Any] | tuple[int, Any, int, Any, bytes | None, ResponseContentType]
+            ] = [
+                (
+                    (item[0], self._lame_duck.track_coro(item[1]), item[2], item[3], item[4], item[5])
+                    if len(item) == 6
+                    else (item[0], self._lame_duck.track_coro(item[1]), item[2], item[3])
+                )
+                for item in async_native_items
+            ]
+            drive_native_batch(tracked_native_items, loop_obj=loop_pool.primary_loop)
         if async_coros:
-            _schedule_coros(loop_pool, async_coros)
+            _schedule_coros(loop_pool, [self._lame_duck.track_coro(coro) for coro in async_coros])
 
     def _handle_reserved_request(self, req: _NativeRequest, loop_pool: EventLoopPool) -> None:
         """Route a reserved-handler request to discovery, WebTransport, WebSocket, realtime, or z-page handlers."""
@@ -943,9 +964,11 @@ class Worker:
             task = running_loop.create_task(coro, name=_WEBSOCKET_TASK_NAME)
             self._zpage_tasks.add(task)
             task.add_done_callback(self._zpage_tasks.discard)
+            self._lame_duck.track_task(task)
             return
         fut = asyncio.run_coroutine_threadsafe(coro, loop_pool.primary_loop)
         fut.add_done_callback(_log_ws_future_error)
+        self._lame_duck.track_task(fut)
 
     def _handle_realtime_request(self, req: _NativeRequest, loop_pool: EventLoopPool) -> None:
         """Schedule a realtime operation from the ingress and reply with its status and records."""
@@ -961,8 +984,9 @@ class Worker:
             task = running_loop.create_task(coro, name=_REALTIME_TASK_NAME)
             self._zpage_tasks.add(task)
             task.add_done_callback(self._zpage_tasks.discard)
+            self._lame_duck.track_task(task)
             return
-        loop_pool.spawn(coro, name=_REALTIME_TASK_NAME)
+        loop_pool.spawn(self._lame_duck.track_coro(coro), name=_REALTIME_TASK_NAME)
 
     async def _submit_realtime_async(
         self, realtime: RealtimeConnections, operation: RealtimeRequest, request_id: int
@@ -987,12 +1011,16 @@ class Worker:
                         )
                         self._zpage_tasks.add(task)
                         task.add_done_callback(self._zpage_tasks.discard)
+                        self._lame_duck.track_task(task)
                         return
                     payload = self._zpages.get_tasks_payload()
                     submit_response_raw(req_id, 200, encode_json_bytes(payload), _JSON_CONTENT_TYPE_COMPACT)
                     return
                 if not loop_pool._inline_single:
-                    loop_pool.spawn(self._submit_taskz_async(req_id), name=_TASKZ_PROBE_TASK_NAME)
+                    loop_pool.spawn(
+                        self._lame_duck.track_coro(self._submit_taskz_async(req_id)),
+                        name=_TASKZ_PROBE_TASK_NAME,
+                    )
                     return
                 payload = self._zpages.get_tasks_payload()
                 submit_response_raw(req_id, 200, encode_json_bytes(payload), _JSON_CONTENT_TYPE_COMPACT)
