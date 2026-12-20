@@ -535,16 +535,16 @@ def test_typed_decoder_cache_hit_is_lock_free_and_immutable_snapshot(
     first_decoded = serializer.decode(payload, type=MyStruct)
     assert first_decoded == MyStruct(id=42, data="cached")
     cached_decoder = serializer._typed_decoders[MyStruct]
-    snapshot_after_first = serializer._typed_decoders
+    snapshot_after_first = serializer._typed_decoders._entries
 
     second_decoded = serializer.decode(payload, type=MyStruct)
     assert second_decoded == first_decoded
-    assert serializer._typed_decoders is snapshot_after_first
+    assert serializer._typed_decoders._entries is snapshot_after_first
     assert serializer._typed_decoders[MyStruct] is cached_decoder
 
     pool = ThreadPoolExecutor(max_workers=1)
     try:
-        with serializer._decoder_lock:
+        with serializer._typed_decoders._lock:
             future = pool.submit(serializer.decode, payload, type=MyStruct)
             locked_hit = future.result(timeout=2.0)
     finally:
@@ -554,7 +554,7 @@ def test_typed_decoder_cache_hit_is_lock_free_and_immutable_snapshot(
 
     other_decoded = serializer.decode(second_payload, type=MyData)
     assert other_decoded == MyData(name="ada", age=36)
-    assert serializer._typed_decoders is not snapshot_after_first
+    assert serializer._typed_decoders._entries is not snapshot_after_first
     assert MyData not in snapshot_after_first
     assert MyData in serializer._typed_decoders
 
@@ -835,10 +835,10 @@ def test_msgpack_ext_hook_decode_caching_cap_and_unhashable_fallback() -> None:
     assert serializer.decode(ext_payload, ext_hook=_decode_ext) == (7, b"test-token-placeholder")
     cache_key = (Any, _decode_ext)
     first_decoder = serializer._ext_decoders[cache_key]
-    first_snapshot = serializer._ext_decoders
+    first_snapshot = serializer._ext_decoders._entries
 
     assert serializer.decode(ext_payload, ext_hook=_decode_ext) == (7, b"test-token-placeholder")
-    assert serializer._ext_decoders is first_snapshot
+    assert serializer._ext_decoders._entries is first_snapshot
     assert serializer._ext_decoders[cache_key] is first_decoder
 
     class _UnhashableExtHook:
@@ -1229,7 +1229,7 @@ def test_pydantic_v2_json_fastpath_sorted_builtins_and_msgpack_isolation(
         _assert_no_raw_in_tree(nested_builtins)
         assert nested_builtins == decode_json(encode_json_bytes(nested_dict))
 
-        assert decode_json(JSONSerializer.default()._encoder.encode(nested_dict)) == {
+        assert decode_json(JSONSerializer.default().encode_bytes(nested_dict)) == {
             "z": decode_json(expected_json),
             "a": 1,
         }
@@ -1461,3 +1461,77 @@ def test_type_codec_plan_orm_to_struct_forwards_no_lazy_load_raises(
             assert hydrated.secret == "top-secret"
         else:
             assert len(hydrated.children) == 1
+
+
+def test_json_encode_fast_path_bypasses_pydantic_lookup_and_preserves_nested_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify dict, list, and msgspec.Struct bypass get_pydantic_serializer while Pydantic models still serialize."""
+    calls: list[Any] = []
+    real_get_pydantic_serializer = _pydantic_mod.get_pydantic_serializer
+
+    def _spy_get_pydantic_serializer(obj_or_type: Any) -> Any | None:
+        calls.append(obj_or_type)
+        return real_get_pydantic_serializer(obj_or_type)
+
+    monkeypatch.setattr(_json_mod, "get_pydantic_serializer", _spy_get_pydantic_serializer)
+
+    dict_payload = {"id": 1, "name": "ada"}
+    list_payload = [1, "two", {"three": 3}]
+    struct_payload = MyStruct(id=7, data="fast")
+
+    assert encode_json_bytes(dict_payload) == b'{"id":1,"name":"ada"}'
+    assert encode_json_bytes(list_payload) == b'[1,"two",{"three":3}]'
+    assert encode_json_bytes(struct_payload) == b'{"id":7,"data":"fast"}'
+
+    buf = bytearray()
+    encode_json_into(struct_payload, buf)
+    assert bytes(buf) == b'{"id":7,"data":"fast"}'
+    assert calls == []
+
+    model = _PydanticModelUnsorted(b=decimal.Decimal("2.5"), a=4)
+    assert encode_json_bytes(model) == b'{"b":"2.5","a":"a:4"}'
+    assert calls == [model]
+
+    calls.clear()
+    nested = {"item": model}
+    assert decode_json(encode_json_bytes(nested)) == {"item": {"b": "2.5", "a": "a:4"}}
+    assert calls == [model]
+
+
+def test_json_serializer_removes_dead_encoder_and_isolates_thread_local_default_encoders() -> None:
+    """Verify JSONSerializer omits _encoder and isolates default and custom encoders per thread."""
+    serializer = JSONSerializer.default()
+    assert not hasattr(serializer, "_encoder")
+
+    assert serializer.encode_bytes({"ok": True}) == b'{"ok":true}'
+    main_encoder = _schema_mod._THREAD_ENCODER_POOL.default_json_encoder
+    assert main_encoder is not None
+    assert serializer.encode_bytes({"ok": False}) == b'{"ok":false}'
+    assert _schema_mod._THREAD_ENCODER_POOL.default_json_encoder is main_encoder
+
+    worker_encoder_ids: list[int] = []
+    custom_outputs: list[bytes] = []
+
+    def _worker(idx: int) -> None:
+        assert serializer.encode_bytes({"worker": idx}) == f'{{"worker":{idx}}}'.encode()
+        enc = _schema_mod._THREAD_ENCODER_POOL.default_json_encoder
+        assert enc is not None
+        worker_encoder_ids.append(id(enc))
+        encoded_custom = encode_json_bytes_with_encoders(
+            {"path": Path(f"/tmp/item-{idx}")},
+            {Path: lambda p: f"p:{p.as_posix()}"},
+        )
+        custom_outputs.append(encoded_custom)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(_worker, idx) for idx in range(2)]
+        for fut in futures:
+            fut.result(timeout=5.0)
+
+    assert len(worker_encoder_ids) == 2
+    assert all(enc_id != id(main_encoder) for enc_id in worker_encoder_ids)
+    assert sorted(custom_outputs) == [
+        b'{"path":"p:/tmp/item-0"}',
+        b'{"path":"p:/tmp/item-1"}',
+    ]

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, overload
 
 from msgspec.msgpack import Decoder
 
+from vertebra.utils._weak_cache import CopyOnWriteBoundedCache
 from vertebra.utils.serializers._schema import (
     DecimalFormat,
     MsgPackUuidFormat,
@@ -42,7 +43,6 @@ class MsgPackSerializer:
     __slots__ = (
         "_decimal_format",
         "_decoder",
-        "_decoder_lock",
         "_ext_decoders",
         "_typed_decoders",
         "_uuid_format",
@@ -59,9 +59,12 @@ class MsgPackSerializer:
         self._decimal_format: Final[DecimalFormat] = decimal_format
         self._uuid_format: Final[MsgPackUuidFormat] = uuid_format
         self._decoder: Final[Decoder[Any]] = Decoder(dec_hook=_normalize_msgpack_dec_value)
-        self._decoder_lock: Final[threading.Lock] = threading.Lock()
-        self._typed_decoders: dict[Any, Decoder[Any]] = {}
-        self._ext_decoders: dict[tuple[Any, Any], Decoder[Any]] = {}
+        self._typed_decoders: Final[CopyOnWriteBoundedCache[Any, Decoder[Any]]] = CopyOnWriteBoundedCache(
+            _MAX_TYPED_DECODERS,
+        )
+        self._ext_decoders: Final[CopyOnWriteBoundedCache[tuple[Any, Any], Decoder[Any]]] = CopyOnWriteBoundedCache(
+            _MAX_TYPED_DECODERS,
+        )
 
     @classmethod
     def default(cls) -> "MsgPackSerializer":
@@ -122,50 +125,26 @@ class MsgPackSerializer:
         """Decode MessagePack bytes into Python data, optionally into a typed schema."""
         if ext_hook is not None:
             cache_key = (type, ext_hook)
-            try:
-                decoder = self._ext_decoders.get(cache_key)
-            except TypeError:
-                return Decoder(
-                    type=type,
-                    dec_hook=_normalize_msgpack_dec_value,
-                    ext_hook=ext_hook,
-                ).decode(raw)
-            if decoder is not None:
-                return decoder.decode(raw)
-            with self._decoder_lock:
-                current_ext = self._ext_decoders
-                decoder = current_ext.get(cache_key)
-                if decoder is None:
-                    decoder = Decoder(
+            decoder = self._ext_decoders.get(cache_key)
+            if decoder is None:
+                decoder = self._ext_decoders.get_or_compute(
+                    cache_key,
+                    lambda: Decoder(
                         type=type,
                         dec_hook=_normalize_msgpack_dec_value,
                         ext_hook=ext_hook,
-                    )
-                    updated_ext = dict(current_ext)
-                    if len(updated_ext) >= _MAX_TYPED_DECODERS:
-                        del updated_ext[next(iter(updated_ext))]
-                    updated_ext[cache_key] = decoder
-                    self._ext_decoders = updated_ext
+                    ),
+                )
             return decoder.decode(raw)
 
         if type is Any or type is object:
             return self._decoder.decode(raw)
-        try:
-            decoder = self._typed_decoders.get(type)
-        except TypeError:
-            return Decoder(type=type, dec_hook=_normalize_msgpack_dec_value).decode(raw)
-        if decoder is not None:
-            return decoder.decode(raw)
-        with self._decoder_lock:
-            current = self._typed_decoders
-            decoder = current.get(type)
-            if decoder is None:
-                decoder = Decoder(type=type, dec_hook=_normalize_msgpack_dec_value)
-                updated = dict(current)
-                if len(updated) >= _MAX_TYPED_DECODERS:
-                    del updated[next(iter(updated))]
-                updated[type] = decoder
-                self._typed_decoders = updated
+        decoder = self._typed_decoders.get(type)
+        if decoder is None:
+            decoder = self._typed_decoders.get_or_compute(
+                type,
+                lambda: Decoder(type=type, dec_hook=_normalize_msgpack_dec_value),
+            )
         return decoder.decode(raw)
 
 

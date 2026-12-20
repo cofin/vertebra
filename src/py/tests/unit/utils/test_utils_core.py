@@ -14,6 +14,7 @@ import types
 import uuid
 import weakref
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
@@ -25,7 +26,11 @@ from vertebra import typing as vertebra_typing_mod
 from vertebra._typing import _FallbackBaseModel
 from vertebra.typing import NUMPY_INSTALLED, CamelizedBaseStruct, MissingDependencyError
 from vertebra.utils import module_loader as module_loader_mod
-from vertebra.utils._weak_cache import WeakIdentityCache, callable_cache_target
+from vertebra.utils._weak_cache import (
+    CopyOnWriteBoundedCache,
+    WeakIdentityCache,
+    callable_cache_target,
+)
 from vertebra.utils.config_tools import (
     SingletonMeta,
     find_pyproject_toml,
@@ -63,7 +68,6 @@ from vertebra.utils.serializers import (
     encode_jsonl,
     to_json_builtins,
 )
-from vertebra.utils.serializers import _json as json_serializer_mod
 from vertebra.utils.serializers import _numpy as numpy_serializer_mod
 from vertebra.utils.serializers import _schema as schema_serializer_mod
 from vertebra.utils.serializers._numpy import numpy_array_enc_hook, reset_numpy_type_cache
@@ -784,22 +788,17 @@ def test_thread_encoder_pool_keys_reuses_isolates_caps_and_handles_unhashable() 
     assert cap_results == [(64, 64)]
 
 
-def test_json_serializer_decimal_uuid_formats_and_dedicated_eager_encoder() -> None:
-    """Verify decimal_format/uuid_format options, dedicated _encoder separation, and _sorted_encoder removal."""
+def test_json_serializer_decimal_uuid_formats_and_thread_local_default_encoder() -> None:
+    """Verify decimal_format/uuid_format options, removal of dead _encoder/_sorted_encoder, and thread-local pool."""
     sample_uuid = uuid.UUID("12345678-1234-5678-1234-567812345678")
     sample_decimal = decimal.Decimal("1.5")
 
     default_serializer = JSONSerializer.default()
     assert default_serializer.encode_bytes(sample_decimal) == b'"1.5"'
     assert default_serializer.encode_bytes(sample_uuid) == b'"12345678-1234-5678-1234-567812345678"'
+    assert not hasattr(default_serializer, "_encoder")
     assert not hasattr(default_serializer, "_sorted_encoder")
-
-    pooled_default = get_thread_json_encoder(
-        enc_hook=json_serializer_mod._normalize_supported_value,
-        decimal_format="string",
-        uuid_format="canonical",
-    )
-    assert default_serializer._encoder is not pooled_default
+    assert schema_serializer_mod._THREAD_ENCODER_POOL.default_json_encoder is not None
     assert default_serializer.encode_sorted({"b": 1, "a": 2}) == b'{"a":2,"b":1}'
 
     custom_serializer = JSONSerializer(decimal_format="number", uuid_format="hex")
@@ -1245,3 +1244,76 @@ def test_callable_cache_target_handles_bound_builtin_and_nonweakrefable_callable
     assert cache.set(st, stag, 99) is False
     assert cache.get_or_compute(st, stag, _bump) == 3
     assert cache.get_or_compute(st, stag, _bump) == 4
+
+
+def test_cow_bounded_cache_eviction_unhashable_and_clear() -> None:
+    """CopyOnWriteBoundedCache evicts oldest keys at maxsize, bypasses unhashable keys, and clears cleanly."""
+    cache: CopyOnWriteBoundedCache[Any, int] = CopyOnWriteBoundedCache(maxsize=3)
+    assert len(cache) == 0
+    assert cache.get("missing") is None
+
+    assert cache.set("a", 1) == 1
+    assert cache.set("b", 2) == 2
+    assert cache.set("c", 3) == 3
+    assert len(cache) == 3
+    assert "a" in cache
+    assert cache["a"] == 1
+
+    assert cache.set("b", 20) == 20
+    assert len(cache) == 3
+    assert "a" in cache
+    assert cache.get("b") == 20
+
+    assert cache.set("d", 4) == 4
+    assert len(cache) == 3
+    assert "a" not in cache
+    assert cache.get("a") is None
+    assert cache.get("d") == 4
+
+    computes = 0
+
+    def _compute() -> int:
+        nonlocal computes
+        computes += 1
+        return computes * 10
+
+    assert cache.get_or_compute("d", _compute) == 4
+    assert computes == 0
+    assert cache.get_or_compute("e", _compute) == 10
+    assert computes == 1
+    assert "b" not in cache
+    assert cache.get("e") == 10
+
+    unhashable_key: Any = ["not", "hashable"]
+    assert cache.get(unhashable_key) is None
+    assert unhashable_key not in cache
+    assert cache.set(unhashable_key, 99) == 99
+    assert cache.get_or_compute(unhashable_key, _compute) == 20
+    assert len(cache) == 3
+
+    cache.clear()
+    assert len(cache) == 0
+    assert cache.get("e") is None
+
+
+def test_cow_bounded_cache_concurrent_reads_and_writes() -> None:
+    """CopyOnWriteBoundedCache handles concurrent reads and writes across threads without races."""
+    cache: CopyOnWriteBoundedCache[int, str] = CopyOnWriteBoundedCache(maxsize=64)
+    barrier = threading.Barrier(4)
+
+    def _worker(worker_id: int) -> None:
+        barrier.wait(timeout=5.0)
+        for idx in range(200):
+            key = (worker_id * 31 + idx) % 96
+            value = cache.get_or_compute(key, lambda k=key: f"v:{k}")
+            assert value == f"v:{key}"
+            seen = cache.get(key)
+            if seen is not None:
+                assert seen == f"v:{key}"
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(_worker, worker_id) for worker_id in range(4)]
+        for fut in futures:
+            fut.result(timeout=10.0)
+
+    assert 0 < len(cache) <= 64

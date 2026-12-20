@@ -4,12 +4,96 @@ import threading
 import types
 import weakref
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Final, cast
 
 __all__ = (
+    "CopyOnWriteBoundedCache",
     "WeakIdentityCache",
     "callable_cache_target",
 )
+
+_MISSING: Final[object] = object()
+
+
+class CopyOnWriteBoundedCache[KeyT, ValueT]:
+    """Lock-free-read, copy-on-write bounded FIFO cache for immutable or thread-safe values.
+
+    Reads inspect the current ``_entries`` dictionary reference without acquiring ``_lock``.
+    Mutations acquire ``_lock``, copy ``_entries``, evict the oldest key when at ``maxsize``,
+    insert the new entry, and atomically swap the dictionary reference. Unhashable keys
+    bypass the cache cleanly without raising ``TypeError``.
+    """
+
+    __slots__ = ("_entries", "_lock", "_maxsize")
+
+    def __init__(self, maxsize: int = 1024) -> None:
+        self._maxsize: Final[int] = maxsize
+        self._lock: Final[threading.Lock] = threading.Lock()
+        self._entries: dict[KeyT, ValueT] = {}
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def __contains__(self, key: object) -> bool:
+        try:
+            return key in self._entries
+        except TypeError:
+            return False
+
+    def __getitem__(self, key: KeyT) -> ValueT:
+        return self._entries[key]
+
+    def get(self, key: KeyT) -> ValueT | None:
+        """Return the cached value for ``key``, or ``None`` if absent or unhashable."""
+        try:
+            return self._entries.get(key)
+        except TypeError:
+            return None
+
+    def set(self, key: KeyT, value: ValueT) -> ValueT:
+        """Store ``value`` under ``key`` with FIFO eviction at ``maxsize``, returning ``value``."""
+        if self._maxsize <= 0:
+            return value
+        try:
+            hash(key)
+        except TypeError:
+            return value
+        with self._lock:
+            updated = dict(self._entries)
+            if key not in updated:
+                while len(updated) >= self._maxsize:
+                    del updated[next(iter(updated))]
+            updated[key] = value
+            self._entries = updated
+        return value
+
+    def get_or_compute(self, key: KeyT, factory: Callable[[], ValueT]) -> ValueT:
+        """Return the cached value for ``key`` or compute it outside the lock and store it."""
+        try:
+            cached = self._entries.get(key, _MISSING)
+        except TypeError:
+            return factory()
+        if cached is not _MISSING:
+            return cast("ValueT", cached)
+        value = factory()
+        if self._maxsize <= 0:
+            return value
+        with self._lock:
+            current = self._entries
+            existing = current.get(key, _MISSING)
+            if existing is not _MISSING:
+                return cast("ValueT", existing)
+            updated = dict(current)
+            while len(updated) >= self._maxsize:
+                del updated[next(iter(updated))]
+            updated[key] = value
+            self._entries = updated
+        return value
+
+    def clear(self) -> None:
+        """Remove all cached entries."""
+        with self._lock:
+            self._entries = {}
 
 
 def callable_cache_target(fn: Callable[..., Any]) -> tuple[Any, str]:

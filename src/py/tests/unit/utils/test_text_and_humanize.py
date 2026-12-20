@@ -1,7 +1,12 @@
 """Unit tests for Rust-accelerated vertebra.utils.text and vertebra.utils.humanize."""
 
+import math
+
 import pytest
 
+from vertebra import _vertebra as _native_mod
+from vertebra.utils import humanize as humanize_mod
+from vertebra.utils import text as text_mod
 from vertebra.utils.humanize import (
     humanize,
     humanize_bytes,
@@ -446,3 +451,54 @@ def test_humanize_rate_parity(
 ) -> None:
     """Verify humanize_rate computes and formats throughput rates across Rust and Python."""
     assert humanize_rate(count, seconds, unit=unit) == expected
+
+
+def test_text_and_humanize_direct_native_reexports_and_edge_cases() -> None:
+    """Verify direct native re-exports preserve __all__ identity and validation wrappers keep edge-case guards."""
+    expected_text_exports = (
+        "camelize",
+        "kebabize",
+        "normalize_identifier",
+        "pascalize",
+        "quote_backtick_identifier",
+        "quote_bracket_identifier",
+        "quote_dialect_identifier",
+        "quote_identifier",
+        "slugify",
+        "snake_case",
+        "split_qualified_identifier",
+        "truncate",
+        "truncate_utf8_bytes",
+        "validate_identifier",
+    )
+    assert text_mod.__all__ == expected_text_exports
+    for name in expected_text_exports:
+        assert getattr(text_mod, name) is getattr(_native_mod, name)
+
+    expected_humanize_exports = (
+        "humanize",
+        "humanize_bytes",
+        "humanize_duration",
+        "humanize_number",
+        "humanize_rate",
+        "ordinalize",
+        "parse_bytes",
+        "parse_duration",
+        "pluralize",
+        "singularize",
+        "titleize",
+    )
+    assert humanize_mod.__all__ == expected_humanize_exports
+    for name in ("humanize", "titleize", "pluralize", "singularize", "ordinalize"):
+        assert getattr(humanize_mod, name) is getattr(_native_mod, name)
+
+    assert humanize_bytes(-128) == "0 B"
+    assert humanize_bytes(1024.4) == "1.0 KiB"
+    with pytest.raises(ValueError, match="Byte size must be non-negative"):
+        parse_bytes(-1)
+    with pytest.raises(ValueError, match="Duration must be non-negative"):
+        parse_duration(-0.5)
+    with pytest.raises(ValueError, match="Duration must be non-negative"):
+        parse_duration(math.nan)
+    with pytest.raises(ValueError, match="Duration must be non-negative"):
+        parse_duration(math.inf)

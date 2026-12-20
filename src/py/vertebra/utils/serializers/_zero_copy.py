@@ -20,10 +20,12 @@ from vertebra.typing import PYDANTIC_INSTALLED
 from vertebra.utils.serializers._json import _normalize_json_bytes_value, _write_bytes_into
 from vertebra.utils.serializers._msgpack import _normalize_msgpack_enc_value
 from vertebra.utils.serializers._schema import (
+    _THREAD_ENCODER_POOL,
     get_thread_json_encoder,
     get_thread_msgpack_encoder,
 )
 from vertebra.utils.serializers.pydantic import (
+    _NON_PYDANTIC_FAST_TYPES,
     get_pydantic_serializer,
     get_pydantic_type_adapter,
     is_pydantic_schema_type,
@@ -69,15 +71,24 @@ def encode_json_into_arena(
 ) -> memoryview:
     """Encode value into the thread-local JSON bytearray arena at offset and return a memoryview."""
     buf = _acquire_writable_arena_buf("json_buf", offset)
-    if (
-        enc_hook is None
-        and not isinstance(value, type)
-        and (pydantic_ser := get_pydantic_serializer(value)) is not None
-    ):
-        _write_bytes_into(buf, cast("bytes", pydantic_ser.to_json(value)), offset)
-        return memoryview(buf)
-    active_hook = _normalize_json_bytes_value if enc_hook is None else enc_hook
-    enc = get_thread_json_encoder(enc_hook=active_hook)
+    if enc_hook is None:
+        if (
+            type(value) not in _NON_PYDANTIC_FAST_TYPES
+            and not isinstance(value, (msgspec.Struct, type))
+            and (pydantic_ser := get_pydantic_serializer(value)) is not None
+        ):
+            _write_bytes_into(buf, cast("bytes", pydantic_ser.to_json(value)), offset)
+            return memoryview(buf)
+        enc = _THREAD_ENCODER_POOL.default_json_encoder
+        if enc is None:
+            enc = msgspec.json.Encoder(
+                enc_hook=_normalize_json_bytes_value,
+                decimal_format="string",
+                uuid_format="canonical",
+            )
+            _THREAD_ENCODER_POOL.default_json_encoder = enc
+    else:
+        enc = get_thread_json_encoder(enc_hook=enc_hook)
     enc.encode_into(value, buf, offset)
     return memoryview(buf)
 
@@ -124,9 +135,10 @@ def encode_grpc_frame_into(
         return memoryview(buf)
 
     if (
-        not isinstance(value, type)
+        "json" in format
+        and type(value) not in _NON_PYDANTIC_FAST_TYPES
+        and not isinstance(value, (msgspec.Struct, type))
         and (pydantic_ser := get_pydantic_serializer(value)) is not None
-        and "json" in format
     ):
         json_bytes = cast("bytes", pydantic_ser.to_json(value))
         del buf[GRPC_LPM_HEADER_LEN:]
@@ -591,9 +603,13 @@ def _fallback_table_enc_hook(val: Any) -> Any:
 
 def _default_zero_copy_json_enc_hook(val: Any) -> Any:
     """Fallback JSON encoder hook emitting ``msgspec.Raw`` for Pydantic v2 values, attrs, and table types."""
-    if not isinstance(val, type) and (pydantic_ser := get_pydantic_serializer(val)) is not None:
-        return msgspec.Raw(pydantic_ser.to_json(val))
     val_type = type(val)
+    if (
+        val_type not in _NON_PYDANTIC_FAST_TYPES
+        and not isinstance(val, (msgspec.Struct, type))
+        and (pydantic_ser := get_pydantic_serializer(val)) is not None
+    ):
+        return msgspec.Raw(pydantic_ser.to_json(val))
     if PYDANTIC_INSTALLED and hasattr(val_type, "__get_pydantic_core_schema__"):
         return msgspec.Raw(get_pydantic_type_adapter(val_type).dump_json(val))
     if (attrs_fields := getattr(val_type, "__attrs_attrs__", None)) is not None:
@@ -603,9 +619,13 @@ def _default_zero_copy_json_enc_hook(val: Any) -> Any:
 
 def _default_zero_copy_msgpack_enc_hook(val: Any) -> Any:
     """Fallback MessagePack encoder hook converting Pydantic v2 values without ``msgspec.Raw``, attrs, and table types."""
-    if not isinstance(val, type) and (pydantic_ser := get_pydantic_serializer(val)) is not None:
-        return pydantic_ser.to_python(val, mode="json")
     val_type = type(val)
+    if (
+        val_type not in _NON_PYDANTIC_FAST_TYPES
+        and not isinstance(val, (msgspec.Struct, type))
+        and (pydantic_ser := get_pydantic_serializer(val)) is not None
+    ):
+        return pydantic_ser.to_python(val, mode="json")
     if PYDANTIC_INSTALLED and hasattr(val_type, "__get_pydantic_core_schema__"):
         return get_pydantic_type_adapter(val_type).dump_python(val, mode="json")
     if (attrs_fields := getattr(val_type, "__attrs_attrs__", None)) is not None:
