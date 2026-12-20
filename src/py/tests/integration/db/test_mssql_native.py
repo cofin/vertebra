@@ -3,7 +3,7 @@
 import os
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -61,9 +61,10 @@ def mssql_config(request: pytest.FixtureRequest) -> MSSQLConfig:
 async def test_mssql_tds_types_lobs_and_duplicate_key(
     mssql_config: MSSQLConfig,
     mode: str,
+    unique_table_name: Callable[..., str],
 ) -> None:
     """Verify TDS ``@P1`` ``sp_executesql``, ``DATETIMEOFFSET``, ``DECIMAL(38,10)``, ``> 64 KiB`` LOBs, and ``2627``."""
-    table = f"vtb_live_mssql_types_{mode}"
+    table = unique_table_name(f"ms_typ_{mode[0]}", max_len=30)
     ddl = (
         f"CREATE TABLE {table} ("
         "id BIGINT PRIMARY KEY, "
@@ -145,9 +146,10 @@ async def test_mssql_tds_types_lobs_and_duplicate_key(
 async def test_mssql_bulk_load_arrow_shm_pipeline_and_savepoints(
     mssql_config: MSSQLConfig,
     mode: str,
+    unique_table_name: Callable[..., str],
 ) -> None:
     """Verify TDS ``BulkLoad`` ``load_from_arrow``, ``VTBARROW`` SHM handoff, ``pipeline()``, and savepoints."""
-    table = f"vtb_live_mssql_arrow_{mode}"
+    table = unique_table_name(f"ms_arr_{mode[0]}", max_len=30)
     target_rows = max(ARROW_SHM_THRESHOLD_ROWS, 512) + 16
     before_shm = _shm_arrow_segments()
     source_table = pa.Table.from_pydict(
