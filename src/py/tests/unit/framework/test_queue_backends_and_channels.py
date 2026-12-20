@@ -25,7 +25,7 @@ import vertebra.framework.queues.backends.resp as resp_queue_mod
 import vertebra.framework.queues.backends.sql as sql_queue_mod
 import vertebra.framework.queues.backends.valkey as valkey_queue_mod
 import vertebra.framework.realtime.channels as channels_mod
-from tests.unit.framework._queue_doubles import (
+from tests._support.broker import (
     FakeRedisStreamClient,
     InMemoryAsyncNotificationSource,
     InMemoryAsyncRESPQueueStoreDriver,

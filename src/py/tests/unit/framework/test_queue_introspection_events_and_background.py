@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from tests.unit.framework._queue_store_doubles import StatefulAsyncQueueStore
+from tests._support.broker import StatefulAsyncQueueStore
 from vertebra import Vertebra
 from vertebra.db.driver.capabilities import QueueHeartbeatResult
 from vertebra.framework.queues import (

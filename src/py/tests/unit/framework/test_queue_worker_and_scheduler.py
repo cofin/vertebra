@@ -17,7 +17,7 @@ from litestar_queues import WorkerConfig as LitestarWorkerConfig
 from litestar_queues import task as litestar_task
 from litestar_queues.models import TaskRequest, TaskReservation
 
-from tests.unit.framework._queue_doubles import (
+from tests._support.broker import (
     InMemoryAsyncNotificationSource,
     StatefulAsyncQueueStore,
     create_backend_by_url,

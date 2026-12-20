@@ -1,21 +1,294 @@
-"""In-memory RESP, Redis Streams, and notification test doubles for queue unit suites."""
+"""Protocol-verified broker lease, RESP stream, notification, and queue store test doubles."""
 
 import asyncio
 import collections
+import threading
 import time
+import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
-from typing import Any
+from typing import Any, cast
+
+import msgspec
 
 import vertebra.db.driver.resp_queue as resp_queue_mod
-from vertebra.db.driver import AsyncNotificationSource, NotificationEvent
+from vertebra.db.driver.capabilities import (
+    AsyncNotificationSource,
+    AsyncQueueStore,
+    NotificationEvent,
+    QueueEntry,
+    QueueReservation,
+)
+from vertebra.framework.queues import (
+    MemoryQueueBackend,
+    OracleQueueBackend,
+    PostgreSQLQueueBackend,
+    QueueConfig,
+    RedisQueueBackend,
+    ValkeyQueueBackend,
+)
 from vertebra.utils.serializers import decode_json, encode_json
 
 __all__ = (
+    "AsyncRecordingBroker",
+    "BlockingSyncLeaseSource",
+    "CancelBrokerDouble",
+    "EventLoopAsyncBroker",
+    "EventLoopLease",
     "FakeRedisStreamClient",
     "InMemoryAsyncNotificationSource",
     "InMemoryAsyncRESPQueueStoreDriver",
     "InMemoryRESPQueueStoreDriver",
+    "NoQuarantineBroker",
+    "RecordingBroker",
+    "RecordingLease",
+    "RecordingLeaseGrant",
+    "StatefulAsyncQueueStore",
+    "create_backend_by_url",
 )
+
+
+class RecordingLease:
+    """Lease handle carrying slot and generation identifiers for recording broker tests."""
+
+    def __init__(
+        self,
+        broker: "RecordingBroker | AsyncRecordingBroker",
+        slot_index: int = 0,
+        generation: int = 1,
+    ) -> None:
+        self._broker = broker
+        self.slot_index = slot_index
+        self.generation = generation
+        self.lease_id = f"{slot_index}:{generation}"
+        self.released = False
+
+    def release(self) -> None:
+        """Release this lease handle back to its recording broker."""
+        self.released = True
+        self._broker.release(self.slot_index, self.generation)
+
+
+class RecordingLeaseGrant(RecordingLease):
+    """Lease grant returned by recording brokers with explicit slot and generation identifiers."""
+
+
+class RecordingBroker:
+    """Synchronous broker double conforming to ``SyncBrokerLeaseSource`` and recording lease lifecycle calls."""
+
+    def __init__(self, *, refuse: bool = False) -> None:
+        self.refuse = refuse
+        self.acquire_calls: list[tuple[str | None, int | None]] = []
+        self.release_calls: list[tuple[int, int]] = []
+        self.quarantined: list[Any] = []
+        self.events: list[str] = []
+        self.published: list[tuple[str, bytes]] = []
+        self.invalidated: list[list[str]] = []
+        self._next_slot = 0
+
+    def acquire(
+        self,
+        *,
+        bind_key: str | None = "default",
+        worker_id: int | None = None,
+    ) -> RecordingLeaseGrant | None:
+        """Record an acquire attempt and return ``None`` on refusal or a lease grant."""
+        self.acquire_calls.append((bind_key, worker_id))
+        self.events.append("acquire")
+        if self.refuse:
+            return None
+        self._next_slot += 1
+        return RecordingLeaseGrant(self, slot_index=self._next_slot, generation=1)
+
+    def release(self, slot_index: int, generation: int) -> None:
+        """Record a release call for the given slot and generation."""
+        self.release_calls.append((slot_index, generation))
+        self.events.append("release")
+
+    def quarantine(self, lease: Any, /) -> None:
+        """Record a quarantined lease for ``SyncBrokerLeaseSource`` conformance."""
+        self.quarantined.append(lease)
+        self.events.append("quarantine")
+
+    def publish(self, channel: str, payload: bytes) -> None:
+        """Record a published message on ``channel``."""
+        self.published.append((channel, bytes(payload)))
+
+    def publish_invalidation(self, keys: Sequence[str]) -> None:
+        """Record an invalidation push batch."""
+        self.invalidated.append(list(keys))
+
+
+class AsyncRecordingBroker:
+    """Asynchronous broker double conforming to ``AsyncBrokerLeaseSource`` with coroutine acquire and quarantine."""
+
+    def __init__(self, *, refuse: bool = False) -> None:
+        self.refuse = refuse
+        self.acquire_calls: list[tuple[str | None, int | None]] = []
+        self.release_calls: list[tuple[int, int]] = []
+        self.quarantined: list[Any] = []
+        self.events: list[str] = []
+        self.published: list[tuple[str, bytes]] = []
+        self.invalidated: list[list[str]] = []
+        self._next_slot = 0
+
+    async def acquire(
+        self,
+        *,
+        bind_key: str | None = "default",
+        worker_id: int | None = None,
+    ) -> RecordingLeaseGrant | None:
+        """Record an async acquire attempt and return ``None`` on refusal or a lease grant."""
+        await asyncio.sleep(0)
+        self.acquire_calls.append((bind_key, worker_id))
+        self.events.append("acquire")
+        if self.refuse:
+            return None
+        self._next_slot += 1
+        return RecordingLeaseGrant(self, slot_index=self._next_slot, generation=1)
+
+    def release(self, slot_index: int, generation: int) -> None:
+        """Record a synchronous release call for the given slot and generation."""
+        self.release_calls.append((slot_index, generation))
+        self.events.append("release")
+
+    async def quarantine(self, lease: Any, /) -> None:
+        """Record a quarantined lease for ``AsyncBrokerLeaseSource`` conformance."""
+        self.quarantined.append(lease)
+        self.events.append("quarantine")
+
+    def publish(self, channel: str, payload: bytes) -> None:
+        """Record a published message on ``channel``."""
+        self.published.append((channel, bytes(payload)))
+
+    def publish_invalidation(self, keys: Sequence[str]) -> None:
+        """Record an invalidation push batch."""
+        self.invalidated.append(list(keys))
+
+
+class NoQuarantineBroker:
+    """Negative-path broker double intentionally omitting ``quarantine`` for fail-closed rejection tests."""
+
+    def acquire(
+        self,
+        *,
+        bind_key: str | None = "default",
+        worker_id: int | None = None,
+    ) -> tuple[int, int]:
+        """Return a synthetic slot/generation tuple without implementing ``quarantine``."""
+        _ = (bind_key, worker_id)
+        return (0, 1)
+
+    def release(self, lease_id: str) -> bool:
+        """Accept a lease identifier release call."""
+        _ = lease_id
+        return True
+
+
+class CancelBrokerDouble:
+    """Async broker lease source counting quarantined leases for cancellation propagation tests."""
+
+    def __init__(self) -> None:
+        self.quarantined = 0
+
+    async def acquire(
+        self,
+        *,
+        bind_key: str | None = "default",
+        worker_id: int | None = None,
+    ) -> tuple[int, int]:
+        """Return a synthetic slot/generation tuple asynchronously."""
+        _ = (bind_key, worker_id)
+        return (0, 1)
+
+    async def quarantine(self, lease: Any, /) -> None:
+        """Increment the quarantined lease counter."""
+        _ = lease
+        self.quarantined += 1
+
+
+class EventLoopLease:
+    """Async lease handle recording the running event loop and thread identity on release."""
+
+    def __init__(
+        self,
+        slot_index: int,
+        generation: int,
+        events: list[tuple[str, asyncio.AbstractEventLoop, int]],
+    ) -> None:
+        self.slot_index = slot_index
+        self.generation = generation
+        self.quarantined = False
+        self.released = 0
+        self._events = events
+
+    async def release(self) -> None:
+        """Record the active event loop and thread identity for async release."""
+        loop = asyncio.get_running_loop()
+        self._events.append(("release", loop, threading.get_ident()))
+        self.released += 1
+
+
+class EventLoopAsyncBroker:
+    """Async broker lease source recording running event loop and thread identity on every call."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, asyncio.AbstractEventLoop, int]] = []
+        self.leases: list[EventLoopLease] = []
+
+    async def acquire(
+        self,
+        *,
+        bind_key: str | None = "default",
+        worker_id: int | None = None,
+    ) -> EventLoopLease:
+        """Acquire a lease on the active event loop and record loop and thread identity."""
+        _ = (bind_key, worker_id)
+        loop = asyncio.get_running_loop()
+        self.events.append(("acquire", loop, threading.get_ident()))
+        lease = EventLoopLease(0, len(self.leases) + 1, self.events)
+        self.leases.append(lease)
+        return lease
+
+    async def quarantine(self, lease: EventLoopLease, /) -> None:
+        """Quarantine a lease on the active event loop and record loop and thread identity."""
+        loop = asyncio.get_running_loop()
+        self.events.append(("quarantine", loop, threading.get_ident()))
+        lease.quarantined = True
+
+
+class BlockingSyncLeaseSource:
+    """Synchronous broker lease source blocking ``acquire`` on a threading gate for offload tests."""
+
+    def __init__(
+        self,
+        started: threading.Event | None = None,
+        release_gate: threading.Event | None = None,
+        *,
+        timeout: float = 5.0,
+    ) -> None:
+        self.started = started if started is not None else threading.Event()
+        self.release_gate = release_gate if release_gate is not None else threading.Event()
+        self._timeout = timeout
+        self.quarantined = 0
+
+    def acquire(
+        self,
+        *,
+        bind_key: str | None = "default",
+        worker_id: int | None = None,
+    ) -> tuple[int, int]:
+        """Signal ``started``, wait on ``release_gate``, and return a synthetic lease tuple."""
+        _ = (bind_key, worker_id)
+        self.started.set()
+        if not self.release_gate.wait(timeout=self._timeout):
+            msg = "BlockingSyncLeaseSource timed out waiting for release_gate"
+            raise TimeoutError(msg)
+        return (0, 1)
+
+    def quarantine(self, lease: Any, /) -> None:
+        """Increment the quarantined lease counter."""
+        _ = lease
+        self.quarantined += 1
 
 
 class FakeRedisStreamClient:
@@ -223,19 +496,23 @@ class InMemoryAsyncNotificationSource(AsyncNotificationSource):
         self.listener_ready: asyncio.Event | None = None
 
     async def publish(self, channel: str, payload: bytes | str) -> None:
+        """Deliver a notification event to all active listener queues."""
         raw = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
         evt = NotificationEvent(channel=channel, payload=raw, sender_id=None, metadata={})
         for q in tuple(self._queues):
             q.put_nowait(evt)
 
     async def subscribe(self, channels: Sequence[str]) -> None:
+        """Subscribe to the given channel names."""
         self.subscribed.update(channels)
 
     async def unsubscribe(self, channels: Sequence[str]) -> None:
+        """Unsubscribe from the given channel names."""
         for ch in channels:
             self.subscribed.discard(ch)
 
     async def listen(self) -> AsyncIterator[NotificationEvent]:
+        """Yield incoming notification events matching subscribed channels."""
         q: asyncio.Queue[NotificationEvent] = asyncio.Queue()
         self._queues.add(q)
         if self.listener_ready is not None:
@@ -727,3 +1004,437 @@ class InMemoryAsyncRESPQueueStoreDriver:
     async def close(self) -> None:
         """Close the async driver."""
         self._sync.close()
+
+
+def create_backend_by_url(url: str, config: QueueConfig) -> Any:
+    """Instantiate queue backends, injecting the Redis client and SQL store test doubles."""
+    cfg = QueueConfig(
+        backend_url=url,
+        visibility_timeout_seconds=config.visibility_timeout_seconds,
+        poll_interval_seconds=config.poll_interval_seconds,
+        stream_prefix=config.stream_prefix,
+        consumer_group=config.consumer_group,
+        consumer_name=config.consumer_name,
+    )
+    if url.startswith("memory"):
+        return MemoryQueueBackend(cfg)
+    if url.startswith("redis"):
+        return RedisQueueBackend(cfg, client=FakeRedisStreamClient())
+    if url.startswith("valkey"):
+        return ValkeyQueueBackend(cfg, client=FakeRedisStreamClient())
+    if url.startswith("postgres"):
+        return PostgreSQLQueueBackend(cfg, store=cast("Any", StatefulAsyncQueueStore()))
+    if url.startswith("oracle"):
+        return OracleQueueBackend(cfg, store=cast("Any", StatefulAsyncQueueStore()))
+    msg = f"Unknown backend url: {url}"
+    raise ValueError(msg)
+
+
+class StatefulAsyncQueueStore(AsyncQueueStore):
+    """In-memory AsyncQueueStore implementing fenced attempts, reap_stale, claim_job, and pop_dead_letter."""
+
+    def __init__(self) -> None:
+        self._rows: dict[str, tuple[QueueEntry, str, str | None]] = {}
+        self._unique_keys: set[str] = set()
+        self._reservations: dict[str, tuple[QueueReservation, float | None]] = {}
+        self._leases: dict[str, tuple[str, float]] = {}
+        self.reap_calls = 0
+
+    @staticmethod
+    def _now_ms() -> int:
+        return int(time.time() * 1000)
+
+    async def ensure_schema(self) -> None:
+        """No-op schema initialization for the in-memory store."""
+
+    async def enqueue(self, entry: QueueEntry) -> str:
+        """Insert a job record into the in-memory queue store."""
+        jid = entry.job_id or uuid.uuid4().hex
+        if jid in self._rows:
+            msg = f"Duplicate job_id {jid!r}"
+            raise ValueError(msg)
+        ikey = entry.headers.get("idempotency_key")
+        if ikey:
+            if ikey in self._unique_keys:
+                return jid
+            self._unique_keys.add(ikey)
+        self._rows[jid] = (msgspec.structs.replace(entry, job_id=jid), "ready", None)
+        return jid
+
+    async def enqueue_many(self, entries: Sequence[QueueEntry]) -> list[str]:
+        """Insert multiple job records into the in-memory queue store."""
+        return [await self.enqueue(e) for e in entries]
+
+    def _try_claim_entry(
+        self,
+        jid: str,
+        entry: QueueEntry,
+        status: str,
+        *,
+        now_ms: int,
+        worker_id: str,
+        lease_seconds: float,
+        expected_attempt: int | None = None,
+    ) -> QueueEntry | None:
+        due = status == "ready" and (entry.scheduled_at_ms is None or entry.scheduled_at_ms <= now_ms)
+        exp = status == "claimed" and entry.lease_until_ms <= now_ms and entry.attempt < entry.max_attempts
+        if not (due or exp):
+            return None
+        next_attempt = entry.attempt + 1 if status == "claimed" else entry.attempt
+        if expected_attempt is not None and next_attempt != expected_attempt:
+            return None
+        updated = msgspec.structs.replace(
+            entry, attempt=next_attempt, lease_until_ms=now_ms + int(lease_seconds * 1000), worker_id=worker_id
+        )
+        self._rows[jid] = (updated, "claimed", worker_id)
+        return updated
+
+    async def claim(
+        self, queues: Sequence[str], *, limit: int = 1, worker_id: str, lease_seconds: float = 30.0
+    ) -> list[QueueEntry]:
+        """Claim up to ``limit`` ready or expired jobs from ``queues``."""
+        now_ms = self._now_ms()
+        claimed: list[QueueEntry] = []
+        for jid, (entry, status, _) in list(self._rows.items()):
+            if len(claimed) >= limit:
+                break
+            if entry.queue in queues:
+                updated = self._try_claim_entry(
+                    jid, entry, status, now_ms=now_ms, worker_id=worker_id, lease_seconds=lease_seconds
+                )
+                if updated is not None:
+                    claimed.append(updated)
+        return claimed
+
+    async def claim_job(
+        self, job_id: str, *, worker_id: str, lease_seconds: float = 30.0, expected_attempt: int | None = None
+    ) -> QueueEntry | None:
+        """Claim a specific job by identifier."""
+        item = self._rows.get(job_id)
+        return (
+            self._try_claim_entry(
+                job_id,
+                item[0],
+                item[1],
+                now_ms=self._now_ms(),
+                worker_id=worker_id,
+                lease_seconds=lease_seconds,
+                expected_attempt=expected_attempt,
+            )
+            if item
+            else None
+        )
+
+    async def ack(self, job_id: str, *, attempt: int, worker_id: str | None = None) -> bool:
+        """Mark a claimed job completed when attempt and worker fencing match."""
+        item = self._rows.get(job_id)
+        if item is None or item[1] != "claimed" or item[0].attempt != attempt:
+            return False
+        if worker_id is not None and item[2] != worker_id:
+            return False
+        comp_ms = item[0].completed_at_ms if item[0].completed_at_ms is not None else self._now_ms()
+        self._rows[job_id] = (
+            msgspec.structs.replace(item[0], lease_until_ms=0, completed_at_ms=comp_ms),
+            "completed",
+            None,
+        )
+        return True
+
+    async def release(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        worker_id: str | None = None,
+        delay_seconds: float | None = None,
+    ) -> bool:
+        """Return a claimed job to ready state with an optional retry delay."""
+        item = self._rows.get(job_id)
+        if item is None or item[1] != "claimed" or item[0].attempt != attempt:
+            return False
+        if worker_id is not None and item[2] != worker_id:
+            return False
+        now_ms = self._now_ms()
+        sched_ms = now_ms + int(delay_seconds * 1000) if delay_seconds is not None and delay_seconds > 0 else None
+        self._rows[job_id] = (
+            msgspec.structs.replace(
+                item[0],
+                lease_until_ms=0,
+                scheduled_at_ms=sched_ms,
+                worker_id=None,
+            ),
+            "ready",
+            None,
+        )
+        return True
+
+    async def nack(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        error: str,
+        retry_delay_s: float | None = None,
+        worker_id: str | None = None,
+    ) -> bool:
+        """Record a job failure and either schedule a retry or move to dead letter."""
+        item = self._rows.get(job_id)
+        if item is None or item[1] != "claimed" or item[0].attempt != attempt:
+            return False
+        if worker_id is not None and item[2] != worker_id:
+            return False
+        entry, now_ms = item[0], self._now_ms()
+        if retry_delay_s is None or entry.attempt >= entry.max_attempts:
+            comp_ms = entry.completed_at_ms if entry.completed_at_ms is not None else now_ms
+            self._rows[job_id] = (
+                msgspec.structs.replace(entry, lease_until_ms=0, completed_at_ms=comp_ms, error=error),
+                "dead_letter",
+                None,
+            )
+            return True
+        sched_ms = now_ms + int(retry_delay_s * 1000) if retry_delay_s > 0 else None
+        self._rows[job_id] = (
+            msgspec.structs.replace(
+                entry,
+                attempt=entry.attempt + 1,
+                lease_until_ms=0,
+                scheduled_at_ms=sched_ms,
+                worker_id=None,
+                error=error,
+            ),
+            "ready",
+            None,
+        )
+        return True
+
+    async def heartbeat(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> int:
+        """Extend visibility leases for jobs currently claimed by ``worker_id``."""
+        new_lease, touched = self._now_ms() + int(lease_seconds * 1000), 0
+        for jid in job_ids:
+            item = self._rows.get(jid)
+            if item is not None and item[1] == "claimed" and item[2] == worker_id:
+                self._rows[jid] = (msgspec.structs.replace(item[0], lease_until_ms=new_lease), "claimed", worker_id)
+                touched += 1
+        return touched
+
+    async def reap_stale(self, *, lease_seconds: float = 300.0) -> int:
+        """Requeue or dead-letter claimed jobs whose visibility lease has expired."""
+        _ = lease_seconds
+        self.reap_calls += 1
+        now_ms, reaped = self._now_ms(), 0
+        for jid, (entry, status, _) in list(self._rows.items()):
+            if status == "claimed" and entry.lease_until_ms <= now_ms:
+                if entry.attempt >= entry.max_attempts:
+                    self._rows[jid] = (msgspec.structs.replace(entry, lease_until_ms=0), "dead_letter", None)
+                else:
+                    self._rows[jid] = (
+                        msgspec.structs.replace(entry, attempt=entry.attempt + 1, lease_until_ms=0),
+                        "ready",
+                        None,
+                    )
+                reaped += 1
+        return reaped
+
+    async def promote_scheduled(self, *, limit: int = 100) -> int:
+        """Promote due scheduled jobs to immediate readiness."""
+        now_ms, promoted = self._now_ms(), 0
+        for jid, (entry, status, owner) in list(self._rows.items()):
+            if promoted >= limit:
+                break
+            if status == "ready" and entry.scheduled_at_ms is not None and entry.scheduled_at_ms <= now_ms:
+                self._rows[jid] = (msgspec.structs.replace(entry, scheduled_at_ms=None), status, owner)
+                promoted += 1
+        return promoted
+
+    async def cancel(self, job_id: str) -> bool:
+        """Cancel a ready or claimed job."""
+        item = self._rows.get(job_id)
+        if item is None or item[1] not in ("ready", "claimed"):
+            return False
+        comp_ms = item[0].completed_at_ms if item[0].completed_at_ms is not None else self._now_ms()
+        self._rows[job_id] = (
+            msgspec.structs.replace(item[0], lease_until_ms=0, completed_at_ms=comp_ms),
+            "cancelled",
+            None,
+        )
+        return True
+
+    async def get_entry(self, job_id: str) -> QueueEntry | None:
+        """Fetch a job entry by identifier."""
+        item = self._rows.get(job_id)
+        return item[0] if item else None
+
+    async def get_entry_status(self, job_id: str) -> str | None:
+        """Fetch a job status string by identifier."""
+        item = self._rows.get(job_id)
+        return item[1] if item else None
+
+    async def pop_dead_letter(self, job_id: str) -> QueueEntry | None:
+        """Remove and return a dead-lettered job entry."""
+        item = self._rows.get(job_id)
+        if item is None or item[1] != "dead_letter":
+            return None
+        del self._rows[job_id]
+        return item[0]
+
+    async def list_entries(
+        self, queue: str | None = None, *, status: str | None = None, limit: int = 100
+    ) -> list[QueueEntry]:
+        """List stored job entries filtered by queue and status."""
+        return [
+            e
+            for e, st, _ in self._rows.values()
+            if (queue is None or e.queue == queue) and (status is None or st == status)
+        ][:limit]
+
+    async def cleanup_terminal(self, *, before_ms: int, limit: int | None = None) -> int:
+        """Delete terminal job entries completed before ``before_ms``."""
+        terminal, deleted = {"completed", "dead_letter", "cancelled", "expired", "interrupted"}, 0
+        for jid, (entry, st, _) in list(self._rows.items()):
+            if limit is not None and deleted >= limit:
+                break
+            if st in terminal and entry.completed_at_ms is not None and entry.completed_at_ms < before_ms:
+                del self._rows[jid]
+                deleted += 1
+        return deleted
+
+    async def get_entry_by_key(self, key: str, *, queue: str | None = None) -> QueueEntry | None:
+        """Look up a job entry by idempotency or key header."""
+        for entry, _, _ in self._rows.values():
+            if (queue is None or entry.queue == queue) and (
+                entry.headers.get("key") == key or entry.headers.get("idempotency_key") == key
+            ):
+                return entry
+        return None
+
+    def _prune_expired_reservation(self, key: str, now_s: float) -> QueueReservation | None:
+        existing = self._reservations.get(key)
+        if existing is None:
+            return None
+        if existing[1] is not None and existing[1] <= now_s:
+            del self._reservations[key]
+            return None
+        return existing[0]
+
+    async def reserve_identity(
+        self, key: str, *, job_id: str, task_name: str, ttl_seconds: float | None = None
+    ) -> QueueReservation | None:
+        """Reserve an idempotency key or return the active conflicting reservation."""
+        now_s = time.time()
+        existing = self._prune_expired_reservation(key, now_s)
+        if existing is not None:
+            return existing
+        res = QueueReservation(key=key, job_id=job_id, task_name=task_name, created_at_ms=int(now_s * 1000))
+        self._reservations[key] = (res, now_s + ttl_seconds if ttl_seconds is not None else None)
+        return None
+
+    async def get_reservation(self, key: str) -> QueueReservation | None:
+        """Fetch an active idempotency reservation."""
+        return self._prune_expired_reservation(key, time.time())
+
+    async def reset_identity(self, key: str, *, expected_job_id: str | None = None) -> bool:
+        """Release an idempotency reservation when present and matching ``expected_job_id``."""
+        existing = self._prune_expired_reservation(key, time.time())
+        if existing is None or (expected_job_id is not None and existing.job_id != expected_job_id):
+            return False
+        del self._reservations[key]
+        return True
+
+    async def assign_worker(self, job_id: str, *, worker_id: str, attempt: int) -> bool:
+        """Reassign a claimed job to ``worker_id`` for the matching attempt."""
+        item = self._rows.get(job_id)
+        if item is None or item[1] != "claimed" or item[0].attempt != attempt:
+            return False
+        self._rows[job_id] = (msgspec.structs.replace(item[0], worker_id=worker_id), item[1], worker_id)
+        return True
+
+    async def touch_heartbeats(self, job_ids: Sequence[str], *, heartbeat_at_ms: int) -> int:
+        """Record a heartbeat timestamp on claimed jobs."""
+        touched = 0
+        for jid in job_ids:
+            item = self._rows.get(jid)
+            if item is not None and item[1] == "claimed":
+                self._rows[jid] = (msgspec.structs.replace(item[0], heartbeat_at_ms=heartbeat_at_ms), item[1], item[2])
+                touched += 1
+        return touched
+
+    async def null_heartbeats(self, job_ids: Sequence[str]) -> int:
+        """Clear heartbeat timestamps on the specified jobs."""
+        cleared = 0
+        for jid in job_ids:
+            item = self._rows.get(jid)
+            if item is not None and item[0].heartbeat_at_ms is not None:
+                self._rows[jid] = (msgspec.structs.replace(item[0], heartbeat_at_ms=None), item[1], item[2])
+                cleared += 1
+        return cleared
+
+    async def interrupt_task(self, job_id: str, *, error: str | None = None) -> bool:
+        """Mark a ready or claimed job interrupted."""
+        item = self._rows.get(job_id)
+        if item is None or item[1] not in ("ready", "claimed"):
+            return False
+        self._rows[job_id] = (
+            msgspec.structs.replace(item[0], lease_until_ms=0, completed_at_ms=self._now_ms(), error=error),
+            "interrupted",
+            None,
+        )
+        return True
+
+    async def expire_overdue(self, *, now_ms: int, limit: int | None = None) -> int:
+        """Expire ready jobs whose ``expires_at_ms`` deadline has passed."""
+        expired = 0
+        for jid, (entry, st, _) in list(self._rows.items()):
+            if limit is not None and expired >= limit:
+                break
+            if st == "ready" and entry.expires_at_ms is not None and entry.expires_at_ms <= now_ms:
+                self._rows[jid] = (
+                    msgspec.structs.replace(entry, lease_until_ms=0, completed_at_ms=now_ms),
+                    "expired",
+                    None,
+                )
+                expired += 1
+        return expired
+
+    async def next_due_delay(self, queues: Sequence[str]) -> float | None:
+        """Return seconds until the next scheduled ready job becomes due."""
+        now_ms = self._now_ms()
+        scheds = [
+            e.scheduled_at_ms
+            for e, st, _ in self._rows.values()
+            if st == "ready" and e.queue in queues and e.scheduled_at_ms is not None and e.scheduled_at_ms > now_ms
+        ]
+        return max(0.0, (min(scheds) - now_ms) / 1000.0) if scheds else None
+
+    async def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
+        """Reserve a unique key if not already present."""
+        _ = ttl_seconds
+        if key in self._unique_keys:
+            return False
+        self._unique_keys.add(key)
+        return True
+
+    async def release_unique_key(self, key: str) -> bool:
+        """Release a previously reserved unique key."""
+        if key in self._unique_keys:
+            self._unique_keys.remove(key)
+            return True
+        return False
+
+    async def acquire_lease(self, lease_key: str, *, owner_id: str, ttl_seconds: float) -> bool:
+        """Acquire or renew a named distributed lease."""
+        now, existing = time.time(), self._leases.get(lease_key)
+        if existing is None or existing[1] <= now or existing[0] == owner_id:
+            self._leases[lease_key] = (owner_id, now + ttl_seconds)
+            return True
+        return False
+
+    async def release_lease(self, lease_key: str, *, owner_id: str) -> bool:
+        """Release a named distributed lease if owned by ``owner_id``."""
+        existing = self._leases.get(lease_key)
+        if existing is not None and existing[0] == owner_id:
+            del self._leases[lease_key]
+            return True
+        return False
+
+    async def aclose(self) -> None:
+        """No-op async close for the in-memory store."""

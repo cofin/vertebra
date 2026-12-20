@@ -19,7 +19,7 @@ from litestar_queues.exceptions import QueueConfigurationError
 from litestar_queues.models import HeartbeatTouch, QueuedTaskRecord, TaskRequest, TaskReservation
 from sqlspec import SQLSpec
 
-from tests.unit.framework._queue_doubles import StatefulAsyncQueueStore
+from tests._support.broker import StatefulAsyncQueueStore
 from vertebra._vertebra import SharedQueue
 from vertebra.db.driver.capabilities import AsyncQueueStore, QueueEntry, QueueHeartbeatResult, QueueReservation
 from vertebra.extensions.litestar.queues import (
