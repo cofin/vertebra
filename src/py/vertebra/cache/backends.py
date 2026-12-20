@@ -821,7 +821,10 @@ class _SyncRespBackend(_BaseRespBackend):
         raw = self._record_get(self._driver.get(dkey))
         if raw is None:
             return None
-        return raw, self._remaining_pttl(self._driver.pttl(dkey))
+        pttl_ms = self._driver.pttl(dkey)
+        if pttl_ms == -2:
+            return None
+        return raw, self._remaining_pttl(pttl_ms)
 
     def set(self, key: str, value: bytes, effective_ttl: float | None) -> None:
         """Store ``value`` under ``key`` with optional millisecond ``PX`` expiry."""

@@ -4,6 +4,7 @@ Provides native QuickJS isolate pools via vertebra-bundler with graceful
 Node/Bun sidecar subprocess fallbacks.
 """
 
+import collections
 import contextlib
 import html
 import inspect
@@ -14,11 +15,12 @@ import shutil
 import signal
 import socket
 import subprocess
+import threading
 import time
 import urllib.request
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import IO, TYPE_CHECKING, Any, Literal, Protocol
 
 import msgspec
 
@@ -682,46 +684,101 @@ def prerender_routes(
 class _BaseSidecarSSRClient:
     """Base class for Inertia SSR server managed as an external Node.js or Bun subprocess."""
 
-    __slots__ = ("_entry", "_port", "_process")
+    __slots__ = ("_entry", "_port", "_process", "_stderr_ring", "_stderr_thread", "_stdout_ring", "_stdout_thread")
 
     _STARTUP_TIMEOUT: float = 30.0
     _SHUTDOWN_TIMEOUT: float = 5.0
+    _PIPE_RING_LIMIT: int = 100
 
     def __init__(self, entry: str, port: int = 13714) -> None:
         self._entry = entry
         self._port = port
         self._process: subprocess.Popen[bytes] | None = None
+        self._stdout_ring: collections.deque[str] = collections.deque(maxlen=self._PIPE_RING_LIMIT)
+        self._stderr_ring: collections.deque[str] = collections.deque(maxlen=self._PIPE_RING_LIMIT)
+        self._stdout_thread: threading.Thread | None = None
+        self._stderr_thread: threading.Thread | None = None
         self._start()
 
     @property
     def _base_url(self) -> str:
         return f"http://127.0.0.1:{self._port}"
 
+    @property
+    def stdout_lines(self) -> tuple[str, ...]:
+        """Return up to the last 100 stdout lines captured from the sidecar process."""
+        return tuple(self._stdout_ring)
+
+    @property
+    def stderr_lines(self) -> tuple[str, ...]:
+        """Return up to the last 100 stderr lines captured from the sidecar process."""
+        return tuple(self._stderr_ring)
+
     def invalidate(self, paths: list[str] | None = None) -> None:
         """Invalidate cached modules in sidecar mode."""
         _ = paths
 
     def stop(self) -> None:
-        """Gracefully terminate the sidecar subprocess."""
-        with contextlib.suppress(Exception):
-            req = urllib.request.Request(
-                f"{self._base_url}/shutdown",
-                data=b"",
-                method="POST",
-            )
-            urllib.request.urlopen(req, timeout=1)
-
+        """Gracefully terminate the sidecar subprocess, close its pipes, and join drain threads."""
         process = self._process
-        if process is None or process.poll() is not None:
-            return
         self._process = None
+        if process is None:
+            self._join_drain_threads()
+            return
 
-        with contextlib.suppress(OSError, ProcessLookupError, subprocess.TimeoutExpired):
-            if hasattr(os, "killpg"):
-                os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+        if process.poll() is None:
+            with contextlib.suppress(Exception):
+                req = urllib.request.Request(
+                    f"{self._base_url}/shutdown",
+                    data=b"",
+                    method="POST",
+                )
+                urllib.request.urlopen(req, timeout=1)
+
+        if process.poll() is None:
+            try:
+                if hasattr(os, "killpg"):
+                    os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+                else:
+                    process.terminate()
+            except (OSError, ProcessLookupError):
+                pass
             else:
-                process.terminate()
-            process.wait(timeout=self._SHUTDOWN_TIMEOUT)
+                try:
+                    process.wait(timeout=self._SHUTDOWN_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(OSError, ProcessLookupError):
+                        if hasattr(os, "killpg"):
+                            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+                        else:
+                            process.kill()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        process.wait(timeout=2)
+
+        self._close_pipes(process)
+        self._join_drain_threads()
+
+    @staticmethod
+    def _drain_pipe(stream: IO[bytes], ring: collections.deque[str]) -> None:
+        try:
+            for raw_line in stream:
+                ring.append(raw_line.decode("utf-8", errors="replace").rstrip("\r\n"))
+        except (OSError, ValueError):
+            pass
+
+    def _join_drain_threads(self) -> None:
+        for attr in ("_stdout_thread", "_stderr_thread"):
+            thread: threading.Thread | None = getattr(self, attr)
+            setattr(self, attr, None)
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=1.0)
+
+    @staticmethod
+    def _close_pipes(process: subprocess.Popen[bytes]) -> None:
+        for stream in (process.stdin, process.stdout, process.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    stream.close()
 
     def _render_sync(self, page: dict[str, Any]) -> SSRResult:
         """Render an Inertia page object synchronously via HTTP POST to the sidecar."""
@@ -754,6 +811,8 @@ class _BaseSidecarSSRClient:
             raise RuntimeError(msg)
 
         env = {**os.environ, "PORT": str(self._port)}
+        self._stdout_ring.clear()
+        self._stderr_ring.clear()
 
         self._process = subprocess.Popen(
             [runtime, self._entry],
@@ -763,9 +822,30 @@ class _BaseSidecarSSRClient:
             start_new_session=True,
         )
 
+        if self._process.stdout is not None:
+            self._stdout_thread = threading.Thread(
+                target=self._drain_pipe,
+                args=(self._process.stdout, self._stdout_ring),
+                name="vertebra-ssr-stdout",
+                daemon=True,
+            )
+            self._stdout_thread.start()
+
+        if self._process.stderr is not None:
+            self._stderr_thread = threading.Thread(
+                target=self._drain_pipe,
+                args=(self._process.stderr, self._stderr_ring),
+                name="vertebra-ssr-stderr",
+                daemon=True,
+            )
+            self._stderr_thread.start()
+
         if not self._wait_for_health():
             self.stop()
+            tail = "\n".join(self._stderr_ring)
             msg = f"SSR server failed to start on port {self._port}"
+            if tail:
+                msg = f"{msg}\n{tail}"
             raise RuntimeError(msg)
 
         logger.info("SSR sidecar ready on port %d", self._port)

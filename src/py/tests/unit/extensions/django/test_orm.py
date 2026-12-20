@@ -1491,3 +1491,26 @@ def test_django_backend_cursor_wrappers_use_slots_and_direct_forwarding(
         ("fetchall", ()),
         ("close", ()),
     ]
+
+
+@pytest.mark.parametrize(
+    ("low_mark", "high_mark", "expected_sql"),
+    [
+        (0, 0, "FETCH FIRST 0 ROWS ONLY"),
+        (5, 5, "OFFSET 5 ROWS FETCH FIRST 0 ROWS ONLY"),
+        (10, 10, "OFFSET 10 ROWS FETCH FIRST 0 ROWS ONLY"),
+        (10, 5, "OFFSET 10 ROWS FETCH FIRST 0 ROWS ONLY"),
+        (0, None, ""),
+        (5, None, "OFFSET 5 ROWS"),
+        (0, 25, "FETCH FIRST 25 ROWS ONLY"),
+        (10, 35, "OFFSET 10 ROWS FETCH FIRST 25 ROWS ONLY"),
+    ],
+)
+def test_django_oracle_limit_offset_sql_handles_zero_fetch(
+    low_mark: int,
+    high_mark: int | None,
+    expected_sql: str,
+) -> None:
+    """Oracle limit_offset_sql emits FETCH FIRST 0 ROWS ONLY when fetch == 0."""
+    ops = OracleDatabaseWrapper.ops_class(cast("Any", None))
+    assert ops.limit_offset_sql(low_mark, high_mark) == expected_sql

@@ -28,12 +28,23 @@ _STARTUP_TIMEOUT = 30.0
 _SHUTDOWN_TIMEOUT = 5.0
 _EOF_GRACE_TIMEOUT = 1.0
 _STDERR_RING_LIMIT = 100
+_STDOUT_RING_LIMIT = 100
 
 
 class DevServerProcess:
     """Manage a Vite dev server subprocess lifecycle."""
 
-    __slots__ = ("_base", "_manager", "_port", "_process", "_project_dir", "_stderr_ring", "_stderr_thread")
+    __slots__ = (
+        "_base",
+        "_manager",
+        "_port",
+        "_process",
+        "_project_dir",
+        "_stderr_ring",
+        "_stderr_thread",
+        "_stdout_ring",
+        "_stdout_thread",
+    )
 
     def __init__(
         self,
@@ -51,6 +62,8 @@ class DevServerProcess:
         self._process: subprocess.Popen[str] | None = None
         self._stderr_ring: collections.deque[str] = collections.deque(maxlen=_STDERR_RING_LIMIT)
         self._stderr_thread: threading.Thread | None = None
+        self._stdout_ring: collections.deque[str] = collections.deque(maxlen=_STDOUT_RING_LIMIT)
+        self._stdout_thread: threading.Thread | None = None
 
     @property
     def proxy_url(self) -> str:
@@ -67,6 +80,11 @@ class DevServerProcess:
         """Return up to the last 100 stderr lines captured from the dev server process."""
         return tuple(self._stderr_ring)
 
+    @property
+    def stdout_lines(self) -> tuple[str, ...]:
+        """Return up to the last 100 stdout lines captured from the dev server process."""
+        return tuple(self._stdout_ring)
+
     def start(self) -> None:
         """Start the Vite dev server and block until it accepts connections."""
         if self._base is not None:
@@ -75,6 +93,7 @@ class DevServerProcess:
         argv = self._resolve_argv()
         env = build_node_path_env(self._project_dir, extra_env={"BROWSER": "none", "PORT": str(self._port)})
         self._stderr_ring.clear()
+        self._stdout_ring.clear()
 
         self._process = subprocess.Popen(
             argv,
@@ -86,6 +105,15 @@ class DevServerProcess:
             text=True,
             start_new_session=True,
         )
+
+        if self._process.stdout is not None:
+            self._stdout_thread = threading.Thread(
+                target=self._drain_stream,
+                args=(self._process.stdout, self._stdout_ring),
+                name="vertebra-vite-stdout",
+                daemon=True,
+            )
+            self._stdout_thread.start()
 
         if self._process.stderr is not None:
             self._stderr_thread = threading.Thread(
@@ -111,7 +139,7 @@ class DevServerProcess:
         process = self._process
         self._process = None
         if process is None:
-            self._join_stderr_thread()
+            self._join_drain_threads()
             return
 
         if process.poll() is None:
@@ -123,14 +151,28 @@ class DevServerProcess:
                 self._terminate_process_group(process)
 
         self._close_pipes(process)
-        self._join_stderr_thread()
+        self._join_drain_threads()
 
-    def _drain_stderr(self, stream: IO[str]) -> None:
+    @staticmethod
+    def _drain_stream(stream: IO[str], ring: collections.deque[str]) -> None:
         try:
             for line in stream:
-                self._stderr_ring.append(line.rstrip("\r\n"))
+                ring.append(line.rstrip("\r\n"))
         except (OSError, ValueError):
             pass
+
+    def _drain_stderr(self, stream: IO[str]) -> None:
+        self._drain_stream(stream, self._stderr_ring)
+
+    def _join_drain_threads(self) -> None:
+        self._join_stdout_thread()
+        self._join_stderr_thread()
+
+    def _join_stdout_thread(self) -> None:
+        thread = self._stdout_thread
+        self._stdout_thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1.0)
 
     def _join_stderr_thread(self) -> None:
         thread = self._stderr_thread

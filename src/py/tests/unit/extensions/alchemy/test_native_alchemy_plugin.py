@@ -1004,3 +1004,113 @@ async def test_commit_modes_direct_submit_user_exc_handler_and_filter_variants()
     assert "catalog_name_not_in_filter" in rich_filters
     assert "catalog_active_boolean_filter" in rich_filters
     assert "catalog_country_choices_filter" in rich_filters
+
+
+async def test_alchemy_session_provider_finally_cleans_up_unfinalized_sessions() -> None:
+    """Sync and async session providers pop and roll back unfinalized sessions in finally, and avoid double-finalize."""
+    import threading
+
+    from vertebra.extensions.alchemy.native import _make_before_send_hook, _make_session_provider
+
+    async_cfg = _make_async_sqlite_config(commit_mode="autocommit")
+    sync_cfg = _make_sync_sqlite_config(commit_mode="autocommit")
+    state: dict[str, Any] = {}
+    await async_cfg.startup(state)
+    sync_cfg.startup(state)
+
+    try:
+        lock = threading.Lock()
+        async_active: dict[int, Any] = {}
+        async_provider = _make_session_provider(async_cfg, active_sessions=async_active, lock=lock)
+        async_before_send = _make_before_send_hook(async_cfg, active_sessions=async_active, lock=lock)
+
+        req_unfinalized = types.SimpleNamespace(request_id=1001)
+        gen = async_provider.fn(request=req_unfinalized)
+        session = await anext(gen)
+        assert 1001 in async_active
+        close_calls = 0
+        orig_close = session.close
+
+        async def _counted_async_close() -> None:
+            nonlocal close_calls
+            close_calls += 1
+            await orig_close()
+
+        session.close = _counted_async_close
+        session.add(_Author(name="Unfinalized Async", country="US"))
+        await session.flush()
+        await gen.aclose()
+        assert 1001 not in async_active
+        assert close_calls == 1
+
+        req_normal = types.SimpleNamespace(request_id=1002)
+        gen_normal = async_provider.fn(request=req_normal)
+        session_normal = await anext(gen_normal)
+        normal_close_calls = 0
+        orig_normal_close = session_normal.close
+
+        async def _counted_normal_close() -> None:
+            nonlocal normal_close_calls
+            normal_close_calls += 1
+            await orig_normal_close()
+
+        session_normal.close = _counted_normal_close
+        session_normal.add(_Author(name="Finalized Async", country="US"))
+        await async_before_send(Response(status=200, body=b""), req_normal)
+        assert 1002 not in async_active
+        with pytest.raises(StopAsyncIteration):
+            await anext(gen_normal)
+        assert normal_close_calls == 1
+
+        async with async_cfg.get_session() as verify_async:
+            names = sorted((await verify_async.scalars(select(_Author.name))).all())
+            assert names == ["Finalized Async"]
+
+        sync_active: dict[int, Any] = {}
+        sync_provider = _make_session_provider(sync_cfg, active_sessions=sync_active, lock=lock)
+        sync_before_send = _make_before_send_hook(sync_cfg, active_sessions=sync_active, lock=lock)
+
+        sync_req_unfinalized = types.SimpleNamespace(request_id=2001)
+        sync_gen = sync_provider.fn(request=sync_req_unfinalized)
+        sync_session = next(sync_gen)
+        assert 2001 in sync_active
+        sync_close_calls = 0
+        orig_sync_close = sync_session.close
+
+        def _counted_sync_close() -> None:
+            nonlocal sync_close_calls
+            sync_close_calls += 1
+            orig_sync_close()
+
+        sync_session.close = _counted_sync_close
+        sync_session.add(_Author(name="Unfinalized Sync", country="US"))
+        sync_session.flush()
+        sync_gen.close()
+        assert 2001 not in sync_active
+        assert sync_close_calls == 1
+
+        sync_req_normal = types.SimpleNamespace(request_id=2002)
+        sync_gen_normal = sync_provider.fn(request=sync_req_normal)
+        sync_session_normal = next(sync_gen_normal)
+        sync_normal_close_calls = 0
+        orig_sync_normal_close = sync_session_normal.close
+
+        def _counted_sync_normal_close() -> None:
+            nonlocal sync_normal_close_calls
+            sync_normal_close_calls += 1
+            orig_sync_normal_close()
+
+        sync_session_normal.close = _counted_sync_normal_close
+        sync_session_normal.add(_Author(name="Finalized Sync", country="US"))
+        sync_before_send(Response(status=200, body=b""), sync_req_normal)
+        assert 2002 not in sync_active
+        with pytest.raises(StopIteration):
+            next(sync_gen_normal)
+        assert sync_normal_close_calls == 1
+
+        with sync_cfg.get_session() as verify_sync:
+            sync_names = sorted(verify_sync.scalars(select(_Author.name)).all())
+            assert sync_names == ["Finalized Sync"]
+    finally:
+        await async_cfg.shutdown(state)
+        sync_cfg.shutdown(state)

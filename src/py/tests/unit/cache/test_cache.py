@@ -1816,3 +1816,44 @@ def test_shm_l1_invalidation_drains_burst_over_64_and_isolates_segments() -> Non
             store_b.close()
             store_a2.close()
             store_a1.close()
+
+
+def test_sync_resp_backend_get_with_ttl_treats_pttl_minus_two_as_miss() -> None:
+    """_SyncRespBackend.get_with_ttl returns None on PTTL == -2 and preserves (raw, None) on PTTL == -1."""
+    from vertebra.cache.backends import _SyncRespBackend
+
+    class _FakeSyncDriver:
+        def __init__(self, pttl_value: int) -> None:
+            self.pttl_value = pttl_value
+
+        def get(self, key: str) -> bytes | None:
+            _ = key
+            return b"val"
+
+        def pttl(self, key: str) -> int:
+            _ = key
+            return self.pttl_value
+
+    expired_backend = _SyncRespBackend(
+        cast("Any", _FakeSyncDriver(-2)),
+        key_prefix="vtb:test:",
+        default_ttl=None,
+        capacity=16,
+    )
+    assert expired_backend.get_with_ttl("k") is None
+
+    persistent_backend = _SyncRespBackend(
+        cast("Any", _FakeSyncDriver(-1)),
+        key_prefix="vtb:test:",
+        default_ttl=None,
+        capacity=16,
+    )
+    assert persistent_backend.get_with_ttl("k") == (b"val", None)
+
+    ttl_backend = _SyncRespBackend(
+        cast("Any", _FakeSyncDriver(2500)),
+        key_prefix="vtb:test:",
+        default_ttl=None,
+        capacity=16,
+    )
+    assert ttl_backend.get_with_ttl("k") == (b"val", 2.5)

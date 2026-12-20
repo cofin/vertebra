@@ -394,3 +394,57 @@ def test_get_vertebra_client_path_bundled_fallback_outside_repo_cwd(
     monkeypatch.setattr(vite_module, "__file__", str(fake_vite))
 
     assert get_vertebra_client_path() == bundled_client.resolve()
+
+
+def test_vite_dev_server_drains_large_stdout_and_stderr_without_deadlock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DevServerProcess continuously drains >128 KiB from stdout and stderr pipes and joins threads on stop."""
+    import time
+
+    ready_marker = tmp_path / "vite_ready"
+    script = tmp_path / "noisy_vite.py"
+    script.write_text(
+        "from pathlib import Path\n"
+        "import sys\n"
+        "payload = 'x' * 1024\n"
+        "for i in range(160):\n"
+        "    sys.stdout.write(f'stdout-line-{i}: {payload}\\n')\n"
+        "    sys.stderr.write(f'stderr-line-{i}: {payload}\\n')\n"
+        "sys.stdout.flush()\n"
+        "sys.stderr.flush()\n"
+        f"Path({str(ready_marker)!r}).write_text('ready', encoding='utf-8')\n"
+        "sys.stdin.read()\n",
+        encoding="utf-8",
+    )
+
+    def _wait_marker(self: DevServerProcess, timeout: float = 10.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._process is not None and self._process.poll() is not None:
+                return False
+            if ready_marker.exists():
+                return True
+            time.sleep(0.02)
+        return False
+
+    monkeypatch.setattr(DevServerProcess, "_resolve_argv", lambda _self: [sys.executable, str(script)])
+    monkeypatch.setattr(DevServerProcess, "_wait_for_ready", _wait_marker)
+
+    server = DevServerProcess(tmp_path, 5173)
+    server.start()
+    try:
+        assert server.is_running
+        assert server._stdout_thread is not None
+        assert server._stderr_thread is not None
+    finally:
+        server.stop()
+
+    assert not server.is_running
+    assert server._stdout_thread is None
+    assert server._stderr_thread is None
+    assert len(server.stdout_lines) <= 100
+    assert len(server.stderr_lines) <= 100
+    assert any(line.startswith("stdout-line-159:") for line in server.stdout_lines)
+    assert any(line.startswith("stderr-line-159:") for line in server.stderr_lines)
