@@ -33,6 +33,11 @@
 | `@vertebra/client/telemetry` | W3C `traceparent` and `tracestate` parser, CSPRNG generator, and header injector. |
 | `@vertebra/client/router` | Type-safe HTTP and WebSocket route URL interpolation helpers. |
 | `@vertebra/client/agent` | MCP, A2A, agent streaming, workflow live-state, and A2UI v1.0 clients. |
+| `@vertebra/client/agent/a2a` | Agent-to-agent client. |
+| `@vertebra/client/agent/a2ui` | A2UI surface helpers. |
+| `@vertebra/client/agent/mcp` | Model Context Protocol client. |
+| `@vertebra/client/agent/stream` | Agent stream consumption. |
+| `@vertebra/client/agent/workflow` | Workflow live-state subscriptions. |
 | `@vertebra/client/acp` | Agent Client Protocol (ACP) WebSocket and Streamable HTTP client (`ACPClient`, `ACPClientError`). |
 | `@vertebra/client/webmcp` | Browser WebMCP auto-registration and tool manifest types. |
 

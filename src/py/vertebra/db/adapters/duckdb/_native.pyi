@@ -166,8 +166,7 @@ class SyncDuckDBClient:
         *,
         json_decode_mode: Literal["decode", "raw"] = "decode",
         list_names: bool = False,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
-        """Run one statement and return its rows and column names."""
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]: ...
     def fetch_json_bytes(
         self,
         sql: str,
@@ -236,8 +235,7 @@ class SyncDuckDBClient:
         params: Sequence[Any] | Mapping[str, Any] | None = None,
         *,
         list_names: bool = False,
-    ) -> tuple[tuple[Any, ...] | None, tuple[str, ...] | list[str]]:
-        """Run one statement and return `(first_row, column_names)` with `None` when empty."""
+    ) -> tuple[tuple[Any, ...] | None, tuple[str, ...] | list[str]]: ...
     def fetch_value(
         self,
         sql: str,
@@ -446,8 +444,7 @@ class AsyncDuckDBClient:
         *,
         json_decode_mode: Literal["decode", "raw"] = "decode",
         list_names: bool = False,
-    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]]:
-        """Run one statement asynchronously and return the rows alongside their column names."""
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]]: ...
     def fetch_json_bytes(
         self,
         sql: str,
@@ -516,8 +513,7 @@ class AsyncDuckDBClient:
         params: Sequence[Any] | Mapping[str, Any] | None = None,
         *,
         list_names: bool = False,
-    ) -> Awaitable[tuple[tuple[Any, ...] | None, tuple[str, ...] | list[str]]]:
-        """Run one statement asynchronously and return `(first_row, column_names)` with `None` when empty."""
+    ) -> Awaitable[tuple[tuple[Any, ...] | None, tuple[str, ...] | list[str]]]: ...
     def fetch_value(
         self,
         sql: str,

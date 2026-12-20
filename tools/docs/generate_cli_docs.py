@@ -218,7 +218,11 @@ def _load_default_cli_group() -> click.Group:
 def _collect_leaf_commands(group: click.Group, prefix: str) -> list[tuple[str, click.Command]]:
     """Recursively collect leaf Click commands in registration order."""
     collected: list[tuple[str, click.Command]] = []
-    for name, subcommand in group.commands.items():
+    ctx = click.Context(group)
+    for name in group.list_commands(ctx):
+        subcommand = group.get_command(ctx, name)
+        if subcommand is None:
+            continue
         full_name = f"{prefix} {name}"
         if isinstance(subcommand, click.Group):
             collected.extend(_collect_leaf_commands(subcommand, prefix=full_name))

@@ -171,9 +171,7 @@ class SyncSQLiteClient:
         *,
         json_decode_mode: Literal["decode", "raw"] = "decode",
         list_names: bool = False,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
-        """Execute a statement and return rows as tuples paired with column names."""
-
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]: ...
     def fetch_structs[T](
         self,
         sql: str,
@@ -426,9 +424,7 @@ class AsyncSQLiteClient:
         *,
         json_decode_mode: Literal["decode", "raw"] = "decode",
         list_names: bool = False,
-    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]]:
-        """Execute a statement asynchronously and return rows as tuples paired with column names."""
-
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]]: ...
     def fetch_structs[T](
         self,
         sql: str,

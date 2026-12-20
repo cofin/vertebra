@@ -93,9 +93,7 @@ class SyncPostgresClient:
         json_decode_mode: Literal["decode", "raw"] = "decode",
         timeout: float | None = None,
         list_names: bool = False,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
-        """Run one statement and return its rows and column names."""
-
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]: ...
     def fetch_json_bytes(
         self,
         sql: str,
@@ -469,9 +467,7 @@ class AsyncPostgresClient:
         json_decode_mode: Literal["decode", "raw"] = "decode",
         timeout: float | None = None,
         list_names: bool = False,
-    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]]:
-        """Run one statement asynchronously and return its rows and column names."""
-
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]]: ...
     def fetch_json_bytes(
         self,
         sql: str,
@@ -867,9 +863,7 @@ class SyncPostgresPool:
         json_decode_mode: Literal["decode", "raw"] = "decode",
         timeout: float | None = None,
         list_names: bool = False,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
-        """Run one statement and return its rows and column names."""
-
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]: ...
     def fetch_json_bytes(
         self,
         sql: str,
@@ -1076,9 +1070,7 @@ class AsyncPostgresPool:
         json_decode_mode: Literal["decode", "raw"] = "decode",
         timeout: float | None = None,
         list_names: bool = False,
-    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]]:
-        """Run one statement asynchronously and return its rows and column names."""
-
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]]: ...
     def fetch_json_bytes(
         self,
         sql: str,

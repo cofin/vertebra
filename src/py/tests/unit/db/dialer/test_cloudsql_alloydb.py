@@ -988,6 +988,7 @@ def test_post_urllib_rejects_redirects_and_oversized_responses() -> None:
     class _Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             nonlocal redirect_target_hits
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
             if self.path == "/redirect":
                 self.send_response(302)
                 self.send_header("Location", f"http://127.0.0.1:{port}/stolen")
