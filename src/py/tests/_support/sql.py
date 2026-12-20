@@ -1084,18 +1084,13 @@ class _RecordingDriverStateMixin:
 
     def _build_description_result(
         self,
-        *,
-        tuple_cols: bool = False,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         if self.scalar is not None:
             cols_list = self.columns or ["val"]
-            return [(self.scalar,)], (tuple(cols_list) if tuple_cols else cols_list)
-        if tuple_cols:
-            tuple_rows = [tuple(row.get(col) for col in self._columns) for row in self._rows]
-            return tuple_rows, tuple(self._columns)
-        cols = self.columns or (list(self.rows[0].keys()) if self.rows else [])
-        tuple_rows = [tuple(row[col] for col in cols) for row in self.rows]
-        return tuple_rows, cols
+            return [(self.scalar,)], tuple(cols_list)
+        cols = self._columns or (list(self._rows[0].keys()) if self._rows else [])
+        tuple_rows = [tuple(row.get(col) for col in cols) for row in self._rows]
+        return tuple_rows, tuple(cols)
 
 
 class RecordingSyncNativeDriver(_RecordingDriverStateMixin, SyncDatabaseDriver[Any]):
@@ -1149,8 +1144,7 @@ class RecordingSyncNativeDriver(_RecordingDriverStateMixin, SyncDatabaseDriver[A
         """Record a row-returning query and return configured rows and column names."""
         _ = kwargs
         self.calls.append(("execute_with_description", sql, parameters))
-        tuple_rows, cols = self._build_description_result(tuple_cols=True)
-        return tuple_rows, cast("tuple[str, ...]", cols)
+        return self._build_description_result()
 
     def begin(self) -> None:
         """Begin a synthetic transaction."""
@@ -1224,8 +1218,7 @@ class RecordingAsyncNativeDriver(_RecordingDriverStateMixin, AsyncDatabaseDriver
         """Record an async row-returning query and return configured rows and column names."""
         _ = kwargs
         self.calls.append(("execute_with_description", sql, parameters))
-        tuple_rows, cols = self._build_description_result(tuple_cols=True)
-        return tuple_rows, cast("tuple[str, ...]", cols)
+        return self._build_description_result()
 
     async def begin(self) -> None:
         """Begin a synthetic async transaction."""
@@ -1290,8 +1283,7 @@ class RecordingSyncConn(RecordingSyncNativeDriver):
         """Record a query and return configured tuple rows and column names."""
         _ = kwargs
         self.calls.append(("execute_with_description", sql, parameters))
-        tuple_rows, cols = self._build_description_result(tuple_cols=True)
-        return tuple_rows, cast("tuple[str, ...]", cols)
+        return self._build_description_result()
 
     def select(self, sql: str, parameters: Any = None, **kwargs: Any) -> list[dict[str, Any]]:
         """Record a ``select`` call and return configured dict rows."""
@@ -1353,8 +1345,7 @@ class RecordingAsyncConn(RecordingAsyncNativeDriver):
         """Record an async query and return configured tuple rows and column names."""
         _ = kwargs
         self.calls.append(("execute_with_description", sql, parameters))
-        tuple_rows, cols = self._build_description_result(tuple_cols=True)
-        return tuple_rows, cast("tuple[str, ...]", cols)
+        return self._build_description_result()
 
     async def select(self, sql: str, parameters: Any = None, **kwargs: Any) -> list[dict[str, Any]]:
         """Record an async ``select`` call and return configured dict rows."""

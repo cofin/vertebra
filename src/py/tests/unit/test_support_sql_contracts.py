@@ -180,6 +180,17 @@ async def test_recording_and_delegating_cursors_sync_and_async() -> None:
     assert del_async.rowcount == 2
     assert await async_conn.select("SELECT id FROM items") == [{"id": 8}]
 
+    inferred_sync = RecordingSyncConn(rows=[{"id": 1, "label": "alpha"}])
+    assert inferred_sync.execute_with_description("SELECT id, label FROM items") == (
+        [(1, "alpha")],
+        ("id", "label"),
+    )
+    inferred_async = RecordingAsyncConn(rows=[{"id": 2, "label": "beta"}])
+    assert await inferred_async.execute_with_description("SELECT id, label FROM items") == (
+        [(2, "beta")],
+        ("id", "label"),
+    )
+
 
 async def test_counting_cursors_pools_streams_and_native_bind_connection() -> None:
     """Verify counting cursors, pools, streams, awaitable/client proxies, and NativeBindConnection."""
