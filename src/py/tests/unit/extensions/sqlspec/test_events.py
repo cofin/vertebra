@@ -127,38 +127,24 @@ def notify_codecs(monkeypatch: pytest.MonkeyPatch) -> tuple[Mock, Mock]:
     return encoder, decoder
 
 
-@pytest.mark.parametrize(
-    ("backend_cls", "protocol_cls", "expected_sync", "expected_async"),
-    [
-        (ChangeFeedSyncEventsBackend, SyncEventBackendProtocol, True, False),
-        (ChangeFeedAsyncEventsBackend, AsyncEventBackendProtocol, False, True),
-    ],
-)
-def test_changefeed_event_backends_protocol(
-    backend_cls: type[Any],
-    protocol_cls: type[Any],
-    expected_sync: bool,
-    expected_async: bool,
-) -> None:
+def test_changefeed_event_backends_protocol(mode: Literal["sync", "async"]) -> None:
     """ChangeFeed event backends satisfy SQLSpec event protocols."""
+    backend_cls = ChangeFeedSyncEventsBackend if mode == "sync" else ChangeFeedAsyncEventsBackend
+    protocol_cls = SyncEventBackendProtocol if mode == "sync" else AsyncEventBackendProtocol
     backend = backend_cls()
     assert isinstance(backend, protocol_cls)
     assert backend.backend_name == "changefeed"
-    assert backend.supports_sync is expected_sync
-    assert backend.supports_async is expected_async
+    assert backend.supports_sync is (mode == "sync")
+    assert backend.supports_async is (mode == "async")
 
 
-@pytest.mark.parametrize(
-    ("backend_cls", "ceiling"),
-    [
-        (ChangeFeedSyncEventsBackend, 0),
-        (ChangeFeedSyncEventsBackend, -16),
-        (ChangeFeedAsyncEventsBackend, 0),
-        (ChangeFeedAsyncEventsBackend, -16),
-    ],
-)
-def test_changefeed_event_backend_rejects_invalid_notify_ceiling(backend_cls: type[Any], ceiling: int) -> None:
+@pytest.mark.parametrize("ceiling", [0, -16])
+def test_changefeed_event_backend_rejects_invalid_notify_ceiling(
+    mode: Literal["sync", "async"],
+    ceiling: int,
+) -> None:
     """Non-positive notify_ceiling_bytes fails fast with ValueError."""
+    backend_cls = ChangeFeedSyncEventsBackend if mode == "sync" else ChangeFeedAsyncEventsBackend
     with pytest.raises(ValueError, match="notify_ceiling_bytes must be positive"):
         backend_cls(notify_ceiling_bytes=ceiling)
 
@@ -174,29 +160,21 @@ def test_changefeed_event_backend_rejects_mismatched_queue_store_mode(tmp_path: 
         ChangeFeedAsyncEventsBackend(queue_store=sync_store)
 
 
-async def test_changefeed_spilled_wakeup_without_queue_store_raises() -> None:
+async def test_changefeed_spilled_wakeup_without_queue_store_raises(mode: Literal["sync", "async"]) -> None:
     """Receiving a spilled wakeup envelope without a configured queue store raises ImproperConfigurationError."""
     wakeup_frame = b'{"event_id": "spilled-1", "channel": "orders", "wakeup": true, "spilled_to_queue": true}'
-    sync_backend = ChangeFeedSyncEventsBackend(
-        notify_source=_LoopbackSyncNotify([("orders", wakeup_frame)]),
-    )
+    backend: ChangeFeedSyncEventsBackend | ChangeFeedAsyncEventsBackend
+    if mode == "sync":
+        backend = ChangeFeedSyncEventsBackend(notify_source=_LoopbackSyncNotify([("orders", wakeup_frame)]))
+    else:
+        backend = ChangeFeedAsyncEventsBackend(notify_source=_LoopbackAsyncNotify([("orders", wakeup_frame)]))
     try:
         with pytest.raises(ImproperConfigurationError, match="BaseEventQueueStore"):
-            sync_backend.dequeue("orders", 0.0)
+            await settle(mode, backend.dequeue("orders", 0.0))
     finally:
-        sync_backend.shutdown()
-
-    async_backend = ChangeFeedAsyncEventsBackend(
-        notify_source=_LoopbackAsyncNotify([("orders", wakeup_frame)]),
-    )
-    try:
-        with pytest.raises(ImproperConfigurationError, match="BaseEventQueueStore"):
-            await async_backend.dequeue("orders", 0.0)
-    finally:
-        await async_backend.shutdown()
+        await settle(mode, backend.shutdown())
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_changefeed_schema_reconciliation_and_publish_many_order(
     mode: Literal["sync", "async"],
     tmp_path: Path,
@@ -284,7 +262,7 @@ async def test_changefeed_schema_reconciliation_and_publish_many_order(
         assert len(notify.published[2][1]) <= MAX_NOTIFY_BYTES
 
         async with enter_context(mode, cfg.provide_session()) as drv:
-            indexes = await settle(mode, drv.data_dictionary.get_indexes(drv, table=table_name))
+            indexes = await settle(mode, cast("Any", drv).data_dictionary.get_indexes(drv, table=table_name))
         assert any(row.get("index_name") == f"idx_{table_name}_channel_status" for row in indexes)
 
         msg0 = await settle(mode, backend.dequeue("ch_a", 0.0))
@@ -305,31 +283,27 @@ async def test_changefeed_schema_reconciliation_and_publish_many_order(
         await settle(mode, backend.shutdown())
 
 
-async def test_changefeed_table_queue_publish_many_preserves_order(tmp_path: Path) -> None:
+async def test_changefeed_table_queue_publish_many_preserves_order(
+    mode: Literal["sync", "async"],
+    tmp_path: Path,
+) -> None:
     """Table-queue-only publish_many batches through native TableEventQueue in input order."""
-    sync_cfg = SQLiteSyncConfig(connection_config={"database": str(tmp_path / "tbl_sync.db")})
-    sync_backend = ChangeFeedSyncEventsBackend(queue_store=SQLiteEventQueueStore(sync_cfg))
+    config_cls = SQLiteSyncConfig if mode == "sync" else SQLiteAsyncConfig
+    backend_cls = ChangeFeedSyncEventsBackend if mode == "sync" else ChangeFeedAsyncEventsBackend
+    cfg = config_cls(connection_config={"database": str(tmp_path / f"tbl_{mode}.db")})
+    backend = backend_cls(queue_store=SQLiteEventQueueStore(cfg))
+    values = (1, 2) if mode == "sync" else (10, 20)
     try:
-        sync_ids = sync_backend.publish_many([("jobs", {"i": 1}, None), ("jobs", {"i": 2}, None)])
-        assert len(sync_ids) == 2
-        m1 = sync_backend.dequeue("jobs", 0.0)
-        m2 = sync_backend.dequeue("jobs", 0.0)
-        assert m1 is not None and m1.event_id == sync_ids[0] and m1.payload == {"i": 1}
-        assert m2 is not None and m2.event_id == sync_ids[1] and m2.payload == {"i": 2}
+        ids = await settle(
+            mode, backend.publish_many([("jobs", {"i": values[0]}, None), ("jobs", {"i": values[1]}, None)])
+        )
+        assert len(ids) == 2
+        m1 = await settle(mode, backend.dequeue("jobs", 0.0))
+        m2 = await settle(mode, backend.dequeue("jobs", 0.0))
+        assert m1 is not None and m1.event_id == ids[0] and m1.payload == {"i": values[0]}
+        assert m2 is not None and m2.event_id == ids[1] and m2.payload == {"i": values[1]}
     finally:
-        sync_backend.shutdown()
-
-    async_cfg = SQLiteAsyncConfig(connection_config={"database": str(tmp_path / "tbl_async.db")})
-    async_backend = ChangeFeedAsyncEventsBackend(queue_store=SQLiteEventQueueStore(async_cfg))
-    try:
-        async_ids = await async_backend.publish_many([("jobs", {"i": 10}, None), ("jobs", {"i": 20}, None)])
-        assert len(async_ids) == 2
-        am1 = await async_backend.dequeue("jobs", 0.0)
-        am2 = await async_backend.dequeue("jobs", 0.0)
-        assert am1 is not None and am1.event_id == async_ids[0] and am1.payload == {"i": 10}
-        assert am2 is not None and am2.event_id == async_ids[1] and am2.payload == {"i": 20}
-    finally:
-        await async_backend.shutdown()
+        await settle(mode, backend.shutdown())
 
 
 async def test_sqlspec_events_async_pump_survives_timeout_sync_poll_interval_and_oracle_skip_locked() -> None:
@@ -495,7 +469,6 @@ async def test_sqlspec_events_async_pump_survives_timeout_sync_poll_interval_and
     assert any("AND status = 'pending'" in q for q in executed_oracle_sql)
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_changefeed_event_backend_lifecycle(mode: Literal["sync", "async"]) -> None:
     """SQLSpec sync and async ChangeFeed backends hydrate stored spills, redeliver nacks, and clear queued work on shutdown."""
     backend_cls: dict[Literal["sync", "async"], type[Any]] = {
@@ -528,7 +501,6 @@ async def test_changefeed_event_backend_lifecycle(mode: Literal["sync", "async"]
     assert await settle(mode, backend.dequeue("other", 0)) is None
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("ceiling", "blob"), [(MAX_NOTIFY_BYTES, "x" * 9200), (512, "雪" * 200)], ids=["transport", "local"]
 )
@@ -582,7 +554,6 @@ async def test_changefeed_checkpoint_restart_and_notify_spill(
         await settle(mode, restarted.shutdown())
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(("ceiling", "size"), [(MAX_NOTIFY_BYTES, 9200), (300, 250)])
 async def test_notify_spill_requires_queue(mode: Literal["sync", "async"], ceiling: int, size: int) -> None:
     """A failed spill leaves no notification or partial batch behind."""

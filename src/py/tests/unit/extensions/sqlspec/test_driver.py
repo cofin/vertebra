@@ -652,84 +652,53 @@ async def test_concurrent_provide_session_distinct_drivers_exit_cleanup_and_arg_
     assert recorded[1][2]["isolation"] == "SERIALIZABLE"
 
 
-async def test_select_to_storage_streams_chunks_sync_and_async(tmp_path: Path) -> None:
+async def test_select_to_storage_streams_chunks_sync_and_async(
+    mode: Literal["sync", "async"],
+    tmp_path: Path,
+) -> None:
     """BaseSyncDriver and BaseAsyncDriver stream query results to storage via _select_for_storage."""
     rows = [{"id": 1, "name": "alpha"}, {"id": 2, "name": "beta"}]
     cols = ["id", "name"]
-
-    sync_native = RecordingSyncNativeDriver(rows=rows, columns=cols)
-    sync_adapter = SampleSyncAdapter(sync_native)
-    sync_dest = tmp_path / "sync_export.parquet"
-    sync_job = sync_adapter.select_to_storage("SELECT id, name FROM items", sync_dest, format_hint="parquet")
-    assert sync_dest.exists()
-    assert sync_job.telemetry.get("rows_processed") == 2
-
-    async_native = RecordingAsyncNativeDriver(rows=rows, columns=cols)
-    async_adapter = SampleAsyncAdapter(async_native)
-    async_dest = tmp_path / "async_export.parquet"
-    async_job = await async_adapter.select_to_storage(
-        "SELECT id, name FROM items",
-        async_dest,
-        format_hint="parquet",
+    native: Any = (
+        RecordingSyncNativeDriver(rows=rows, columns=cols)
+        if mode == "sync"
+        else RecordingAsyncNativeDriver(rows=rows, columns=cols)
     )
-    assert async_dest.exists()
-    assert async_job.telemetry.get("rows_processed") == 2
+    adapter: Any = SampleSyncAdapter(native) if mode == "sync" else SampleAsyncAdapter(native)
+    dest = tmp_path / f"{mode}_export.parquet"
+    job = await settle(mode, adapter.select_to_storage("SELECT id, name FROM items", dest, format_hint="parquet"))
+    assert dest.exists()
+    assert job.telemetry.get("rows_processed") == 2
 
 
-async def test_replicas_route_read_sessions_and_connections_sync_and_async() -> None:
+async def test_replicas_route_read_sessions_and_connections_sync_and_async(mode: Literal["sync", "async"]) -> None:
     """SyncAdapterConfig and AsyncAdapterConfig configure replicas and route read sessions cleanly."""
-    sync_cfg = _CustomBuildSyncConfig(
-        "sqlite:///primary.db",
-        share_pool=False,
-        replicas=["sqlite:///replica.db"],
-    )
-    assert sync_cfg.has_replicas is True
-    assert sync_cfg.is_replica is False
-    replica_sync = sync_cfg.replica_groups["default"].specs[0].config
-    assert replica_sync.is_replica is True
-    assert replica_sync.driver_config["resolved_dsn"] == "sqlite:///replica.db"
+    cfg_cls: Any = _CustomBuildSyncConfig if mode == "sync" else _CustomBuildAsyncConfig
+    adapter_cls: type[Any] = SampleSyncAdapter if mode == "sync" else SampleAsyncAdapter
+    primary_dsn = f"sqlite:///{mode}_primary.db"
+    replica_dsn = f"sqlite:///{mode}_replica.db"
+    cfg = cfg_cls(primary_dsn, share_pool=False, replicas=[replica_dsn])
+    assert cfg.has_replicas is True
+    assert cfg.is_replica is False
+    replica = cfg.replica_groups["default"].specs[0].config
+    assert replica.is_replica is True
+    assert replica.driver_config["resolved_dsn"] == replica_dsn
 
-    with sync_cfg.provide_replica_session() as replica_driver:
-        assert isinstance(replica_driver, SampleSyncAdapter)
-        assert replica_driver.connection.config["resolved_dsn"] == "sqlite:///replica.db"
-    with sync_cfg.provide_replica_connection() as replica_conn:
-        assert replica_conn.config["resolved_dsn"] == "sqlite:///replica.db"
-    routing_sync = sync_cfg.provide_routing_session()
-    routing_sync.select("SELECT 1")
-    routing_sync.execute("INSERT INTO items VALUES (1)")
-    assert replica_sync.connection_instance is not None
-    assert sync_cfg.connection_instance is not None
-    assert replica_sync.connection_instance.calls[-1][0] == "execute"
-    assert "SELECT 1" in replica_sync.connection_instance.calls[-1][1]
-    assert sync_cfg.connection_instance.calls[-1][0] == "execute"
-    assert "INSERT INTO items" in sync_cfg.connection_instance.calls[-1][1]
-    sync_cfg.close_pool()
-
-    async_cfg = _CustomBuildAsyncConfig(
-        "sqlite:///async_primary.db",
-        share_pool=False,
-        replicas=["sqlite:///async_replica.db"],
-    )
-    assert async_cfg.has_replicas is True
-    replica_async = async_cfg.replica_groups["default"].specs[0].config
-    assert replica_async.is_replica is True
-    assert replica_async.driver_config["resolved_dsn"] == "sqlite:///async_replica.db"
-
-    async with async_cfg.provide_replica_session() as async_replica_driver:
-        assert isinstance(async_replica_driver, SampleAsyncAdapter)
-        assert async_replica_driver.connection.config["resolved_dsn"] == "sqlite:///async_replica.db"
-    async with async_cfg.provide_replica_connection() as async_replica_conn:
-        assert async_replica_conn.config["resolved_dsn"] == "sqlite:///async_replica.db"
-    routing_async = async_cfg.provide_routing_session()
-    await routing_async.select("SELECT 1")
-    await routing_async.execute("INSERT INTO items VALUES (1)")
-    assert replica_async.connection_instance is not None
-    assert async_cfg.connection_instance is not None
-    assert replica_async.connection_instance.calls[-1][0] == "execute"
-    assert "SELECT 1" in replica_async.connection_instance.calls[-1][1]
-    assert async_cfg.connection_instance.calls[-1][0] == "execute"
-    assert "INSERT INTO items" in async_cfg.connection_instance.calls[-1][1]
-    await async_cfg.close_pool()
+    async with enter_context(mode, cfg.provide_replica_session()) as replica_driver:
+        assert isinstance(replica_driver, adapter_cls)
+        assert replica_driver.connection.config["resolved_dsn"] == replica_dsn
+    async with enter_context(mode, cfg.provide_replica_connection()) as replica_conn:
+        assert replica_conn.config["resolved_dsn"] == replica_dsn
+    routing = cfg.provide_routing_session()
+    await settle(mode, routing.select("SELECT 1"))
+    await settle(mode, routing.execute("INSERT INTO items VALUES (1)"))
+    assert replica.connection_instance is not None
+    assert cfg.connection_instance is not None
+    assert replica.connection_instance.calls[-1][0] == "execute"
+    assert "SELECT 1" in replica.connection_instance.calls[-1][1]
+    assert cfg.connection_instance.calls[-1][0] == "execute"
+    assert "INSERT INTO items" in cfg.connection_instance.calls[-1][1]
+    await settle(mode, cfg.close_pool())
 
 
 @pytest.mark.parametrize(
@@ -753,7 +722,6 @@ def test_normalize_last_inserted_id_matches_sqlspec_contract(
     assert BaseSyncDriver._normalize_last_inserted_id(raw_value) == expected
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("engine", ["sqlite", "duckdb"])
 async def test_native_with_cursor_yields_closed_on_exit_native_cursor(
     mode: Literal["sync", "async"],
@@ -773,7 +741,6 @@ async def test_native_with_cursor_yields_closed_on_exit_native_cursor(
         await settle(mode, native.close())
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_native_dispatch_reads_description_rowcount_and_lastrowid(mode: Literal["sync", "async"]) -> None:
     """Native sync and async dispatch populate rows_affected, RETURNING data, and zero-row column_names."""
     native_cls, cfg, adapter_cls = EMBEDDED_NATIVE_DRIVERS[(mode, "sqlite")]
@@ -796,7 +763,6 @@ async def test_native_dispatch_reads_description_rowcount_and_lastrowid(mode: Li
         await settle(mode, native.close())
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("engine", ["sqlite", "duckdb"])
 async def test_native_execute_many_reports_engine_rowcount(
     mode: Literal["sync", "async"],
@@ -826,7 +792,6 @@ async def test_native_execute_many_reports_engine_rowcount(
         await settle(mode, native.close())
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_native_cursor_errors_map_to_sqlspec_exceptions(mode: Literal["sync", "async"]) -> None:
     """Native sync and async cursor errors map to sqlspec.exceptions preserving the native exception as __cause__."""
     native_cls, cfg, adapter_cls = EMBEDDED_NATIVE_DRIVERS[(mode, "sqlite")]
@@ -846,7 +811,6 @@ async def test_native_cursor_errors_map_to_sqlspec_exceptions(mode: Literal["syn
         await settle(mode, native.close())
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_native_driver_reuses_one_exception_handler(mode: Literal["sync", "async"]) -> None:
     """Every BaseSyncDriver and BaseAsyncDriver reuses one exception handler clearing pending errors across calls."""
     native_cls, cfg, adapter_cls = EMBEDDED_NATIVE_DRIVERS[(mode, "sqlite")]
@@ -1058,7 +1022,6 @@ def test_sqlspec_adapter_configs_reject_invalid_connector_retry_features(
         config_cls(base_url, share_pool=False, driver_features=bad_features)
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     "driver_classes",
     [
@@ -1217,71 +1180,52 @@ for probe, expected_install, expected_pkg in probes:
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
-async def test_adapter_config_create_connection_is_decoupled_from_provide_pool(tmp_path: Path) -> None:
+async def test_adapter_config_create_connection_is_decoupled_from_provide_pool(
+    mode: Literal["sync", "async"],
+    tmp_path: Path,
+) -> None:
     """`create_connection()` returns a fresh standalone driver without mutating `connection_instance` or `_SHARED_POOL_REFS`."""
-    db_file = tmp_path / "decoupled.sqlite"
-    sync_cfg = SQLiteSyncConfig(database=str(db_file), share_pool=True)
-    sync_conn_a = sync_cfg.create_connection()
-    sync_conn_b = sync_cfg.create_connection()
+    db_file = tmp_path / f"decoupled_{mode}.sqlite"
+    cfg_cls: Any = SQLiteSyncConfig if mode == "sync" else SQLiteAsyncConfig
+    cfg = cfg_cls(database=str(db_file), share_pool=True)
+    conn_a = await settle(mode, cfg.create_connection())
+    conn_b = await settle(mode, cfg.create_connection())
     try:
-        assert sync_conn_a is not sync_conn_b
-        assert sync_cfg.connection_instance is None
-        assert _AdapterLifecycleMixin._shared_native_refcount(sync_conn_a) == 0
-        assert _AdapterLifecycleMixin._shared_native_refcount(sync_conn_b) == 0
+        assert conn_a is not conn_b
+        assert cfg.connection_instance is None
+        assert _AdapterLifecycleMixin._shared_native_refcount(conn_a) == 0
+        assert _AdapterLifecycleMixin._shared_native_refcount(conn_b) == 0
     finally:
-        sync_conn_a.close()
-        sync_conn_b.close()
-
-    async_cfg = SQLiteAsyncConfig(database=str(db_file), share_pool=True)
-    async_conn_a = await async_cfg.create_connection()
-    async_conn_b = await async_cfg.create_connection()
-    try:
-        assert async_conn_a is not async_conn_b
-        assert async_cfg.connection_instance is None
-        assert _AdapterLifecycleMixin._shared_native_refcount(async_conn_a) == 0
-        assert _AdapterLifecycleMixin._shared_native_refcount(async_conn_b) == 0
-    finally:
-        await async_conn_a.close()
-        await async_conn_b.close()
+        await settle(mode, conn_a.close())
+        await settle(mode, conn_b.close())
 
 
-async def test_adapter_config_shared_pool_gc_finalizer_and_detach(tmp_path: Path) -> None:
+async def test_adapter_config_shared_pool_gc_finalizer_and_detach(
+    mode: Literal["sync", "async"],
+    tmp_path: Path,
+) -> None:
     """GC finalizers release unclosed `share_pool=True` references and detach cleanly on explicit `close_pool()`."""
-    sync_db = tmp_path / "gc_sync.sqlite"
-    sync_cfg_1: Any = SQLiteSyncConfig(database=str(sync_db), share_pool=True)
-    sync_cfg_2: Any = SQLiteSyncConfig(database=str(sync_db), share_pool=True)
-    shared_sync = sync_cfg_1.provide_pool()
-    assert sync_cfg_2.provide_pool() is shared_sync
-    assert _AdapterLifecycleMixin._shared_native_refcount(shared_sync) == 2
+    db_file = tmp_path / f"gc_{mode}.sqlite"
+    cfg_cls: Any = SQLiteSyncConfig if mode == "sync" else SQLiteAsyncConfig
+    cfg_1: Any = cfg_cls(database=str(db_file), share_pool=True)
+    cfg_2: Any = cfg_cls(database=str(db_file), share_pool=True)
+    shared = await settle(mode, cfg_1.provide_pool())
+    assert await settle(mode, cfg_2.provide_pool()) is shared
+    assert _AdapterLifecycleMixin._shared_native_refcount(shared) == 2
 
-    del sync_cfg_1
+    del cfg_1
     gc.collect()
-    assert _AdapterLifecycleMixin._shared_native_refcount(shared_sync) == 1
+    if mode == "async":
+        await asyncio.sleep(0)
+    assert _AdapterLifecycleMixin._shared_native_refcount(shared) == 1
 
-    sync_cfg_2.close_pool()
-    assert _AdapterLifecycleMixin._shared_native_refcount(shared_sync) == 0
-    del sync_cfg_2
+    await settle(mode, cfg_2.close_pool())
+    assert _AdapterLifecycleMixin._shared_native_refcount(shared) == 0
+    del cfg_2
     gc.collect()
-    assert _AdapterLifecycleMixin._shared_native_refcount(shared_sync) == 0
-
-    async_db = tmp_path / "gc_async.sqlite"
-    async_cfg_1: Any = SQLiteAsyncConfig(database=str(async_db), share_pool=True)
-    async_cfg_2: Any = SQLiteAsyncConfig(database=str(async_db), share_pool=True)
-    shared_async = await async_cfg_1.provide_pool()
-    assert await async_cfg_2.provide_pool() is shared_async
-    assert _AdapterLifecycleMixin._shared_native_refcount(shared_async) == 2
-
-    del async_cfg_1
-    gc.collect()
-    await asyncio.sleep(0)
-    assert _AdapterLifecycleMixin._shared_native_refcount(shared_async) == 1
-
-    await async_cfg_2.close_pool()
-    assert _AdapterLifecycleMixin._shared_native_refcount(shared_async) == 0
-    del async_cfg_2
-    gc.collect()
-    await asyncio.sleep(0)
-    assert _AdapterLifecycleMixin._shared_native_refcount(shared_async) == 0
+    if mode == "async":
+        await asyncio.sleep(0)
+    assert _AdapterLifecycleMixin._shared_native_refcount(shared) == 0
 
 
 class _WeakReferenceableConn:
@@ -1849,24 +1793,23 @@ async def test_enterprise_async_sqlspec_session_raises_missing_dependency(
         reset_dependency_cache(module_name)
 
 
-async def test_sqlspec_bases_reuse_one_exception_handler() -> None:
+async def test_sqlspec_bases_reuse_one_exception_handler(mode: Literal["sync", "async"]) -> None:
     """Verify BaseSyncDriver and BaseAsyncDriver reuse a single exception handler instance across calls."""
     pytest.importorskip("sqlspec")
-    from vertebra.extensions.sqlspec.driver import BaseSyncDriver
-
-    sync_native = SyncSQLiteDriver(SQLiteConfig(path=":memory:"))
-    async_native = AsyncSQLiteDriver(SQLiteConfig(path=":memory:"))
+    native: SyncSQLiteDriver | AsyncSQLiteDriver
+    driver: BaseSyncDriver | BaseAsyncDriver
+    if mode == "sync":
+        native = SyncSQLiteDriver(SQLiteConfig(path=":memory:"))
+        driver = BaseSyncDriver(native)
+    else:
+        native = AsyncSQLiteDriver(SQLiteConfig(path=":memory:"))
+        driver = BaseAsyncDriver(native)
     try:
-        sync_driver = BaseSyncDriver(sync_native)
-        async_driver = BaseAsyncDriver(async_native)
-        assert sync_driver.handle_database_exceptions() is sync_driver.handle_database_exceptions()
-        assert async_driver.handle_database_exceptions() is async_driver.handle_database_exceptions()
+        assert driver.handle_database_exceptions() is driver.handle_database_exceptions()
     finally:
-        sync_native.close()
-        await async_native.close()
+        await settle(mode, native.close())
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("override_style", [None, ParameterStyle.NUMERIC])
 async def test_base_drivers_resolve_direct_statement_config_and_folded_helpers(
     mode: Literal["sync", "async"],
@@ -2080,7 +2023,6 @@ async def test_native_projections(mode: Literal["sync", "async"], engine: str) -
         await settle(mode, driver.close())
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_projection_status_binds(mode: Literal["sync", "async"]) -> None:
     native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, "sqlite"]
     driver = adapter(native(config))
@@ -2097,7 +2039,6 @@ async def test_projection_status_binds(mode: Literal["sync", "async"]) -> None:
         await settle(mode, driver.close())
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_projection_fallback(mode: Literal["sync", "async"]) -> None:
     native, adapter = (
         (RecordingSyncNativeDriver, SampleSyncAdapter)
@@ -2151,14 +2092,13 @@ def test_storage_pipeline_lifetime(driver_cls: Any, monkeypatch: pytest.MonkeyPa
     assert driver._storage_pipeline() is not first
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_released_session_cannot_project(mode: Literal["sync", "async"]) -> None:
     factory = SQLiteSyncConfig if mode == "sync" else SQLiteAsyncConfig
     config = factory(path=":memory:", share_pool=False)
     try:
-        async with enter_context(mode, config.provide_session()) as session:
+        async with enter_context(mode, cast("Any", config.provide_session())) as session:
             await settle(mode, session.execute("CREATE TABLE docs(id INTEGER)"))
-        async with enter_context(mode, config.provide_session()) as current:
+        async with enter_context(mode, cast("Any", config.provide_session())) as current:
             for options in (
                 {"return_format": "json_bytes"},
                 {"return_format": "msgpack_bytes"},
@@ -2175,7 +2115,6 @@ async def test_released_session_cannot_project(mode: Literal["sync", "async"]) -
         await settle(mode, config.close())
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_observed_projection_keeps_json_and_text_distinct(mode: Literal["sync", "async"]) -> None:
     native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, "sqlite"]
     events: list[StatementEvent] = []
@@ -2197,7 +2136,6 @@ async def test_observed_projection_keeps_json_and_text_distinct(mode: Literal["s
         await settle(mode, driver.close())
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("observed", [False, True])
 async def test_sqlite_json_numeric_affinity(mode: Literal["sync", "async"], observed: bool) -> None:
     """SQLite may store valid JSON numbers as native integers or reals."""
@@ -2223,7 +2161,6 @@ async def test_sqlite_json_numeric_affinity(mode: Literal["sync", "async"], obse
         await settle(mode, driver.close())
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_observed_duckdb_wire_matches_native_encoding(mode: Literal["sync", "async"]) -> None:
     """Statement observers see row counts without changing any DuckDB cell representation."""
     native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, "duckdb"]
@@ -2330,7 +2267,6 @@ async def test_observed_wire_reports_write_count(mode: Literal["sync", "async"],
         await settle(mode, driver.close())
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_observed_wire_respects_lazy_transactions(mode: Literal["sync", "async"]) -> None:
     """A projected write runs inside SQLSpec’s transaction and can be rolled back."""
     native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, "sqlite"]
@@ -2352,7 +2288,6 @@ async def test_observed_wire_respects_lazy_transactions(mode: Literal["sync", "a
     assert [event.operation for event in events] == ["DDL", "INSERT", "SELECT"]
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_observed_wire_respects_custom_results(mode: Literal["sync", "async"]) -> None:
     """A subclass can replace the selected data on every call."""
     native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, "sqlite"]
