@@ -201,6 +201,6 @@ Provenance sources: [^src-cli-build-py], [^src-tools-pgo-init-py], [^src-makefil
 [^src-bundler-wheel-manifest]: `src/rs/vertebra-bundler/pyproject.toml` — Bundler wheel source ownership.
 [^src-wheel-verify-py]: `tools/scripts/_wheel_verify.py` — Shared wheel and sdist ownership verifier.
 [^src-verify-wheels-py]: `tools/scripts/verify_wheels.py` — Table-driven companion and standalone wheel isolation verifier.
-[^src-check-package-metadata]: `tools/scripts/check_package_metadata.py::find_metadata_problems` — PEP 639 metadata and `maturin>=1.12,<2` validator across all 18 pyprojects.
+[^src-check-package-metadata]: `tools/scripts/check_package_metadata.py::find_metadata_problems` — Manifest field and `maturin>=1.12,<2` checks across all 18 manifests.
 [^src-build-ci-wheels]: `tools/scripts/build_ci_wheels.py::stage_wheel_binaries` — Recursive nested native extension staging for CI wheels.
 [^src-import-map]: `src/py/vertebra/build/import_map.py::ImportMapGenerator.sync_wheel_client` — Wheel client `package.json` sync emitting `"sideEffects": False` for Bun worker tree-shaking.

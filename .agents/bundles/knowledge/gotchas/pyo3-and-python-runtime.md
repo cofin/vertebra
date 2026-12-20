@@ -283,5 +283,5 @@ A target-built executable embeds a digest-verified Python runtime and wheel set.
 [^wire-submit]: `src/rs/vertebra-py/src/transport/submit.rs::submit_batch_raw` — Batch response handoff.
 [^extension-builds]: `Makefile` — Companion extension inventory, build commands and wheel checks.
 [^src-storage-it-engine]: `src/rs/vertebra-storage/tests/it/engine.rs::test_pyo3_sync_and_async_streaming_multipart_conditional_pagination_and_rename` — Synthetic parent module registration for pure-Rust PyO3 integration tests without `_vertebra`.
-[^src-check-package-metadata]: `tools/scripts/check_package_metadata.py::find_metadata_problems` — PEP 639 Core Metadata 2.4 and `maturin>=1.12,<2` enforcement across all 18 manifests.
+[^src-check-package-metadata]: `tools/scripts/check_package_metadata.py::find_metadata_problems` — Manifest field and `maturin>=1.12,<2` checks across all 18 manifests.
 [^src-import-map]: `src/py/vertebra/build/import_map.py::ImportMapGenerator.sync_wheel_client` — Wheel client `package.json` `"sideEffects": False` for Bun worker tree-shaking.
