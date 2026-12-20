@@ -120,8 +120,8 @@ sources:
 
 <!-- truth: start -->
 - No module under `src/py/vertebra` outside `utils/serializers/` calls `msgspec.json.encode`, `msgspec.json.decode`, `msgspec.msgpack.encode`, `msgspec.msgpack.decode`, `json.dumps`, `json.loads`, or `orjson`.
-- With `msgspec>=0.23.0`, JSON and MessagePack use thread-local encoder pools keyed by `(enc_hook, decimal_format, uuid_format)`. Typed decoder tables publish copy-on-write snapshots [^codec-pool][^json-codec].
-- `vertebra.utils.{text,humanize,uuids}` bind directly to mandatory compiled Rust functions in `vertebra._vertebra` (`vertebra-core::{text,id}`) and stdlib `uuid` without pure-Python `_py_*` fallback tables or `_load_uuid_utils` test hooks, and `import_optional` fast-paths `sys.modules.get(module_name)` hits before probing `module_available`.
+- With `msgspec>=0.23.0`, JSON and MessagePack bind thread-local `Encoder` instances directly (keyed by `(enc_hook, decimal_format, uuid_format)`), and `encode_json_bytes` fast-paths `dict`, `list`, and `msgspec.Struct` inputs directly past Pydantic attribute probes. Typed decoder tables publish copy-on-write snapshots [^codec-pool][^json-codec].
+- `vertebra.utils.{text,humanize,uuids}` re-export mandatory compiled Rust functions directly from `vertebra._vertebra` (`vertebra-core::{text,id}`) and stdlib `uuid` without wrapper overhead, pure-Python `_py_*` fallback tables, or `_load_uuid_utils` test hooks, and `import_optional` fast-paths `sys.modules.get(module_name)` hits before probing `module_available`.
 - `BaseStruct` and `FrozenBaseStruct` inherit `gc=True`. Set `gc=False` only after checking that all fields hold primitives or acyclic values. A frozen struct can still contain a mutable container that points back to it [^gc-bases].
 - `async_` dispatches to `SyncPool.default()` only when `sys._is_gil_enabled()` returns `False`, and `SyncPool`, `CapacityLimiter`, and `PortalManager` rebuild their executor, semaphores, or provider when `os.getpid()` changes.
 - `vertebra.utils.config_tools` reads `[tool.vertebra]` (falling back to `[tool.vtb]`) and `vertebra.telemetry.LoggingConfig` reads `[tool.vertebra.logging]`.
@@ -140,7 +140,7 @@ sources:
 | Function | Behavior |
 |---|---|
 | `encode_json(data, *, as_bytes=False)` | Returns `str` (or `bytes` with `as_bytes=True`), typed with overloads. |
-| `encode_json_bytes(data)` | Returns UTF-8 `bytes`. Use it on hot paths and before writing to sockets, queues, or stores. |
+| `encode_json_bytes(data)` | Returns UTF-8 `bytes` via direct thread-local `Encoder` binding, bypassing Pydantic attribute checks for `dict`, `list`, and `msgspec.Struct` inputs. Use it on hot paths and before writing to sockets, queues, or stores. |
 | `encode_json_into(data, buffer, offset=0)` | `msgspec` `Encoder.encode_into` into a caller-owned `bytearray` with zero stdlib fallback. |
 | `decode_json(data, *, decode_bytes=True, type=Any)` | Passes `Buffer \| str` directly to msgspec. With `decode_bytes=False` it returns a `bytes` input unchanged. |
 | `format_json(value, *, indent=2)` | Pretty-prints with `msgspec.json.format`. |

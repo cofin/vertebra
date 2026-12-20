@@ -58,8 +58,8 @@ sources:
     resource: repo:src/rs/vertebra-py/src/transport/capture.rs::TestResponseSink
     title: Native test sink
   - id: type-cache
-    resource: repo:src/py/vertebra/server/responses/coercion.py::_cached_return_kind
-    title: Return type classification
+    resource: repo:src/py/vertebra/server/responses/coercion.py::_classify_return_type
+    title: Return type classification via CopyOnWriteBoundedCache
   - id: src-server-worker-py
     resource: repo:src/py/vertebra/server/worker/runner.py
     title: "Python implementation module (src/py/vertebra/server/worker/runner.py)"
@@ -150,7 +150,7 @@ sources:
 
 <!-- truth: start -->
 - `Worker` and `BatchDispatchPlan` execute `RequestBatch` snapshots via single-pass `all_sync_native`/`native_only` dispatch, `SyncPool` / worker thread offloads, `EventLoopPool` async shards, progressive stream frames (`submit_stream_frame`), Rust-driven ASGI/RSGI/WSGI mounts, and `MountedAppRunner` for `"vertebra"` mounts; lazy mount import, ASGI lifespan, and RSGI `__rsgi_init__` failures raise `WorkerStartupError` (exit code `78`).
-- Every catch block in `dispatch/batch.py`, `responses/coercion.py`, and `Worker._process_native_batch` routes through `handle_exception_sync` / `handle_exception_async` in `dispatch/exceptions.py` with a frozen `ExceptionDispatchContext` (`exception_handlers`, `after_exception`, `before_send`, `debug`, `error_handler`, `type_encoders`). `Worker` builds the context only from `Vertebra` apps, and `compile_handler_table` pre-merges route-level handlers onto each `HandlerSpec.exception_context` at startup.
+- Every catch block in `dispatch/batch.py`, `responses/coercion.py`, and `Worker._process_native_batch` routes through `handle_exception_sync` / `handle_exception_async` in `dispatch/exceptions.py` with a frozen `ExceptionDispatchContext` (`exception_handlers`, `after_exception`, `before_send`, `observation_before_send`, `debug`, `error_handler`, `type_encoders`). Hooks tagged with `mark_observation_before_send` keep `drive_native_batch` and batched `submit_batch_raw` enabled. `Worker` builds the context only from `Vertebra` apps, and `compile_handler_table` pre-merges route-level handlers onto each `HandlerSpec.exception_context` at startup.
 - `classify_exception_logging` is the single source of truth for logging on `vertebra.server.exceptions`, and each failure logs at most once: nothing for `WebSocketException`, for `HTTPException` below 500, or for handler-mapped responses below 500; one summary line for handler-mapped responses at 500 or above (a traceback when the handler is marked by `log_traceback_opt_in`); a traceback for unhandled `HTTPException` at 500 or above, unmapped crashes, and failures inside an exception handler.
 - `compile_handler_spec` precompiles guards into `_GuardPlan` / `_GuardArg` bindings (`request`, `route`, `state`, `app`, `security_context`, `principal`, parameter markers, and `app`- or `request`-scoped DI), so dispatch does no per-request signature inspection; other scopes raise `DIScopeError` at compile time. `_AsyncErrorStub(request_id, method, path)` carries request metadata across `await` without retaining the `BatchSnapshot`.
 - `loops.py` resolves `LoopBackend` (`auto`, `uvloop`, `winloop`, `rloop`, `zuvloop`, `asyncio`) via `_LOOP_BACKEND_SPECS` (`winloop` on `win32`; `uvloop` on `posix`; `zuvloop` on all platforms; `rloop` on `posix`), and `routing/compiled.py` defines `CompiledRouteBase`, canonical `__vertebra_fastpath__` helpers, and lazy `RouteDispatchProvider` adapters (`CompiledHandlerPlan`, `QueryParamSpec`).
@@ -158,7 +158,7 @@ sources:
 - The worker resolves the mount tree once, starts lifespans parents first, and serves each mounted `Vertebra` app through a `MountedAppRunner` that matches with the native PyO3 `Router` and resolves middleware with offload off. `wrap_mount_runners` wraps ASGI, RSGI, and WSGI runners in `MiddlewareMountRunner` only when the root has Python middleware left after dropping `rust_offloaded` classes, so mounts under a root without it keep their native batch drivers and add only the prefix lookup [^src-server-worker-py]. Details live in [Mounted Vertebra Apps in the Worker](mounted-vertebra-apps.md).
 - `vertebra.supervisor` publicly exports `EmbeddedPythonRuntime`, `run_supervisor`, `build_server_command`, `find_server_binary`, `find_repo_root`, `is_packaged_server_binary`, and `worker_main`; `vertebra.server.platform` provides `CgroupQuota`, `LameDuckController`, `HealthProbeServer`, `ZPagesRegistry`, `PlatformAdapter`, and `SHMAllocationPolicy`, while `vertebra.server.gil_audit` provides `GilAuditReport`.
 - `server/mounts/middleware.py` orchestrates middleware around native protocol hooks [^worker-middleware]. `AsgiStreamChannel` bounds outstanding ASGI data. `WsgiMountCapture` collects WSGI output and `RsgiMountProtocol` handles RSGI response calls [^asgi-mount][^wsgi-mount][^rsgi-mount].
-- `dispatch_batch` submits natively. Tests attach a `TestResponseSink` instead of injecting a submission callback. The `server/responses/` package owns coercion and media rendering [^sink-capture][^type-cache].
+- `dispatch_batch` submits natively. Tests attach a `TestResponseSink` instead of injecting a submission callback. The `server/responses/` package owns coercion and media rendering, classifying return types via `_classify_return_type` over a lock-free `CopyOnWriteBoundedCache` [^sink-capture][^type-cache].
 <!-- truth: end -->
 
 [`vertebra.server`](../../../../../src/py/vertebra/server/__init__.py) and [`vertebra.supervisor`](../../../../../src/py/vertebra/supervisor/__init__.py) host the embedded and multi-process Python worker loops, `uvloop`/`winloop`/`rloop`/`zuvloop` event-loop management, lazy import-string mounts, lazy `RouteDispatchProvider` framework adapters, and inline vectorized batch execution. They also host the Rust C-API `PyIter_Send` ASGI 3.0 and RSGI 1.6 drivers, adaptive Rust-pooled PEP 3333 WSGI adapters, container platform primitives, and process launch utilities.
@@ -232,4 +232,4 @@ sources:
 [^wsgi-mount]: `src/rs/vertebra-py/src/wsgi/runner/mount.rs::WsgiMountCapture` — WSGI capture and iterator cleanup.
 [^rsgi-mount]: `src/rs/vertebra-py/src/rsgi/mount.rs::RsgiMountProtocol` — RSGI mount response adapter.
 [^sink-capture]: `src/rs/vertebra-py/src/transport/capture.rs::TestResponseSink` — Native test sink.
-[^type-cache]: `src/py/vertebra/server/responses/coercion.py::_cached_return_kind` — Return type classification.
+[^type-cache]: `src/py/vertebra/server/responses/coercion.py::_classify_return_type` — Return type classification via `CopyOnWriteBoundedCache`.

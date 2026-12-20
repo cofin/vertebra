@@ -25,7 +25,7 @@ verified:
 sources:
   - id: pkg-json
     resource: repo:src/ts/vertebra-client/package.json
-    title: "Package manifest with version 0.12.0, 19 exports, peer dependencies, and zero runtime dependencies"
+    title: "Package manifest with version 0.12.0, 24 exports, peer dependencies, and zero runtime dependencies"
   - id: tsup-config
     resource: repo:src/ts/vertebra-client/tsup.config.ts
     title: "ESM-only tsup build configuration with sourcemap disabled"
@@ -148,22 +148,22 @@ sources:
     title: "Vite virtual manifest plugin with abortable polling, route maps, and generateManifestTypes"
   - id: frontend-assets-py
     resource: repo:src/py/vertebra/framework/frontend/assets.py::_FALLBACK_CLIENT_SUBPATHS
-    title: "Authoritative 19-entry @vertebra/client subpath export fallback table"
+    title: "Authoritative 24-entry @vertebra/client subpath export fallback table"
   - id: doc-bundler-sdk
     resource: repo:.agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md
-    title: "Frontend domain guide aligned with all 19 @vertebra/client exports"
+    title: "Frontend domain guide aligned with all 24 @vertebra/client exports"
 ---
 
 # TypeScript Client SDK Limitations
 
 <!-- truth: start -->
-- `@vertebra/client` (`0.12.0`, zero runtime dependencies, ESM-only, `19` exports: `.` plus `18` subpaths) leaves MessagePack, Arrow decoding, and peer frameworks to callers [^pkg-json] [^tsup-config] [^frontend-assets-py] [^doc-bundler-sdk].
+- `@vertebra/client` (`0.12.0`, zero runtime dependencies, ESM-only, `24` exports: `.` plus `23` subpaths including granular `./agent/{mcp,a2a,a2ui,stream,workflow}` entries) leaves MessagePack, Arrow decoding, and peer frameworks to callers, and `src/webmcp.ts` imports `./agent/mcp` directly so `dist/webmcp.js` tree-shakes unused agent modules [^pkg-json] [^tsup-config] [^webmcp-ts] [^frontend-assets-py] [^doc-bundler-sdk].
 - `HttpClient` retries only replayable bodies on `GET`/`HEAD`, non-blank `Idempotency-Key`, or explicit `retry: true`, integrates optional `csrf`, and shares true-LRU `BoundedKeySet` (`1024` capacity) with `SseClient` and `WebSocketClient` [^client-ts] [^csrf-ts] [^lru-set-ts].
 - `ApexOfflineOutbox` is memory-only (`maxCapacity = 512`, FIFO eviction, serialized `flush()` with `ApexConflictError` on `409`/`412`), and `ApexRegion` parses `<vertebra-island>` tags with regexes without DOM mounting or hydration [^apex-ts].
 - `AgentStreamClient` supports `headers`, `credentials`, `csrf`, `timeoutMs`, and SSE metadata while omitting `tokenProvider`, auto-reconnect, and custom paths; `WorkflowLiveSubscriber` is read-only over its private `LiveStateClient` [^agent-stream-ts] [^agent-workflow-ts].
 - `A2UISurfaceStore` enforces `maxSurfaces=64`, `maxComponentsPerSurface=1024`, protocol version `1.0`, and bounded DAG projection (`4096` nodes / depth `64`), while omitting transport wiring, component deletion, prop schema checks, `@checks` evaluation, and `children.template`; `renderNodeToHtml` renders 9 static components without action or input attributes [^a2ui-store-ts] [^a2ui-render-ts] [^a2ui-pointer-ts] [^a2ui-types-ts].
 - `ACPClient` validates protocol version `1`, session `agentCapabilities`, and caps pending `session/update` notifications (`256` slots, `5s` timeout), while dropping non-`session/update` notifications, non-`select` config options, and relying on caller-supplied `fs/*` and `terminal/*` handlers [^acp-client-ts] [^acp-reverse-rpc-ts] [^acp-parsers-ts] [^acp-types-ts].
-- `LiveStateClient` detects 32-bit FNV-1a collisions, rejects unknown `fieldId` and unsolicited replacement snapshots, and uses a memory-only `OfflineDeltaQueue` (default `256`); `ArrowStreamClient` checks 6-byte `ARROW1` + 2 zero pad bytes or `0xffffffff` without decoding Arrow tables or exposing timeout/retry/auth/CSRF options [^live-ts] [^arrow-ts].
+- `LiveStateClient` detects 32-bit FNV-1a collisions, rejects unknown `fieldId` and unsolicited replacement snapshots, and uses a memory-only `OfflineDeltaQueue` (default `256`); `ArrowStreamClient` checks 6-byte `ARROW1` + 2 zero pad bytes or `0xffffffff` with request header/signal/credentials hooks without bundling an Arrow Table decoder [^live-ts] [^arrow-ts].
 - All four framework adapters (`react`, `vue`, `svelte`, `angular`) share per-provider scoped `QueryCache` (`createQueryCache()`, no global singleton), allowlisted public `GET` `dehydrate`/`hydrate` transfer, and browser-guarded realtime bindings (`Subscription`, `Sse`, `LiveState`, `ACP`) [^react-cache-ts] [^query-transfer-ts] [^realtime-binding-ts] [^react-ts] [^vue-ts] [^svelte-ts] [^angular-ts].
 - Remaining adapter limits: React `useQuery` omits `select`, `placeholderData`/`initialData`, polling, focus/reconnect refetch, and stale-while-revalidate; Vue, Svelte, and Angular mutations do not auto-invalidate the cache; Svelte function `input`/`enabled` callbacks without a `Readable` store do not auto-track reactive updates; `initHtmx` omits JSON form serialization and `hx-sse`/`hx-ws` helpers; `vitePlugin` omits automatic `.d.ts` disk emission, poll timeout, `handleHotUpdate` debounce, `server.proxy`, auth headers, and `import.meta.hot` [^react-ts] [^vue-ts] [^svelte-ts] [^angular-ts] [^htmx-ts] [^vite-ts].
 - Browser APIs constrain `EventSource` (GET-only, no custom headers, no `retry:` read access), `WebSocket` (no custom `Authorization` header), `CSRF` (cannot read `HttpOnly` cookies), `WebMCP` (experimental `modelContext`), and `WebAssembly` (no fuel preemption or `memory.grow()` cap hook) [^sse-ts] [^ws-ts] [^csrf-ts] [^webmcp-ts] [^wasm-ts].
@@ -227,7 +227,7 @@ This chapter documents verified remaining support boundaries, intentional design
 
 ### Arrow (`src/arrow.ts`)
 
-- **No Arrow Table decoder or resilience options**: `ArrowStreamClient.fetchBytes` buffers via `response.arrayBuffer()` while `streamChunks` / `fetchStream` buffer split prefix chunks, validate `content-type`, and yield raw `Uint8Array` chunks without decoding Arrow Tables [^arrow-ts]. `ARROW_FILE_MAGIC` is the 6-byte `ARROW1` sequence; `hasIpcHeader` validates all 6 magic bytes plus 2 zero padding bytes (`bytes[6] === 0 && bytes[7] === 0`) or leading `0xffffffff` with non-negative int32 length, without validating full message framing or footers. Omits timeout, retry, auth, and CSRF options, and throws plain `Error` [^arrow-ts].
+- **No Arrow Table decoder**: `ArrowStreamClient.fetchBytes` buffers via `response.arrayBuffer()` while `streamChunks` / `fetchStream` buffer split prefix chunks, validate `content-type`, support request headers, `AbortSignal`, and credentials hooks, and yield raw `Uint8Array` chunks without decoding Arrow Tables [^arrow-ts]. `ARROW_FILE_MAGIC` is the 6-byte `ARROW1` sequence; `hasIpcHeader` validates all 6 magic bytes plus 2 zero padding bytes (`bytes[6] === 0 && bytes[7] === 0`) or leading `0xffffffff` with non-negative int32 length, without validating full message framing or footers [^arrow-ts].
 
 ### CSRF (`src/csrf.ts`)
 
@@ -266,12 +266,12 @@ This chapter documents verified remaining support boundaries, intentional design
 
 ### Additional SDK Modules (`src/wasm.ts`, `src/telemetry.ts`)
 
-- **`WASMClient` (`src/wasm.ts`)**: Supports `memoryAbi: "borrowed" | "owned-v1"` (`owned-v1` copies output and frees distinct guest allocations via `free(ptr, size)` in `finally`), unsigned 32-bit pointer/length unpacking, `assertMemoryRange` enforcement on `callJson`/`callMsgpack`, and detached-buffer-safe `.slice()` copies. The default `"borrowed"` ABI does not call `free` (assuming a guest arena), `instantiateStreaming` compares `content-type === "application/wasm"` literally, and browser WebAssembly cannot enforce `maxMemoryPages` mid-execution during guest `memory.grow()` [^wasm-ts].
+- **`WASMClient` (`src/wasm.ts`)**: Supports `memoryAbi: "borrowed" | "owned-v1"` (`owned-v1` copies output and frees distinct guest allocations via `free(ptr, size)` in `finally`; `"borrowed"` also invokes guest `free(ptr, size)` when exported), unsigned 32-bit pointer/length unpacking, `assertMemoryRange` enforcement on `callJson`/`callMsgpack`, and detached-buffer-safe `.slice()` copies. `instantiateStreaming` compares `content-type === "application/wasm"` literally, and browser WebAssembly cannot enforce `maxMemoryPages` mid-execution during guest `memory.grow()` [^wasm-ts].
 - **`TraceContext` (`src/telemetry.ts`)**: Rejects trailing segments on version `00` and empty extension segments, preserves `tracestate`, replaces `traceparent`/`tracestate` headers case-insensitively, and requires `crypto.getRandomValues` (throwing when no CSPRNG is available) [^telemetry-ts].
 
 ## Intentional Design Choices
 
-- **Zero runtime dependencies, ESM-only, optional peer frameworks**: `package.json` (`0.12.0`, `sideEffects: false`, `19` exports: `.` plus `18` subpaths) and `tsup.config.ts` (`sourcemap: false`, no CJS output) omit bundled MessagePack, Arrow decoders, and framework runtimes [^pkg-json] [^tsup-config]. Callers supply `LiveStateTransportCodec` and Arrow decoding [^live-ts] [^arrow-ts].
+- **Zero runtime dependencies, ESM-only, optional peer frameworks**: `package.json` (`0.12.0`, `sideEffects: false`, `24` exports: `.` plus `23` subpaths) and `tsup.config.ts` (`sourcemap: false`, no CJS output) omit bundled MessagePack, Arrow decoders, and framework runtimes [^pkg-json] [^tsup-config]. Vue, Svelte, and Angular adapters share internal query/mutation controller helpers, and `webmcp.ts` imports `./agent/mcp` directly for tree-shaken bundles. Callers supply `LiveStateTransportCodec` and Arrow decoding [^live-ts] [^arrow-ts].
 - **Fail-closed security defaults**:
   - `HttpClient` restricts managed bearer auth to HTTPS (or explicit `allowInsecureLoopback` on `localhost`, `127.0.0.1`, or `[::1]`), sets `credentials: "omit"` on bearer calls, defaults `redirect: "manual"`, and limits automatic 401 replay and retries to safe or explicitly idempotent calls [^client-ts].
   - `ACPClient` rejects JSON-RPC batches, defaults `clientCapabilities` to `fs=false` and `terminal=false`, enforces `wss://` (or loopback `ws://` with `allowInsecureLoopback`) and same-origin / `allowedOrigins` checks on `connectToken`, and cancels permission requests when `onPermissionRequest` is absent or throws [^acp-client-ts] [^acp-parsers-ts].
@@ -300,7 +300,7 @@ This chapter documents verified remaining support boundaries, intentional design
 
 This chapter covers source modules under `src/ts/vertebra-client/src/`, `package.json`, `tsup.config.ts`, and cross-checked Python and Rust contracts. Generated and vendored directories (`node_modules/` and `dist/`) are excluded.
 
-[^pkg-json]: `src/ts/vertebra-client/package.json`: Package manifest with version 0.12.0, 19 exports, peer dependencies, and zero runtime dependencies.
+[^pkg-json]: `src/ts/vertebra-client/package.json`: Package manifest with version 0.12.0, 24 exports, peer dependencies, and zero runtime dependencies.
 [^tsup-config]: `src/ts/vertebra-client/tsup.config.ts`: ESM-only tsup build configuration with sourcemap disabled.
 [^client-ts]: `src/ts/vertebra-client/src/client/client.ts`: Core `HttpClient` replayable retry rules, CSRF wiring, timeout, `Retry-After`, and WebSocket lifecycle.
 [^lru-set-ts]: `src/ts/vertebra-client/src/internal/lru_set.ts`: True LRU `BoundedKeySet` shared by SSE and WebSocket clients.
@@ -341,5 +341,5 @@ This chapter covers source modules under `src/ts/vertebra-client/src/`, `package
 [^angular-ts]: `src/ts/vertebra-client/src/angular/index.ts`: Angular `provideVertebra`, `provideQueryCache`, `ClientService`, signal query/mutation, and realtime helpers.
 [^htmx-ts]: `src/ts/vertebra-client/src/htmx/index.ts`: HTMX 2 document event integration with standalone `HtmxConfig` and CSRF header helper.
 [^vite-ts]: `src/ts/vertebra-client/src/vite/index.ts`: Vite virtual manifest plugin with abortable polling, route maps, and `generateManifestTypes`.
-[^frontend-assets-py]: `src/py/vertebra/framework/frontend/assets.py`: Authoritative 19-entry `@vertebra/client` subpath export fallback table.
-[^doc-bundler-sdk]: `.agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md`: Frontend domain guide aligned with all 19 `@vertebra/client` exports.
+[^frontend-assets-py]: `src/py/vertebra/framework/frontend/assets.py`: Authoritative 24-entry `@vertebra/client` subpath export fallback table.
+[^doc-bundler-sdk]: `.agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md`: Frontend domain guide aligned with all 24 `@vertebra/client` exports.

@@ -131,6 +131,9 @@ sources:
   - id: src-vertebra-http-src-webtransport-rs
     resource: repo:src/rs/vertebra-http/src/webtransport.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/webtransport.rs)"
+  - id: src-vertebra-http-src-jwks-rs
+    resource: repo:src/rs/vertebra-http/src/jwks.rs
+    title: "Zero-re-encode JWKS ingress JWT verification (src/rs/vertebra-http/src/jwks.rs)"
   - id: src-vertebra-http-src-zpages-rs
     resource: repo:src/rs/vertebra-http/src/zpages.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/zpages.rs)"
@@ -145,7 +148,8 @@ sources:
 - Rust ingress and Python use `vertebra_core::router` through the native router and PyO3 `Router`. Matching collapses repeated slashes and folds trailing slashes while `raw_path` retains the original bytes [^router-core][^router-ffi].
 - `build_ingress_route_table` flattens isolated eager Vertebra mounts. Overlaps and lazy targets retain worker routing. Parameterized prefixes populate `scope["path_params"]` [^flat-routing].
 - `WellKnownDiscoveryCache` honors explicit ETags and otherwise quotes the SHA-256 digest. `DISCOVERY_HANDLER_ID` routes worker-owned documents to Python [^cache-discovery][^fallback-discovery].
-- TLS exposes the DER client certificate. Forwarded XFCC identity requires a trusted proxy [^client-cert]. `WsMountConfig` entries compile to `ServerState.ws_mounts: Vec<WsMount>` with per-mount `WsConfig` [^ws-mount][^ws-state].
+- TLS exposes the DER client certificate. Forwarded XFCC identity requires a trusted proxy, and ingress normalizes untrusted proxy headers in a single pass [^client-cert]. `WsMountConfig` entries compile to `ServerState.ws_mounts: Vec<WsMount>` with per-mount `WsConfig` [^ws-mount][^ws-state].
+- Ingress verifies configured bearer JWTs directly against cached JWKS keys without re-encoding decoded payloads, and validates multipart uploads zero-copy against `ServerConfig::multipart_limits` [^src-vertebra-http-src-jwks-rs][^src-vertebra-http-src-multipart-rs].
 <!-- truth: end -->
 
 The `vertebra-server` binary ([`main.rs`](../../../../../src/rs/vertebra-http/src/main.rs)[^src-vertebra-http-src-main-rs]) terminates TCP/TLS/QUIC, runs zero-GIL Rust offloads, matches routes in Rust, and dispatches matched requests through [Request Batching, Dispatch & Backpressure](batching-dispatch-and-backpressure.md). See [Protocol and Offload Modules](protocol-and-offload-modules.md) for the full module inventory.
@@ -185,7 +189,7 @@ The `vertebra-server` binary ([`main.rs`](../../../../../src/rs/vertebra-http/sr
 9. **Static Asset Mounts**: Serves pre-compressed sidecars, `ETag`/`304`, `Range`/`206`, and SPA fallback via `AssetManager`.
 10. **Admission**: Acquires a `BackpressureController` permit (`503`/`429` with `retry-after: 1` on rejection).
 11. **Route Lookup**: `Router::lookup_method` returns `HandlerId`, `404`, or `405` with `allow`.
-12. **Body Validation & Batching**: Fast-paths empty bodies; collects bounded bodies and decompresses `gzip`/`deflate`/`br`/`zstd` (`413` on overflow), validates multipart limits (`413`/`400`) and `max_grpc_message_size`, compact-encodes headers, and enqueues on a `RequestBatcher` shard.
+12. **Auth, Body Validation & Batching**: When JWKS offload is configured ([`jwks.rs`](../../../../../src/rs/vertebra-http/src/jwks.rs)[^src-vertebra-http-src-jwks-rs]), verifies bearer JWTs directly against cached keys without re-encoding claims. Strips untrusted proxy headers in a single pass, fast-paths empty bodies, collects bounded bodies and decompresses `gzip`/`deflate`/`br`/`zstd` (`413` on overflow), validates multipart limits zero-copy (`413`/`400`) and `max_grpc_message_size`, compact-encodes headers, and enqueues on a `RequestBatcher` shard.
 13. **Response Offloads & Logging**: Applies CORS headers and RFC 9110 `Accept-Encoding` response compression (`negotiate_accept_encoding` / `rank_accepted_encodings` in `compression.rs` and `assets/index.rs`, mirrored in Python by `vertebra.framework.routing.negotiation::{accepts_encoding,negotiate_encoding,rank_accepted_encodings}`) with `Vary`, updates the circuit breaker, then `dispatch_request` calls `apply_server_header(resp.headers_mut(), state.server_header.as_ref())` (injecting `Server` only when absent), attaches `Alt-Svc` if `http3_port` is live, and writes `AccessLogEntry` via `AsyncLogCore`.
 
 ## Native Routing (`routing.rs`)
@@ -240,6 +244,7 @@ Provenance sources: [^src-vertebra-http-src-cors-rs], [^src-vertebra-http-src-co
 [^src-vertebra-http-src-ws-mount-rs]: `src/rs/vertebra-http/src/ws_mount.rs` — Rust implementation module (src/rs/vertebra-http/src/ws_mount.rs).
 [^src-vertebra-http-src-pubsub-rs]: `src/rs/vertebra-http/src/pubsub.rs` — Rust implementation module (src/rs/vertebra-http/src/pubsub.rs).
 [^src-vertebra-http-src-webtransport-rs]: `src/rs/vertebra-http/src/webtransport.rs` — Rust implementation module (src/rs/vertebra-http/src/webtransport.rs).
+[^src-vertebra-http-src-jwks-rs]: `src/rs/vertebra-http/src/jwks.rs` — Zero-re-encode JWKS ingress JWT verification.
 [^src-vertebra-http-src-zpages-rs]: `src/rs/vertebra-http/src/zpages.rs` — Rust implementation module (src/rs/vertebra-http/src/zpages.rs).
 [^router-core]: `src/rs/vertebra-core/src/router.rs::Router` — Request path and mount matching.
 [^router-ffi]: `src/rs/vertebra-py/src/router.rs::PyRouter` — Python binding to the native router.

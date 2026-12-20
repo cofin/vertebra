@@ -56,6 +56,9 @@ sources:
   - id: src-vertebra-bundler-src-hmr-rs
     resource: repo:src/rs/vertebra-bundler/src/hmr.rs
     title: "Rust implementation module (src/rs/vertebra-bundler/src/hmr.rs)"
+  - id: src-vertebra-bundler-src-linker-rs
+    resource: repo:src/rs/vertebra-bundler/src/linker/mod.rs
+    title: "Single-pass Oxc linker with oxc_ast_visit and incremental line offsets"
   - id: src-vertebra-bundler-src-ssr-rs
     resource: repo:src/rs/vertebra-bundler/src/ssr.rs
     title: "Rust implementation module (src/rs/vertebra-bundler/src/ssr.rs)"
@@ -98,20 +101,20 @@ sources:
 
 <!-- truth: start -->
 - `vertebra.build._native` (`#[pymodule(gil_used = false)]`) detaches the GIL (`py.detach`) across `Bundler.build`, `SSRPool.render`, and `TypeDeclarationGenerator`.
-- `Bundler.build` performs single-entry Oxc TypeScript/JSX transforms without import bundling; `BuildOrchestrator` coordinates codegen, `ImportMapGenerator.sync_wheel_client`, and native `_bundler` builds loaded via `ensure_module("vertebra.build._native")`, falling back to Vite on `ImportError`.
+- `Bundler.build` performs Oxc TypeScript/JSX transforms and single-pass linking via `oxc_ast_visit` with incremental line offsets and cached config; `BuildOrchestrator` coordinates codegen, `ImportMapGenerator.sync_wheel_client`, and native `_bundler` builds loaded via `ensure_module("vertebra.build._native")`, falling back to Vite on `ImportError` [^src-vertebra-bundler-src-linker-rs].
 - `vitePlugin` (`@vertebra/client/vite`) materializes runtime `routes` (`{ method, path }`) and `websocketRoutes` (`{ method: "WS", path }`) from `/__vertebra/manifest.json`, while `get_vertebra_client_vite_aliases()` and `VertebraVitePlugin.client_aliases` (`include_client_alias=True`) resolve every `@vertebra/client*` subpath.
-- `SSRPool` pools QuickJS contexts with generation-tagged reloads and bounded render caching, returning `PoolExhausted` immediately when all slots are busy.
+- `SSRPool` pools QuickJS contexts with generation-tagged reloads and an `RwLock`-guarded render cache with exact key equality, returning `PoolExhausted` immediately when all slots are busy.
 - `vtb dev` passes the HTTP listener’s `hmr_base_url` to `BuildOrchestrator`. After generation, `HmrNotifier` signals that listener and the connected browser receives the update [^dev-cli][^dev-loop].
 <!-- truth: end -->
 
 [`vertebra-bundler`](../../../../../src/rs/vertebra-bundler/src/lib.rs)[^src-vertebra-bundler-src-lib-rs] builds the `_bundler` PyO3 module (`crate-type = ["cdylib", "rlib"]`, `#[pymodule(gil_used = false)]`, module constant `GIL_USED = False`), re-exported publicly through the lazy [`vertebra.build`](../../../../../src/py/vertebra/build/_bundler.py) facade (`Bundler`, `BundleConfig`, `BundleDevConfig`, `BundleResult`, `BundleOutput`, `SourceWatcher`, `TypeDeclarationGenerator`, `minify_css`). The module also exports `precompress_assets`. [`vertebra/build/_native.pyi`](../../../../../src/py/vertebra/build/_native.pyi)[^src-bundler-pyi] declares the matching stub types alongside `SSRPool`, `SSRResult`, and `GIL_USED`. When `vertebra.build._native` is unavailable, `BuildOrchestrator._run_bundler` catches `ImportError` (`MissingDependencyError` from `ensure_module`) and delegates to Vite.
 
-## Single-entry transform (`bundler.rs`, `config.rs`)
+## Single-pass Oxc transform & linking (`bundler.rs`, `linker/mod.rs`, `config.rs`)
 
-`Bundler(config=None, *, dev_config=None)` (or `Bundler.from_config(config, *, dev_config=None)`) binds production and dev configurations at construction time, exposes `.config`/`.dev_config` getters and context-manager teardown (`__enter__`/`__exit__` calling `stop_dev()`), and runs `build(config=None)` with the GIL released (`py.detach`):
+`Bundler(config=None, *, dev_config=None)` (or `Bundler.from_config(config, *, dev_config=None)`) caches normalized build configurations at construction time, exposes `.config`/`.dev_config` getters and context-manager teardown (`__enter__`/`__exit__` calling `stop_dev()`), and runs `build(config=None)` with the GIL released (`py.detach`):
 
-1. Read the entry file only. Imports are not resolved or inlined.
-2. Parse with `oxc_parser`, build scoping with `oxc_semantic::SemanticBuilder`, strip TypeScript/JSX with `oxc_transformer` (`TransformOptions::default()`), and emit with `oxc_codegen` (`CodegenOptions { minify, .. }`).
+1. Parse with `oxc_parser` in a single pass, collect imports/exports through `oxc_ast_visit` (`resolver/scanner.rs`), and track source positions with incremental line offsets in [`linker/mod.rs`](../../../../../src/rs/vertebra-bundler/src/linker/mod.rs)[^src-vertebra-bundler-src-linker-rs].
+2. Build scoping with `oxc_semantic::SemanticBuilder`, strip TypeScript/JSX with `oxc_transformer`, and emit with `oxc_codegen` (`CodegenOptions { minify, .. }`).
 3. Write `<outdir>/<entry_stem>.js` and return `BundleResult { outputs: [BundleOutput], duration_ms, warnings }`.
 
 There is no source map output, content hashing, asset manifest, or `oxc_minifier`. `BundleConfig` defaults: `outdir="dist"`, `minify=True`, `sourcemap=False`, `target="es2022"`; `build_internal` reads `entry`, `outdir`, and `minify`.
@@ -130,8 +133,8 @@ The Python class (`SourceWatcherHandle`, exported as `SourceWatcher`) takes `(wa
 
 - **Slot leasing**: `available: ArrayQueue<usize>` holds free slot indices. `render` pops one and returns `BundlerError::PoolExhausted` immediately when none is free; it does not wait.
 - **Render contract**: the bundle must set `globalThis.__ssr_render(component, props)` returning `{ head: string[], body: string }`. The component name is a call argument; props are parsed in-engine with `JSON.parse(page_json)`.
-- **Cache**: always on. Key is FNV-1a 64 over `component + ":" + page_json`; a hit requires the same pool `generation` and age under a fixed 60 s TTL (`cache_len` exposes the entry count).
-- **Reload**: `invalidate()` re-reads the bundle, increments `generation`, and clears the cache; stale slots rebuild on next checkout. `shutdown()` clears slots and cache.
+- **Cache**: always on, guarded by `std::sync::RwLock` for concurrent read hits across free-threaded callers. Entries compare full `(component, page_json)` key equality alongside the pool `generation` and fixed 60 s TTL (`cache_len` exposes the entry count).
+- **Reload**: `invalidate()` re-reads the bundle with the GIL detached, increments `generation`, and clears the cache; stale slots rebuild on next checkout. `shutdown()` clears slots and cache.
 
 `SSRPool.render(component, page_json)` releases the GIL and returns `SSRResult(head, body)`. [`SyncEmbeddedSSRClient` and `AsyncEmbeddedSSRClient`](../../../../../src/py/vertebra/framework/frontend/ssr/__init__.py)[^src-framework-ssr-init-py] wrap `SSRPool` directly, while `SSRFrame.encode` and `SSRFrame.decode` handle 4-byte big-endian length-prefixed JSON framing for sidecar IPC.
 
@@ -176,6 +179,7 @@ Provenance sources: [^src-vertebra-bundler-src-bundler-rs], [^src-vertebra-bundl
 [^src-vertebra-bundler-src-config-rs]: `src/rs/vertebra-bundler/src/config.rs` — Rust implementation module (src/rs/vertebra-bundler/src/config.rs).
 [^src-vertebra-bundler-src-css-rs]: `src/rs/vertebra-bundler/src/css.rs` — Rust implementation module (src/rs/vertebra-bundler/src/css.rs).
 [^src-vertebra-bundler-src-hmr-rs]: `src/rs/vertebra-bundler/src/hmr.rs` — Rust implementation module (src/rs/vertebra-bundler/src/hmr.rs).
+[^src-vertebra-bundler-src-linker-rs]: `src/rs/vertebra-bundler/src/linker/mod.rs` — Single-pass Oxc linker with `oxc_ast_visit` and incremental line offsets.
 [^src-vertebra-bundler-src-ssr-rs]: `src/rs/vertebra-bundler/src/ssr.rs` — Rust implementation module (src/rs/vertebra-bundler/src/ssr.rs).
 [^src-vertebra-bundler-src-declarations-rs]: `src/rs/vertebra-bundler/src/declarations.rs` — Rust implementation module (src/rs/vertebra-bundler/src/declarations.rs).
 [^src-vertebra-bundler-src-errors-rs]: `src/rs/vertebra-bundler/src/errors.rs` — Rust implementation module (src/rs/vertebra-bundler/src/errors.rs).

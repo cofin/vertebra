@@ -92,6 +92,9 @@ sources:
   - id: src-framework-plugins-py
     resource: repo:src/py/vertebra/framework/plugins.py
     title: "Python implementation module (src/py/vertebra/framework/plugins.py)"
+  - id: src-framework-procedures-py
+    resource: repo:src/py/vertebra/framework/routing/procedures.py::ProcedureRouter
+    title: "Locked and cached ProcedureRouter execution plans"
   - id: src-framework-router-py
     resource: repo:src/py/vertebra/framework/routing/router.py
     title: "Python implementation module (src/py/vertebra/framework/routing/router.py)"
@@ -167,7 +170,7 @@ sources:
 
 <!-- truth: start -->
 - `Vertebra`, `Router`, `Controller` and `Route` compose dependencies, guards and OpenAPI metadata. Rust matches the path and method. FNV-1a gives each handler a stable identifier [^router-core].
-- Standalone route decorators declare handlers for explicit assembly through `Vertebra(route_handlers=[...])`, nested `Router` instances, and `Controller` classes. Guard order runs from app through outer and inner routers to controller and handler.
+- Standalone and app-bound HTTP verb decorators (`get`, `post`, `put`, `delete`, `patch`, `head`, `options`, `http_query`) share unified decorator factories for explicit assembly through `Vertebra(route_handlers=[...])`, nested `Router` instances, and `Controller` classes. `ProcedureRouter` caches compiled procedure execution plans under a lock for thread-safe RPC dispatch [^src-framework-procedures-py]. Guard order runs from app through outer and inner routers to controller and handler.
 - One app rejects a second handler for the same HTTP method and normalized path with `ImproperConfigurationError` (`Handler already registered for path '/items' and http method GET`), as Litestar does, and a second WebSocket route at one path with `Duplicate WebSocket route path`. `_check_route_collisions` checks each batch (multi-method handler, controller, router, late `app.register`) before adding any route, so registering one target twice on an app raises; the same target on separate apps is legal. Re-applying a standalone decorator to the same function replaces its earlier route for that method and path (`_attach_routes`).
 - Native routes serve `/users`, `/users/` and `/users//` without a redirect. `request.path` contains the normalized path. Use `request.raw_path` for the original bytes. ASGI and WSGI mounts retain slash distinctions in the suffix [^src-routing-rs-fold][^mount-method].
 - `request.app` returns the `Vertebra` app serving the request: handlers, middleware, and exception handlers in a mounted app get the mounted app, root middleware gets the root, and requests built for foreign ASGI, RSGI, or WSGI mounts return `None` [^src-request-app].
@@ -287,6 +290,7 @@ Python `_MIME_TYPES` and Rust `mime_for_path` carry this table. Unlisted extensi
 [^src-framework-app-py]: `src/py/vertebra/framework/app/core.py` — Python implementation module (src/py/vertebra/framework/app/core.py).
 [^src-framework-config-py]: `src/py/vertebra/framework/config.py` — Python implementation module (src/py/vertebra/framework/config.py).
 [^src-framework-plugins-py]: `src/py/vertebra/framework/plugins.py` — Python implementation module (src/py/vertebra/framework/plugins.py).
+[^src-framework-procedures-py]: `src/py/vertebra/framework/routing/procedures.py::ProcedureRouter` — Locked and cached `ProcedureRouter` execution plans.
 [^src-framework-router-py]: `src/py/vertebra/framework/routing/router.py` — Python implementation module (src/py/vertebra/framework/routing/router.py).
 [^src-framework-websocket-py]: `src/py/vertebra/framework/routing/websocket.py` — WebSocket connection object for native WebSocket routes (src/py/vertebra/framework/routing/websocket.py).
 [^src-framework-exceptions-py]: `src/py/vertebra/framework/exceptions.py` — HTTP and WebSocket exception hierarchy, handler lookup, and error response builders (src/py/vertebra/framework/exceptions.py).

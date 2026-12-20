@@ -107,6 +107,7 @@ sources:
 - `ACPMount` keeps Streamable HTTP opt-in (`ACPConfig.enable_http_transport=False`, returning `426 Upgrade Required`) until the ACP Streamable HTTP RFD is finalized; setting `ACPConfig.cache_url` shares HTTP sessions (`AsyncCacheStore`) and SSE replay (`CacheSseStreamBroker`), while leaving `cache_url` unset keeps them process-local [^acp-http-routes].
 - `OAuthProxy` defaults to process-local memory when neither `OAuthProxyConfig.cache_url` nor `cache_store` is supplied; JWT proxy token signing requires the optional `vertebra-core[oauth]` (`pyjwt[crypto]`) extra [^mcp-oauth-proxy].
 - `GeminiLiveBridge` and `ACPClient.from_websocket` require the optional `vertebra-core[acp]` (`websockets>=15.0`) extra for outbound WebSocket connections; offline unit tests inject fake upstream transports [^gemini-live-bridge].
+- `MCPCore` bounds active streams per session, propagates `request_ctx.response_status = 500` on `ToolCallOutput(isError=True)` and `outputSchema` validation failures so `SQLSpecPlugin` rolls back active transactions, honors `Last-Event-ID` replay cursors, preserves full proxy responses without truncation, avoids stdio transport deadlocks, and enforces `address_policy="public"` and path containment across `mcp/openapi.py`, `bridges/a2a.py`, `acp/service.py`, `cli/ai/models.py`, and `aistudio/exporter.py` [^mcp-core-service].
 <!-- truth: end -->
 
 ## Scope & Operational Notes

@@ -361,6 +361,15 @@ sources:
   - id: mssql-transport
     resource: repo:src/rs/vertebra-mssql/src/transport.rs::ResettableTdsStream
     title: MSSQL TDS RESETCONNECTION packet flag wrapper
+  - id: db-py-async
+    resource: repo:src/rs/vertebra-db/src/py_async.rs::block_on_db
+    title: Sync future bridge via block_on_db and EPERM ShmRegion::create_in_process fallback
+  - id: db-py-cursor
+    resource: repo:src/rs/vertebra-db/src/py_cursor.rs::StructHydrationPlan
+    title: ABA-safe cached StructHydrationPlan and opt-in PyList column names
+  - id: db-wire-encode
+    resource: repo:src/rs/vertebra-db/src/wire_encode.rs::WireQuery
+    title: Monomorphized WireQuery shared across Rust SQL crates and DataFusion
   - id: gcp-live-tests
     resource: repo:src/py/tests/integration/db/test_gcp_cloud_db_live.py
     title: Opt-in live GCP Spangres SEARCH/CYCLE xfail and emulator lazy_begin tests
@@ -378,6 +387,7 @@ sources:
 - **Db2 Port 50000 TLS, Cancel & LOB**: `vertebra-db2` rejects explicit port `50000` with TLS (`justybase-db2` rewrites it to `50001`). `Db2BrokerBackend` tracks `active_cancels` for `DbRpcOp::Cancel`, and `Db2StatementRunner::run_statement_materializing_lobs` materializes progressive LOBs (Python `SyncDB2Pipeline`/`AsyncDB2Pipeline` batches transactions) [^db2-config] [^db2-broker] [^db2-runner].
 - **Databricks, MongoDB & RESP Updates**: Databricks enforces workspace mTLS (`client_cert_pem`/`client_key_pem`, accepting RFC 7468 comments and `EC PARAMETERS`) and `tls_profile="strict"` (TLS 1.3 + HTTPS) on REST/Thrift clients while isolating `PresignedDownloader` and `TokenSource`, rejects missing/invalid `DECIMAL` metadata, classifies non-SQLSTATE Thrift disconnects/timeouts, refreshes expired Cloud Fetch URLs (`refresh_result_link`), and checks Thrift `i32` bounds (`checked_i32_len`) [^dbx-client] [^dbx-arrow] [^dbx-errors] [^dbx-thrift-fetch] [^dbx-thrift-proto]; MongoDB enforces `socket_timeout_ms`, rejects lossy `Int64`-to-`Float64` casts (`|n| > 2^53`), aggregates all `InsertMany`/`BulkWrite` write and write-concern errors, gates `GSSAPI` behind `gssapi-auth`, and runs `pipeline()` sequentially in Python [^mongo-engine] [^mongo-arrow] [^mongo-error] [^mongo-config]; `vertebra-resp` bounds checkouts via `pool_permits` and forwards Redis `read_from_replicas`/`enable_capa_redirect` via `RedisBuildOptions` [^resp-client] [^resp-config].
 - **DuckDB, SQLite & MSSQL Updates**: DuckDB preserves top-level and nested (`List`/`Array`/`Struct`/`Map`) `TimestampTZ` UTC `datetime`, `UUID`, process-local weak-seed `:memory:<name>` sharing (`NAMED_MEMORY_REGISTRY`), and `httpfs` bootstrap settings (`inner.rs`) [^duckdb-inner] [^duckdb-values]; SQLite spawns concurrent readers on shared-cache memory URIs and calls `stmt.clear_bindings()` on interrupt/cancel [^sqlite-config] [^sqlite-worker]; MSSQL supports TDS `RESETCONNECTION` (`ResettableTdsStream`), `nextset()`, and `ca_pem` [^mssql-transport] [^mssql-cursor] [^mssql-config].
+- **Shared `vertebra-db` Infrastructure**: Synchronous Rust futures execute via `py.detach(|| block_on_db(fut))` (panic-safe across current-thread and multi-thread Tokio runtimes), Arrow SHM export falls back to `ShmRegion::create_in_process` on `EPERM`/`EACCES` across all 12 Arrow-emitting crates, `WireQuery` drives monomorphized JSON/MsgPack wire encoding across 8 SQL crates plus DataFusion, `StructHydrationPlan` caches weakref-guarded type plans with exact column-slice equality, and Oracle pools cache persistent dialer sessions [^db-py-async] [^db-py-cursor] [^db-wire-encode].
 <!-- truth: end -->
 
 ## Verified Bugs and Missing Code Gaps
@@ -632,4 +642,7 @@ sources:
 [^mssql-config]: `src/rs/vertebra-mssql/src/config.rs::MssqlClientConfig`: MSSQL `ca_pem` and `server_ca_pem` TLS configuration.
 [^mssql-cursor]: `src/rs/vertebra-mssql/src/cursor.rs`: MSSQL cursor `nextset` multi-result-set stepping.
 [^mssql-transport]: `src/rs/vertebra-mssql/src/transport.rs::ResettableTdsStream`: MSSQL TDS `RESETCONNECTION` packet flag wrapper.
+[^db-py-async]: `src/rs/vertebra-db/src/py_async.rs::block_on_db`: Sync future bridge via `block_on_db` and `EPERM` `ShmRegion::create_in_process` fallback.
+[^db-py-cursor]: `src/rs/vertebra-db/src/py_cursor.rs::StructHydrationPlan`: ABA-safe cached `StructHydrationPlan` and opt-in `PyList` column names.
+[^db-wire-encode]: `src/rs/vertebra-db/src/wire_encode.rs::WireQuery`: Monomorphized `WireQuery` shared across Rust SQL crates and DataFusion.
 [^gcp-live-tests]: `src/py/tests/integration/db/test_gcp_cloud_db_live.py`: Opt-in live GCP Spangres `SEARCH`/`CYCLE` xfail and emulator `lazy_begin` tests.

@@ -94,6 +94,7 @@ sources:
 - GCS CMEK (`kms_key_name`) attaches `x-goog-encryption-kms-key-name` on GCS XML writes/copies, attaches `kmsKeyName` on JSON `objects.compose`, and embeds `x-goog-encryption-kms-key-name` in the signed canonical headers of presigned GCS V4 `PUT` URLs (`store.sign(..., method="PUT")`, `presign_put()`), while rejecting store-level `kms_key_name` on non-GCS schemes [^storage-store-rs] [^storage-signing-rs] [^py-store] [^py-signing].
 - `delete_many(keys)` rejects bare `str` / `bytes` / `bytearray` / `Path` inputs (`TypeError`), drains all chunks before raising an aggregated error with processed counts, and treats already-missing keys as processed so retries remain idempotent [^storage-store-rs] [^py-store].
 - `ObjectStoreBackend` URI path segments (for example `gs://bucket/prefix` paired with `x.parquet`) are applied as object key prefixes (`prefix/x.parquet`); drop the path segment from the URI for bucket-root placement [^ext-sqlspec-storage].
+- `SyncWritableFile` and `AsyncWritableFile` accumulate buffered chunks in linear `bytearray` storage, and async local filesystem helpers offload blocking OS calls off the event loop [^py-store].
 <!-- truth: end -->
 
 ## Caller Guidance
