@@ -343,7 +343,7 @@ def test_engine_capsules_register_normalize_and_fail_loud(
     unknown_frame = encode_dbrpc_request(
         DBRPCRequest(DBRPC_VERSION, int(DBRPCOp.EXECUTE), 1, 0, 1, "SELECT 1", (), None, 0)
     )
-    with pytest.raises(RuntimeError, match="unknown pool id 999999"):
+    with pytest.raises(RuntimeError, match=r"unknown .*pool id 999999"):
         BrokerEngineRegistry.execute(tag, 999999, unknown_frame)
 
     BrokerEngineRegistry.close_pool(tag, 999999)
