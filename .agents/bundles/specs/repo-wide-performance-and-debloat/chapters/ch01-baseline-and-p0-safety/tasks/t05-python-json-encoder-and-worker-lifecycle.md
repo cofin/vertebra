@@ -25,9 +25,9 @@ tests:
 estimated_loc: 210
 plan_revision: 3
 plan_commit: f9db7db3
-commit: 87a3da02
+commit: 91027aa7
 last_verified_at: "2026-12-20T01:32:30Z"
-last_verified_commit: 87a3da02
+last_verified_commit: 91027aa7
 verification_evidence: "ruff check/format, mypy 3 files clean, pytest 112 passed"
 claimed_by: null
 claimed_at: null

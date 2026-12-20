@@ -58,9 +58,9 @@ tests:
 estimated_loc: 420
 plan_revision: 3
 plan_commit: f9db7db3
-commit: 960d35db
+commit: 9266f332
 last_verified_at: "2026-12-20T01:18:30Z"
-last_verified_commit: 960d35db
+last_verified_commit: 9266f332
 verification_evidence: "clippy 6 crates clean, rustfmt clean, cargo test core/db/mssql/py passed, duckdb EPERM Arrow pytest passed"
 claimed_by: null
 claimed_at: null

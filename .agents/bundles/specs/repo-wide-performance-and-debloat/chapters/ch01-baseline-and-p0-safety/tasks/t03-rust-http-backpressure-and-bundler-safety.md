@@ -37,9 +37,9 @@ tests:
 estimated_loc: 280
 plan_revision: 3
 plan_commit: f9db7db3
-commit: 1310a8a5
+commit: 481db983
 last_verified_at: "2026-12-20T01:31:30Z"
-last_verified_commit: 1310a8a5
+last_verified_commit: 481db983
 verification_evidence: "clippy http/bundler clean, cargo test http 291 + bundler 85 passed, stubtest vertebra.build._native clean, ruff clean"
 claimed_by: null
 claimed_at: null

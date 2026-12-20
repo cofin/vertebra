@@ -41,9 +41,9 @@ tests:
 estimated_loc: 340
 plan_revision: 3
 plan_commit: f9db7db3
-commit: 84abff76
+commit: 9af7f6cf
 last_verified_at: "2026-12-20T01:41:30Z"
-last_verified_commit: 84abff76
+last_verified_commit: 9af7f6cf
 verification_evidence: "ruff check 16 files, mypy 8 prod files clean, pytest 339 + 51 passed"
 claimed_by: null
 claimed_at: null

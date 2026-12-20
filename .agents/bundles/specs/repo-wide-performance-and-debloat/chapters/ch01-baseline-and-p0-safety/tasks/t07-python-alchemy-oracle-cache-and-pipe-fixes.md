@@ -33,9 +33,9 @@ tests:
 estimated_loc: 220
 plan_revision: 3
 plan_commit: f9db7db3
-commit: 7e0f1f49
+commit: 2e4d6827
 last_verified_at: "2026-12-20T01:41:00Z"
-last_verified_commit: 7e0f1f49
+last_verified_commit: 2e4d6827
 verification_evidence: "ruff check, mypy 5 files clean, pytest 45 passed (Alchemy early-close + Django Oracle + RESP -2 + Vite/SSR pipes)"
 claimed_by: null
 claimed_at: null

@@ -59,9 +59,9 @@ tests:
 estimated_loc: 460
 plan_revision: 3
 plan_commit: f9db7db3
-commit: b7726817
+commit: c9466751
 last_verified_at: "2026-12-20T01:22:30Z"
-last_verified_commit: b7726817
+last_verified_commit: c9466751
 verification_evidence: "clippy core/py clean, cargo test core 296 passed + py queue_ring 8 passed, ruff check 4 Python test files clean"
 claimed_by: null
 claimed_at: null

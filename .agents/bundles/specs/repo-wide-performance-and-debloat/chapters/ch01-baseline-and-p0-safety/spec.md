@@ -14,8 +14,8 @@ replan_trigger: null
 plan_revision: 3
 plan_commit: f9db7db3
 current_task: null
-last_verified_checkpoint: c1ef0838
-last_reviewed_commit: c1ef0838
+last_verified_checkpoint: 07444dad
+last_reviewed_commit: 07444dad
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:50:00Z"
@@ -25,7 +25,7 @@ verified:
     commit: f9db7db3
   - by: agent:chapter-reviewer
     at: "2026-12-20T01:44:00Z"
-    commit: c1ef0838
+    commit: 07444dad
 sources:
   - id: repo-audit
     resource: ../../research/repo-wide-performance-and-debloat_20261219.md
@@ -199,14 +199,14 @@ Tracking `[0/4 files documented]` (applied by the owning `ch08` tasks once `ch01
 
 ## 5. Implementation Plan
 
-- [x] [2c46f46d] `ch01:t01` — Capture release (`make build`) and `.venv-ft` benchmark baselines (`tasks/t01-release-and-ft-benchmark-baselines.md`)
-- [x] [b7726817] `ch01:t02` — Fix `vertebra-core` & `vertebra-py` SPSC drain, `PyByteArray`, `VectorCache`, `CacheLine`, GC hooks, `ShmMutex`, and 10 frozen pyclasses (`tasks/t02-rust-core-and-py-safety-gc-shm-frozen.md`)
-- [x] [1310a8a5] `ch01:t03` — Fix `vertebra-http` backpressure cancel guard, `vertebra-bundler` `SSRPool` GIL/cache safety, and 12 frozen pyclasses (`tasks/t03-rust-http-backpressure-and-bundler-safety.md`)
-- [x] [960d35db] `ch01:t04` — Replace `run_sync_with_completion_queue` with `block_on_db`, freeze `LeaseBroker`, and add in-process `EPERM` SHM fallbacks across `LeaseBroker` and all 12 Arrow DB crates (`tasks/t04-rust-db-sync-bridge-and-eperm-fallbacks.md`)
-- [x] [87a3da02] `ch01:t05` — Fix thread-local JSON custom encoders, lock-free `Worker.handle_sigterm`, and async-aware `LameDuckController` (`tasks/t05-python-json-encoder-and-worker-lifecycle.md`)
-- [x] [6c28ee1e] `ch01:t06` — Isolate PG driver tx/tenant `ContextVar` state, shield `AsyncTenantConnectionScope`, and fix `DatabaseRegistry` deadlock/loop leak/`EPERM` wiring (`tasks/t06-python-pg-rls-and-registry-concurrency.md`)
-- [x] [7e0f1f49] `ch01:t07` — Verify `AlchemyPlugin` cleanup (ADR-011 `finally:` in `ch06`), fix Django Oracle `fetch == 0`, `_SyncRespBackend` `-2` TTL, and Vite/SSR pipe deadlocks (`tasks/t07-python-alchemy-oracle-cache-and-pipe-fixes.md`)
-- [x] [84abff76] `ch01:t08` — Fix MCP `isError`/`outputSchema` SQLSpec rollback, `OAuthProxy` refresh-token burn order, and P0 MIME/path-traversal/SSRF flaws (`tasks/t08-python-mcp-oauth-and-p0-security-hardening.md`)
+- [x] [449612fc] `ch01:t01` — Capture release (`make build`) and `.venv-ft` benchmark baselines (`tasks/t01-release-and-ft-benchmark-baselines.md`)
+- [x] [c9466751] `ch01:t02` — Fix `vertebra-core` & `vertebra-py` SPSC drain, `PyByteArray`, `VectorCache`, `CacheLine`, GC hooks, `ShmMutex`, and 10 frozen pyclasses (`tasks/t02-rust-core-and-py-safety-gc-shm-frozen.md`)
+- [x] [481db983] `ch01:t03` — Fix `vertebra-http` backpressure cancel guard, `vertebra-bundler` `SSRPool` GIL/cache safety, and 12 frozen pyclasses (`tasks/t03-rust-http-backpressure-and-bundler-safety.md`)
+- [x] [9266f332] `ch01:t04` — Replace `run_sync_with_completion_queue` with `block_on_db`, freeze `LeaseBroker`, and add in-process `EPERM` SHM fallbacks across `LeaseBroker` and all 12 Arrow DB crates (`tasks/t04-rust-db-sync-bridge-and-eperm-fallbacks.md`)
+- [x] [91027aa7] `ch01:t05` — Fix thread-local JSON custom encoders, lock-free `Worker.handle_sigterm`, and async-aware `LameDuckController` (`tasks/t05-python-json-encoder-and-worker-lifecycle.md`)
+- [x] [23f710eb] `ch01:t06` — Isolate PG driver tx/tenant `ContextVar` state, shield `AsyncTenantConnectionScope`, and fix `DatabaseRegistry` deadlock/loop leak/`EPERM` wiring (`tasks/t06-python-pg-rls-and-registry-concurrency.md`)
+- [x] [2e4d6827] `ch01:t07` — Verify `AlchemyPlugin` cleanup (ADR-011 `finally:` in `ch06`), fix Django Oracle `fetch == 0`, `_SyncRespBackend` `-2` TTL, and Vite/SSR pipe deadlocks (`tasks/t07-python-alchemy-oracle-cache-and-pipe-fixes.md`)
+- [x] [9af7f6cf] `ch01:t08` — Fix MCP `isError`/`outputSchema` SQLSpec rollback, `OAuthProxy` refresh-token burn order, and P0 MIME/path-traversal/SSRF flaws (`tasks/t08-python-mcp-oauth-and-p0-security-hardening.md`)
 
 ### Fast Chapter Check (`< 60s`)
 
@@ -219,7 +219,7 @@ uv run --no-sync pytest src/py/tests/unit/test_perf_baseline_artifacts.py src/py
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `completed` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`, `last_reviewed_commit: c1ef0838`).
+- **State**: `completed` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`, `last_reviewed_commit: 07444dad`).
 - **Completed tasks**: `8/8` completed and independently reviewed (`ch01:t01` through `ch01:t08`).
 - **Next step**: Proceed to `ch02-rust-ipc-http-pyo3` and `ch03-rust-db-resp-storage-bundler` (after `polyglot-test-suite-overhaul` rebase for `ch03`+).
 
