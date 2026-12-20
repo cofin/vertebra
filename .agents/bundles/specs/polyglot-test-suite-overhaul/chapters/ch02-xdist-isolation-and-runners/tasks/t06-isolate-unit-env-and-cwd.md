@@ -5,7 +5,7 @@ chapter_id: ch02-xdist-isolation-and-runners
 title: "Replace direct os.environ and os.chdir mutations in unit tests"
 description: "Convert 4 direct os.environ mutators and 1 os.chdir caller in unit tests to monkeypatch or patch.dict so worker state never leaks."
 status: stable
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -27,7 +27,12 @@ tests:
 estimated_loc: 90
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: d73cb38c
+last_verified_at: "2026-12-20T01:08:30Z"
+last_verified_commit: d73cb38c
+verification_evidence: "ruff check, pytest -n auto 348 passed + 3x215 broker -n auto passed"
+claimed_by: null
+claimed_at: null
 generated:
   by: "flow/0.30.1"
   at: "2026-12-19T20:50:00Z"

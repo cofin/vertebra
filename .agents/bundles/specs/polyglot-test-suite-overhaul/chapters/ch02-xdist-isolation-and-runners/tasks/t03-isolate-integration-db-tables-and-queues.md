@@ -5,7 +5,7 @@ chapter_id: ch02-xdist-isolation-and-runners
 title: "Replace hardcoded tables, procs, and AQ queues in integration DB suites"
 description: "Migrate all 6 flagged integration/db test files to unique_table_name so live database tests run safely under pytest -n auto."
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: integration_acceptance
 worksheet_format: compact
@@ -31,7 +31,12 @@ tests:
 estimated_loc: 380
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 4522ddd2
+last_verified_at: "2026-12-20T01:10:00Z"
+last_verified_commit: 4522ddd2
+verification_evidence: "ruff check/format, pytest contract 20 passed, sqlite/duckdb conformance -n 2 72 passed, collect-only 705 passed"
+claimed_by: null
+claimed_at: null
 generated:
   by: "flow/0.30.1"
   at: "2026-12-19T20:50:00Z"

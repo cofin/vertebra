@@ -5,7 +5,7 @@ chapter_id: ch02-xdist-isolation-and-runners
 title: "xdist Parallel Isolation and Unified Test Runners"
 description: "Fix ConformanceGate xdist aggregation, isolate integration database objects and unit global state, and unify Makefile and CI parallel test runners."
 status: stable
-state: planned
+state: active
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -168,13 +168,13 @@ Tracking `[0/2 chapter-relevant files documented]` (finalized at flow closeout):
 
 ## 5. Implementation Plan
 
-- [ ] `ch02:t01` — Fix `ConformanceGate` controller-side xdist aggregation and add `worker_table_prefix` / `unique_table_name` fixtures (`tasks/t01-conformance-gate-xdist-and-worker-fixtures.md`)
-- [ ] `ch02:t02` — Wire `unique_shm_name()` to root worker SHM teardown and replace hardcoded/ad-hoc SHM segment names (`tasks/t02-audit-and-uniquify-shm-names.md`)
-- [ ] `ch02:t03` — Replace hardcoded tables, procs, and AQ queues across all 6 flagged `integration/db/` files (`tasks/t03-isolate-integration-db-tables-and-queues.md`)
-- [ ] `ch02:t04` — Isolate cached Django tables, `django.setup()`, extension tables, and `bind_key` across all 4 flagged `integration/extensions/` files (`tasks/t04-isolate-integration-extension-tables-and-django.md`)
-- [ ] `ch02:t05` — Isolate `django.setup()` and `settings.configure()` across all 9 flagged unit test files (`tasks/t05-isolate-unit-django-setup.md`)
-- [ ] `ch02:t06` — Replace direct `os.environ` mutations and `os.chdir()` across all 5 flagged unit files (`tasks/t06-isolate-unit-env-and-cwd.md`)
-- [ ] `ch02:t07` — Mirror CI parallel stages in `Makefile` `py-test`, enable `-n auto` on `integration/{db,extensions,embeddings}`, and unify all 15 `<engine>-test` targets (`tasks/t07-unify-makefile-and-ci-parallel-runners.md`)
+- [x] [fddab8fd] `ch02:t01` — Fix `ConformanceGate` controller-side xdist aggregation and add `worker_table_prefix` / `unique_table_name` fixtures (`tasks/t01-conformance-gate-xdist-and-worker-fixtures.md`)
+- [x] [dca7026f] `ch02:t02` — Wire `unique_shm_name()` to root worker SHM teardown and replace hardcoded/ad-hoc SHM segment names (`tasks/t02-audit-and-uniquify-shm-names.md`)
+- [x] [4522ddd2] `ch02:t03` — Replace hardcoded tables, procs, and AQ queues across all 6 flagged `integration/db/` files (`tasks/t03-isolate-integration-db-tables-and-queues.md`)
+- [x] [22a20961] `ch02:t04` — Isolate cached Django tables, `django.setup()`, extension tables, and `bind_key` across all 4 flagged `integration/extensions/` files (`tasks/t04-isolate-integration-extension-tables-and-django.md`)
+- [x] [1a53964e] `ch02:t05` — Isolate `django.setup()` and `settings.configure()` across all 9 flagged unit test files (`tasks/t05-isolate-unit-django-setup.md`)
+- [x] [d73cb38c] `ch02:t06` — Replace direct `os.environ` mutations and `os.chdir()` across all 5 flagged unit files (`tasks/t06-isolate-unit-env-and-cwd.md`)
+- [x] [b540c764] `ch02:t07` — Mirror CI parallel stages in `Makefile` `py-test`, enable `-n auto` on `integration/{db,extensions,embeddings}`, and unify all 15 `<engine>-test` targets (`tasks/t07-unify-makefile-and-ci-parallel-runners.md`)
 
 ### Fast Chapter Check (`< 60s`)
 
@@ -184,9 +184,9 @@ uv run --no-sync ruff check src/py/tests/conftest.py src/py/tests/integration/co
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `planned` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`).
-- **Remaining tasks**: 7 (`ch02:t01`..`ch02:t07`), all `pending`.
-- **Execution order**: Run `t01`, `t02`, `t05`, and `t06` in parallel after `ch01` completes; run `t03` and `t04` in parallel after `t01`; finish with `t07` and the fast chapter check.
+- **State**: `active` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`).
+- **Completed tasks**: `7/7` completed (`ch02:t01`..`ch02:t07`), pending independent chapter review.
+- **Next step**: Complete independent chapter review over `da48c1a9..HEAD` and stamp `last_reviewed_commit`.
 
 [^test-audit]: `.agents/bundles/specs/polyglot-test-suite-overhaul/research/polyglot-test-suite-overhaul_20261219.md`
 [^root-conftest]: `src/py/tests/conftest.py`

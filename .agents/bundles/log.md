@@ -2,6 +2,7 @@
 
 ## 2026-12-20
 
+- 2026-12-20 `chapter-complete`: Completed `polyglot-test-suite-overhaul` `ch02-xdist-isolation-and-runners` (`7/7` tasks, `fddab8fd..b540c764`): moved `ConformanceGate` aggregation to controller `pytest_runtest_logreport`, added `worker_table_prefix`/`unique_table_name` fixtures, wired `unique_shm_name` to root teardown + AST audit, isolated integration DB/extension tables and unit Django/env/cwd state, and unified all 15 `<engine>-test` Makefile targets + 2-stage `-n auto --dist loadscope` parallel runners in `Makefile` and `.github/workflows/ci.yml`.
 - 2026-12-20 `chapter-complete`: Completed `polyglot-test-suite-overhaul` `ch01-fixtures-and-test-doubles` (`11/11` tasks, `736d7997..571af80a`): isolated 22 `pytest_databases` plugins into `integration/conftest.py::pytest_configure`, extracted `Resp3FakeServer` to `tests/_support/resp_server.py` (deleting `unit/conftest.py`), consolidated all 20 legacy `*_doubles.py` modules and inline fakes into protocol-verified `src/py/tests/_support/`, and added the AST hygiene gate (`test_support_hygiene.py`); verified `ruff`, `mypy` (14 files), and `2,463` passed tests on the fast chapter gate.
 
 ## 2026-12-19

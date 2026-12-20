@@ -5,7 +5,7 @@ chapter_id: ch02-xdist-isolation-and-runners
 title: "Isolate unit Django setup and settings configuration"
 description: "Introduce an idempotent Django isolation helper and migrate all 9 unit test files off raw django.setup() and settings.configure() calls."
 status: stable
-state: pending
+state: completed
 priority: medium
 verification_strategy: characterization
 worksheet_format: compact
@@ -36,7 +36,12 @@ tests:
 estimated_loc: 220
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 1a53964e
+last_verified_at: "2026-12-20T01:04:30Z"
+last_verified_commit: 1a53964e
+verification_evidence: "ruff check/format, pytest -n auto 421 passed (0 warnings), adversarial serial order 109 passed"
+claimed_by: null
+claimed_at: null
 generated:
   by: "flow/0.30.1"
   at: "2026-12-19T20:50:00Z"

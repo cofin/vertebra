@@ -5,7 +5,7 @@ chapter_id: ch02-xdist-isolation-and-runners
 title: "Unify Makefile engine test rule and parallel py-test/CI runners"
 description: "Mirror CI 2-stage parallel execution in Makefile py-test, upgrade CI integration Stage 2 to -n auto, and collapse 12 uneven engine targets plus 3 new engines into one metadata-driven %-test rule."
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: static_validation
 worksheet_format: compact
@@ -27,7 +27,12 @@ tests:
 estimated_loc: 210
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: b540c764
+last_verified_at: "2026-12-20T01:16:00Z"
+last_verified_commit: b540c764
+verification_evidence: "ruff check/format, mypy clean, pytest test_makefile_engine_targets.py 23 passed, gmake -n py-test + 15 engine targets verified"
+claimed_by: null
+claimed_at: null
 generated:
   by: "flow/0.30.1"
   at: "2026-12-19T20:50:00Z"

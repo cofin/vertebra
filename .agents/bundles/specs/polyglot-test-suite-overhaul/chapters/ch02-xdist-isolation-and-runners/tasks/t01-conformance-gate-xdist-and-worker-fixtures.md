@@ -5,7 +5,7 @@ chapter_id: ch02-xdist-isolation-and-runners
 title: "Fix ConformanceGate xdist aggregation and add worker table-prefix fixtures"
 description: "Move ConformanceGate aggregation to controller pytest_runtest_logreport, skip per-worker sessionfinish gating, and add worker_table_prefix and unique_table_name fixtures."
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -22,7 +22,12 @@ tests:
 estimated_loc: 180
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: fddab8fd
+last_verified_at: "2026-12-20T01:03:30Z"
+last_verified_commit: fddab8fd
+verification_evidence: "ruff check/format, pytest -n 2 41 passed (test_conformance_gate_xdist + test_postgres_zero_skip_gate)"
+claimed_by: null
+claimed_at: null
 generated:
   by: "flow/0.30.1"
   at: "2026-12-19T20:50:00Z"
