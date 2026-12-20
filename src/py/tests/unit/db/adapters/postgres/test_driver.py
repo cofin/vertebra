@@ -1759,15 +1759,20 @@ async def test_async_postgres_driver_isolates_tx_savepoint_and_tenant_state_per_
 
     async def worker_b() -> None:
         await asyncio.wait_for(task_a_ready.wait(), timeout=5.0)
-        assert driver.in_transaction is False
-        assert driver._tx_conn is None
-        assert driver._tenant_conn is None
+        initial_in_tx = driver.in_transaction
+        assert initial_in_tx is False
+        initial_tx_conn = driver._tx_conn
+        assert initial_tx_conn is None
+        initial_tenant_conn = driver._tenant_conn
+        assert initial_tenant_conn is None
         assert driver._state_var.get() is None
         async with AsyncTenantConnectionScope(driver, "tenant-b", cfg):
             tenant_conn_b = driver._tenant_conn
             assert tenant_conn_b is not None
-            assert driver.in_transaction is False
-            assert driver._tx_conn is None
+            scoped_in_tx = driver.in_transaction
+            assert scoped_in_tx is False
+            scoped_tx_conn = driver._tx_conn
+            assert scoped_tx_conn is None
             assert driver._session_context == {"app.tenant_id": "tenant-b"}
             task_b_checked_tx_free.set()
             await driver.begin()

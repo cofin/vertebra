@@ -854,7 +854,7 @@ async def test_sqlite_queue_backend_heartbeat_returns_result_and_cancel_requeste
         assert await backend.cancel_task("hb-keep", include_running=False) is False
         assert await backend.cancel_task("hb-keep", include_running=True) is True
         keep_task = await backend.get_task("hb-keep")
-        assert keep_task is not None
+        assert isinstance(keep_task, dict)
         assert keep_task["status"] == "cancelled"
     finally:
         await backend.close()

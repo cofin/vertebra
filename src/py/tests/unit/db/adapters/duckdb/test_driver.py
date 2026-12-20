@@ -1124,19 +1124,23 @@ async def test_duckdb_bind_client_direct_plain_and_secret_wrapped_slots() -> Non
         sync_plain.close()
         await async_plain.close()
 
-    assert sync_plain._fetch_point_dict is duckdb_base_mod._raise_closed
-    assert sync_plain._fetch_point_row is duckdb_base_mod._raise_closed
-    assert sync_plain._run_dml is duckdb_base_mod._raise_closed
-    assert sync_plain._select_to_arrow is duckdb_base_mod._raise_closed
-    assert sync_plain._stream_arrow_batches is duckdb_base_mod._raise_closed
-    assert sync_plain._load_from_arrow is duckdb_base_mod._raise_closed
-    assert sync_plain._open_cursor is duckdb_base_mod._raise_closed
-    assert async_plain._fetch_point_dict is duckdb_base_mod._raise_closed
-    assert async_plain._fetch_point_row is duckdb_base_mod._raise_closed
-    assert async_plain._run_dml is duckdb_base_mod._raise_closed
-    assert async_plain._select_to_arrow is duckdb_base_mod._raise_closed
-    assert async_plain._stream_arrow_batches is duckdb_base_mod._raise_closed
-    assert async_plain._load_from_arrow is duckdb_base_mod._raise_closed
+    closed_hooks: tuple[object, ...] = (
+        sync_plain._fetch_point_dict,
+        sync_plain._fetch_point_row,
+        sync_plain._run_dml,
+        sync_plain._select_to_arrow,
+        sync_plain._stream_arrow_batches,
+        sync_plain._load_from_arrow,
+        sync_plain._open_cursor,
+        async_plain._fetch_point_dict,
+        async_plain._fetch_point_row,
+        async_plain._run_dml,
+        async_plain._select_to_arrow,
+        async_plain._stream_arrow_batches,
+        async_plain._load_from_arrow,
+    )
+    for hook in closed_hooks:
+        assert hook is duckdb_base_mod._raise_closed
 
     secret = DuckDBSecretConfig(
         name="s_bound_wrap",

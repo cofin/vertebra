@@ -1410,7 +1410,7 @@ async def test_sqlite_select_routes_msgspec_struct_and_single_row_hydration(
         hydrated_lengths: list[int] = []
         orig_hydrate = driver_cls.hydrate_rows
 
-        def _spy_hydrate(self_drv: Any, rows: Any, cols: Any, schema_type: Any = None) -> list[Any]:
+        def _spy_hydrate(self_drv: Any, rows: Any, cols: Any, schema_type: Any = None) -> Any:
             hydrated_lengths.append(len(rows))
             return orig_hydrate(self_drv, rows, cols, schema_type)
 

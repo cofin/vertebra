@@ -2591,7 +2591,8 @@ def test_resp_effective_database_token_provider_uses_attribute_checks() -> None:
 
     duck = _DuckTokenProvider()
     cfg = RedisConfig(url="redis://127.0.0.1:6379/0", token_provider=duck)
-    assert cfg.effective_database_token_provider is duck
+    resolved_provider: object = cfg.effective_database_token_provider
+    assert resolved_provider is duck
 
     plain_callable_cfg = RedisConfig(url="redis://127.0.0.1:6379/0", token_provider=lambda: "tok")
     assert plain_callable_cfg.effective_database_token_provider is None
@@ -2760,23 +2761,27 @@ async def test_resp_attach_broker_updates_broker_kind_and_rejects_invalid(
     )
     driver: Any = _ENGINE_DRIVER_CLASSES[engine, mode](cfg)
     try:
-        assert driver._broker is None
+        broker: object = driver._broker
+        assert broker is None
         assert driver._broker_kind == CommonDriverMixin._classify_driver_broker(None)
 
         sync_broker = RecordingBroker()
         driver.attach_broker(sync_broker)
-        assert driver._broker is sync_broker
+        broker = driver._broker
+        assert broker is sync_broker
         assert driver._broker_kind == CommonDriverMixin._classify_driver_broker(sync_broker)
         assert driver._broker_kind != CommonDriverMixin._classify_driver_broker(None)
 
         async_broker = AsyncRecordingBroker()
         driver.attach_broker(async_broker)
-        assert driver._broker is async_broker
+        broker = driver._broker
+        assert broker is async_broker
         assert driver._broker_kind == CommonDriverMixin._classify_driver_broker(async_broker)
 
         with pytest.raises(TypeError, match="Unsupported broker type"):
             driver.attach_broker(object())
-        assert driver._broker is async_broker
+        broker = driver._broker
+        assert broker is async_broker
         assert driver._broker_kind == CommonDriverMixin._classify_driver_broker(async_broker)
     finally:
         await settle(mode, driver.close())

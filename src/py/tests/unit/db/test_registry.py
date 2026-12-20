@@ -824,17 +824,15 @@ def test_database_registry_concurrent_get_driver_and_get_dialer_no_deadlock(
     )
     reg.register("csql_pg", pg_cfg)
 
-    orig_async_dialer = registry_mod.AsyncCloudSQLDialer
-    orig_sync_dialer = registry_mod.SyncCloudSQLDialer
     barrier = threading.Barrier(2, timeout=5.0)
     dialer_entered = threading.Event()
 
-    class _TracingAsyncDialer(orig_async_dialer):
+    class _TracingAsyncDialer(AsyncCloudSQLDialer):
         def __init__(self, cfg: CloudSQLConfig) -> None:
             dialer_entered.set()
             super().__init__(cfg)
 
-    class _TracingSyncDialer(orig_sync_dialer):
+    class _TracingSyncDialer(SyncCloudSQLDialer):
         def __init__(self, cfg: CloudSQLConfig) -> None:
             super().__init__(cfg)
 
@@ -918,10 +916,10 @@ def test_database_registry_default_broker_eperm_fallback(
         def open_or_create_named(_name: str, _pool_size: int, _max_overflow: int) -> tuple[LeaseBroker, bool]:
             raise PermissionError(1, "Operation not permitted")
 
-        def __new__(cls, *, pool_size: int = 32, max_overflow: int = 16) -> LeaseBroker:
+        def __call__(self, *, pool_size: int = 32, max_overflow: int = 16) -> LeaseBroker:
             return LeaseBroker(pool_size=pool_size, max_overflow=max_overflow)
 
-    clean_env.setattr(registry_mod, "LeaseBroker", _EpermLeaseBroker)
+    clean_env.setattr(registry_mod, "LeaseBroker", _EpermLeaseBroker())
     broker = DatabaseRegistry._resolve_default_broker(2, 0)
     assert isinstance(broker, LeaseBroker)
     grant = broker.try_acquire(os.getpid())
