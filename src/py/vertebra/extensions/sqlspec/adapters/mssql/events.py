@@ -1,72 +1,34 @@
 """SQL Server (MSSQL) event queue store with T-SQL `IF OBJECT_ID` DDL guards."""
 
-from typing import TYPE_CHECKING, Any, ClassVar, Final
-
-from sqlspec.extensions.events import BaseEventQueueStore
-from sqlspec.migrations.schema import SchemaTarget
+from typing import Any, ClassVar
 
 from vertebra.extensions.sqlspec.adapters.mssql.core import (
     escape_sql_literal,
     mssql_table_ref,
     split_schema_and_table,
 )
-
-if TYPE_CHECKING:
-    from sqlspec.migrations.schema import DropStatement
+from vertebra.extensions.sqlspec.events import AdapterEventQueueStore
 
 __all__ = ("MSSQLEventQueueStore",)
 
 
-class MSSQLEventQueueStore(BaseEventQueueStore[Any]):
+class MSSQLEventQueueStore(AdapterEventQueueStore[Any]):
     """T-SQL event queue store guarded by `IF OBJECT_ID` and `sys.indexes` checks."""
 
     __slots__ = ()
 
     adapter_name = "vertebra_mssql"
     dialect: ClassVar[str] = "tsql"
+    _column_types_spec: ClassVar[tuple[str, str, str]] = ("NVARCHAR(MAX)", "NVARCHAR(MAX)", "DATETIMEOFFSET(6)")
+    _string_type_spec: ClassVar[str] = "NVARCHAR({length})"
+    _string_max_type: ClassVar[tuple[int, str] | None] = (4000, "NVARCHAR(MAX)")
+    _integer_type_spec: ClassVar[str] = "INT"
+    _timestamp_default_spec: ClassVar[str] = "SYSDATETIMEOFFSET()"
+    _check_index_existence: ClassVar[bool] = True
+    _split_schema_target: ClassVar[bool] = True
 
-    def get_schema_targets(self) -> list[SchemaTarget]:
-        """Return ordered `SchemaTarget` definitions for the SQL Server event queue table."""
-        return super().get_schema_targets()
-
-    def reconcile_companion_objects_sync(self, driver: Any) -> None:
-        """Create the T-SQL companion queue index synchronously when absent in `get_indexes()`."""
-        super().reconcile_companion_objects_sync(driver)
-
-    async def reconcile_companion_objects_async(self, driver: Any) -> None:
-        """Create the T-SQL companion queue index asynchronously when absent in `get_indexes()`."""
-        await super().reconcile_companion_objects_async(driver)
-
-    def downgrade_drops(self) -> "list[DropStatement]":
-        """Return guarded T-SQL downgrade drop statements for the event queue table."""
-        return super().downgrade_drops()
-
-    def _schema_target(self) -> SchemaTarget:
-        """Build a T-SQL `SchemaTarget` from the canonical event queue table DDL."""
-        schema_name, bare_table = split_schema_and_table(self.table_name)
-        return SchemaTarget.from_ddl(bare_table, self.create_statements()[0], schema=schema_name, dialect="tsql")
-
-    def _index_existence_target(self) -> tuple[str | None, str] | None:
-        """Return `(schema, table)` target tuple for `data_dictionary.get_indexes()` inspection."""
+    def _split_table_name(self) -> tuple[str | None, str]:
         return split_schema_and_table(self.table_name)
-
-    def _column_types(self) -> tuple[str, str, str]:
-        """Return `(payload_type, metadata_type, timestamp_type)` for SQL Server DDL."""
-        return "NVARCHAR(MAX)", "NVARCHAR(MAX)", "DATETIMEOFFSET(6)"
-
-    def _string_type(self, length: int) -> str:
-        """Return bounded `NVARCHAR(n)` or `NVARCHAR(MAX)` for large string columns."""
-        if length >= _NVARCHAR_MAX_THRESHOLD:
-            return "NVARCHAR(MAX)"
-        return f"NVARCHAR({length})"
-
-    def _integer_type(self) -> str:
-        """Return the T-SQL integer type for queue attempt counters."""
-        return "INT"
-
-    def _timestamp_default(self) -> str:
-        """Return the SQL Server UTC offset timestamp default."""
-        return "SYSDATETIMEOFFSET()"
 
     def _wrap_create_statement(self, statement: str, object_type: str) -> str:
         """Wrap T-SQL table or index creation inside idempotent existence guards."""
@@ -85,6 +47,3 @@ class MSSQLEventQueueStore(BaseEventQueueStore[Any]):
         """Wrap T-SQL `DROP TABLE` inside `IF OBJECT_ID` existence checks."""
         object_name = escape_sql_literal(mssql_table_ref(self.table_name))
         return f"IF OBJECT_ID(N'{object_name}', N'U') IS NOT NULL {statement};"
-
-
-_NVARCHAR_MAX_THRESHOLD: Final[int] = 4000

@@ -2,97 +2,56 @@
 
 import hashlib
 import re
-from typing import TYPE_CHECKING, Any, ClassVar, Final
-
-from sqlspec.extensions.events import BaseEventQueueStore
-from sqlspec.migrations.schema import SchemaTarget
+from typing import Any, ClassVar, Final
 
 from vertebra.extensions.sqlspec.adapters.sybase.core import (
     escape_sql_literal,
     split_schema_and_table,
     sybase_table_ref,
 )
-
-if TYPE_CHECKING:
-    from sqlspec.migrations.schema import DropStatement
+from vertebra.extensions.sqlspec.events import AdapterEventQueueStore
 
 __all__ = ("SybaseEventQueueStore",)
 
-_TEXT_THRESHOLD: Final[int] = 4000
 _MAX_INDEX_NAME_LENGTH: Final[int] = 28
 _INVALID_INDEX_CHAR_PATTERN: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9_]")
 
 
-class SybaseEventQueueStore(BaseEventQueueStore[Any]):
+class SybaseEventQueueStore(AdapterEventQueueStore[Any]):
     """SAP ASE / Sybase event queue store guarded by ``IF OBJECT_ID`` and ``dbo.sysindexes`` checks."""
 
     __slots__ = ()
 
     adapter_name = "vertebra_sybase"
     dialect: ClassVar[str] = "sybase"
+    _column_types_spec: ClassVar[tuple[str, str, str]] = ("TEXT", "TEXT", "BIGDATETIME")
+    _string_max_type: ClassVar[tuple[int, str] | None] = (4000, "TEXT")
+    _integer_type_spec: ClassVar[str] = "INT"
+    _timestamp_default_spec: ClassVar[str] = "GETUTCDATE()"
+    _check_index_existence: ClassVar[bool] = True
+    _split_schema_target: ClassVar[bool] = True
 
-    def get_schema_targets(self) -> list[SchemaTarget]:
-        """Return ordered ``SchemaTarget`` definitions for the Sybase event queue table."""
-        return super().get_schema_targets()
-
-    def reconcile_companion_objects_sync(self, driver: Any) -> None:
-        """Create the Sybase companion queue index synchronously when absent in ``get_indexes()``."""
-        super().reconcile_companion_objects_sync(driver)
-
-    async def reconcile_companion_objects_async(self, driver: Any) -> None:
-        """Create the Sybase companion queue index asynchronously when absent in ``get_indexes()``."""
-        await super().reconcile_companion_objects_async(driver)
-
-    def downgrade_drops(self) -> "list[DropStatement]":
-        """Return guarded Sybase ASE downgrade drop statements for the event queue table."""
-        return super().downgrade_drops()
-
-    def _schema_target(self) -> SchemaTarget:
-        """Build a Sybase ``SchemaTarget`` from the unwrapped canonical event queue table DDL."""
-        schema_name, bare_table = split_schema_and_table(self.table_name)
-        return SchemaTarget.from_ddl(bare_table, self._table_ddl(), schema=schema_name, dialect="sybase")
-
-    def _index_existence_target(self) -> tuple[str | None, str] | None:
-        """Return ``(schema, table)`` target tuple for ``data_dictionary.get_indexes()`` inspection."""
+    def _split_table_name(self) -> tuple[str | None, str]:
         return split_schema_and_table(self.table_name)
 
-    def _column_types(self) -> tuple[str, str, str]:
-        """Return ``(payload_type, metadata_type, timestamp_type)`` for SAP ASE DDL."""
-        return "TEXT", "TEXT", "BIGDATETIME"
-
-    def _string_type(self, length: int) -> str:
-        """Return ``TEXT`` for lengths at or above 4000 and ``VARCHAR(n)`` otherwise."""
-        if length >= _TEXT_THRESHOLD:
-            return "TEXT"
-        return f"VARCHAR({length})"
-
-    def _integer_type(self) -> str:
-        """Return the SAP ASE integer type for queue attempt counters."""
-        return "INT"
-
-    def _timestamp_default(self) -> str:
-        """Return the SAP ASE UTC timestamp default expression."""
-        return "GETUTCDATE()"
+    def _schema_target_ddl(self) -> str:
+        return self._table_ddl()
 
     def _table_ddl(self) -> str:
         """Build unwrapped SAP ASE ``CREATE TABLE`` DDL with ``DEFAULT`` before ``NOT NULL``."""
         payload_type, metadata_type, timestamp_type = self._column_types()
-        string_64 = self._string_type(64)
-        string_128 = self._string_type(128)
-        string_32 = self._string_type(32)
-        integer_type = self._integer_type()
         ts_default = self._timestamp_default()
         table_ref = sybase_table_ref(self.table_name)
         return (
             f"CREATE TABLE {table_ref} ("
-            f"event_id {string_64} NOT NULL PRIMARY KEY, "
-            f"channel {string_128} NOT NULL, "
+            f"event_id {self._string_type(64)} NOT NULL PRIMARY KEY, "
+            f"channel {self._string_type(128)} NOT NULL, "
             f"payload_json {payload_type} NOT NULL, "
             f"metadata_json {metadata_type} NULL, "
-            f"status {string_32} DEFAULT 'pending' NOT NULL, "
+            f"status {self._string_type(32)} DEFAULT 'pending' NOT NULL, "
             f"available_at {timestamp_type} DEFAULT {ts_default} NOT NULL, "
             f"lease_expires_at {timestamp_type} NULL, "
-            f"attempts {integer_type} DEFAULT 0 NOT NULL, "
+            f"attempts {self._integer_type()} DEFAULT 0 NOT NULL, "
             f"created_at {timestamp_type} DEFAULT {ts_default} NOT NULL, "
             f"acknowledged_at {timestamp_type} NULL"
             ")"
@@ -107,14 +66,13 @@ class SybaseEventQueueStore(BaseEventQueueStore[Any]):
         if sanitized == raw_name and len(sanitized) <= _MAX_INDEX_NAME_LENGTH:
             return sanitized
         digest = hashlib.sha256(raw_name.encode("utf-8")).hexdigest()[:6]
-        prefix_len = _MAX_INDEX_NAME_LENGTH - 7
-        return f"{sanitized[:prefix_len]}_{digest}"
+        return f"{sanitized[: _MAX_INDEX_NAME_LENGTH - 7]}_{digest}"
 
     def _index_ddl(self) -> str | None:
         """Build unwrapped SAP ASE ``CREATE INDEX`` SQL for queue polling."""
-        index_name = self._index_name()
-        table_ref = sybase_table_ref(self.table_name)
-        return f"CREATE INDEX {index_name} ON {table_ref}(channel, status, available_at)"
+        return (
+            f"CREATE INDEX {self._index_name()} ON {sybase_table_ref(self.table_name)}(channel, status, available_at)"
+        )
 
     def _wrap_create_statement(self, statement: str, object_type: str) -> str:
         """Wrap SAP ASE table or index creation inside idempotent ``EXECUTE`` guards."""
