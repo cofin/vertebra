@@ -29,7 +29,7 @@ use super::arrow_ipc::{
 };
 use super::arrow_py::{
     MAX_PYLIST_ROWS, PYLIST_BATCH_SIGNAL_CHECK_MASK, PyArrowDecodeHelpers,
-    append_record_batch_to_pylist, arrow_array_value_to_py,
+    append_record_batch_to_pylist, build_record_batch_tuples, concat_pylists, pylist_from_vec,
 };
 
 pub(super) const ARROW_ARRAY_STREAM_CAPSULE_NAME: &CStr = c"arrow_array_stream";
@@ -764,7 +764,7 @@ impl ArrowCursor {
             .iter()
             .map(|f| PyString::new(py, f.name()))
             .collect();
-        let out = PyList::empty(py);
+        let mut rows: Vec<Bound<'py, PyDict>> = Vec::with_capacity(self.row_count.min(65_536));
         let mut helpers = PyArrowDecodeHelpers::new();
         let mut total_rows = 0usize;
         let mut processed_rows = 0usize;
@@ -794,11 +794,11 @@ impl ArrowCursor {
                 &batch,
                 &col_keys,
                 &mut helpers,
-                &out,
+                &mut rows,
                 &mut processed_rows,
             )?;
         }
-        Ok(out)
+        pylist_from_vec(py, rows)
     }
 
     #[pyo3(signature = (status=200))]
@@ -824,30 +824,28 @@ impl ArrowCursor {
         let schema = reader.schema();
         let names = PyTuple::new(py, schema.fields().iter().map(|field| field.name()))?;
         let mut helpers = PyArrowDecodeHelpers::new();
-        let out = PyList::empty(py);
+        let mut first_batch: Option<Bound<'py, PyList>> = None;
+        let mut extra_batches: Vec<Bound<'py, PyList>> = Vec::new();
         while let Some(batch) = py.detach(|| reader.next()) {
             let batch = batch.map_err(|err| PyValueError::new_err(err.to_string()))?;
-            let rows = PyList::empty(py);
-            let mut values = Vec::with_capacity(batch.num_columns());
-            for index in 0..batch.num_rows() {
-                if index % 4096 == 0 {
-                    py.check_signals()?;
-                }
-                values.clear();
-                for column in batch.columns() {
-                    values.push(arrow_array_value_to_py(
-                        py,
-                        column.as_ref(),
-                        index,
-                        &mut helpers,
-                    )?);
-                }
-                rows.append(PyTuple::new(py, &values)?)?;
-            }
+            let rows = build_record_batch_tuples(py, &batch, &mut helpers)?;
             let records = hydrate_rows_vectorcall(py, schema_type, &rows, Some(&names))?;
-            out.call_method1(pyo3::intern!(py, "extend"), (records,))?;
+            if let Some(first) = first_batch.take() {
+                extra_batches.push(first);
+                extra_batches.push(records);
+            } else if !extra_batches.is_empty() {
+                extra_batches.push(records);
+            } else {
+                first_batch = Some(records);
+            }
         }
-        Ok(out)
+        if let Some(single) = first_batch {
+            return Ok(single);
+        }
+        if extra_batches.is_empty() {
+            return Ok(PyList::empty(py));
+        }
+        concat_pylists(py, extra_batches)
     }
 
     pub fn release(&self, py: Python<'_>) -> bool {
