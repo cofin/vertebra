@@ -14,6 +14,7 @@ import type { ACPClient } from "../acp/client";
 import type { ACPUpdateHandler } from "../acp/types";
 import { HttpClient } from "../client/client";
 import type { ClientCallOptions, ClientConfig } from "../client/types";
+import { forwardAbort } from "../internal/abort";
 import { toError } from "../internal/async_runner";
 import { pickCallOptions } from "../internal/call_options";
 import {
@@ -32,12 +33,63 @@ import type { PubSubWireFrame, WebSocketClient } from "../websocket";
 
 const noopUnsubscribe = (): void => undefined;
 
-interface QueryFetchState {
-  subscribers: number;
-  settled: boolean;
+interface QueryConsumer {
+  promise: Promise<unknown>;
+  subscribe(): () => void;
 }
 
-const inFlightQueryStates = new WeakMap<Promise<unknown>, QueryFetchState>();
+// React discards memoized values when the initial render suspends. Reuse
+// one cache subscription per signal for all retries of the same request.
+const queryConsumers = new WeakMap<Promise<unknown>, Map<AbortSignal | undefined, QueryConsumer>>();
+
+function suspenseConsumer(
+  cache: QueryCache,
+  key: string,
+  signal: AbortSignal | undefined,
+  load: (signal: AbortSignal) => Promise<unknown>,
+): QueryConsumer {
+  if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+  const pending = cache.pendingPromise(key);
+  const existing = pending && queryConsumers.get(pending)?.get(signal);
+  if (existing) return existing;
+
+  const controller = new AbortController();
+  const promise = load(controller.signal);
+  const request = cache.pendingPromise(key);
+  if (!request) return { promise, subscribe: () => noopUnsubscribe };
+  const consumers = queryConsumers.get(request) ?? new Map<AbortSignal | undefined, QueryConsumer>();
+  queryConsumers.set(request, consumers);
+  let subscribers = 0;
+  let released = false;
+  let detach: (() => void) | undefined;
+  const attach = () => {
+    if (signal && !released && !detach) detach = forwardAbort(signal, controller);
+  };
+  const release = () => {
+    released = true;
+    detach?.();
+    consumers.delete(signal);
+  };
+  const consumer = {
+    promise,
+    subscribe() {
+      subscribers += 1;
+      attach();
+      return () => {
+        if (--subscribers === 0 && !released) {
+          release();
+          controller.abort();
+        }
+      };
+    },
+  };
+  consumers.set(signal, consumer);
+  // Suspense can prevent effects from ever committing. Register outside
+  // render and detach even if the component never mounts.
+  if (signal) queueMicrotask(attach);
+  void promise.then(release, release);
+  return consumer;
+}
 
 export const ClientContext = createContext<HttpClient | null>(null);
 export const QueryCacheContext = createContext<QueryCache | null>(null);
@@ -158,33 +210,17 @@ export function useQuery<TInput = unknown, TOutput = unknown>(
     callMetaRef.current = { headers, timeout, retry, retryUnauthorized, requireBearer, signal };
   });
 
-  const signalAborted = Boolean(signal?.aborted);
-
-  const queryPromise = useMemo(() => {
+  const consumer = useMemo(() => {
     if (!enabled) return null;
     const callOptions = pickCallOptions({ headers, timeout, retry, retryUnauthorized, requireBearer });
-    let createdState: QueryFetchState | undefined;
-    const promise = cache.getOrCreate<TOutput>(
-      key,
-      staleTime,
-      (fetchSignal) => {
-        const state: QueryFetchState = { subscribers: 0, settled: false };
-        createdState = state;
-        return client
-          .call<TInput, TOutput>(method, path, input, {
-            ...callOptions,
-            signal: fetchSignal,
-          })
-          .finally(() => {
-            state.settled = true;
-          });
-      },
-      signalAborted ? { signal, retainError: true } : { retainError: true },
+    return suspenseConsumer(cache, key, signal, (consumerSignal) =>
+      cache.getOrCreate<TOutput>(
+        key,
+        staleTime,
+        (fetchSignal) => client.call<TInput, TOutput>(method, path, input, { ...callOptions, signal: fetchSignal }),
+        { signal: consumerSignal, retainError: true },
+      ),
     );
-    if (createdState) {
-      inFlightQueryStates.set(promise, createdState);
-    }
-    return promise;
   }, [
     client,
     cache,
@@ -193,7 +229,7 @@ export function useQuery<TInput = unknown, TOutput = unknown>(
     enabled,
     staleTime,
     timeout,
-    signalAborted,
+    signal,
     retry,
     retryUnauthorized,
     requireBearer,
@@ -202,37 +238,7 @@ export function useQuery<TInput = unknown, TOutput = unknown>(
     version,
   ]);
 
-  useEffect(() => {
-    if (!enabled || !queryPromise || !key) return;
-    const state = inFlightQueryStates.get(queryPromise);
-    if (!state || state.settled) return;
-
-    state.subscribers += 1;
-    let released = false;
-    let removeExternalAbort: (() => void) | undefined;
-
-    const release = () => {
-      if (released) return;
-      released = true;
-      removeExternalAbort?.();
-      state.subscribers -= 1;
-      if (state.subscribers === 0 && !state.settled) {
-        cache.invalidateKey(key);
-      }
-    };
-
-    if (signal) {
-      if (signal.aborted) {
-        release();
-        return;
-      }
-      signal.addEventListener("abort", release, { once: true });
-      removeExternalAbort = () => signal.removeEventListener("abort", release);
-      void queryPromise.then(removeExternalAbort, removeExternalAbort);
-    }
-
-    return release;
-  }, [cache, enabled, key, queryPromise, signal]);
+  useEffect(() => consumer?.subscribe(), [consumer]);
 
   const refresh = useCallback(async (): Promise<void> => {
     if (!enabled || !key) return;
@@ -257,7 +263,7 @@ export function useQuery<TInput = unknown, TOutput = unknown>(
     );
   }, [cache, client, enabled, key, method, path, staleTime]);
 
-  const data = queryPromise ? use(queryPromise) : null;
+  const data = consumer ? use(consumer.promise as Promise<TOutput>) : null;
   return useMemo(() => ({ data, refresh }), [data, refresh]);
 }
 

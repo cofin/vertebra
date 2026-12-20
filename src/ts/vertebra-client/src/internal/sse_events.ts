@@ -23,15 +23,6 @@ function assertSignalNotAborted(signal?: AbortSignal): void {
   }
 }
 
-/**
- * Read `text/event-stream` events from a response body.
- *
- * `onEvent` receives the joined `data` lines, the `event` name, and parsed stream metadata (`id`, `retry`) of each
- * event; returning `true` stops reading.
- * The reader is cancelled and released on every exit. An abort rejects with `signal.reason`.
- *
- * @returns The number of events dispatched.
- */
 function cancelUnlockedBody(response: Response): void {
   if (response.body && !response.body.locked) {
     void response.body.cancel().catch(() => undefined);
@@ -63,18 +54,6 @@ function acquireEventStreamReader(response: Response, signal?: AbortSignal): Rea
     throw new TypeError("Event stream has no response body");
   }
   return response.body.getReader();
-}
-
-function nextLineBreak(text: string, start: number): { end: number; nextStart: number } | null {
-  const lf = text.indexOf("\n", start);
-  const cr = text.indexOf("\r", start);
-  if (cr !== -1 && (lf === -1 || cr < lf)) {
-    return { end: cr, nextStart: cr + (text.charCodeAt(cr + 1) === 10 ? 2 : 1) };
-  }
-  if (lf !== -1) {
-    return { end: lf, nextStart: lf + 1 };
-  }
-  return null;
 }
 
 interface SseParseState {
@@ -141,12 +120,13 @@ async function processChunkText(
   let start = 0;
   let nextCarry = carry;
   let dispatched = 0;
-  let br = nextLineBreak(text, start);
-  while (br !== null) {
-    const segment = text.slice(start, br.end);
+  const breaks = /\r\n?|\n/g;
+  let match: RegExpExecArray | null = breaks.exec(text);
+  while (match) {
+    const segment = text.slice(start, match.index);
     const line = nextCarry ? nextCarry + segment : segment;
     nextCarry = "";
-    start = br.nextStart;
+    start = breaks.lastIndex;
     if (line !== "") {
       applySseField(line, state, options.onLastEventId, options.onRetry);
     } else {
@@ -154,7 +134,7 @@ async function processChunkText(
       if (outcome.dispatched) dispatched += 1;
       if (outcome.stop) return { carry: nextCarry, dispatched, stopped: true };
     }
-    br = nextLineBreak(text, start);
+    match = breaks.exec(text);
   }
   if (start < text.length) {
     const tail = text.slice(start);
@@ -163,6 +143,15 @@ async function processChunkText(
   return { carry: nextCarry, dispatched, stopped: false };
 }
 
+/**
+ * Read `text/event-stream` events from a response body.
+ *
+ * `onEvent` receives the joined `data` lines, the `event` name, and parsed stream metadata (`id`, `retry`) of each
+ * event; returning `true` stops reading.
+ * The reader is cancelled and released on every exit. An abort rejects with `signal.reason`.
+ *
+ * @returns The number of events dispatched.
+ */
 export async function readSseEvents(
   response: Response,
   onEvent: (data: string, eventName: string, meta: SseEventMeta) => boolean | undefined | Promise<boolean | undefined>,

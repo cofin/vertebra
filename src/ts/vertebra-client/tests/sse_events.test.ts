@@ -71,7 +71,7 @@ describe("readSseEvents", () => {
     ]);
   });
 
-  it("parses chunked CRLF, CR, and LF boundaries split across chunks via indexOf carry", async () => {
+  it("parses chunked CRLF, CR, and LF boundaries split across chunks", async () => {
     const enc = new TextEncoder();
     const parts = ["event: ping\r", "\ndata: one\r", "\r", "data: two\r\ndata: three\r\n\r\n"];
     const stream = new ReadableStream<Uint8Array>({
@@ -93,5 +93,15 @@ describe("readSseEvents", () => {
       { event: "ping", data: "one" },
       { event: "", data: "two\nthree" },
     ]);
+  });
+  it.each(["\r", "\n", "\r\n"])("preserves large events and stops before subsequent data with %j", async (end) => {
+    const data = `data: café${end}`;
+    const response = new Response(`${data.repeat(32768)}${end}data: ignored${end}${end}`, {
+      headers: { "content-type": "text/event-stream" },
+    });
+    const onEvent = vi.fn(async () => true);
+    expect(await readSseEvents(response, onEvent)).toBe(1);
+    expect(onEvent).toHaveBeenCalledExactlyOnceWith("café\n".repeat(32768).trimEnd(), "", {});
+    expect(response.body?.locked).toBe(false);
   });
 });

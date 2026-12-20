@@ -270,6 +270,11 @@ export class QueryCache {
     return entry;
   }
 
+  /** Identify the current request generation without subscribing to it. */
+  pendingPromise(key: string): Promise<unknown> | undefined {
+    return this.entries.get(key)?.promise ?? undefined;
+  }
+
   /** Get or create a pending promise for a cache key. */
   getOrCreate<TData = unknown>(
     key: string,
@@ -524,6 +529,7 @@ export class QueryCache {
   }
 
   private touchEntry(key: string, entry: CacheEntry): void {
+    if (this.entries.size === 1) return;
     this.entries.delete(key);
     this.entries.set(key, entry);
   }
