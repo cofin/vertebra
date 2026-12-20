@@ -1370,3 +1370,58 @@ async def test_untracked_set_item_rejects_equal_timestamp_and_failed_persistence
     assert retried.applied_ids == ("mut-newer",)
     assert retried.conflict_ids == ()
     assert live.p12_status == "SUBMITTED"
+
+
+async def test_apex_offline_sync_engine_delta_overlay_preserves_concurrent_etag_without_full_copy() -> None:
+    """10k-entry sync_batch uses O(batch) delta overlays and preserves concurrent register_etag writes."""
+    row_entered = asyncio.Event()
+    row_release = asyncio.Event()
+
+    async def row_handler(_ctx: ApexSessionContext, _mut: ApexOfflineMutation) -> bool:
+        row_entered.set()
+        await row_release.wait()
+        return True
+
+    engine = ApexOfflineSyncEngine(row_handler=row_handler, max_tracked_entries=10_050)
+    for idx in range(10_000):
+        engine.register_etag(f"r:{idx}", f"e-{idx}")
+        engine.record_server_item_write(f"P1_ITEM_{idx}", hlc_timestamp=idx + 1)
+
+    engine.register_etag("orders_ig:row-1", "etag-v1")
+    watermarks_ref = engine._item_watermarks
+    etags_ref = engine._etags
+
+    ctx = ApexSessionContext(app_id=100, page_id=1, session_id=1, app_user="ALICE")
+    sync_task = asyncio.create_task(
+        engine.sync_batch(
+            ctx,
+            [
+                ApexOfflineMutation(
+                    mutation_id="row-1",
+                    region_id="orders_ig",
+                    operation="row_upsert",
+                    hlc_timestamp=20_000,
+                    etag="etag-v1",
+                ),
+                ApexOfflineMutation(
+                    mutation_id="item-1",
+                    region_id="orders_ig",
+                    operation="set_item",
+                    hlc_timestamp=20_001,
+                    item_name="P1_STATUS",
+                    value="DONE",
+                ),
+            ],
+        )
+    )
+    await asyncio.wait_for(row_entered.wait(), 2.0)
+    engine.register_etag("concurrent:row-99", "etag-concurrent")
+    row_release.set()
+
+    result = await asyncio.wait_for(sync_task, 2.0)
+    assert result.applied_ids == ("row-1", "item-1")
+    assert engine._item_watermarks is watermarks_ref
+    assert engine._etags is etags_ref
+    assert engine._etags.get("concurrent:row-99") == "etag-concurrent"
+    assert engine._etags.get("orders_ig:row-1") == "hlc:20000:row-1"
+    assert engine._item_watermarks.get("P1_STATUS") == 20_001

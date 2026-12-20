@@ -3,6 +3,7 @@
 import asyncio
 import html
 import re
+import threading
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Literal
@@ -14,6 +15,7 @@ from vertebra.extensions.apex.session import (
     ApexSessionContext,
     OraclePoolLike,
     OracleSessionManager,
+    _validate_apex_ident,
 )
 from vertebra.framework.realtime.live import HybridLogicalClock, LiveState
 from vertebra.utils.serializers import encode_json
@@ -28,7 +30,6 @@ __all__ = (
     "ApexOfflineSyncResult",
 )
 
-_APEX_ITEM_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_$#]{0,127}$")
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,127}$")
 
 
@@ -43,15 +44,11 @@ class ApexIslandSpec(msgspec.Struct, frozen=True, kw_only=True):
 
     def __post_init__(self) -> None:
         if not _SAFE_IDENT_RE.match(self.component_name):
-            msg = f"Invalid APEX island component_name: {self.component_name!r}"
-            raise ValueError(msg)
+            raise ValueError(f"Invalid APEX island component_name: {self.component_name!r}")
         if not _SAFE_IDENT_RE.match(self.region_static_id):
-            msg = f"Invalid APEX region_static_id: {self.region_static_id!r}"
-            raise ValueError(msg)
+            raise ValueError(f"Invalid APEX region_static_id: {self.region_static_id!r}")
         for item_name in self.bound_page_items:
-            if not _APEX_ITEM_RE.match(item_name):
-                msg = f"Invalid bound APEX page item identifier: {item_name!r}"
-                raise ValueError(msg)
+            _validate_apex_ident(item_name, "bound APEX page item identifier")
 
 
 class ApexIslandRegistry:
@@ -82,8 +79,7 @@ class ApexIslandRegistry:
         """Render a ``<vertebra-island>`` HTML element hydrated with bound APEX page items."""
         spec = self._islands.get(region_static_id)
         if spec is None:
-            msg = f"Unknown APEX island region_static_id: {region_static_id!r}"
-            raise KeyError(msg)
+            raise KeyError(f"Unknown APEX island region_static_id: {region_static_id!r}")
         merged_props: dict[str, Any] = dict(spec.props)
         if context is not None:
             bound_values = {
@@ -99,25 +95,20 @@ class ApexIslandRegistry:
             }
         if extra_props:
             merged_props.update(extra_props)
-        props_json = html.escape(encode_json(merged_props), quote=True)
-        attrs: list[str] = [
+        attrs = [
             f'data-component="{html.escape(spec.component_name, quote=True)}"',
             f'data-region-id="{html.escape(spec.region_static_id, quote=True)}"',
-            f'data-props="{props_json}"',
+            f'data-props="{html.escape(encode_json(merged_props), quote=True)}"',
         ]
         if spec.live_channel is not None:
             attrs.append(f'data-live-channel="{html.escape(spec.live_channel, quote=True)}"')
         if spec.bound_page_items:
-            bound_csv = html.escape(",".join(spec.bound_page_items), quote=True)
-            attrs.append(f'data-bound-items="{bound_csv}"')
+            attrs.append(f'data-bound-items="{html.escape(",".join(spec.bound_page_items), quote=True)}"')
         return f"<vertebra-island {' '.join(attrs)}></vertebra-island>"
 
     @staticmethod
     def sync_context_to_live_state(
-        context: ApexSessionContext,
-        state: LiveState,
-        *,
-        item_to_field_map: dict[str, str] | None = None,
+        context: ApexSessionContext, state: LiveState, *, item_to_field_map: dict[str, str] | None = None
     ) -> list[str]:
         """Push ``ApexSessionContext.page_items`` into a ``LiveState`` instance."""
         updated: list[str] = []
@@ -130,18 +121,13 @@ class ApexIslandRegistry:
 
     @staticmethod
     def sync_live_state_to_context(
-        state: LiveState,
-        context: ApexSessionContext,
-        *,
-        field_to_item_map: dict[str, str],
+        state: LiveState, context: ApexSessionContext, *, field_to_item_map: dict[str, str]
     ) -> ApexSessionContext:
         """Project ``LiveState`` fields back into an updated ``ApexSessionContext``."""
         snap = state.snapshot()
         merged_items = dict(context.page_items)
         for field_name, item_name in field_to_item_map.items():
-            if not _APEX_ITEM_RE.match(item_name):
-                msg = f"Invalid APEX page item identifier: {item_name!r}"
-                raise ValueError(msg)
+            _validate_apex_ident(item_name, "APEX page item identifier")
             if field_name in snap and snap[field_name] is not None:
                 merged_items[item_name] = str(snap[field_name])
         return msgspec.structs.replace(context, page_items=merged_items)
@@ -159,9 +145,10 @@ class ApexOfflineMutation(msgspec.Struct, frozen=True, kw_only=True):
     etag: str | None = None
 
     def __post_init__(self) -> None:
-        if self.operation == "set_item" and (not self.item_name or not _APEX_ITEM_RE.match(self.item_name)):
-            msg = f"Invalid APEX page item identifier for set_item: {self.item_name!r}"
-            raise ValueError(msg)
+        if self.operation == "set_item":
+            if not self.item_name:
+                raise ValueError(f"Invalid APEX page item identifier for set_item: {self.item_name!r}")
+            _validate_apex_ident(self.item_name, "APEX page item identifier for set_item")
 
 
 class ApexOfflineSyncResult(msgspec.Struct, frozen=True, kw_only=True):
@@ -176,7 +163,7 @@ class ApexOfflineSyncResult(msgspec.Struct, frozen=True, kw_only=True):
 class ApexOfflineSyncEngine:
     """Reconciles offline Oracle APEX mutations using Hybrid Logical Clocks and ETag checks."""
 
-    __slots__ = ("_clock", "_etags", "_item_watermarks", "_lock", "_max_tracked_entries", "_row_handler")
+    __slots__ = ("_clock", "_etags", "_item_watermarks", "_lock", "_max_tracked_entries", "_row_handler", "_state_lock")
 
     def __init__(
         self,
@@ -185,35 +172,36 @@ class ApexOfflineSyncEngine:
         max_tracked_entries: int = 10_000,
     ) -> None:
         if max_tracked_entries < 1:
-            msg = "max_tracked_entries must be >= 1"
-            raise ValueError(msg)
+            raise ValueError("max_tracked_entries must be >= 1")
         self._clock = HybridLogicalClock()
         self._item_watermarks: OrderedDict[str, int] = OrderedDict()
         self._etags: OrderedDict[str, str] = OrderedDict()
         self._lock = asyncio.Lock()
+        self._state_lock = threading.Lock()
         self._max_tracked_entries = max_tracked_entries
         self._row_handler = row_handler
 
     @property
     def current_hlc(self) -> int:
         """Current packed 64-bit Hybrid Logical Clock value."""
-        return self._clock.pack()
+        with self._state_lock:
+            return self._clock.pack()
 
     def register_etag(self, resource_key: str, etag: str) -> None:
         """Record the current server ETag for a region row or 26ai Duality View document."""
         if not resource_key or not resource_key.strip():
-            msg = "resource_key must not be blank"
-            raise ValueError(msg)
+            raise ValueError("resource_key must not be blank")
         if not etag or not etag.strip():
-            msg = "etag must not be blank"
-            raise ValueError(msg)
-        self._record_bounded(self._etags, resource_key, etag)
+            raise ValueError("etag must not be blank")
+        with self._state_lock:
+            self._record_bounded(self._etags, resource_key, etag)
 
     def record_server_item_write(self, item_name: str, hlc_timestamp: int | None = None) -> int:
         """Record a server-side write watermark for ``item_name``."""
-        ts = self._clock.tick() if hlc_timestamp is None else self._clock.receive(hlc_timestamp)
-        self._record_bounded(self._item_watermarks, item_name, ts)
-        return ts
+        with self._state_lock:
+            ts = self._clock.tick() if hlc_timestamp is None else self._clock.receive(hlc_timestamp)
+            self._record_bounded(self._item_watermarks, item_name, ts)
+            return ts
 
     async def sync_batch(
         self,
@@ -230,14 +218,17 @@ class ApexOfflineSyncEngine:
             conflicts: list[str] = []
             updated_items = dict(context.page_items)
             accepted_items: list[tuple[str, str | None]] = []
-            staged_watermarks: OrderedDict[str, int] = OrderedDict(self._item_watermarks)
-            staged_etags: OrderedDict[str, str] = OrderedDict(self._etags)
+            delta_watermarks: dict[str, int] = {}
+            delta_etags: dict[str, str] = {}
             staged_live_updates: dict[str, str] = {}
 
             for mutation in ordered:
-                self._clock.receive(mutation.hlc_timestamp)
-                resource_key = f"{mutation.region_id}:{mutation.item_name or mutation.mutation_id}"
-                expected_etag = staged_etags.get(resource_key)
+                with self._state_lock:
+                    self._clock.receive(mutation.hlc_timestamp)
+                    resource_key = f"{mutation.region_id}:{mutation.item_name or mutation.mutation_id}"
+                    expected_etag = (
+                        delta_etags[resource_key] if resource_key in delta_etags else self._etags.get(resource_key)
+                    )
                 supplied_etag = mutation.etag
                 if supplied_etag is not None and not supplied_etag.strip():
                     conflicts.append(mutation.mutation_id)
@@ -251,65 +242,67 @@ class ApexOfflineSyncEngine:
                     continue
 
                 if mutation.operation == "set_item" and mutation.item_name is not None:
-                    watermark = staged_watermarks.get(mutation.item_name)
+                    item_name = mutation.item_name
+                    if item_name in delta_watermarks:
+                        watermark: int | None = delta_watermarks[item_name]
+                    else:
+                        with self._state_lock:
+                            watermark = self._item_watermarks.get(item_name)
                     if watermark is not None and mutation.hlc_timestamp <= watermark:
                         conflicts.append(mutation.mutation_id)
                         continue
-                    self._record_bounded(staged_watermarks, mutation.item_name, mutation.hlc_timestamp)
+                    delta_watermarks[item_name] = mutation.hlc_timestamp
                     if mutation.value is None:
-                        updated_items.pop(mutation.item_name, None)
-                        accepted_items.append((mutation.item_name, None))
+                        updated_items.pop(item_name, None)
+                        accepted_items.append((item_name, None))
                         if live_state is not None:
-                            staged_live_updates[mutation.item_name.lower()] = ""
+                            staged_live_updates[item_name.lower()] = ""
                     else:
                         str_val = _serialize_item_value(mutation.value)
-                        updated_items[mutation.item_name] = str_val
-                        accepted_items.append((mutation.item_name, str_val))
+                        updated_items[item_name] = str_val
+                        accepted_items.append((item_name, str_val))
                         if live_state is not None:
-                            staged_live_updates[mutation.item_name.lower()] = str_val
+                            staged_live_updates[item_name.lower()] = str_val
                     applied.append(mutation.mutation_id)
                 else:
-                    if self._row_handler is None:
-                        conflicts.append(mutation.mutation_id)
-                        continue
-                    ok = await self._row_handler(context, mutation)
-                    if not ok:
+                    if self._row_handler is None or not await self._row_handler(context, mutation):
                         conflicts.append(mutation.mutation_id)
                         continue
                     applied.append(mutation.mutation_id)
 
                 if expected_etag is not None:
-                    next_etag = f"hlc:{mutation.hlc_timestamp}:{mutation.mutation_id}"
-                    self._record_bounded(staged_etags, resource_key, next_etag)
+                    delta_etags[resource_key] = f"hlc:{mutation.hlc_timestamp}:{mutation.mutation_id}"
 
             new_context = msgspec.structs.replace(context, page_items=updated_items)
             if pool is not None and accepted_items:
                 statements: list[str] = []
                 binds: dict[str, Any] = {}
                 for idx, (item_name, item_val) in enumerate(accepted_items):
-                    k_bind = f"item_k_{idx}"
-                    v_bind = f"item_v_{idx}"
+                    k_bind, v_bind = f"item_k_{idx}", f"item_v_{idx}"
                     statements.append(f"APEX_UTIL.SET_SESSION_STATE(:{k_bind}, :{v_bind});")
-                    binds[k_bind] = item_name
-                    binds[v_bind] = item_val
-                body = "\n    ".join(statements)
-                plsql = f"BEGIN\n    {body}\nEND;"
+                    binds[k_bind], binds[v_bind] = item_name, item_val
+                plsql = f"BEGIN\n    {'\n    '.join(statements)}\nEND;"
                 async with OracleSessionManager.acquire_scoped(
-                    pool,
-                    context,
-                    module="VertebraAPEX",
-                    action="apex.offline_sync",
+                    pool, context, module="VertebraAPEX", action="apex.offline_sync"
                 ) as conn:
                     await conn.execute(plsql, binds)
-            self._item_watermarks = staged_watermarks
-            self._etags = staged_etags
+
+            with self._state_lock:
+                for item_name, ts in delta_watermarks.items():
+                    existing = self._item_watermarks.get(item_name)
+                    if existing is None or ts > existing:
+                        self._record_bounded(self._item_watermarks, item_name, ts)
+                for res_key, etag_val in delta_etags.items():
+                    self._record_bounded(self._etags, res_key, etag_val)
+                server_hlc = self._clock.tick()
+
             if live_state is not None:
                 for attr_name, attr_value in staged_live_updates.items():
                     setattr(live_state, attr_name, attr_value)
             return ApexOfflineSyncResult(
                 applied_ids=tuple(applied),
                 conflict_ids=tuple(conflicts),
-                server_hlc=self._clock.tick(),
+                server_hlc=server_hlc,
                 updated_context=new_context,
             )
 
@@ -329,9 +322,7 @@ class ApexFederatedSource(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     format: Literal["parquet", "vortex", "arrow", "postgres", "oracle"] = "parquet"
 
     def __post_init__(self) -> None:
-        if not _APEX_ITEM_RE.match(self.alias):
-            msg = f"Invalid federated table alias: {self.alias!r}"
-            raise ValueError(msg)
+        _validate_apex_ident(self.alias, "federated table alias")
 
 
 class ApexFederatedQuery:
@@ -356,33 +347,21 @@ class ApexFederatedQuery:
         self._logical_sources[source.alias] = reg
         return reg
 
-    def build_federated_plan(
-        self,
-        context: ApexSessionContext,
-        sql: str,
-    ) -> dict[str, Any]:
+    def build_federated_plan(self, context: ApexSessionContext, sql: str) -> dict[str, Any]:
         """Compile a federated execution plan enriched with ``ApexSessionContext`` bindings."""
         if self._logical_sources:
             all_tables = {**self._engine.tables, **self._logical_sources}
-            referenced = [name for name in all_tables if re.search(rf"\b{re.escape(name)}\b", sql)]
             plan: dict[str, Any] = {
                 "mode": self._engine.config.mode,
                 "media_type": self._engine.ARROW_STREAM_MEDIA_TYPE,
                 "logical_plan": "",
                 "physical_plan": "",
                 "plan": "",
-                "referenced_tables": referenced,
+                "referenced_tables": [name for name in all_tables if re.search(rf"\b{re.escape(name)}\b", sql)],
                 "sql": sql,
             }
         else:
             plan = self._engine.explain_plan(sql)
-        session_binds: dict[str, Any] = {
-            "APP_ID": context.app_id,
-            "APP_PAGE_ID": context.page_id,
-            "APP_SESSION": context.session_id,
-            "APP_USER": context.app_user,
-            **context.page_items,
-        }
         return {
             **plan,
             "apex_session": {
@@ -391,17 +370,20 @@ class ApexFederatedQuery:
                 "session_id": context.session_id,
                 "app_user": context.app_user,
             },
-            "session_binds": session_binds,
+            "session_binds": {
+                "APP_ID": context.app_id,
+                "APP_PAGE_ID": context.page_id,
+                "APP_SESSION": context.session_id,
+                "APP_USER": context.app_user,
+                **context.page_items,
+            },
         }
 
     @staticmethod
     def _is_local_datafusion_source(source: ApexFederatedSource) -> bool:
-        """Return True when ``source`` can be registered directly on a local DataFusion context."""
-        if source.format == "arrow":
-            return True
-        if source.format != "parquet":
-            return False
-        return source.uri.startswith("file://") or "://" not in source.uri
+        return source.format == "arrow" or (
+            source.format == "parquet" and (source.uri.startswith("file://") or "://" not in source.uri)
+        )
 
 
 def _serialize_item_value(value: Any) -> str:

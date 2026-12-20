@@ -345,3 +345,42 @@ async def test_default_ords_transport_error_is_sanitized() -> None:
     assert secret_marker not in message
     assert "internal.secret.example.com" not in message
     assert "bearer-secret-xyz" not in message
+
+
+async def test_gateway_concurrent_requests_initialize_single_async_http_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent ApexGateway ORDS requests before first init construct exactly one AsyncHttpClient."""
+    import asyncio
+
+    from vertebra.extensions.apex import gateway as gateway_mod
+
+    created_clients: list[Any] = []
+
+    class _FakeResp:
+        status = 200
+        content = b'{"ok": true}'
+
+    class _FakeAsyncHttpClient:
+        def __init__(self, *, follow_redirects: bool = False) -> None:
+            assert follow_redirects is False
+            self.closed = False
+            created_clients.append(self)
+
+        async def request(self, *_args: Any, **_kwargs: Any) -> _FakeResp:
+            await asyncio.sleep(0)
+            return _FakeResp()
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(gateway_mod, "AsyncHttpClient", _FakeAsyncHttpClient)
+    gw = ApexGateway("gw", "https://agent.example/a2a", ords_base_url="https://ords.example/hr")
+    policy = ApexAccessPolicy(principal_email="u@example.com", app_id=100, allowed_targets=("orders",))
+
+    results = await asyncio.gather(*(gw.execute_ords_rest(policy, "orders", {"i": idx}) for idx in range(8)))
+    assert len(results) == 8
+    assert len(created_clients) == 1
+    assert not created_clients[0].closed
+    await gw.aclose()
+    assert created_clients[0].closed

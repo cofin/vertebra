@@ -412,3 +412,102 @@ async def test_root_path_slash_preserves_mount_prefix_fallback(root_path: str, p
     assert dict(sent[-1]["headers"])[b"grpc-status"] == b"0"
     raw = b"".join(e["body"] for e in sent if e["type"] == "http.response.body")
     assert decode_msgpack(decode_lpm_frames(raw)[0], type=_StreamResp).value == "pong:ok"
+
+
+@pytest.mark.parametrize("extra_headers", [[], [(b"grpc-timeout", b"5S")]])
+async def test_fast_unary_rpc_executes_without_spawning_tasks(
+    monkeypatch: pytest.MonkeyPatch,
+    extra_headers: list[tuple[bytes, bytes]],
+) -> None:
+    """Fast unary RPCs execute directly in the current task without spawning work or receive tasks."""
+
+    @grpc_method(service="FastService", package="vertebra.fast")
+    async def echo(req: _StreamReq) -> _StreamResp:
+        return _StreamResp(value=f"fast:{req.value}")
+
+    registry = GrpcServiceRegistry()
+    registry.register(echo)
+
+    spawned_tasks = 0
+    orig_create_task = asyncio.create_task
+
+    def _counting_create_task(*args: Any, **kwargs: Any) -> asyncio.Task[Any]:
+        nonlocal spawned_tasks
+        spawned_tasks += 1
+        return orig_create_task(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_task", _counting_create_task)
+
+    body = encode_lpm_frame(encode_msgpack_bytes(_StreamReq(value="hi")))
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(event: dict[str, Any]) -> None:
+        sent.append(event)
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/vertebra.fast.FastService/Echo",
+        "headers": [(b"content-type", b"application/grpc+msgpack"), *extra_headers],
+    }
+    await registry.handle_asgi(scope, receive, send)
+
+    assert spawned_tasks == 0
+    assert dict(sent[-1]["headers"])[b"grpc-status"] == b"0"
+    raw = b"".join(e["body"] for e in sent if e["type"] == "http.response.body")
+    assert decode_msgpack(decode_lpm_frames(raw)[0], type=_StreamResp).value == "fast:hi"
+
+
+async def test_slow_unary_rpc_cancels_cleanly_on_disconnect() -> None:
+    """Slow unary RPCs engage disconnect watching on suspension and cancel cleanly without leaking tasks."""
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+    finally_runs = 0
+
+    @grpc_method(service="SlowService", package="vertebra.slow")
+    async def slow_echo(req: _StreamReq) -> _StreamResp:
+        nonlocal finally_runs
+        entered.set()
+        try:
+            await gate.wait()
+            return _StreamResp(value=req.value)
+        finally:
+            finally_runs += 1
+
+    registry = GrpcServiceRegistry()
+    registry.register(slow_echo)
+
+    body = encode_lpm_frame(encode_msgpack_bytes(_StreamReq(value="wait")))
+    disconnect_ev = asyncio.Event()
+    delivered = False
+    sent: list[dict[str, Any]] = []
+    baseline_tasks = set(asyncio.all_tasks())
+
+    async def receive() -> dict[str, Any]:
+        nonlocal delivered
+        if not delivered:
+            delivered = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await disconnect_ev.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(event: dict[str, Any]) -> None:
+        sent.append(event)
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/vertebra.slow.SlowService/SlowEcho",
+        "headers": [(b"content-type", b"application/grpc+msgpack")],
+    }
+    call_task = asyncio.create_task(registry.handle_asgi(scope, receive, send))
+    await asyncio.wait_for(entered.wait(), 2.0)
+    disconnect_ev.set()
+    await asyncio.wait_for(call_task, 2.0)
+
+    assert finally_runs == 1
+    assert sent == []
+    assert set(asyncio.all_tasks()) == baseline_tasks

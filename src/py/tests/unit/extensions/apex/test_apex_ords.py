@@ -595,3 +595,42 @@ async def test_ords_openapi_ignores_cyclic_response_schemas_and_resolves_path_it
     assert url == "https://ords.example.com/ords/hr/tree-refs/r1"
     assert body is not None
     assert decode_json(body) == {"name": "Oak"}
+
+
+async def test_ords_default_transport_concurrent_requests_initialize_single_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent _DefaultAsyncHttpORDSTransport calls construct exactly one AsyncHttpClient."""
+    import asyncio
+
+    created_clients: list[Any] = []
+
+    class _FakeResp:
+        status = 200
+        headers = {"content-type": "application/json"}
+        content = b'{"ok": true}'
+
+    class _FakeAsyncHttpClient:
+        def __init__(self, *, follow_redirects: bool = False) -> None:
+            assert follow_redirects is False
+            self.closed = False
+            created_clients.append(self)
+
+        async def request(self, *_args: Any, **_kwargs: Any) -> _FakeResp:
+            await asyncio.sleep(0)
+            return _FakeResp()
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(apex_openapi_mod, "AsyncHttpClient", _FakeAsyncHttpClient)
+    transport = apex_openapi_mod._DefaultAsyncHttpORDSTransport()
+
+    results = await asyncio.gather(
+        *(transport.send_request("GET", f"https://ords.example/hr/{idx}", {}) for idx in range(8))
+    )
+    assert len(results) == 8
+    assert len(created_clients) == 1
+    assert not created_clients[0].closed
+    transport.close()
+    assert created_clients[0].closed

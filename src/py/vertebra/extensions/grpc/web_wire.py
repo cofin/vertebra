@@ -13,6 +13,13 @@ __all__ = (
     "web_trailers",
 )
 
+_MEDIA_PREFIXES: tuple[tuple[str, str, str], ...] = (
+    ("application/grpc-web-text", "web-text", "proto"),
+    ("application/grpc-web", "web-binary", "proto"),
+    ("application/grpc", "native", "auto"),
+)
+_WEB_TRAILER_HEADER_STRUCT = struct.Struct(">BI")
+
 
 def parse_media_type(value: str) -> tuple[str, str]:
     """Parse a gRPC or gRPC-Web ``content-type`` header into ``(envelope, codec)``.
@@ -26,27 +33,14 @@ def parse_media_type(value: str) -> tuple[str, str]:
         GrpcError: With ``UNIMPLEMENTED`` when ``value`` is not a gRPC or gRPC-Web media type.
     """
     media = value.split(";", 1)[0].strip().lower()
-    if media == "application/grpc-web-text":
-        return "web-text", "proto"
-    if media.startswith("application/grpc-web-text+"):
-        suffix = media[len("application/grpc-web-text+") :]
-        if suffix:
-            return "web-text", suffix
-        raise GrpcError(GrpcStatus.UNIMPLEMENTED, f"unsupported gRPC content-type: {media}")
-    if media == "application/grpc-web":
-        return "web-binary", "proto"
-    if media.startswith("application/grpc-web+"):
-        suffix = media[len("application/grpc-web+") :]
-        if suffix:
-            return "web-binary", suffix
-        raise GrpcError(GrpcStatus.UNIMPLEMENTED, f"unsupported gRPC content-type: {media}")
-    if media == "application/grpc":
-        return "native", "auto"
-    if media.startswith("application/grpc+"):
-        suffix = media[len("application/grpc+") :]
-        if suffix:
-            return "native", suffix
-        raise GrpcError(GrpcStatus.UNIMPLEMENTED, f"unsupported gRPC content-type: {media}")
+    for prefix, envelope, default_codec in _MEDIA_PREFIXES:
+        if media == prefix:
+            return envelope, default_codec
+        if media.startswith(f"{prefix}+"):
+            suffix = media[len(prefix) + 1 :]
+            if suffix:
+                return envelope, suffix
+            break
     raise GrpcError(GrpcStatus.UNIMPLEMENTED, f"unsupported gRPC content-type: {media}")
 
 
@@ -66,9 +60,7 @@ class WebTextDecoder:
         combined = bytes(self._remainder) + chunk if self._remainder else chunk
         full_len = (len(combined) // 4) * 4
         self._remainder = bytearray(combined[full_len:])
-        if full_len == 0:
-            return b""
-        return _decode_base64_quartets(combined[:full_len])
+        return b"" if full_len == 0 else _decode_base64_quartets(combined[:full_len])
 
     def finish(self) -> None:
         """Reject any leftover incomplete Base64 quartet at EOF."""
@@ -85,11 +77,9 @@ def web_trailers(headers: Sequence[tuple[bytes, bytes]]) -> bytes:
     lines: list[bytes] = []
     for raw_name, raw_value in headers:
         if b"\r" in raw_name or b"\n" in raw_name or b":" in raw_name:
-            msg = f"invalid gRPC-Web trailer name: {raw_name!r}"
-            raise ValueError(msg)
+            raise ValueError(f"invalid gRPC-Web trailer name: {raw_name!r}")
         if b"\r" in raw_value or b"\n" in raw_value:
-            msg = f"gRPC-Web trailer value must not contain CR or LF: {raw_name!r}"
-            raise ValueError(msg)
+            raise ValueError(f"gRPC-Web trailer value must not contain CR or LF: {raw_name!r}")
         lines.append(raw_name.lower() + b": " + raw_value + b"\r\n")
     payload = b"".join(lines)
     return _WEB_TRAILER_HEADER_STRUCT.pack(0x80, len(payload)) + payload
@@ -97,28 +87,17 @@ def web_trailers(headers: Sequence[tuple[bytes, bytes]]) -> bytes:
 
 def _decode_base64_quartets(block: bytes) -> bytes:
     """Decode a 4-byte-aligned Base64 buffer including independently padded concatenated groups."""
-    if b"=" not in block:
-        try:
+    try:
+        if b"=" not in block:
             return base64.b64decode(block, validate=True)
-        except (binascii.Error, ValueError) as exc:
-            raise GrpcError(GrpcStatus.INVALID_ARGUMENT, "invalid gRPC-Web base64 payload") from exc
-    out = bytearray()
-    start = 0
-    total = len(block)
-    while start < total:
-        eq_pos = block.find(b"=", start)
-        if eq_pos == -1:
-            segment = block[start:]
-            start = total
-        else:
-            quartet_end = ((eq_pos // 4) + 1) * 4
-            segment = block[start:quartet_end]
-            start = quartet_end
-        try:
-            out.extend(base64.b64decode(segment, validate=True))
-        except (binascii.Error, ValueError) as exc:
-            raise GrpcError(GrpcStatus.INVALID_ARGUMENT, "invalid gRPC-Web base64 payload") from exc
-    return bytes(out)
-
-
-_WEB_TRAILER_HEADER_STRUCT = struct.Struct(">BI")
+        out = bytearray()
+        start = 0
+        total = len(block)
+        while start < total:
+            eq_pos = block.find(b"=", start)
+            end = total if eq_pos == -1 else ((eq_pos // 4) + 1) * 4
+            out.extend(base64.b64decode(block[start:end], validate=True))
+            start = end
+        return bytes(out)
+    except (binascii.Error, ValueError) as exc:
+        raise GrpcError(GrpcStatus.INVALID_ARGUMENT, "invalid gRPC-Web base64 payload") from exc

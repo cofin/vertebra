@@ -317,3 +317,35 @@ async def test_partial_attach_body_error_and_cancellation_cleanup() -> None:
     assert cancel_conn.ecid is None
     assert any("APEX_SESSION.DETACH;" in sql for sql, _ in cancel_conn.executed)
     assert cancel_pool.released is True
+
+
+def test_handoff_token_direct_struct_codec_roundtrip_and_malformed_rejection() -> None:
+    """Direct msgspec struct encode/decode preserves exact roundtrip and malformed token rejection."""
+    import base64
+    import hashlib
+    import hmac
+
+    auth = ApexSessionAuth(secret="direct-codec-secret", issuer="apex", audience="vertebra")
+    claims = ApexHandoffClaims(
+        app_id=101,
+        page_id=5,
+        session_id=999,
+        app_user="BOB",
+        exp=2_000_000_000,
+        roles=("ADMIN",),
+        page_items={"P5_ID": "42"},
+        iss="apex",
+        aud="vertebra",
+    )
+    token = auth.issue_handoff_token(claims)
+    verified = auth.verify_handoff_token(token, now_epoch=1_000_000_000)
+    assert verified == claims
+
+    def _sign(raw: bytes) -> str:
+        enc = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+        sig = hmac.new(b"direct-codec-secret", enc.encode("ascii"), hashlib.sha256).hexdigest()
+        return f"{enc}.{sig}"
+
+    assert auth.verify_handoff_token(_sign(b"{not-valid-json"), now_epoch=1_000_000_000) is None
+    assert auth.verify_handoff_token(_sign(b'{"app_id": "not-an-int"}'), now_epoch=1_000_000_000) is None
+    assert auth.verify_handoff_token("!!!.deadbeef", now_epoch=1_000_000_000) is None
