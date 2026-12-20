@@ -6,6 +6,8 @@ import email.message
 import email.utils
 import smtplib
 import ssl
+import threading
+import weakref
 from collections import deque
 from typing import TYPE_CHECKING, Any
 
@@ -26,8 +28,10 @@ class SMTPEmailTransport:
         "_closed",
         "_config",
         "_pool",
-        "_semaphore",
+        "_semaphores",
         "_smtp_factory",
+        "_ssl_context",
+        "_ssl_lock",
     )
 
     def __init__(
@@ -40,8 +44,31 @@ class SMTPEmailTransport:
         self._config = config
         self._smtp_factory = smtp_factory
         self._pool: deque[smtplib.SMTP] = deque()
-        self._semaphore = asyncio.Semaphore(config.pool_size)
+        self._semaphores: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._ssl_context: ssl.SSLContext | None = None
+        self._ssl_lock = threading.Lock()
         self._closed = False
+
+    def _get_semaphore(self) -> asyncio.Semaphore:
+        """Return the concurrency semaphore bound to the running event loop."""
+        loop = asyncio.get_running_loop()
+        semaphore = self._semaphores.get(loop)
+        if semaphore is None:
+            semaphore = asyncio.Semaphore(max(1, self._config.pool_size))
+            self._semaphores[loop] = semaphore
+        return semaphore
+
+    def _get_ssl_context(self) -> ssl.SSLContext:
+        """Return the lazily cached default SSL context for this transport."""
+        ctx = self._ssl_context
+        if ctx is not None:
+            return ctx
+        with self._ssl_lock:
+            if self._ssl_context is None:
+                self._ssl_context = ssl.create_default_context()
+            return self._ssl_context
 
     def build_mime_message(self, message: "EmailMessage") -> email.message.EmailMessage:
         """Construct RFC 5322 MIME message from domain EmailMessage."""
@@ -91,7 +118,7 @@ class SMTPEmailTransport:
         if not recipients:
             raise ValueError("EmailMessage has no recipients")
 
-        async with self._semaphore:
+        async with self._get_semaphore():
             conn = await self._acquire_connection()
             try:
                 await asyncio.to_thread(self._send_sync, conn, mime_msg, recipients)
@@ -99,12 +126,14 @@ class SMTPEmailTransport:
             except smtplib.SMTPServerDisconnected:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(conn.close)
-                conn = await asyncio.to_thread(self._create_connection)
+                new_conn: smtplib.SMTP | None = None
                 try:
-                    await asyncio.to_thread(self._send_sync, conn, mime_msg, recipients)
-                    await self._release_connection(conn, healthy=True)
+                    new_conn = await asyncio.to_thread(self._create_connection)
+                    await asyncio.to_thread(self._send_sync, new_conn, mime_msg, recipients)
+                    await self._release_connection(new_conn, healthy=True)
                 except Exception as exc:
-                    await self._release_connection(conn, healthy=False)
+                    if new_conn is not None:
+                        await self._release_connection(new_conn, healthy=False)
                     raise EmailDeliveryError(
                         f"SMTP delivery failed after reconnect: {exc}",
                         provider="smtp",
@@ -127,12 +156,12 @@ class SMTPEmailTransport:
         )
 
     async def send_batch(self, messages: "Sequence[EmailMessage]") -> list[EmailReceipt]:
-        """Send a sequence of messages sequentially."""
-        receipts: list[EmailReceipt] = []
-        for msg in messages:
-            receipt = await self.send(msg)
-            receipts.append(receipt)
-        return receipts
+        """Send a sequence of messages concurrently bounded by ``pool_size``."""
+        if not messages:
+            return []
+        if len(messages) == 1:
+            return [await self.send(messages[0])]
+        return list(await asyncio.gather(*(self.send(msg) for msg in messages)))
 
     async def close(self) -> None:
         """Close all pooled connections."""
@@ -181,12 +210,11 @@ class SMTPEmailTransport:
 
         client: smtplib.SMTP
         if self._config.use_tls:
-            context = ssl.create_default_context()
             client = smtplib.SMTP_SSL(
                 self._config.smtp_host,
                 self._config.smtp_port,
                 timeout=self._config.timeout_seconds,
-                context=context,
+                context=self._get_ssl_context(),
             )
         else:
             client = smtplib.SMTP(
@@ -197,8 +225,7 @@ class SMTPEmailTransport:
 
         client.ehlo()
         if self._config.use_starttls and not self._config.use_tls:
-            context = ssl.create_default_context()
-            client.starttls(context=context)
+            client.starttls(context=self._get_ssl_context())
             client.ehlo()
 
         if self._config.smtp_username and self._config.smtp_password:
@@ -225,14 +252,9 @@ class SMTPEmailTransport:
         client.send_message(mime_msg, to_addrs=all_recipients)
 
     async def _acquire_connection(self) -> smtplib.SMTP:
-        """Get a healthy connection from pool or create a new one."""
-        while self._pool:
-            conn = self._pool.popleft()
-            healthy = await asyncio.to_thread(self._is_healthy, conn)
-            if healthy:
-                return conn
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread(conn.close)
+        """Get a pooled connection or create a new one without a per-send NOOP."""
+        if self._pool:
+            return self._pool.popleft()
         return await asyncio.to_thread(self._create_connection)
 
     async def _release_connection(self, conn: smtplib.SMTP, *, healthy: bool = True) -> None:

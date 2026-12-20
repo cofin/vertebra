@@ -184,9 +184,7 @@ class EmailService:
     def outbox(self) -> tuple[EmailMessage, ...]:
         """Captured messages recorded by outbox-capable transports."""
         outbox_attr = getattr(self._transport, "outbox", ())
-        if isinstance(outbox_attr, tuple):
-            return outbox_attr
-        return ()
+        return outbox_attr if isinstance(outbox_attr, tuple) else ()
 
     def clear_outbox(self) -> None:
         """Clear the captured outbox if the transport supports clear."""
@@ -231,11 +229,7 @@ class EmailService:
         delay_seconds: float | None = None,
     ) -> "list[TaskEnvelope]":
         """Enqueue multiple messages for background worker delivery."""
-        envelopes: list[TaskEnvelope] = []
-        for msg in messages:
-            env = await self.enqueue(msg, delay_seconds=delay_seconds)
-            envelopes.append(env)
-        return envelopes
+        return [await self.enqueue(msg, delay_seconds=delay_seconds) for msg in messages]
 
     async def close(self) -> None:
         """Close transport resources."""

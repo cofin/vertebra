@@ -1,5 +1,6 @@
 """Unit and contract tests for transactional email transports and webhooks."""
 
+import asyncio
 import base64
 import email
 import email.message
@@ -7,11 +8,15 @@ import email.policy
 import hashlib
 import hmac
 import smtplib
+import ssl
+import threading
+import time
 from collections.abc import Mapping
 from typing import Any, cast
 
 import pytest
 
+import vertebra.framework.email.providers as providers_mod
 import vertebra.framework.email.ses as ses_mod
 from tests._support.broker import FakeRedisStreamClient
 from vertebra import Vertebra
@@ -34,8 +39,10 @@ from vertebra.framework.email import (
     SESEmailTransport,
     SMTPEmailTransport,
     SparkPostEmailTransport,
+    UrllibHttpTransportClient,
     WebhookVerifier,
 )
+from vertebra.framework.email.providers import AsyncHttpTransportClient
 from vertebra.framework.queues import (
     MemoryQueueBackend,
     QueueConfig,
@@ -45,6 +52,7 @@ from vertebra.framework.queues import (
 )
 from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY
 from vertebra.typing import UnsupportedBackendError
+from vertebra.utils.http_client import HttpClientError, HttpPoolTimeoutError
 from vertebra.utils.serializers import decode_json
 
 
@@ -1452,3 +1460,282 @@ async def test_mailgun_multipart_escapes_quotes_and_backslashes_in_filename() ->
     assert receipt.message_id == "mg-esc"
     body_text = mock_http.calls[0]["body"].decode("utf-8")
     assert 'Content-Disposition: form-data; name="attachment"; filename="report\\"2026\\\\q1.txt"\r\n' in body_text
+
+
+@pytest.mark.parametrize(
+    ("transport_cls", "config"),
+    [
+        (ResendEmailTransport, EmailConfig(backend="resend", api_key="re_key")),
+        (SendGridEmailTransport, EmailConfig(backend="sendgrid", api_key="sg_key")),
+        (
+            MailgunEmailTransport,
+            EmailConfig(backend="mailgun", api_key="mg_key", mailgun_domain="mg.example.com"),
+        ),
+        (PostmarkEmailTransport, EmailConfig(backend="postmark", api_key="pm_key")),
+        (BrevoEmailTransport, EmailConfig(backend="brevo", api_key="br_key")),
+        (SparkPostEmailTransport, EmailConfig(backend="sparkpost", api_key="sp_key")),
+        (SESEmailTransport, EmailConfig(backend="ses")),
+    ],
+)
+async def test_rest_and_ses_transports_default_to_pooled_async_http_client_and_close(
+    transport_cls: type[Any],
+    config: EmailConfig,
+) -> None:
+    """All seven REST/SES transports default to AsyncHttpTransportClient and close owned clients."""
+    transport = transport_cls(config)
+    client = transport._client
+    assert not isinstance(client, UrllibHttpTransportClient)
+    assert isinstance(client, AsyncHttpTransportClient)
+    assert not bool(client._client.closed)
+
+    await transport.close()
+    assert client._client.closed is True
+    assert "UrllibHttpTransportClient" in providers_mod.__all__
+    assert "AsyncHttpTransportClient" in providers_mod.__all__
+
+
+async def test_custom_injected_http_client_is_not_closed_on_transport_close() -> None:
+    """Caller-injected HttpTransportClient instances remain open when transport.close() is called."""
+
+    class _ClosableMockClient(MockHttpTransportClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.closed = False
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+        async def close(self) -> None:
+            self.closed = True
+
+    custom_client = _ClosableMockClient()
+    transport = ResendEmailTransport(EmailConfig(backend="resend", api_key="re_key"), client=custom_client)
+    await transport.close()
+    assert custom_client.closed is False
+
+    pooled_wrapper = AsyncHttpTransportClient()
+    ses_transport = SESEmailTransport(EmailConfig(backend="ses"), client=pooled_wrapper)
+    await ses_transport.close()
+    assert pooled_wrapper._client.closed is False
+    await pooled_wrapper.aclose()
+    assert pooled_wrapper._client.closed is True
+
+
+async def test_async_http_transport_client_maps_response_and_errors() -> None:
+    """AsyncHttpTransportClient normalizes headers, non-2xx statuses, and client errors."""
+
+    class _FakeNativeResponse:
+        status = 429
+        headers = [("Retry-After", "0.01"), ("X-Trace", "abc")]
+        content = b"rate limited"
+
+    class _FakeNativeClient:
+        def __init__(self, outcome: Any) -> None:
+            self.outcome = outcome
+            self.closed = False
+
+        async def request(self, *_args: Any, **_kwargs: Any) -> Any:
+            if isinstance(self.outcome, Exception):
+                raise self.outcome
+            return self.outcome
+
+        def close(self) -> None:
+            self.closed = True
+
+    ok_client = AsyncHttpTransportClient(client=cast("Any", _FakeNativeClient(_FakeNativeResponse())))
+    resp = await ok_client.request("POST", "https://api.example.com/send", headers={}, body=b"{}")
+    assert resp == HttpResponseData(
+        status_code=429,
+        headers={"retry-after": "0.01", "x-trace": "abc"},
+        body=b"rate limited",
+    )
+
+    pool_err_client = AsyncHttpTransportClient(client=cast("Any", _FakeNativeClient(HttpPoolTimeoutError("pool full"))))
+    with pytest.raises(TimeoutError, match="pool full"):
+        await pool_err_client.request("POST", "https://api.example.com/send", headers={}, body=b"{}")
+
+    net_err_client = AsyncHttpTransportClient(client=cast("Any", _FakeNativeClient(HttpClientError("tls failure"))))
+    with pytest.raises(OSError, match="tls failure"):
+        await net_err_client.request("POST", "https://api.example.com/send", headers={}, body=b"{}")
+
+
+async def test_rest_and_ses_send_batch_runs_concurrently_bounded_by_pool_size() -> None:
+    """REST/SES send_batch runs concurrently up to pool_size while preserving input receipt order."""
+
+    class _DelayedConcurrencyClient:
+        def __init__(self) -> None:
+            self.in_flight = 0
+            self.max_in_flight = 0
+
+        async def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: Mapping[str, str],
+            body: bytes,
+            timeout_seconds: float = 10.0,
+        ) -> HttpResponseData:
+            del method, url, headers, timeout_seconds
+            self.in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self.in_flight)
+            try:
+                await asyncio.sleep(0.02)
+                payload = decode_json(body)
+                subject = payload["subject"]
+                return HttpResponseData(
+                    status_code=201,
+                    headers={},
+                    body=f'{{"messageId":"id-{subject}"}}'.encode(),
+                )
+            finally:
+                self.in_flight -= 1
+
+    client = _DelayedConcurrencyClient()
+    config = EmailConfig(backend="brevo", api_key="br_key", pool_size=4)
+    transport = BrevoEmailTransport(config, client=client)
+    messages = [
+        EmailMessage(subject=f"m{i}", to=(f"u{i}@example.com",), from_email="s@example.com", text_body="hi")
+        for i in range(8)
+    ]
+
+    started = time.monotonic()
+    receipts = await transport.send_batch(messages)
+    elapsed = time.monotonic() - started
+
+    assert [r.message_id for r in receipts] == [f"id-m{i}" for i in range(8)]
+    assert 2 <= client.max_in_flight <= 4
+    assert elapsed < 0.14
+
+
+async def test_smtp_no_per_send_noop_and_cached_ssl_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SMTPEmailTransport skips per-send NOOP on reused sockets and caches ssl.create_default_context()."""
+
+    class _CountingSmtpClient(MockSmtpClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.noop_calls = 0
+
+        def noop(self) -> tuple[int, bytes]:
+            self.noop_calls += 1
+            return super().noop()
+
+    clients: list[_CountingSmtpClient] = []
+
+    def _factory() -> smtplib.SMTP:
+        c = _CountingSmtpClient()
+        clients.append(c)
+        return cast("smtplib.SMTP", c)
+
+    transport = SMTPEmailTransport(EmailConfig(backend="smtp", pool_size=2), smtp_factory=_factory)
+    msg = EmailMessage(subject="Reuse", to=("a@example.com",), from_email="s@example.com", text_body="hi")
+    for _ in range(5):
+        await transport.send(msg)
+
+    assert len(clients) == 1
+    assert clients[0].noop_calls == 0
+    assert transport._is_healthy(cast("smtplib.SMTP", clients[0])) is True
+    assert clients[0].noop_calls == 1
+    await transport.close()
+
+    ssl_calls = 0
+    fake_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+    def _fake_create_default_context() -> ssl.SSLContext:
+        nonlocal ssl_calls
+        ssl_calls += 1
+        return fake_ctx
+
+    class _FakeStartTlsSmtp(MockSmtpClient):
+        def __init__(self, _host: str, _port: int, *, timeout: float = 10.0) -> None:
+            del timeout
+            super().__init__()
+            self.tls_contexts: list[Any] = []
+
+        def starttls(self, context: Any = None) -> tuple[int, bytes]:
+            self.tls_contexts.append(context)
+            return super().starttls(context=context)
+
+    monkeypatch.setattr(ssl, "create_default_context", _fake_create_default_context)
+    monkeypatch.setattr(smtplib, "SMTP", _FakeStartTlsSmtp)
+
+    tls_transport = SMTPEmailTransport(EmailConfig(backend="smtp", use_starttls=True, use_tls=False, pool_size=3))
+    conn1 = tls_transport._create_connection()
+    conn2 = tls_transport._create_connection()
+    conn3 = tls_transport._create_connection()
+    assert ssl_calls == 1
+    assert cast("_FakeStartTlsSmtp", conn1).tls_contexts == [fake_ctx]
+    assert cast("_FakeStartTlsSmtp", conn2).tls_contexts == [fake_ctx]
+    assert cast("_FakeStartTlsSmtp", conn3).tls_contexts == [fake_ctx]
+
+
+async def test_smtp_reconnect_failure_raises_retryable_email_delivery_error() -> None:
+    """SMTPEmailTransport wraps _create_connection errors after SMTPServerDisconnected in EmailDeliveryError."""
+    attempts = 0
+
+    def _failing_reconnect_factory() -> smtplib.SMTP:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return cast("smtplib.SMTP", MockSmtpClient(disconnections_remaining=1))
+        raise OSError("connection refused during reconnect")
+
+    transport = SMTPEmailTransport(EmailConfig(backend="smtp", pool_size=2), smtp_factory=_failing_reconnect_factory)
+    msg = EmailMessage(subject="Reconnect", to=("a@example.com",), from_email="s@example.com", text_body="hi")
+
+    with pytest.raises(EmailDeliveryError, match="connection refused during reconnect") as exc_info:
+        await transport.send(msg)
+    assert exc_info.value.provider == "smtp"
+    assert exc_info.value.retryable is True
+    assert len(transport._pool) == 0
+    await transport.close()
+
+
+async def test_smtp_send_batch_concurrent_and_multi_loop_safe() -> None:
+    """SMTPEmailTransport.send_batch runs concurrently up to pool_size and preserves order."""
+    lock = threading.Lock()
+    in_flight = 0
+    max_in_flight = 0
+
+    class _SlowSmtpClient(MockSmtpClient):
+        def send_message(self, msg: email.message.EmailMessage, to_addrs: list[str]) -> dict[str, Any]:
+            nonlocal in_flight, max_in_flight
+            with lock:
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+            try:
+                time.sleep(0.02)
+                return super().send_message(msg, to_addrs)
+            finally:
+                with lock:
+                    in_flight -= 1
+
+    transport = SMTPEmailTransport(
+        EmailConfig(backend="smtp", pool_size=4),
+        smtp_factory=lambda: cast("smtplib.SMTP", _SlowSmtpClient()),
+    )
+    assert await transport.send_batch([]) == []
+
+    messages = [
+        EmailMessage(subject=f"smtp-{i}", to=(f"u{i}@example.com",), from_email="s@example.com", text_body="hi")
+        for i in range(8)
+    ]
+    receipts = await transport.send_batch(messages)
+    assert [r.accepted_recipients for r in receipts] == [(f"u{i}@example.com",) for i in range(8)]
+    assert 2 <= max_in_flight <= 4
+    await transport.close()
+
+
+def test_smtp_transport_semaphore_is_loop_safe_across_event_loops() -> None:
+    """SMTPEmailTransport resolves its semaphore lazily per running event loop."""
+    transport = SMTPEmailTransport(
+        EmailConfig(backend="smtp", pool_size=2),
+        smtp_factory=lambda: cast("smtplib.SMTP", MockSmtpClient()),
+    )
+    msg = EmailMessage(subject="MultiLoop", to=("a@example.com",), from_email="s@example.com", text_body="hi")
+
+    r1 = asyncio.run(transport.send(msg))
+    r2 = asyncio.run(transport.send(msg))
+    assert r1.provider == "smtp"
+    assert r2.provider == "smtp"
+    asyncio.run(transport.close())
