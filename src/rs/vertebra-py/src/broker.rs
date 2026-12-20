@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyAnyMethods, PyByteArray, PyBytes, PyString};
+use pyo3::types::{PyAnyMethods, PyBytes, PyString};
 use vertebra_core::broker::BrokerError;
 #[cfg(any(unix, windows))]
 use vertebra_core::broker::ShmLeaseTable;
@@ -45,15 +45,31 @@ pub fn stable_hash64(data: &Bound<'_, PyAny>) -> PyResult<u64> {
         let utf8 = s.to_str()?;
         return Ok(vertebra_core::broker::stable_hash64(utf8.as_bytes()));
     }
-    if let Ok(ba) = data.cast::<PyByteArray>() {
-        // SAFETY: GIL or immutable borrow within Python scope holds `ba` alive cleanly.
-        let bytes = unsafe { ba.as_bytes() };
-        return Ok(vertebra_core::broker::stable_hash64(bytes));
-    }
-    if let Ok(buf) = PyBuffer::<u8>::get(data)
-        && let Ok(vec) = buf.to_vec(data.py())
-    {
-        return Ok(vertebra_core::broker::stable_hash64(&vec));
+    if let Ok(buf) = PyBuffer::<u8>::get(data) {
+        let py = data.py();
+        if buf.is_c_contiguous() {
+            let len = buf.len_bytes();
+            if len == 0 {
+                return Ok(vertebra_core::broker::stable_hash64(&[]));
+            }
+            if buf.readonly() {
+                // SAFETY: `buf` is a C-contiguous read-only PEP 3118 buffer pinned for the
+                // lifetime of `buf`, and `len > 0` ensures `buf.buf_ptr()` is non-null.
+                let bytes = unsafe { std::slice::from_raw_parts(buf.buf_ptr().cast::<u8>(), len) };
+                return Ok(vertebra_core::broker::stable_hash64(bytes));
+            }
+            #[cfg(not(Py_GIL_DISABLED))]
+            {
+                // SAFETY: Under GIL-enabled builds, `py` holds the GIL so no other Python thread
+                // can mutate the buffer while `buf` pins its allocation; `len > 0` ensures
+                // `buf.buf_ptr()` is non-null.
+                let bytes = unsafe { std::slice::from_raw_parts(buf.buf_ptr().cast::<u8>(), len) };
+                return Ok(vertebra_core::broker::stable_hash64(bytes));
+            }
+        }
+        if let Ok(vec) = buf.to_vec(py) {
+            return Ok(vertebra_core::broker::stable_hash64(&vec));
+        }
     }
     Err(pyo3::exceptions::PyTypeError::new_err(
         "stable_hash64 expects bytes, bytearray, memoryview, or str",

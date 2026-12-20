@@ -69,7 +69,7 @@ static NEXT_SYNTHETIC_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 /// outgoing Python references guarantees CPython's cyclic GC discovers reference cycles.
 /// Free-threaded builds have no freelist, so every instance is already tracked there.
 #[inline]
-fn ensure_gc_tracked<T: pyo3::PyClass>(obj: &Bound<'_, T>) {
+pub(crate) fn ensure_gc_tracked<T: pyo3::PyClass>(obj: &Bound<'_, T>) {
     #[cfg(not(Py_GIL_DISABLED))]
     // SAFETY: `obj` is a live GC-capable `#[pyclass]` instance in this module (`__traverse__`
     // sets `Py_TPFLAGS_HAVE_GC`) attached to the GIL. Checking `PyObject_GC_IsTracked` before

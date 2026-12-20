@@ -5,10 +5,12 @@ mod storage;
 #[cfg(test)]
 mod tests;
 
+use core::ops::Deref;
 use core::sync::atomic::Ordering;
 #[cfg(unix)]
 use std::ffi::CString;
 use std::path::Path;
+use std::sync::{RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 use pyo3::exceptions::{PyOSError, PyOverflowError, PyRuntimeError, PyValueError};
@@ -34,24 +36,77 @@ use storage::{WINDOWS_WAIT_SLICE_MS, open_windows_notify_event, windows_shm_file
 
 pub(crate) use storage::{derive_shm_digest, derive_shm_path};
 
+struct SharedQueueState {
+    mapping: MappedRing,
+    #[cfg(windows)]
+    notify_event: WinNamedEvent,
+}
+
+struct RingReadGuard<'a>(RwLockReadGuard<'a, Option<SharedQueueState>>);
+
+impl Deref for RingReadGuard<'_> {
+    type Target = MappedRing;
+
+    fn deref(&self) -> &Self::Target {
+        &self
+            .0
+            .as_ref()
+            .expect("RingReadGuard constructed only when SharedQueueState is Some")
+            .mapping
+    }
+}
+
+#[cfg(windows)]
+impl RingReadGuard<'_> {
+    fn notify_event(&self) -> &WinNamedEvent {
+        &self
+            .0
+            .as_ref()
+            .expect("RingReadGuard constructed only when SharedQueueState is Some")
+            .notify_event
+    }
+}
+
+enum DecodedPayload {
+    Inline(Vec<u8>),
+    Spilled(SpillPointer),
+}
+
+enum CasAction {
+    Done(bool, Option<SpillPointer>),
+    VerifySpill(SpillPointer),
+}
+
 /// Cross-process named shared-memory queue ring and record table with futex wakeups.
-#[pyclass(module = "vertebra._vertebra")]
+#[pyclass(module = "vertebra._vertebra", frozen, immutable_type)]
 pub struct SharedQueue {
     name: String,
     digest: u64,
     capacity: usize,
     slot_bytes: usize,
     spill_dir: Option<String>,
-    mapping: Option<MappedRing>,
-    #[cfg(windows)]
-    notify_event: Option<WinNamedEvent>,
+    state: RwLock<Option<SharedQueueState>>,
 }
 
 impl SharedQueue {
-    fn ring(&self) -> PyResult<&MappedRing> {
-        self.mapping
-            .as_ref()
-            .ok_or_else(|| PyRuntimeError::new_err("SharedQueue is closed"))
+    fn ring(&self) -> PyResult<RingReadGuard<'_>> {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none() {
+            return Err(PyRuntimeError::new_err("SharedQueue is closed"));
+        }
+        Ok(RingReadGuard(guard))
+    }
+
+    fn close_inner(&self) {
+        let closed = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(closed);
     }
 
     fn create_spill(&self, slot_bytes: usize, payload: &[u8]) -> PyResult<PreparedSpillGuard<'_>> {
@@ -162,17 +217,17 @@ impl SharedQueue {
         Ok(Some(ptr))
     }
 
-    fn read_record_bytes(&self, ring: &MappedRing, idx: usize) -> PyResult<Vec<u8>> {
+    fn decode_record_payload(&self, ring: &MappedRing, idx: usize) -> PyResult<DecodedPayload> {
         let meta = ring.record_meta(idx);
         let len = (meta.data_len as usize).min(ring.layout.slot_bytes);
         if meta.flags == SLOT_FLAG_SPILLED {
             let ptr = SpillPointer::decode(&ring.record_payload(idx)[..len])?;
-            return self.read_spill(&ptr);
+            return Ok(DecodedPayload::Spilled(ptr));
         }
-        Ok(ring.record_payload(idx)[..len].to_vec())
+        Ok(DecodedPayload::Inline(ring.record_payload(idx)[..len].to_vec()))
     }
 
-    fn wait_inner(&self, ring: &MappedRing, timeout_ms: u64) -> PyResult<bool> {
+    fn wait_inner(&self, ring: &RingReadGuard<'_>, timeout_ms: u64) -> PyResult<bool> {
         let hdr = ring.header();
         #[cfg(windows)]
         let expected_broadcast = hdr.broadcast_epoch.load(Ordering::Acquire);
@@ -186,10 +241,7 @@ impl SharedQueue {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         #[cfg(windows)]
         {
-            let event = self
-                .notify_event
-                .as_ref()
-                .ok_or_else(|| PyRuntimeError::new_err("SharedQueue event handle is closed"))?;
+            let event = ring.notify_event();
             loop {
                 if hdr.notify_epoch.load(Ordering::Acquire) != expected
                     || hdr.tail.load(Ordering::Acquire) > hdr.head.load(Ordering::Acquire)
@@ -275,7 +327,7 @@ impl SharedQueue {
             )));
         }
         #[cfg(windows)]
-        let notify_event = Some(open_windows_notify_event(digest)?);
+        let notify_event = open_windows_notify_event(digest)?;
         if let Some(ref dir) = normalized_spill_dir {
             register_spill_dir(&shm_path, dir);
         }
@@ -285,9 +337,11 @@ impl SharedQueue {
             capacity: actual_cap,
             slot_bytes: actual_slot,
             spill_dir: normalized_spill_dir,
-            mapping: Some(mapping),
-            #[cfg(windows)]
-            notify_event,
+            state: RwLock::new(Some(SharedQueueState {
+                mapping,
+                #[cfg(windows)]
+                notify_event,
+            })),
         })
     }
 
@@ -328,8 +382,8 @@ impl SharedQueue {
         };
         hdr.notify_epoch.fetch_add(1, Ordering::AcqRel);
         #[cfg(windows)]
-        if let Some(ref event) = self.notify_event {
-            let _ = event.signal();
+        {
+            let _ = ring.notify_event().signal();
         }
         #[cfg(not(windows))]
         {
@@ -339,9 +393,9 @@ impl SharedQueue {
     }
 
     fn pop_inner(&self) -> PyResult<Option<Vec<u8>>> {
-        let ring = self.ring()?;
-        let hdr = ring.header();
-        let (out, spill_to_cleanup) = {
+        let decoded = {
+            let ring = self.ring()?;
+            let hdr = ring.header();
             let _guard = ShmMutex(&hdr.ring_lock).lock();
             let head = hdr.head.load(Ordering::Acquire);
             let tail = hdr.tail.load(Ordering::Acquire);
@@ -352,20 +406,23 @@ impl SharedQueue {
             let meta = ring.ring_meta(idx);
             let len = (meta.len as usize).min(ring.layout.slot_bytes);
             let flags = meta.flags;
-            let (out, spill) = if flags == RING_FLAG_SPILLED {
+            let decoded = if flags == RING_FLAG_SPILLED {
                 let ptr = SpillPointer::decode(&ring.ring_payload(idx)[..len])?;
-                let bytes = self.read_spill(&ptr)?;
-                (bytes, Some(ptr))
+                DecodedPayload::Spilled(ptr)
             } else {
-                (ring.ring_payload(idx)[..len].to_vec(), None)
+                DecodedPayload::Inline(ring.ring_payload(idx)[..len].to_vec())
             };
             hdr.head.store(head + 1, Ordering::Release);
-            (out, spill)
+            decoded
         };
-        if let Some(ptr) = spill_to_cleanup {
-            self.cleanup_spill(&ptr);
+        match decoded {
+            DecodedPayload::Inline(bytes) => Ok(Some(bytes)),
+            DecodedPayload::Spilled(ptr) => {
+                let res = self.read_spill(&ptr);
+                self.cleanup_spill(&ptr);
+                res.map(Some)
+            }
         }
-        Ok(Some(out))
     }
 
     fn put_record_inner(&self, task_id: &str, data: &[u8]) -> PyResult<bool> {
@@ -383,7 +440,7 @@ impl SharedQueue {
             let hwm = hdr.record_hwm.load(Ordering::Acquire) as usize;
             let (slot_idx, old_spill) =
                 if let Some(existing) = ring.find_record_slot(key_bytes, key_hash, hwm) {
-                    let prev = self.record_slot_spill(ring, existing)?;
+                    let prev = self.record_slot_spill(&ring, existing)?;
                     (existing, prev)
                 } else if let Some(free) = ring.find_free_record_slot() {
                     if free + 1 > hwm {
@@ -407,6 +464,7 @@ impl SharedQueue {
             }
             old_spill
         };
+        drop(ring);
         if let Some(prev_ptr) = old_spill {
             self.cleanup_spill(&prev_ptr);
         }
@@ -420,22 +478,28 @@ impl SharedQueue {
         data: Option<&[u8]>,
     ) -> PyResult<bool> {
         let key_bytes = validate_record_key(task_id)?;
-        let ring = self.ring()?;
+        let slot_bytes = {
+            let ring = self.ring()?;
+            ring.layout.slot_bytes
+        };
         let mut prepared_spill = match data {
-            Some(new_data) if new_data.len() > ring.layout.slot_bytes => {
-                Some(self.create_spill(ring.layout.slot_bytes, new_data)?)
+            Some(new_data) if new_data.len() > slot_bytes => {
+                Some(self.create_spill(slot_bytes, new_data)?)
             }
             _ => None,
         };
         let key_hash = vertebra_core::broker::stable_hash64(key_bytes);
-        let hdr = ring.header();
-        let (updated, old_spill) = {
+        let action = {
+            let ring = self.ring()?;
+            let hdr = ring.header();
             let _guard = ShmMutex(&hdr.record_lock).lock();
             let hwm = hdr.record_hwm.load(Ordering::Acquire) as usize;
             let existing = ring.find_record_slot(key_bytes, key_hash, hwm);
 
             match (existing, expected, data) {
-                (None, Some(_), _) | (None, None, None) | (Some(_), None, Some(_)) => (false, None),
+                (None, Some(_), _) | (None, None, None) | (Some(_), None, Some(_)) => {
+                    CasAction::Done(false, None)
+                }
                 (None, None, Some(new_data)) => {
                     let Some(free) = ring.find_free_record_slot() else {
                         return Err(PyOverflowError::new_err("SharedQueue record table is full"));
@@ -461,31 +525,27 @@ impl SharedQueue {
                             SLOT_FLAG_INLINE,
                         );
                     }
-                    (true, None)
+                    CasAction::Done(true, None)
                 }
                 (Some(idx), None, None) => {
-                    let prev = self.record_slot_spill(ring, idx)?;
+                    let prev = self.record_slot_spill(&ring, idx)?;
                     let meta = ring.record_meta_mut(idx);
                     meta.occupied = 0;
                     meta.flags = SLOT_FLAG_INLINE;
-                    (true, prev)
+                    CasAction::Done(true, prev)
                 }
                 (Some(idx), Some(exp), maybe_new) => {
                     let meta = ring.record_meta(idx);
                     let cur_len = (meta.data_len as usize).min(ring.layout.slot_bytes);
-                    let (matches, prev_spill) = if meta.flags == SLOT_FLAG_SPILLED {
+                    if meta.flags == SLOT_FLAG_SPILLED {
                         let ptr = SpillPointer::decode(&ring.record_payload(idx)[..cur_len])?;
                         if ptr.payload_len != exp.len() {
-                            (false, None)
+                            CasAction::Done(false, None)
                         } else {
-                            let cur_bytes = self.read_spill(&ptr)?;
-                            (cur_bytes.as_slice() == exp, Some(ptr))
+                            CasAction::VerifySpill(ptr)
                         }
-                    } else {
-                        (&ring.record_payload(idx)[..cur_len] == exp, None)
-                    };
-                    if !matches {
-                        (false, None)
+                    } else if &ring.record_payload(idx)[..cur_len] != exp {
+                        CasAction::Done(false, None)
                     } else {
                         match maybe_new {
                             Some(new_data) => {
@@ -511,7 +571,53 @@ impl SharedQueue {
                                 slot_meta.flags = SLOT_FLAG_INLINE;
                             }
                         }
-                        (true, prev_spill)
+                        CasAction::Done(true, None)
+                    }
+                }
+            }
+        };
+        let (updated, old_spill) = match action {
+            CasAction::Done(updated, old_spill) => (updated, old_spill),
+            CasAction::VerifySpill(ptr) => {
+                let exp = expected.expect("VerifySpill only produced when expected is Some");
+                let cur_bytes = self.read_spill(&ptr)?;
+                if cur_bytes.as_slice() != exp {
+                    (false, None)
+                } else {
+                    let ring = self.ring()?;
+                    let hdr = ring.header();
+                    let _guard = ShmMutex(&hdr.record_lock).lock();
+                    let hwm = hdr.record_hwm.load(Ordering::Acquire) as usize;
+                    if let Some(idx) = ring.find_record_slot(key_bytes, key_hash, hwm)
+                        && self.record_slot_spill(&ring, idx)?.as_ref() == Some(&ptr)
+                    {
+                        match data {
+                            Some(new_data) => {
+                                if let Some(ref mut guard) = prepared_spill {
+                                    let encoded = guard.encoded();
+                                    ring.record_payload_mut(idx)[..encoded.len()]
+                                        .copy_from_slice(encoded);
+                                    let slot_meta = ring.record_meta_mut(idx);
+                                    slot_meta.data_len = encoded.len() as u32;
+                                    slot_meta.flags = SLOT_FLAG_SPILLED;
+                                    guard.disarm();
+                                } else {
+                                    ring.record_payload_mut(idx)[..new_data.len()]
+                                        .copy_from_slice(new_data);
+                                    let slot_meta = ring.record_meta_mut(idx);
+                                    slot_meta.data_len = new_data.len() as u32;
+                                    slot_meta.flags = SLOT_FLAG_INLINE;
+                                }
+                            }
+                            None => {
+                                let slot_meta = ring.record_meta_mut(idx);
+                                slot_meta.occupied = 0;
+                                slot_meta.flags = SLOT_FLAG_INLINE;
+                            }
+                        }
+                        (true, Some(ptr))
+                    } else {
+                        (false, None)
                     }
                 }
             }
@@ -528,15 +634,21 @@ impl SharedQueue {
         if key_bytes.is_empty() || key_bytes.len() > MAX_RECORD_KEY_BYTES {
             return Ok(None);
         }
-        let ring = self.ring()?;
         let key_hash = vertebra_core::broker::stable_hash64(key_bytes);
-        let hdr = ring.header();
-        let _guard = ShmMutex(&hdr.record_lock).lock();
-        let hwm = hdr.record_hwm.load(Ordering::Acquire) as usize;
-        let Some(idx) = ring.find_record_slot(key_bytes, key_hash, hwm) else {
-            return Ok(None);
+        let decoded = {
+            let ring = self.ring()?;
+            let hdr = ring.header();
+            let _guard = ShmMutex(&hdr.record_lock).lock();
+            let hwm = hdr.record_hwm.load(Ordering::Acquire) as usize;
+            let Some(idx) = ring.find_record_slot(key_bytes, key_hash, hwm) else {
+                return Ok(None);
+            };
+            self.decode_record_payload(&ring, idx)?
         };
-        self.read_record_bytes(ring, idx).map(Some)
+        match decoded {
+            DecodedPayload::Inline(bytes) => Ok(Some(bytes)),
+            DecodedPayload::Spilled(ptr) => self.read_spill(&ptr).map(Some),
+        }
     }
 
     fn delete_record_inner(&self, task_id: &str) -> PyResult<bool> {
@@ -553,12 +665,13 @@ impl SharedQueue {
             let Some(idx) = ring.find_record_slot(key_bytes, key_hash, hwm) else {
                 return Ok(false);
             };
-            let prev = self.record_slot_spill(ring, idx)?;
+            let prev = self.record_slot_spill(&ring, idx)?;
             let meta = ring.record_meta_mut(idx);
             meta.occupied = 0;
             meta.flags = SLOT_FLAG_INLINE;
             prev
         };
+        drop(ring);
         if let Some(prev_ptr) = old_spill {
             self.cleanup_spill(&prev_ptr);
         }
@@ -567,25 +680,36 @@ impl SharedQueue {
 
     fn list_records_inner(&self, prefix: &str) -> PyResult<Vec<(String, Vec<u8>)>> {
         let prefix_bytes = prefix.as_bytes();
-        let ring = self.ring()?;
-        let hdr = ring.header();
-        let _guard = ShmMutex(&hdr.record_lock).lock();
-        let hwm = (hdr.record_hwm.load(Ordering::Acquire) as usize).min(ring.layout.capacity);
-        let mut out = Vec::new();
-        for idx in 0..hwm {
-            let meta = ring.record_meta(idx);
-            if meta.occupied != 1 {
-                continue;
+        let entries = {
+            let ring = self.ring()?;
+            let hdr = ring.header();
+            let _guard = ShmMutex(&hdr.record_lock).lock();
+            let hwm = (hdr.record_hwm.load(Ordering::Acquire) as usize).min(ring.layout.capacity);
+            let mut entries = Vec::new();
+            for idx in 0..hwm {
+                let meta = ring.record_meta(idx);
+                if meta.occupied != 1 {
+                    continue;
+                }
+                let klen = (meta.key_len as usize).min(MAX_RECORD_KEY_BYTES);
+                let key_slice = &meta.key[..klen];
+                if !prefix_bytes.is_empty() && !key_slice.starts_with(prefix_bytes) {
+                    continue;
+                }
+                let Ok(key_str) = core::str::from_utf8(key_slice) else {
+                    continue;
+                };
+                entries.push((key_str.to_owned(), self.decode_record_payload(&ring, idx)?));
             }
-            let klen = (meta.key_len as usize).min(MAX_RECORD_KEY_BYTES);
-            let key_slice = &meta.key[..klen];
-            if !prefix_bytes.is_empty() && !key_slice.starts_with(prefix_bytes) {
-                continue;
-            }
-            let Ok(key_str) = core::str::from_utf8(key_slice) else {
-                continue;
+            entries
+        };
+        let mut out = Vec::with_capacity(entries.len());
+        for (key, payload) in entries {
+            let bytes = match payload {
+                DecodedPayload::Inline(b) => b,
+                DecodedPayload::Spilled(ptr) => self.read_spill(&ptr)?,
             };
-            out.push((key_str.to_owned(), self.read_record_bytes(ring, idx)?));
+            out.push((key, bytes));
         }
         Ok(out)
     }
@@ -699,8 +823,10 @@ impl SharedQueue {
 
     #[pyo3(signature = (timeout_ms = 100))]
     fn wait(&self, py: Python<'_>, timeout_ms: u64) -> PyResult<bool> {
-        let ring = self.ring()?;
-        py.detach(|| self.wait_inner(ring, timeout_ms))
+        py.detach(|| {
+            let ring = self.ring()?;
+            self.wait_inner(&ring, timeout_ms)
+        })
     }
 
     #[pyo3(signature = (wake_all_waiters = false))]
@@ -714,11 +840,9 @@ impl SharedQueue {
         hdr.notify_epoch.fetch_add(1, Ordering::AcqRel);
         #[cfg(windows)]
         {
-            if let Some(ref event) = self.notify_event {
-                event
-                    .signal()
-                    .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
-            }
+            ring.notify_event()
+                .signal()
+                .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
         }
         #[cfg(not(windows))]
         {
@@ -739,10 +863,10 @@ impl SharedQueue {
         Ok(tail.saturating_sub(head) as usize)
     }
 
-    fn close(&mut self) -> PyResult<()> {
-        self.mapping.take();
-        #[cfg(windows)]
-        self.notify_event.take();
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| {
+            self.close_inner();
+        });
         Ok(())
     }
 

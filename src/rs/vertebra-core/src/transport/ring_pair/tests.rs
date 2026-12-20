@@ -621,3 +621,89 @@ fn vre2_parse_frame_rejects_legacy_magics_truncation_and_overflow() {
         (42, 200, &b"hdr"[..], &b"body"[..])
     );
 }
+
+#[test]
+fn concurrent_control_ring_drains_deliver_every_event_once() {
+    use std::collections::HashSet;
+    use std::sync::{Arc, Barrier, Mutex};
+    use std::thread;
+
+    const TOTAL_EVENTS: u64 = 2000;
+    const DRAINERS: usize = 4;
+
+    let pair = Arc::new(RingPair::create(RingPairConfig::compact()).expect("create ring pair"));
+    let barrier = Arc::new(Barrier::new(DRAINERS + 1));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let closed_seen = Arc::new(Mutex::new(Vec::<u64>::with_capacity(TOTAL_EVENTS as usize)));
+    let credit_seen = Arc::new(Mutex::new(Vec::<(u64, u64)>::with_capacity(
+        TOTAL_EVENTS as usize,
+    )));
+
+    let mut handles = Vec::with_capacity(DRAINERS);
+    for _ in 0..DRAINERS {
+        let pair_c = Arc::clone(&pair);
+        let barrier_c = Arc::clone(&barrier);
+        let done_c = Arc::clone(&done);
+        let closed_c = Arc::clone(&closed_seen);
+        let credit_c = Arc::clone(&credit_seen);
+        handles.push(thread::spawn(move || {
+            barrier_c.wait();
+            let mut local_closed = Vec::new();
+            let mut local_credits = Vec::new();
+            loop {
+                pair_c.drain_closed_streams(&mut local_closed);
+                pair_c.drain_stream_credits(&mut local_credits);
+                if done_c.load(std::sync::atomic::Ordering::Acquire) {
+                    pair_c.drain_closed_streams(&mut local_closed);
+                    pair_c.drain_stream_credits(&mut local_credits);
+                    break;
+                }
+                thread::yield_now();
+            }
+            closed_c.lock().unwrap().extend(local_closed);
+            credit_c.lock().unwrap().extend(local_credits);
+        }));
+    }
+
+    barrier.wait();
+    for id in 1..=TOTAL_EVENTS {
+        while !pair.push_closed_stream(id) {
+            thread::yield_now();
+        }
+        while !pair.push_stream_credit(id, id * 3) {
+            thread::yield_now();
+        }
+    }
+    done.store(true, std::sync::atomic::Ordering::Release);
+    for h in handles {
+        h.join().expect("drainer thread panicked");
+    }
+
+    let mut tail_closed = Vec::new();
+    let mut tail_credits = Vec::new();
+    pair.drain_closed_streams(&mut tail_closed);
+    pair.drain_stream_credits(&mut tail_credits);
+    closed_seen.lock().unwrap().extend(tail_closed);
+    credit_seen.lock().unwrap().extend(tail_credits);
+
+    let closed = closed_seen.lock().unwrap();
+    let credits = credit_seen.lock().unwrap();
+    assert_eq!(closed.len(), TOTAL_EVENTS as usize);
+    assert_eq!(credits.len(), TOTAL_EVENTS as usize);
+
+    let closed_set: HashSet<u64> = closed.iter().copied().collect();
+    assert_eq!(closed_set.len(), TOTAL_EVENTS as usize);
+    for id in 1..=TOTAL_EVENTS {
+        assert!(closed_set.contains(&id), "missing closed id {id}");
+    }
+
+    let credit_set: HashSet<(u64, u64)> = credits.iter().copied().collect();
+    assert_eq!(credit_set.len(), TOTAL_EVENTS as usize);
+    for id in 1..=TOTAL_EVENTS {
+        assert!(
+            credit_set.contains(&(id, id * 3)),
+            "missing credit grant ({id}, {})",
+            id * 3
+        );
+    }
+}

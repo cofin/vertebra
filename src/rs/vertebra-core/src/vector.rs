@@ -6,7 +6,7 @@ use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BinaryHeap, HashMap};
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::shm::ShmRegion;
 
@@ -1307,8 +1307,9 @@ impl VectorCache {
             let ptr = self.slot_ptr(idx);
             // SAFETY: `ptr` is 64-byte aligned and points to a valid `VectorCacheSlotHeader`.
             let hdr = unsafe { &*(ptr as *const VectorCacheSlotHeader) };
-            // SAFETY: `ptr.add(64)` points to `self.dimensions` `f32` elements inside the slot.
-            let vec_ptr = unsafe { ptr.add(64) as *const f32 };
+            // SAFETY: `ptr` is 64-byte aligned, so `ptr.add(64)` is 4-byte aligned and points to
+            // `self.dimensions` `AtomicU32` words storing `f32` bit patterns inside the slot.
+            let vec_ptr = unsafe { ptr.add(64) as *const AtomicU32 };
 
             for _attempt in 0..4 {
                 let seq1 = hdr.seq.load(Ordering::Acquire);
@@ -1320,8 +1321,9 @@ impl VectorCache {
                     break;
                 }
                 for (i, item) in dst.iter_mut().enumerate() {
-                    // SAFETY: `i < self.dimensions`; volatile read pairs with the seqlock fence below.
-                    *item = unsafe { std::ptr::read_volatile(vec_ptr.add(i)) };
+                    // SAFETY: `i < self.dimensions`; relaxed atomic load pairs with the seqlock fence below.
+                    let bits = unsafe { (*vec_ptr.add(i)).load(Ordering::Relaxed) };
+                    *item = f32::from_bits(bits);
                 }
                 std::sync::atomic::fence(Ordering::Acquire);
                 let seq2 = hdr.seq.load(Ordering::Relaxed);
@@ -1368,8 +1370,9 @@ impl VectorCache {
         let ptr = self.slot_ptr(target_idx) as *mut u8;
         // SAFETY: `ptr` is 64-byte aligned and points to the target `VectorCacheSlotHeader`.
         let hdr = unsafe { &*(ptr as *const VectorCacheSlotHeader) };
-        // SAFETY: `ptr.add(64)` points to `self.dimensions` `f32` elements inside the target slot.
-        let vec_ptr = unsafe { ptr.add(64) as *mut f32 };
+        // SAFETY: `ptr` is 64-byte aligned, so `ptr.add(64)` is 4-byte aligned and points to
+        // `self.dimensions` `AtomicU32` words storing `f32` bit patterns inside the target slot.
+        let vec_ptr = unsafe { ptr.add(64) as *const AtomicU32 };
 
         loop {
             let cur = hdr.seq.load(Ordering::Acquire);
@@ -1389,7 +1392,7 @@ impl VectorCache {
                     // SAFETY: Exclusive writer lock (`seq` is odd) guarantees no concurrent writer
                     // on `vec_ptr`, and `i < self.dimensions`.
                     unsafe {
-                        std::ptr::write_volatile(vec_ptr.add(i), val);
+                        (*vec_ptr.add(i)).store(val.to_bits(), Ordering::Relaxed);
                     }
                 }
                 hdr.seq.store(cur + 2, Ordering::Release);
@@ -1422,8 +1425,9 @@ impl VectorCache {
             let ptr = self.slot_ptr(idx);
             // SAFETY: `ptr` is 64-byte aligned and points to a valid `VectorCacheSlotHeader`.
             let hdr = unsafe { &*(ptr as *const VectorCacheSlotHeader) };
-            // SAFETY: `ptr.add(64)` points to `self.dimensions` `f32` elements inside the slot.
-            let vec_ptr = unsafe { ptr.add(64) as *const f32 };
+            // SAFETY: `ptr` is 64-byte aligned, so `ptr.add(64)` is 4-byte aligned and points to
+            // `self.dimensions` `AtomicU32` words storing `f32` bit patterns inside the slot.
+            let vec_ptr = unsafe { ptr.add(64) as *const AtomicU32 };
 
             let seq1 = hdr.seq.load(Ordering::Acquire);
             if seq1 == 0 || (seq1 & 1) == 1 {
@@ -1434,8 +1438,9 @@ impl VectorCache {
                 continue;
             }
             for (i, dst) in row_buf.iter_mut().enumerate() {
-                // SAFETY: `i < self.dimensions`; volatile read pairs with the seqlock fence below.
-                *dst = unsafe { std::ptr::read_volatile(vec_ptr.add(i)) };
+                // SAFETY: `i < self.dimensions`; relaxed atomic load pairs with the seqlock fence below.
+                let bits = unsafe { (*vec_ptr.add(i)).load(Ordering::Relaxed) };
+                *dst = f32::from_bits(bits);
             }
             std::sync::atomic::fence(Ordering::Acquire);
             let seq2 = hdr.seq.load(Ordering::Relaxed);
@@ -2110,5 +2115,55 @@ mod tests {
         assert!(VectorSlab::compute_layout(1, usize::MAX, VectorDtype::Float32, false).is_err());
         assert!(VectorCache::new_in_memory(usize::MAX, 4).is_err());
         assert!(VectorCache::new_in_memory(1, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn test_vector_cache_atomic_seqlock_concurrent_consistency() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+
+        let dims = 16;
+        let cache = Arc::new(VectorCache::new_in_memory(16, dims).expect("cache"));
+        let key = compute_vector_cache_key("m", "q", dims, VectorDtype::Float32, "concurrent");
+        cache.put(key, &vec![1.0f32; dims]).expect("seed");
+
+        let barrier = Arc::new(Barrier::new(5));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let cache_c = Arc::clone(&cache);
+            let barrier_c = Arc::clone(&barrier);
+            let stop_c = Arc::clone(&stop);
+            readers.push(thread::spawn(move || {
+                let mut buf = vec![0.0f32; dims];
+                barrier_c.wait();
+                while !stop_c.load(Ordering::Relaxed) {
+                    if cache_c.get_into(key, &mut buf) {
+                        let first = buf[0];
+                        assert!(
+                            buf.iter().all(|&v| v.to_bits() == first.to_bits()),
+                            "torn seqlock vector read: {buf:?}"
+                        );
+                    }
+                }
+            }));
+        }
+
+        barrier.wait();
+        for step in 1..=2000u32 {
+            let val = step as f32;
+            let vec_data = vec![val; dims];
+            cache.put(key, &vec_data).expect("put");
+        }
+        stop.store(true, Ordering::Relaxed);
+        for h in readers {
+            h.join().expect("reader thread panicked");
+        }
+
+        let matches = cache
+            .similarity_search(&vec![1.0f32; dims], 1, SimilarityMetric::Cosine)
+            .expect("similarity search");
+        assert_eq!(matches.len(), 1);
     }
 }

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use pyo3::exceptions::PyKeyError;
 use pyo3::prelude::*;
+use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::types::{PyDict, PyList, PyString, PyTuple, PyType};
 
 use vertebra_core::transport::{BatchSnapshot, encode_headers_compact};
@@ -195,15 +196,8 @@ impl WsgiServerConfig {
     }
 }
 
-/// Lazy WSGI environ with freelist pooling and interned PEP 3333 keys.
-#[cfg_attr(
-    not(Py_GIL_DISABLED),
-    pyclass(mapping, name = "WsgiEnviron", freelist = 128, immutable_type)
-)]
-#[cfg_attr(
-    Py_GIL_DISABLED,
-    pyclass(mapping, name = "WsgiEnviron", immutable_type)
-)]
+/// Lazy WSGI environ with interned PEP 3333 keys.
+#[pyclass(mapping, name = "WsgiEnviron", immutable_type)]
 pub struct WsgiEnviron {
     batch: Arc<BatchSnapshot>,
     index: usize,
@@ -1009,6 +1003,28 @@ impl WsgiEnviron {
             self.batch.method(self.index),
             self.batch.path(self.index)
         )
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.wsgi_input)?;
+        if let Some(ref cached) = self.cached {
+            for val in cached.values() {
+                visit.call(val)?;
+            }
+        }
+        if let Some(ref extras) = self.extras {
+            for val in extras.values() {
+                visit.call(val)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn __clear__(&mut self) {
+        let wsgi_input = self.wsgi_input.take();
+        let cached = self.cached.take();
+        let extras = self.extras.take();
+        drop((wsgi_input, cached, extras));
     }
 }
 

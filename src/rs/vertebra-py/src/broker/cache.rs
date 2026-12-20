@@ -67,7 +67,7 @@ impl From<RsStatementCacheStats> for StatementCacheStats {
     }
 }
 
-#[pyclass(immutable_type)]
+#[pyclass(frozen, immutable_type)]
 #[derive(Clone)]
 pub struct StatementCache {
     cache: Arc<ShmStatementCache>,
@@ -248,7 +248,7 @@ impl StatementCache {
     }
 }
 
-#[pyclass(immutable_type)]
+#[pyclass(frozen, immutable_type)]
 #[derive(Debug, Clone, Copy)]
 pub struct SharedCacheStats {
     #[pyo3(get)]
@@ -314,7 +314,7 @@ fn parse_py_ttl(ttl: Option<f64>) -> PyResult<ParsedTtl> {
     }
 }
 
-#[pyclass(immutable_type)]
+#[pyclass(frozen, immutable_type)]
 #[derive(Clone)]
 pub struct SharedCache {
     cache: Arc<RsSharedCache>,

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::types::{PyBytes, PyDict, PyString};
 
 use vertebra_core::logger::{AsyncLogCore, OverflowPolicy};
@@ -32,7 +33,7 @@ impl std::io::Write for MemoryLogSink {
 }
 
 /// Dedicated log sink draining byte records off-GIL.
-#[pyclass(name = "LogSink", immutable_type)]
+#[pyclass(name = "LogSink", frozen, immutable_type)]
 pub struct LogSink {
     core: Option<AsyncLogCore>,
     memory_buf: Option<Arc<Mutex<Vec<Vec<u8>>>>>,
@@ -308,7 +309,7 @@ pub fn sanitize_sql(sql: &str) -> String {
 }
 
 /// HS256 JWT validator executing in Rust.
-#[pyclass(name = "JWTGuard", immutable_type)]
+#[pyclass(name = "JWTGuard", frozen, immutable_type)]
 pub struct JWTGuard {
     secret: Vec<u8>,
     leeway_secs: u64,
@@ -353,7 +354,7 @@ impl JWTGuard {
 const DEFAULT_RATE_LIMITER_MAX_KEYS: usize = 65_536;
 
 /// Token bucket rate limiter executing in Rust with bounded key storage.
-#[pyclass(name = "RateLimiter", immutable_type)]
+#[pyclass(name = "RateLimiter", frozen, immutable_type)]
 pub struct RateLimiter {
     capacity: f64,
     refill_rate_per_sec: f64,
@@ -606,6 +607,26 @@ impl SpanBuffer {
 
     pub fn __len__(&self) -> PyResult<usize> {
         Ok(self.lock()?.len())
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Ok(records) = self.records.try_lock() {
+            for record in records.iter() {
+                visit.call(record)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn __clear__(&self) {
+        let drained: Vec<Py<PyAny>> = {
+            let mut records = self
+                .records
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            records.drain(..).collect()
+        };
+        drop(drained);
     }
 }
 

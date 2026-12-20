@@ -9,6 +9,7 @@ use pyo3::exceptions::{
 };
 use pyo3::ffi;
 use pyo3::prelude::*;
+use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::types::{PyBytes, PyTuple};
 
 use vertebra_core::ipc::{FLAG_ERROR, FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_STREAMING};
@@ -290,14 +291,7 @@ struct HttpProtocolState {
 }
 
 /// RSGI v1.6 HTTP protocol handler supporting single-call unary, file, file-range, and streaming responses.
-#[cfg_attr(
-    not(Py_GIL_DISABLED),
-    pyclass(name = "RsgiHttpProtocol", frozen, freelist = 128, immutable_type)
-)]
-#[cfg_attr(
-    Py_GIL_DISABLED,
-    pyclass(name = "RsgiHttpProtocol", frozen, immutable_type)
-)]
+#[pyclass(name = "RsgiHttpProtocol", frozen, immutable_type)]
 pub struct RsgiHttpProtocol {
     body_source: RsgiBodySource,
     request_id: u64,
@@ -719,6 +713,53 @@ impl RsgiHttpProtocol {
                 ..HttpProtocolState::default()
             }),
         })
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Ok(st) = self.state.try_lock() {
+            visit.call(&st.single_body_py)?;
+            visit.call(&st.loop_obj)?;
+            visit.call(&st.disconnect_future)?;
+            if let Some(ref stream) = st.stream {
+                if let Ok(inner) = stream.inner.try_lock() {
+                    visit.call(&inner.disconnect_future)?;
+                }
+                if let Ok(stream_loop) = stream.loop_obj.try_lock() {
+                    visit.call(&*stream_loop)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn __clear__(&self) {
+        let (single_body, loop_obj, disconnect_future, stream) = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                st.single_body_py.take(),
+                st.loop_obj.take(),
+                st.disconnect_future.take(),
+                st.stream.take(),
+            )
+        };
+        if let Some(ref stream) = stream {
+            let stream_disconnect = stream
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .disconnect_future
+                .take();
+            let stream_loop = stream
+                .loop_obj
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            drop((stream_disconnect, stream_loop));
+        }
+        drop((single_body, loop_obj, disconnect_future, stream));
     }
 
     /// Await the complete request body (`raw = await protocol()`).

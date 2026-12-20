@@ -558,3 +558,48 @@ def test_responses_submit_delegates_forward_to_submit_batch_raw(
     submit_response_raw(12, 200, b"hello", headers_raw)
 
     assert batches == [(resp,), (expected_item,)]
+
+
+async def test_asgi_scope_wsgi_environ_and_protocol_cyclic_gc_over_freelist() -> None:
+    """Verify cyclic GC reclaims AsgiScope, WsgiEnviron, and AsgiProtocol across > 128 instances."""
+    import gc
+    import weakref
+
+    from vertebra._vertebra import WsgiEnviron
+
+    class _CycleNode:
+        owner: Any
+
+    scope_refs: list[weakref.ReferenceType[_CycleNode]] = []
+    environ_refs: list[weakref.ReferenceType[_CycleNode]] = []
+    protocol_refs: list[weakref.ReferenceType[_CycleNode]] = []
+
+    for idx in range(140):
+        node_s = _CycleNode()
+        scope = AsgiScope.from_parts(method="GET", path=f"/s/{idx}")
+        scope["state"]["node"] = node_s
+        scope["extra_node"] = node_s
+        node_s.owner = scope
+        scope_refs.append(weakref.ref(node_s))
+        del scope, node_s
+
+        node_w = _CycleNode()
+        environ = WsgiEnviron.from_parts(method="GET", path=f"/w/{idx}")
+        environ["cycle_node"] = node_w
+        node_w.owner = environ
+        environ_refs.append(weakref.ref(node_w))
+        del environ, node_w
+
+        node_p = _CycleNode()
+        proto = AsgiProtocol(b"", request_id=9000 + idx)
+        await proto.receive()
+        disconnect_fut = proto.receive()
+        disconnect_fut.add_done_callback(lambda _fut, p=proto, n=node_p: (p, n))
+        node_p.owner = proto
+        protocol_refs.append(weakref.ref(node_p))
+        del disconnect_fut, proto, node_p
+
+    gc.collect()
+    assert all(ref() is None for ref in scope_refs)
+    assert all(ref() is None for ref in environ_refs)
+    assert all(ref() is None for ref in protocol_refs)

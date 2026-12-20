@@ -37,7 +37,7 @@ fn attach_err_to_py(py: Python<'_>, err: vertebra_core::broker_attach::AttachErr
     }
 }
 
-#[pyclass(immutable_type)]
+#[pyclass(frozen, immutable_type)]
 pub struct BrokerAttachServer {
     server: std::sync::Mutex<Option<vertebra_core::broker_attach::BrokerAttachServer>>,
     handle: std::sync::Mutex<Option<vertebra_core::broker_attach::AttachServerHandle>>,

@@ -8,6 +8,7 @@ use bytes::Bytes;
 use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
+use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 
 use vertebra_core::transport::{BatchSnapshot, encode_headers_compact};
@@ -205,12 +206,8 @@ fn build_extensions_dict<'py>(py: Python<'py>, is_tls: bool) -> PyResult<Bound<'
     }
 }
 
-/// Lazy ASGI 3.0 scope with a 24-slot bitmask-tracked inline cache and freelist pooling.
-#[cfg_attr(
-    not(Py_GIL_DISABLED),
-    pyclass(mapping, name = "AsgiScope", freelist = 128, immutable_type)
-)]
-#[cfg_attr(Py_GIL_DISABLED, pyclass(mapping, name = "AsgiScope", immutable_type))]
+/// Lazy ASGI 3.0 scope with a 24-slot bitmask-tracked inline cache.
+#[pyclass(mapping, name = "AsgiScope", immutable_type)]
 pub struct AsgiScope {
     batch: Arc<BatchSnapshot>,
     index: usize,
@@ -827,6 +824,44 @@ impl AsgiScope {
             self.batch.path(self.index),
             self.index
         )
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        let mut mask = self.populated_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(val) = self.get_cached(idx) {
+                visit.call(val)?;
+            }
+        }
+        visit.call(&self.state_cache)?;
+        visit.call(&self.lifespan_state)?;
+        if let Some(ref extras) = self.extras {
+            for val in extras.values() {
+                visit.call(val)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn __clear__(&mut self) {
+        let mut mask = self.populated_mask;
+        self.populated_mask = 0;
+        let state_cache = self.state_cache.take();
+        let lifespan_state = self.lifespan_state.take();
+        let extras = self.extras.take();
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            // SAFETY: Every set bit in `populated_mask` corresponds to an initialized
+            // `self.cached[idx]` slot (`idx < KNOWN_KEYS.len()`), and `self.populated_mask`
+            // was zeroed upfront so each slot is dropped at most once.
+            unsafe {
+                self.cached[idx].assume_init_drop();
+            }
+        }
+        drop((state_cache, lifespan_state, extras));
     }
 }
 

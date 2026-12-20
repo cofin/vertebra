@@ -8,6 +8,7 @@ use pyo3::exceptions::{
     PyConnectionResetError, PyIOError, PyKeyError, PyRuntimeError, PyTypeError,
 };
 use pyo3::prelude::*;
+use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString, PyTuple};
 
 use vertebra_core::ipc::{
@@ -305,14 +306,7 @@ fn encode_sse_message_into(message: &Bound<'_, PyDict>, out: &mut Vec<u8>) -> Py
 }
 
 /// Rust-native ASGI 3.0 HTTP protocol state machine (`receive`, `send`).
-#[cfg_attr(
-    not(Py_GIL_DISABLED),
-    pyclass(name = "AsgiProtocol", frozen, freelist = 128, immutable_type)
-)]
-#[cfg_attr(
-    Py_GIL_DISABLED,
-    pyclass(name = "AsgiProtocol", frozen, immutable_type)
-)]
+#[pyclass(name = "AsgiProtocol", frozen, immutable_type)]
 pub struct AsgiProtocol {
     body_source: AsgiBodySource,
     request_id: u64,
@@ -926,6 +920,30 @@ impl AsgiProtocol {
             headers,
             request_id: self.request_id,
         })
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Ok(st) = self.state.try_lock() {
+            visit.call(&st.single_body_py)?;
+            visit.call(&st.disconnect_future)?;
+            visit.call(&st.loop_obj)?;
+        }
+        Ok(())
+    }
+
+    fn __clear__(&self) {
+        let (single_body, disconnect_future, loop_obj) = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                st.single_body_py.take(),
+                st.disconnect_future.take(),
+                st.loop_obj.take(),
+            )
+        };
+        drop((single_body, disconnect_future, loop_obj));
     }
 }
 

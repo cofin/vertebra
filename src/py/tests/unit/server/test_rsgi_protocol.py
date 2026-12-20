@@ -742,3 +742,25 @@ async def test_rsgi_custom_method_round_trip(method: str) -> None:
     resp = await RsgiAdapter(cast("Any", app)).run_single(Request.from_parts(method, "/str", request_id=90))
     assert resp.status == 200
     assert bytes(resp.body) == f"hello:{method}".encode("ascii")
+
+
+async def test_rsgi_http_protocol_cyclic_gc_over_freelist() -> None:
+    """Verify cyclic GC reclaims RsgiHttpProtocol reference cycles across > 128 instances."""
+    import gc
+    import weakref
+
+    class _CycleNode:
+        owner: Any
+
+    refs: list[weakref.ReferenceType[_CycleNode]] = []
+    for idx in range(140):
+        node = _CycleNode()
+        proto = RsgiHttpProtocol(body=b"", request_id=12_000 + idx)
+        disconnect_fut = proto.client_disconnect()
+        disconnect_fut.add_done_callback(lambda _fut, p=proto, n=node: (p, n))
+        node.owner = proto
+        refs.append(weakref.ref(node))
+        del disconnect_fut, proto, node
+
+    gc.collect()
+    assert all(ref() is None for ref in refs)

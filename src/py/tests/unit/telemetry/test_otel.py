@@ -645,3 +645,21 @@ def test_zero_rtt_oracle_and_postgres_sqlcommenter_and_sanitizer() -> None:
 
     sanitized = SqlTracePropagator.sanitize_sql("SELECT * FROM items WHERE id IN (10, 20, 30, 40)")
     assert sanitized == "SELECT * FROM items WHERE id IN (?)"
+
+
+def test_span_buffer_cyclic_gc_collection() -> None:
+    """Verify a reference cycle stored in native SpanBuffer is reclaimed by gc.collect()."""
+    from vertebra._vertebra import SpanBuffer
+
+    class _CycleNode:
+        buf: Any
+
+    node = _CycleNode()
+    buf = SpanBuffer(capacity=4)
+    node.buf = buf
+    buf.push(node)
+    ref = weakref.ref(node)
+    del buf
+    del node
+    gc.collect()
+    assert ref() is None
