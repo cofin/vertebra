@@ -714,11 +714,13 @@ mod tests {
         let err_resp = broker
             .execute(pool_id, &make_dbrpc_frame(DbRpcOp::Cancel, 12, None, None))
             .expect("unsupported cancel encodes Db2Error");
-        let expected_err = encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+        let mut expected_resp = DbRpcEncodedResponse::error(
             12,
             "NotSupportedError",
             "Db2 server did not provide an RDB interrupt token; cancel is not supported",
-        ));
+        );
+        expected_resp.sqlstate = Some("0A000".to_owned());
+        let expected_err = encode_dbrpc_response_frame(&expected_resp);
         assert_eq!(err_resp, expected_err);
 
         handle.mark_closed();
