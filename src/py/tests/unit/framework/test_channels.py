@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import threading
 from collections.abc import AsyncIterator, Callable
 from typing import Any, cast
 
@@ -466,3 +467,44 @@ def test_create_channels_backend_postgres_and_oracle_wiring(monkeypatch: pytest.
     assert ora_async_src[1][1].dsn == "oracle://localhost:1521/FREEPDB1"
     assert ora_sync_src[1][0] == "ora_sync_drv"
     assert len(recorded) == 2
+
+
+async def test_channel_bus_on_shutdown_evicts_full_subscriber_queue_without_crashing() -> None:
+    """Shutdown evicts a stale item from a full maxsize=1 queue and terminates the subscriber cleanly."""
+    bus = ChannelBus(maxsize=1)
+    await bus.on_startup()
+    await bus.subscribe(["orders"])
+    stream = bus.stream_events()
+    first_task = asyncio.create_task(anext(stream))
+    await asyncio.sleep(0)
+    await bus.publish(b"first", ["orders"])
+    assert await first_task == ("orders", b"first")
+
+    await bus.publish(b"stale-buffered", ["orders"])
+    await bus.on_shutdown()
+
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(anext(stream), timeout=1.0)
+
+
+async def test_channel_bus_publish_sync_from_worker_thread_delivers_to_async_subscriber() -> None:
+    """publish_sync invoked from a non-loop thread marshals delivery safely onto the subscriber's loop."""
+    bus = ChannelBus(maxsize=4)
+    await bus.on_startup()
+    await bus.subscribe(["orders"])
+    stream = bus.stream_events()
+    consumer = asyncio.create_task(anext(stream))
+    await asyncio.sleep(0)
+
+    def _publisher() -> None:
+        bus.publish_sync(b"from-thread", ["orders"])
+
+    worker = threading.Thread(target=_publisher)
+    worker.start()
+    worker.join(timeout=2.0)
+    assert not worker.is_alive()
+
+    received = await asyncio.wait_for(consumer, timeout=2.0)
+    assert received == ("orders", b"from-thread")
+    await stream.aclose()
+    await bus.on_shutdown()

@@ -180,7 +180,6 @@ def _enter_shared_lifespan(app_obj: Any, *, loop: asyncio.AbstractEventLoop | No
             _SHARED_LIFESPANS[app_key] = entry
         entry.refcount += 1
 
-    acquired = False
     try:
         with entry.lock:
             if entry.startup_error is not None:
@@ -208,20 +207,30 @@ def _enter_shared_lifespan(app_obj: Any, *, loop: asyncio.AbstractEventLoop | No
                 entry.stack = stack
                 entry.state = state
             shared_state = entry.state
-            acquired = True
         yield shared_state
     finally:
-        stack_to_close: ExitStack | None = None
         with _SHARED_LIFESPANS_LOCK:
             entry.refcount -= 1
-            if entry.refcount <= 0:
-                _SHARED_LIFESPANS.pop(app_key, None)
-                if acquired:
-                    stack_to_close = entry.stack
-                    entry.stack = None
-        if stack_to_close is not None:
+            should_close = entry.refcount <= 0
+        if should_close:
             with entry.lock:
-                stack_to_close.close()
+                stack_to_close: ExitStack | None = None
+                with _SHARED_LIFESPANS_LOCK:
+                    if entry.refcount > 0:
+                        should_close = False
+                    else:
+                        stack_to_close = entry.stack
+                        entry.stack = None
+                        entry.startup_error = None
+                        entry.state = {}
+                if should_close:
+                    try:
+                        if stack_to_close is not None:
+                            stack_to_close.close()
+                    finally:
+                        with _SHARED_LIFESPANS_LOCK:
+                            if entry.refcount <= 0 and _SHARED_LIFESPANS.get(app_key) is entry:
+                                _SHARED_LIFESPANS.pop(app_key, None)
 
 
 def _enter_asgi_lifespans(stack: ExitStack, app_obj: Any, *, loop: asyncio.AbstractEventLoop) -> dict[str, Any]:

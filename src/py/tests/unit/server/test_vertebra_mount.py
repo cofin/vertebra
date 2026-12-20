@@ -1,6 +1,7 @@
 """Unit tests for the runner that serves a mounted ``Vertebra`` app under the worker."""
 
 import asyncio
+import concurrent.futures
 import threading
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
@@ -23,6 +24,7 @@ from vertebra.server.protocols.detect import detect_interface
 from vertebra.server.protocols.rsgi.adapter import RsgiAdapter
 from vertebra.server.protocols.wsgi.adapter import WsgiAdapter
 from vertebra.server.worker import _build_exception_context, _resolve_app_middlewares
+from vertebra.server.worker.lifespan import _enter_shared_lifespan
 from vertebra.testing import AsyncTestClient
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -1172,3 +1174,60 @@ def test_dynamic_plugin_init_and_receive_route_ordering_across_mounted_apps() ->
 
     assert init_order == ["parent", "inserted-child", "trailing", "appended-child"]
     assert received_paths == ["/root-item", "/sub-item"]
+
+
+def test_shared_lifespan_serializes_concurrent_shutdown_and_reentry_startup() -> None:
+    """A new entrant waiting during shutdown never overlaps app.startup() with app.shutdown()."""
+    events: list[str] = []
+    shutdown_entered = threading.Event()
+    release_shutdown = threading.Event()
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    first_shutdown = True
+
+    async def _on_startup() -> None:
+        events.append("startup")
+
+    async def _on_shutdown() -> None:
+        nonlocal first_shutdown
+        events.append("shutdown_begin")
+        if first_shutdown:
+            first_shutdown = False
+            shutdown_entered.set()
+            await asyncio.to_thread(release_shutdown.wait, 5.0)
+        events.append("shutdown_end")
+
+    app = Vertebra(on_startup=[_on_startup], on_shutdown=[_on_shutdown])
+
+    def _worker_one() -> None:
+        with _enter_shared_lifespan(app, loop=None):
+            first_entered.set()
+            release_first.wait(timeout=5.0)
+
+    def _worker_two() -> None:
+        with _enter_shared_lifespan(app, loop=None):
+            events.append("worker_two_active")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+        fut1 = executor.submit(_worker_one)
+        assert first_entered.wait(timeout=5.0)
+        release_first.set()
+        assert shutdown_entered.wait(timeout=5.0)
+
+        fut2 = executor.submit(_worker_two)
+        threading.Event().wait(0.05)
+        assert events == ["startup", "shutdown_begin"]
+
+        release_shutdown.set()
+        fut1.result(timeout=5.0)
+        fut2.result(timeout=5.0)
+
+    assert events == [
+        "startup",
+        "shutdown_begin",
+        "shutdown_end",
+        "startup",
+        "worker_two_active",
+        "shutdown_begin",
+        "shutdown_end",
+    ]

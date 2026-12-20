@@ -1193,3 +1193,59 @@ def test_event_loop_pool_recorder_configures_zuvloop_on_each_shard_thread(monkey
     calls_by_loop = {id(loop): (interval_ms, thread) for loop, interval_ms, thread in recorder.zuvloop_calls}
     assert len(recorder.zuvloop_calls) == 2
     assert [calls_by_loop[id(loop)] for loop in pool.loops] == [(5, shard_threads[0]), (5, shard_threads[1])]
+
+
+@pytest.mark.parametrize(
+    ("inline_single_loop", "size"),
+    [(False, 1), (True, 1)],
+    ids=["threaded", "inline"],
+)
+def test_event_loop_pool_eager_nested_task_naming_is_isolated(
+    inline_single_loop: bool,
+    size: int,
+) -> None:
+    """Eager parent tasks synchronously spawning explicit and unnamed children preserve distinct task names."""
+    pool = EventLoopPool(size=size, inline_single_loop=inline_single_loop, loop_backend=LoopBackend.ASYNCIO)
+    try:
+        recorded: dict[str, str] = {}
+
+        async def _child(slot: str) -> str:
+            current = asyncio.current_task()
+            assert current is not None
+            immediate = current.get_name()
+            recorded[f"{slot}_immediate"] = immediate
+            await asyncio.sleep(0)
+            assert current.get_name() == immediate
+            return immediate
+
+        async def _eager_parent() -> tuple[str, str, str]:
+            running = asyncio.get_running_loop()
+            current = asyncio.current_task()
+            assert current is not None
+            parent_before = current.get_name()
+            explicit_child = running.create_task(_child("explicit"), name="nested.explicit.child")
+            unnamed_child = running.create_task(_child("unnamed"))
+            parent_after = current.get_name()
+            assert parent_before == parent_after
+            explicit_name = await explicit_child
+            unnamed_name = await unnamed_child
+            return parent_before, explicit_name, unnamed_name
+
+        if inline_single_loop:
+            parent_name, explicit_name, unnamed_name = pool.primary_loop.run_until_complete(
+                pool.primary_loop.create_task(_eager_parent(), name="parent.explicit")
+            )
+        else:
+            parent_name, explicit_name, unnamed_name = pool.schedule(
+                _eager_parent(),
+                worker_index=0,
+                name="parent.explicit",
+            ).result(timeout=5.0)
+
+        assert parent_name == "parent.explicit"
+        assert explicit_name == "nested.explicit.child"
+        assert unnamed_name == "vertebra.loop.shard.0.task.1"
+        assert recorded["explicit_immediate"] == "nested.explicit.child"
+        assert recorded["unnamed_immediate"] == "vertebra.loop.shard.0.task.1"
+    finally:
+        pool.stop()

@@ -594,8 +594,6 @@ class EventLoopPool:
 
     def _install_shard_task_naming(self, shard_idx: int, loop: asyncio.AbstractEventLoop) -> None:
         counter = self._task_counters[shard_idx]
-        pending_name: str | None = None
-        orig_create_task = loop.create_task
         prefix = f"vertebra.loop.shard.{shard_idx}.task."
         drain_name = f"vertebra.loop.shard.{shard_idx}.drain"
 
@@ -615,16 +613,7 @@ class EventLoopPool:
             context: Any = None,
             eager_start: bool | None = None,
         ) -> asyncio.Task[Any]:
-            nonlocal pending_name
-            resolved = name
-            if resolved is None:
-                if pending_name is not None:
-                    resolved = pending_name
-                    pending_name = None
-                else:
-                    resolved = _default_name_for_coro(coro)
-            else:
-                pending_name = None
+            resolved = name if name is not None else _default_name_for_coro(coro)
             return asyncio.Task(
                 coro,
                 loop=target_loop,
@@ -633,29 +622,51 @@ class EventLoopPool:
                 eager_start=should_start_eagerly(coro, eager_start),
             )
 
-        with suppress(AttributeError, NotImplementedError, TypeError):
+        factory_installed = False
+        try:
             loop.set_task_factory(_shard_task_factory)
+            factory_installed = True
+        except (AttributeError, NotImplementedError, TypeError):
+            pass
 
-        def _named_create_task(
-            coro: Any,
-            *,
-            name: str | None = None,
-            context: Any = None,
-        ) -> asyncio.Task[Any]:
-            nonlocal pending_name
-            resolved = name if name is not None else _default_name_for_coro(coro)
-            prev = pending_name
-            pending_name = resolved
-            try:
+        orig_create_task = loop.create_task
+        if factory_installed:
+
+            def _create_task(
+                coro: Any,
+                *,
+                name: str | None = None,
+                context: Any = None,
+                eager_start: bool | None = None,
+            ) -> asyncio.Task[Any]:
+                if loop.is_closed():
+                    msg = "Event loop is closed"
+                    raise RuntimeError(msg)
+                active_factory: object = loop.get_task_factory()
+                if active_factory is _shard_task_factory:
+                    return _shard_task_factory(loop, coro, name=name, context=context, eager_start=eager_start)
+                if context is None:
+                    return orig_create_task(coro, name=name)
+                return orig_create_task(coro, name=name, context=context)
+
+        else:
+
+            def _create_task(
+                coro: Any,
+                *,
+                name: str | None = None,
+                context: Any = None,
+                eager_start: bool | None = None,
+            ) -> asyncio.Task[Any]:
+                _ = eager_start
+                resolved = name if name is not None else _default_name_for_coro(coro)
                 if context is None:
                     return orig_create_task(coro, name=resolved)
                 return orig_create_task(coro, name=resolved, context=context)
-            finally:
-                pending_name = prev
 
         loop_any: Any = loop
         with suppress(AttributeError, TypeError):
-            loop_any.create_task = _named_create_task
+            loop_any.create_task = _create_task
 
     def _install_inline_exit_hook(self, loop: asyncio.AbstractEventLoop) -> None:
         orig_run_forever = loop.run_forever
@@ -758,15 +769,12 @@ class EventLoopPool:
         task_name: str | None = None,
     ) -> list[asyncio.Task[Any]]:
         target_loop = self._loops[shard_idx]
+        create_task = target_loop.create_task
         target_tasks = self._task_sets[shard_idx]
         discard = target_tasks.discard
         created: list[asyncio.Task[Any]] = []
         for item in items:
-            task = (
-                target_loop.create_task(item, name=task_name)
-                if task_name is not None
-                else target_loop.create_task(item)
-            )
+            task = create_task(item, name=task_name) if task_name is not None else create_task(item)
             if not task.done():
                 target_tasks.add(task)
                 task.add_done_callback(discard)

@@ -30,6 +30,18 @@ __all__ = (
 )
 
 logger = logging.getLogger(__name__)
+_FORK_EPOCH: int = 0
+
+
+def _bump_fork_epoch() -> None:
+    """Increment the process fork epoch in child processes after POSIX fork."""
+    global _FORK_EPOCH
+    _FORK_EPOCH += 1
+
+
+_register_at_fork = getattr(os, "register_at_fork", None)
+if callable(_register_at_fork):
+    _register_at_fork(after_in_child=_bump_fork_epoch)
 
 
 class SyncLoopShardedResource[T]:
@@ -67,11 +79,14 @@ class SyncLoopShardedResource[T]:
 class AsyncLoopShardedResource[T]:
     """Lazily construct and cache one loop-affine asynchronous resource instance per asyncio event loop."""
 
-    __slots__ = ("_async_factory", "_by_loop", "_lock")
+    __slots__ = ("_async_factory", "_by_loop", "_init_locks", "_lock")
 
     def __init__(self, factory: Callable[[], Awaitable[T]]) -> None:
         self._async_factory = factory
         self._by_loop: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, T] = weakref.WeakKeyDictionary()
+        self._init_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+            weakref.WeakKeyDictionary()
+        )
         self._lock = threading.Lock()
 
     @property
@@ -81,24 +96,31 @@ class AsyncLoopShardedResource[T]:
             return len(self._by_loop)
 
     async def get(self, loop: asyncio.AbstractEventLoop | None = None) -> T:
-        """Return the resource bound to the current or specified event loop, awaiting factory if needed."""
+        """Return the resource bound to the current or specified event loop, awaiting factory at most once per loop."""
         target_loop = loop or asyncio.get_running_loop()
         with self._lock:
             existing = self._by_loop.get(target_loop)
-        if existing is not None:
-            return existing
-        created = await self._async_factory()
-        with self._lock:
-            existing = self._by_loop.get(target_loop)
-            if existing is None:
+            if existing is not None:
+                return existing
+            init_lock = self._init_locks.get(target_loop)
+            if init_lock is None:
+                init_lock = asyncio.Lock()
+                self._init_locks[target_loop] = init_lock
+        async with init_lock:
+            with self._lock:
+                existing = self._by_loop.get(target_loop)
+                if existing is not None:
+                    return existing
+            created = await self._async_factory()
+            with self._lock:
                 self._by_loop[target_loop] = created
-                return created
-            return existing
+            return created
 
     def clear(self) -> None:
         """Remove all cached loop shards."""
         with self._lock:
             self._by_loop.clear()
+            self._init_locks.clear()
 
 
 class SyncPool:
@@ -107,18 +129,28 @@ class SyncPool:
     _default_instance: "ClassVar[SyncPool | None]" = None
     _default_lock: ClassVar[threading.Lock] = threading.Lock()
 
-    __slots__ = ("_executor", "_executor_lock", "_loop_queues", "_loop_queues_lock", "_max_workers", "_pid")
+    __slots__ = (
+        "_executor_lock",
+        "_executor_state",
+        "_loop_queues",
+        "_loop_queues_lock",
+        "_loop_queues_snapshot",
+        "_max_workers",
+    )
 
     def __init__(self, max_workers: int | None = None) -> None:
         cpu_count = os.cpu_count() or 4
         self._max_workers = max(1, max_workers if max_workers is not None else cpu_count * 2)
-        self._executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._executor_state: tuple[int, concurrent.futures.ThreadPoolExecutor] | None = None
         self._executor_lock = threading.Lock()
-        self._pid: int | None = None
         self._loop_queues: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _AsyncCompletionQueue] = (
             weakref.WeakKeyDictionary()
         )
         self._loop_queues_lock = threading.Lock()
+        self._loop_queues_snapshot: tuple[
+            int,
+            dict[int, tuple[weakref.ReferenceType[asyncio.AbstractEventLoop], _AsyncCompletionQueue]],
+        ] = (-1, {})
 
     @property
     def max_workers(self) -> int:
@@ -167,37 +199,55 @@ class SyncPool:
     def shutdown(self, *, wait: bool = True) -> None:
         """Shut down the underlying thread pool executor."""
         with self._executor_lock:
-            executor = self._executor
-            self._executor = None
-            self._pid = None
-        if executor is not None:
+            state = self._executor_state
+            self._executor_state = None
+        if state is not None:
             with contextlib.suppress(RuntimeError, OSError):
-                executor.shutdown(wait=wait)
+                state[1].shutdown(wait=wait)
 
     def _get_loop_queue(self, loop: asyncio.AbstractEventLoop) -> "_AsyncCompletionQueue":
+        epoch = _FORK_EPOCH
+        snap_epoch, snap = self._loop_queues_snapshot
+        if snap_epoch == epoch:
+            entry = snap.get(id(loop))
+            if entry is not None and entry[0]() is loop:
+                return entry[1]
         with self._loop_queues_lock:
+            epoch = _FORK_EPOCH
+            if self._loop_queues_snapshot[0] != epoch:
+                self._loop_queues.clear()
             queue = self._loop_queues.get(loop)
             if queue is None:
                 queue = _AsyncCompletionQueue(loop)
                 self._loop_queues[loop] = queue
+            new_snap = {
+                id(live_loop): (weakref.ref(live_loop), live_queue)
+                for live_loop, live_queue in self._loop_queues.items()
+            }
+            self._loop_queues_snapshot = (epoch, new_snap)
             return queue
 
     def _ensure_executor(self) -> concurrent.futures.ThreadPoolExecutor:
-        current_pid = os.getpid()
+        state = self._executor_state
+        if state is not None and state[0] == _FORK_EPOCH:
+            return state[1]
         with self._executor_lock:
-            if self._executor is None or self._pid != current_pid:
-                self._executor = concurrent.futures.ThreadPoolExecutor(
+            epoch = _FORK_EPOCH
+            state = self._executor_state
+            if state is None or state[0] != epoch:
+                executor = concurrent.futures.ThreadPoolExecutor(
                     max_workers=self._max_workers,
                     thread_name_prefix="vertebra-ft-sync",
                 )
-                self._pid = current_pid
-            return self._executor
+                self._executor_state = (epoch, executor)
+                return executor
+            return state[1]
 
 
 class CapacityLimiter:
     """Limit the number of concurrent operations using a per-loop asyncio.Semaphore."""
 
-    __slots__ = ("_fallback_semaphore", "_lock", "_pid", "_semaphores_by_loop", "_total_tokens")
+    __slots__ = ("_fallback_semaphore", "_lock", "_semaphores_by_loop", "_snapshot", "_total_tokens")
 
     def __init__(self, total_tokens: int) -> None:
         """Initialize the capacity limiter."""
@@ -207,7 +257,10 @@ class CapacityLimiter:
             weakref.WeakKeyDictionary()
         )
         self._fallback_semaphore: asyncio.Semaphore | None = None
-        self._pid: int | None = None
+        self._snapshot: tuple[
+            int,
+            dict[int, tuple[weakref.ReferenceType[asyncio.AbstractEventLoop], asyncio.Semaphore]],
+        ] = (-1, {})
 
     @property
     def total_tokens(self) -> int:
@@ -220,7 +273,7 @@ class CapacityLimiter:
             self._total_tokens = value
             self._semaphores_by_loop.clear()
             self._fallback_semaphore = None
-            self._pid = None
+            self._snapshot = (-1, {})
 
     async def acquire(self) -> None:
         """Acquire a token from the semaphore bound to the current event loop."""
@@ -232,7 +285,7 @@ class CapacityLimiter:
 
     async def __aenter__(self) -> None:
         """Enter the async context manager."""
-        await self.acquire()
+        await self._semaphore.acquire()
 
     async def __aexit__(
         self,
@@ -242,31 +295,44 @@ class CapacityLimiter:
     ) -> None:
         """Exit the async context manager."""
         _ = (exc_type, exc_val, exc_tb)
-        self.release()
+        self._semaphore.release()
 
     @property
     def _semaphore(self) -> asyncio.Semaphore:
-        current_pid = os.getpid()
         try:
             loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
         except RuntimeError:
             loop = None
 
+        epoch = _FORK_EPOCH
+        if loop is not None:
+            snap_epoch, snap = self._snapshot
+            if snap_epoch == epoch:
+                entry = snap.get(id(loop))
+                if entry is not None and entry[0]() is loop:
+                    return entry[1]
+
         with self._lock:
-            if self._pid != current_pid:
+            epoch = _FORK_EPOCH
+            if self._snapshot[0] != epoch:
                 self._semaphores_by_loop.clear()
                 self._fallback_semaphore = None
-                self._pid = current_pid
 
             if loop is None:
                 if self._fallback_semaphore is None:
                     self._fallback_semaphore = asyncio.Semaphore(self._total_tokens)
+                self._snapshot = (epoch, self._snapshot[1] if self._snapshot[0] == epoch else {})
                 return self._fallback_semaphore
 
             sem = self._semaphores_by_loop.get(loop)
             if sem is None:
                 sem = asyncio.Semaphore(self._total_tokens)
                 self._semaphores_by_loop[loop] = sem
+            new_snap = {
+                id(live_loop): (weakref.ref(live_loop), live_sem)
+                for live_loop, live_sem in self._semaphores_by_loop.items()
+            }
+            self._snapshot = (epoch, new_snap)
             return sem
 
 
