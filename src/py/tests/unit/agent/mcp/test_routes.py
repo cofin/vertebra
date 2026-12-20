@@ -7,7 +7,6 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from django.conf import settings as django_settings
 from django.http import StreamingHttpResponse
 from fastapi import FastAPI
 from flask import Flask
@@ -23,6 +22,7 @@ from starlette.testclient import TestClient as StarletteTestClient
 import vertebra.agent.mcp.service as mcp_service_mod
 from tests._support.http import init_mcp_session, stateless_mcp_request
 from tests.unit.agent._sse import generator_stream
+from tests.unit.extensions.django._isolation import ensure_django_configured
 from vertebra._vertebra import Request as NativeRequest
 from vertebra.agent.core.context import (
     AgentContext,
@@ -307,8 +307,7 @@ def test_django_mcp_mount_keeps_streams_off_the_ingress_hub(monkeypatch: pytest.
 
 async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> None:
     """ASGI, Starlette, WSGI, Flask, Django, native Vertebra, and Litestar stream chunks and close streams."""
-    if not django_settings.configured:
-        django_settings.configure()
+    ensure_django_configured()
 
     core = MCPCore(config=MCPConfig(sse_heartbeat_seconds=5.0))
     sid = await init_mcp_session(core)

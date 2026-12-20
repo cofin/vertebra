@@ -6,13 +6,12 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, cast
 
-import django
 import pytest
-from django.conf import settings
 from django.core.management import call_command
 from django.core.management.base import BaseCommand
 from django.tasks import TaskResultStatus, task, task_backends
 
+from tests.unit.extensions.django._isolation import ensure_django_configured
 from vertebra.extensions.django import TaskBackend
 from vertebra.extensions.django.management.commands.vertebra_worker import Command as VertebraWorkerCommand
 from vertebra.extensions.django.tasks import (
@@ -24,18 +23,7 @@ from vertebra.extensions.django.tasks import (
 )
 from vertebra.framework.di import DIContext, DIRegistry, NamedDependency, Provider
 
-if not settings.configured:
-    settings.configure(
-        INSTALLED_APPS=[
-            "vertebra.extensions.django",
-        ],
-        TASKS={
-            "default": {
-                "BACKEND": "vertebra.extensions.django.tasks.TaskBackend",
-            }
-        },
-    )
-    django.setup()
+ensure_django_configured()
 
 
 class MultiplierService:

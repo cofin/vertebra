@@ -5,13 +5,12 @@ from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 
-import django
 import pytest
-from django.conf import settings
 from django.core.management.color import no_style
 from django.db import models
 from django.db.backends.base.base import BaseDatabaseWrapper
 
+from tests.unit.extensions.django._isolation import ensure_django_configured
 from vertebra._vertebra import LeaseBroker
 from vertebra.extensions.django.db.backends.spanner import DatabaseWrapper
 from vertebra.extensions.django.db.backends.spanner.base import (
@@ -29,12 +28,7 @@ from vertebra.extensions.django.db.backends.spanner.operations import SpannerOpe
 from vertebra.extensions.django.db.backends.spanner.schema import SpannerSchemaEditor
 from vertebra.typing import ImproperConfigurationError, reset_dependency_cache
 
-if not settings.configured:
-    settings.configure(
-        INSTALLED_APPS=["vertebra.extensions.django"],
-        TASKS={"default": {"BACKEND": "vertebra.extensions.django.tasks.TaskBackend"}},
-    )
-    django.setup()
+ensure_django_configured()
 
 
 class _RecordingCursor:
