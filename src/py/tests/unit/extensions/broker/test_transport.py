@@ -1081,9 +1081,29 @@ def test_async_shm_broker_transport_removes_sync_methods(method_name: str) -> No
 async def test_async_shm_broker_transport_offloads_shm_ops_and_pins_sessions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify pinned session APIs and SyncPool offloading do not block an active event-loop heartbeat task."""
+    """Verify non-blocking async SHM helpers run directly without SyncPool while reclaim offloads cleanly."""
+    from vertebra.extensions.broker import transport as broker_transport_mod
+    from vertebra.utils.concurrency import SyncPool
+
     transport = AsyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=100))
     try:
+        pool_calls: list[Any] = []
+        real_pool = SyncPool.default()
+
+        class _SpyPool:
+            async def submit_async(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+                pool_calls.append(fn)
+                return await real_pool.submit_async(fn, *args, **kwargs)
+
+        spy_pool = _SpyPool()
+
+        class _SpySyncPool:
+            @staticmethod
+            def default() -> _SpyPool:
+                return spy_pool
+
+        monkeypatch.setattr(broker_transport_mod, "SyncPool", _SpySyncPool)
+
         pinned = await transport.pin_session("sess-async", bind_key="sess-async")
         assert await transport.get_pinned_session("sess-async") is pinned
         unpinned = await transport.unpin_session("sess-async")
@@ -1091,17 +1111,31 @@ async def test_async_shm_broker_transport_offloads_shm_ops_and_pins_sessions(
         assert await transport.get_pinned_session("sess-async") is None
         assert await transport.unpin_session("sess-async") is None
 
+        msg = await transport.publish("events", b"payload", lease_id=pinned.lease_id)
+        assert msg.payload == b"payload"
+        drained = await transport.drain_channel("events")
+        assert len(drained) == 1
+        assert await transport.drain_all_channels() == []
+        assert pool_calls == []
+
+        assert await transport.release(pinned.lease_id) is True
+
+        q_lease = await transport.acquire(worker_id=83001)
+        await transport.quarantine(q_lease)
+        assert transport.quarantined_count() == 1
+        await transport.dispose_quarantined(q_lease)
+        assert transport.quarantined_count() == 0
+
         entered = threading.Event()
         release_gate = threading.Event()
-        original_publish = transport._publish_impl
+        original_reclaim = transport._reclaim_worker_leases_impl
 
-        def _gated_publish(channel: str, payload: bytes, lease_id: str | None = None) -> Any:
+        def _gated_reclaim(worker_pid: int) -> Any:
             entered.set()
             assert release_gate.wait(timeout=2.0)
-            return original_publish(channel, payload, lease_id)
+            return original_reclaim(worker_pid)
 
-        monkeypatch.setattr(transport, "_publish_impl", _gated_publish)
-
+        monkeypatch.setattr(transport, "_reclaim_worker_leases_impl", _gated_reclaim)
         heartbeat_ticks = 0
 
         async def _heartbeat() -> None:
@@ -1112,26 +1146,11 @@ async def test_async_shm_broker_transport_offloads_shm_ops_and_pins_sessions(
                     release_gate.set()
                 await asyncio.sleep(0)
 
-        hb_task = asyncio.create_task(_heartbeat())
-        msg = await transport.publish("events", b"payload", lease_id=pinned.lease_id)
-        await hb_task
-        assert msg.payload == b"payload"
-        assert heartbeat_ticks >= 3
-
-        drained = await transport.drain_channel("events")
-        assert len(drained) == 1
-        assert await transport.drain_all_channels() == []
-
-        assert await transport.release(pinned.lease_id) is True
-
-        q_lease = await transport.acquire(worker_id=83001)
-        await transport.quarantine(q_lease)
-        assert transport.quarantined_count() == 1
-        await transport.dispose_quarantined(q_lease)
-        assert transport.quarantined_count() == 0
-
         r_lease = await transport.acquire(worker_id=83002)
+        hb_task = asyncio.create_task(_heartbeat())
         reclaimed = await transport.reclaim_worker_leases(83002)
+        await hb_task
+        assert heartbeat_ticks >= 3
         assert len(reclaimed) == 1
         assert r_lease.quarantined is True
         await transport.dispose_quarantined(reclaimed[0].slot_index, reclaimed[0].generation)
@@ -2073,3 +2092,197 @@ def test_broker_plugin_partition_snapshot_isolation() -> None:
     finally:
         lease_b.release()
         plugin_a.transport.close()
+
+
+def test_l1_statement_cache_avoids_native_lookup_and_invalidates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify repeated get_or_compile_statement hits process-local L1 cache and clears on invalidation and close."""
+    transport = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, statement_cache_capacity=16))
+    lookup_calls = 0
+    compile_calls = 0
+    real_cache = transport._stmt_cache
+
+    class _CountingCache:
+        def lookup(self, dialect_tag: int, raw_sql: bytes) -> Any:
+            nonlocal lookup_calls
+            lookup_calls += 1
+            return real_cache.lookup(dialect_tag, raw_sql)
+
+        def insert(self, **kwargs: Any) -> Any:
+            return real_cache.insert(**kwargs)
+
+        def invalidate(self, dialect_tag: int, raw_sql: bytes | None = None) -> Any:
+            return real_cache.invalidate(dialect_tag, raw_sql)
+
+        def invalidate_all(self) -> None:
+            real_cache.invalidate_all()
+
+        def stats(self) -> Any:
+            return real_cache.stats()
+
+    def _compile(sql: str) -> tuple[str, tuple[str, ...]]:
+        nonlocal compile_calls
+        compile_calls += 1
+        return (f"{sql} /* c{compile_calls} */", ("p1",))
+
+    monkeypatch.setattr(transport, "_stmt_cache", _CountingCache())
+    try:
+        first = transport.get_or_compile_statement("postgresql", "SELECT $1", _compile)
+        assert lookup_calls == 1
+        assert compile_calls == 1
+
+        second = transport.get_or_compile_statement("postgresql", "SELECT $1", _compile)
+        assert second is first
+        assert lookup_calls == 1
+        assert compile_calls == 1
+
+        transport.invalidate_statements(dialect="postgresql", raw_sql="SELECT $1")
+        third = transport.get_or_compile_statement("postgresql", "SELECT $1", _compile)
+        assert third.compiled_sql != first.compiled_sql
+        assert lookup_calls == 2
+        assert compile_calls == 2
+    finally:
+        transport.close()
+    assert transport._l1_stmt_cache == {}
+
+
+def test_sync_pin_session_concurrent_race_releases_loser() -> None:
+    """Verify concurrent sync pin_session callers share one pinned lease and release the losing slot."""
+    transport = SyncBrokerTransport(BrokerConfig(pool_size=4, max_overflow=0, acquire_timeout_ms=500))
+    barrier = threading.Barrier(4)
+    results: list[Any] = []
+    errors: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            barrier.wait(timeout=2.0)
+            results.append(transport.pin_session("race-sync-sess"))
+        except (RuntimeError, TimeoutError, ValueError, threading.BrokenBarrierError) as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker) for _ in range(4)]
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+        assert errors == []
+        assert len(results) == 4
+        winner = results[0]
+        assert all(r is winner for r in results)
+        assert transport.active_lease_count == 1
+        assert transport.get_pinned_session("race-sync-sess") is winner
+        winner.release()
+        assert transport.active_lease_count == 0
+    finally:
+        transport.close()
+
+
+async def test_async_pin_session_concurrent_race_releases_loser(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify concurrent async pin_session callers share one pinned lease and release the losing slot."""
+    transport = AsyncBrokerTransport(BrokerConfig(pool_size=4, max_overflow=0, acquire_timeout_ms=500))
+    real_acquire = transport.acquire
+    entered = 0
+    both_acquired = asyncio.Event()
+
+    async def _slow_acquire(*args: Any, **kwargs: Any) -> Any:
+        nonlocal entered
+        lease = await real_acquire(*args, **kwargs)
+        entered += 1
+        if entered >= 2:
+            both_acquired.set()
+        await asyncio.wait_for(both_acquired.wait(), timeout=2.0)
+        return lease
+
+    monkeypatch.setattr(transport, "acquire", _slow_acquire)
+    try:
+        first, second = await asyncio.gather(
+            transport.pin_session("race-async-sess"),
+            transport.pin_session("race-async-sess"),
+        )
+        assert first is second
+        assert transport.active_lease_count == 1
+        assert await transport.get_pinned_session("race-async-sess") is first
+        await first.release()
+        assert transport.active_lease_count == 0
+    finally:
+        await transport.aclose()
+
+
+def test_async_on_slot_freed_snapshots_waiter_queues_under_mutation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _on_slot_freed snapshots _waiter_queues safely even if a loop entry disappears during iteration."""
+    transport = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=100))
+    loop_a = asyncio.new_event_loop()
+    loop_b = asyncio.new_event_loop()
+    try:
+        q_a = transport._get_wait_queue(loop_a, None)
+        q_b = transport._get_wait_queue(loop_b, None)
+        fut_b: asyncio.Future[bool] = loop_b.create_future()
+        q_b.waiters.append(fut_b)
+
+        class _MutatingItemsDict(dict[Any, Any]):
+            def items(self) -> Any:
+                snapshot = list(super().items())
+                self.pop(loop_a, None)
+                return snapshot
+
+        mutating = _MutatingItemsDict({loop_a: {None: q_a}, loop_b: {None: q_b}})
+        monkeypatch.setattr(transport, "_waiter_queues", mutating)
+        transport._on_slot_freed(None)
+        assert not q_b.waiters
+    finally:
+        loop_a.close()
+        loop_b.close()
+        asyncio.run(transport.aclose())
+
+
+def test_broker_host_send_rollback_uses_monotonic_transport_request_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify BrokerHost._send_rollback allocates strictly increasing unique request_ids from its transport."""
+    from vertebra.extensions.broker import host as broker_host_mod
+    from vertebra.extensions.broker.dbrpc import DBRPCResponse, decode_dbrpc_request, encode_dbrpc_response
+    from vertebra.extensions.broker.host import BrokerHost
+
+    seen_ids: list[int] = []
+
+    class _FakeRegistry:
+        @staticmethod
+        def execute(_dialect_tag: int, _pool_id: int, frame: bytes) -> bytes:
+            hdr, req = decode_dbrpc_request(frame)
+            seen_ids.append(req.request_id)
+            return encode_dbrpc_response(DBRPCResponse(request_id=hdr.request_id, status=0))
+
+    monkeypatch.setattr(broker_host_mod, "BrokerEngineRegistry", _FakeRegistry)
+    host = BrokerHost(BrokerConfig(pool_size=2, max_overflow=0))
+    try:
+        for slot in range(10):
+            host._send_rollback(3, 1, slot, slot + 1)
+        assert len(seen_ids) == 10
+        assert seen_ids == sorted(seen_ids)
+        assert len(set(seen_ids)) == 10
+    finally:
+        host.stop()
+
+
+def test_active_lease_count_matches_metrics_without_allocating_broker_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify active_lease_count matches metrics().active_leases without constructing BrokerMetrics."""
+    from vertebra.extensions.broker import transport as broker_transport_mod
+
+    transport = SyncBrokerTransport(BrokerConfig(pool_size=3, max_overflow=0, acquire_timeout_ms=100))
+    try:
+        assert transport.active_lease_count == 0
+        lease_one = transport.acquire(worker_id=55001)
+        lease_two = transport.acquire(worker_id=55002)
+        try:
+            expected = transport.metrics().active_leases
+            assert expected == 2
+
+            def _forbid_metrics(*_args: Any, **_kwargs: Any) -> Any:
+                raise AssertionError("BrokerMetrics must not be constructed by active_lease_count")
+
+            monkeypatch.setattr(broker_transport_mod, "BrokerMetrics", _forbid_metrics)
+            assert transport.active_lease_count == expected
+        finally:
+            lease_two.release()
+            lease_one.release()
+        assert transport.active_lease_count == 0
+    finally:
+        transport.close()

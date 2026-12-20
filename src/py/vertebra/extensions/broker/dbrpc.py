@@ -106,13 +106,8 @@ class DBRPCHeader(msgspec.Struct, frozen=True, gc=False, array_like=True):
         """Encode the header into a 23-byte little-endian buffer."""
         if self.version != DBRPC_VERSION:
             raise ValueError(f"unsupported dbrpc version: {self.version}")
-        op_code = DBRPCOp(self.op)
         return DBRPC_HEADER_STRUCT.pack(
-            self.version,
-            int(op_code),
-            self.request_id,
-            self.lease_slot,
-            self.lease_generation,
+            self.version, int(DBRPCOp(self.op)), self.request_id, self.lease_slot, self.lease_generation
         )
 
     @classmethod
@@ -124,10 +119,9 @@ class DBRPCHeader(msgspec.Struct, frozen=True, gc=False, array_like=True):
         version, raw_op, request_id, lease_slot, lease_generation = DBRPC_HEADER_STRUCT.unpack_from(view, 0)
         if version != DBRPC_VERSION:
             raise ValueError(f"unsupported dbrpc version: {version}")
-        op_code = DBRPCOp(raw_op)
         return cls(
             version=version,
-            op=int(op_code),
+            op=int(DBRPCOp(raw_op)),
             request_id=request_id,
             lease_slot=lease_slot,
             lease_generation=lease_generation,
@@ -155,13 +149,7 @@ class DBRPCRequest(msgspec.Struct, frozen=True, array_like=True):
 
     def header(self) -> DBRPCHeader:
         """Construct the binary :class:`DBRPCHeader` corresponding to this request."""
-        return DBRPCHeader(
-            version=self.version,
-            op=self.op,
-            request_id=self.request_id,
-            lease_slot=self.lease_slot,
-            lease_generation=self.lease_generation,
-        )
+        return DBRPCHeader(self.version, self.op, self.request_id, self.lease_slot, self.lease_generation)
 
 
 class DBRPCResponse(msgspec.Struct, frozen=True, array_like=True):
@@ -185,15 +173,12 @@ def encode_dbrpc_request(request: DBRPCRequest) -> bytes:
     """Serialize a :class:`DBRPCRequest` prefixed by its 23-byte binary header."""
     if request.version != DBRPC_VERSION:
         raise ValueError(f"unsupported dbrpc version: {request.version}")
-    if request.params is not None and request.named_params is not None:
-        raise ValueError("dbrpc request cannot set both params and named_params")
-    op_code = DBRPCOp(request.op)
     buf = bytearray(DBRPC_HEADER_SIZE)
     DBRPC_HEADER_STRUCT.pack_into(
         buf,
         0,
         request.version,
-        int(op_code),
+        int(DBRPCOp(request.op)),
         request.request_id,
         request.lease_slot,
         request.lease_generation,
@@ -210,12 +195,12 @@ def decode_dbrpc_request(frame: bytes | bytearray | memoryview) -> tuple[DBRPCHe
     if len(body) == 0 or body[0] != _REQUEST_FIXARRAY_PREFIX:
         raise ValueError("dbrpc request payload must be a 10-element msgpack array")
     req = decode_msgpack(body, type=DBRPCRequest)
-    if (
-        req.version != hdr.version
-        or req.op != hdr.op
-        or req.request_id != hdr.request_id
-        or req.lease_slot != hdr.lease_slot
-        or req.lease_generation != hdr.lease_generation
+    if (req.version, req.op, req.request_id, req.lease_slot, req.lease_generation) != (
+        hdr.version,
+        hdr.op,
+        hdr.request_id,
+        hdr.lease_slot,
+        hdr.lease_generation,
     ):
         raise ValueError("dbrpc header metadata does not match body payload")
     return hdr, req
@@ -250,8 +235,7 @@ def decode_dbrpc_response(
 def _raise_dbrpc_response_error(resp: DBRPCResponse) -> NoReturn:
     err_cls = _DBRPC_ERROR_CLASSES.get(resp.error_class or "", DatabaseError)
     fallback = resp.error_class or f"DBRPC failed with status {resp.status}"
-    message = _sanitize_error_message(resp.error_message, fallback)
-    exc = err_cls(message)
+    exc = err_cls(_sanitize_error_message(resp.error_message, fallback))
     exc.sqlstate = resp.sqlstate
     raise exc
 
