@@ -1857,3 +1857,288 @@ def test_sync_resp_backend_get_with_ttl_treats_pttl_minus_two_as_miss() -> None:
         capacity=16,
     )
     assert ttl_backend.get_with_ttl("k") == (b"val", 2.5)
+
+
+def test_shm_l1_steady_state_reads_bypass_fanout_lock_and_observe_writes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Steady-state SHM L1 reads avoid _SHM_FANOUT_LOCK while still observing cross-handle writes."""
+    import vertebra.cache._sync as cache_sync
+
+    class _CountingLock:
+        def __init__(self, inner: threading.Lock) -> None:
+            self._inner = inner
+            self.acquisitions = 0
+
+        def __enter__(self) -> bool:
+            self.acquisitions += 1
+            return self._inner.__enter__()
+
+        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+            self._inner.__exit__(exc_type, exc, tb)
+
+    broker = LeaseBroker(16, 4)
+    with _shm_segment("vtb-shm-lockfree") as seg:
+        url = f"shm://{seg}"
+        store_a = SyncCacheStore(url, l1_url="memory://", key_prefix="ns-lf:", broker=broker)
+        store_b = SyncCacheStore(url, l1_url="memory://", key_prefix="ns-lf:", broker=broker)
+        try:
+            store_b.set("k", b"v1")
+            assert store_a.get("k") == b"v1"
+            assert store_a.get("k") == b"v1"
+
+            counter = _CountingLock(cache_sync._SHM_FANOUT_LOCK)
+            monkeypatch.setattr(cache_sync, "_SHM_FANOUT_LOCK", counter)
+
+            for _ in range(5):
+                assert store_a.get("k") == b"v1"
+            assert counter.acquisitions == 0
+
+            store_b.set("k", b"v2")
+            assert store_a.get("k") == b"v2"
+            assert counter.acquisitions >= 1
+        finally:
+            store_b.close()
+            store_a.close()
+
+
+async def test_resp_pipelined_async_get_many_and_single_rtt_get_with_ttl() -> None:
+    """_AsyncRespBackend.get_many and sync/async get_with_ttl collapse to 1 pipeline RTT and honor -2 expiry."""
+    from vertebra.cache.backends import _AsyncRespBackend, _SyncRespBackend
+
+    class _PipelinedAsyncDriver:
+        def __init__(self) -> None:
+            self.pipeline_calls: list[list[tuple[object, ...]]] = []
+            self.get_calls = 0
+            self.pttl_calls = 0
+            self.data: dict[str, tuple[bytes, int]] = {}
+
+        async def get(self, key: str) -> bytes | None:
+            self.get_calls += 1
+            entry = self.data.get(key)
+            return None if entry is None else entry[0]
+
+        async def pttl(self, key: str) -> int:
+            self.pttl_calls += 1
+            entry = self.data.get(key)
+            return -2 if entry is None else entry[1]
+
+        async def execute_pipeline(self, commands: list[tuple[object, ...]]) -> list[object]:
+            self.pipeline_calls.append(list(commands))
+            replies: list[object] = []
+            for cmd in commands:
+                op = cmd[0]
+                key = str(cmd[1])
+                entry = self.data.get(key)
+                if op == "GET":
+                    replies.append(None if entry is None else entry[0])
+                elif op == "PTTL":
+                    replies.append(-2 if entry is None else entry[1])
+            return replies
+
+    class _PipelinedSyncDriver:
+        def __init__(self, reply: list[object]) -> None:
+            self.reply = reply
+            self.pipeline_calls = 0
+            self.get_calls = 0
+            self.pttl_calls = 0
+
+        def get(self, key: str) -> bytes | None:
+            _ = key
+            self.get_calls += 1
+            return b"fallback"
+
+        def pttl(self, key: str) -> int:
+            _ = key
+            self.pttl_calls += 1
+            return 1000
+
+        def execute_pipeline(self, commands: list[tuple[object, ...]]) -> list[object]:
+            _ = commands
+            self.pipeline_calls += 1
+            return list(self.reply)
+
+    driver = _PipelinedAsyncDriver()
+    for idx in range(10):
+        driver.data[f"p:k{idx}"] = (f"v{idx}".encode("ascii"), 5000)
+    driver.data["p:expired"] = (b"stale", -2)
+    driver.data["p:immortal"] = (b"forever", -1)
+
+    async_backend = _AsyncRespBackend(
+        cast("Any", driver), key_prefix="p:", default_ttl=None, capacity=32, is_valkey=False
+    )
+    keys = [f"k{idx}" for idx in range(10)]
+    got = await async_backend.get_many(keys)
+    assert got == {f"k{idx}": f"v{idx}".encode("ascii") for idx in range(10)}
+    assert len(driver.pipeline_calls) == 1
+    assert driver.get_calls == 0
+
+    assert await async_backend.get_with_ttl("k0") == (b"v0", 5.0)
+    assert await async_backend.get_with_ttl("expired") is None
+    assert await async_backend.get_with_ttl("immortal") == (b"forever", None)
+    assert len(driver.pipeline_calls) == 4
+    assert driver.get_calls == 0
+    assert driver.pttl_calls == 0
+
+    sync_expired = _PipelinedSyncDriver([b"val", -2])
+    sync_backend_expired = _SyncRespBackend(cast("Any", sync_expired), key_prefix="p:", default_ttl=None, capacity=16)
+    assert sync_backend_expired.get_with_ttl("k") is None
+    assert sync_expired.pipeline_calls == 1
+    assert sync_expired.get_calls == 0
+    assert sync_expired.pttl_calls == 0
+
+    sync_live = _PipelinedSyncDriver([b"val", 2500])
+    sync_backend_live = _SyncRespBackend(cast("Any", sync_live), key_prefix="p:", default_ttl=None, capacity=16)
+    assert sync_backend_live.get_with_ttl("k") == (b"val", 2.5)
+    assert sync_live.pipeline_calls == 1
+
+
+def test_sync_cache_store_mutates_l2_before_l1_and_evicts_on_touch_miss() -> None:
+    """SyncCacheStore mutates L2 before L1 so L2 errors leave L1 clean and touch misses evict stale L1."""
+    store = SyncCacheStore("memory://", l1_url="memory://", capacity=16)
+    assert store._l1 is not None
+    try:
+        store.set("a", b"initial")
+        assert store._l1.get("a") == b"initial"
+
+        def _fail_set(*_args: Any, **_kwargs: Any) -> None:
+            raise ConnectionError("L2 write failed")
+
+        store._set = _fail_set
+        with pytest.raises(ConnectionError, match="L2 write failed"):
+            store.set("a", b"uncommitted")
+        with pytest.raises(ConnectionError, match="L2 write failed"):
+            store.set("b", b"phantom")
+
+        assert store._l1.get("a") == b"initial"
+        assert store._l1.get("b") is None
+
+        store._backend.delete("a")
+        assert store._l1.get("a") == b"initial"
+        assert store.touch("a", ttl=30.0) is False
+        assert store._l1.get("a") is None
+    finally:
+        store.close()
+
+
+async def test_object_backend_delete_uses_header_range_and_incr_uses_cas_retries() -> None:
+    """ObjectBackend.delete reads only header bytes via get_range and incr retries CAS via if_match."""
+    from vertebra.storage import AsyncObjectStore, SyncObjectStore
+    from vertebra.typing import PreconditionError
+
+    now = [100.0]
+    payload_1mb = b"x" * (1024 * 1024)
+
+    class _SpySyncStore:
+        def __init__(self, inner: SyncObjectStore) -> None:
+            self._inner = inner
+            self.get_calls = 0
+            self.get_range_calls = 0
+            self.inject_conflicts = 0
+
+        def head(self, path: str) -> Any:
+            return self._inner.head(path)
+
+        def get(self, path: str) -> bytes:
+            self.get_calls += 1
+            return self._inner.get(path)
+
+        def get_range(self, path: str, offset: int, length: int) -> bytes:
+            self.get_range_calls += 1
+            return self._inner.get_range(path, offset, length)
+
+        def put(self, path: str, data: bytes, **kwargs: Any) -> Any:
+            if self.inject_conflicts > 0 and ("if_match" in kwargs or kwargs.get("if_not_exists")):
+                self.inject_conflicts -= 1
+                raise PreconditionError("simulated concurrent write")
+            return self._inner.put(path, data, **kwargs)
+
+        def delete(self, path: str) -> None:
+            self._inner.delete(path)
+
+        def close(self) -> None:
+            self._inner.close()
+
+    class _SpyAsyncStore:
+        def __init__(self, inner: AsyncObjectStore) -> None:
+            self._inner = inner
+            self.get_calls = 0
+            self.get_range_calls = 0
+            self.inject_conflicts = 0
+
+        async def head(self, path: str) -> Any:
+            return await self._inner.head(path)
+
+        async def get(self, path: str) -> bytes:
+            self.get_calls += 1
+            return await self._inner.get(path)
+
+        async def get_range(self, path: str, offset: int, length: int) -> bytes:
+            self.get_range_calls += 1
+            return await self._inner.get_range(path, offset, length)
+
+        async def put(self, path: str, data: bytes, **kwargs: Any) -> Any:
+            if self.inject_conflicts > 0 and ("if_match" in kwargs or kwargs.get("if_not_exists")):
+                self.inject_conflicts -= 1
+                raise PreconditionError("simulated concurrent write")
+            return await self._inner.put(path, data, **kwargs)
+
+        async def delete(self, path: str) -> None:
+            await self._inner.delete(path)
+
+        def close(self) -> None:
+            self._inner.close()
+
+    sync_spy = _SpySyncStore(SyncObjectStore.from_memory())
+    sync_cache = SyncCacheStore("memory://", _clock=lambda: now[0])
+    sync_cache._store = cast("Any", sync_spy)
+    try:
+        sync_cache.set("big", payload_1mb, ttl=10.0)
+        sync_spy.get_calls = 0
+        sync_spy.get_range_calls = 0
+        assert sync_cache.delete("big") is True
+        assert sync_spy.get_range_calls == 1
+        assert sync_spy.get_calls == 0
+
+        sync_cache.set("exp", payload_1mb, ttl=5.0)
+        now[0] = 110.0
+        sync_spy.get_calls = 0
+        sync_spy.get_range_calls = 0
+        assert sync_cache.delete("exp") is False
+        assert sync_spy.get_range_calls == 1
+        assert sync_spy.get_calls == 0
+
+        sync_spy.inject_conflicts = 2
+        assert sync_cache.incr("counter", 3) == 3
+        sync_spy.inject_conflicts = 2
+        assert sync_cache.incr("counter", 4) == 7
+
+        sync_cache.set("bad", b"not-an-int")
+        sync_spy.get_calls = 0
+        with pytest.raises(ValueError, match="invalid literal"):
+            sync_cache.incr("bad", 1)
+        assert sync_spy.get_calls == 1
+
+        sync_spy.inject_conflicts = 20
+        with pytest.raises(PreconditionError):
+            sync_cache.incr("counter", 1)
+    finally:
+        sync_cache.close()
+
+    async_spy = _SpyAsyncStore(AsyncObjectStore.from_memory())
+    async_cache = AsyncCacheStore("memory://", _clock=lambda: now[0])
+    async_cache._store = cast("Any", async_spy)
+    try:
+        await async_cache.set("big", payload_1mb, ttl=10.0)
+        async_spy.get_calls = 0
+        async_spy.get_range_calls = 0
+        assert await async_cache.delete("big") is True
+        assert async_spy.get_range_calls == 1
+        assert async_spy.get_calls == 0
+
+        async_spy.inject_conflicts = 2
+        assert await async_cache.incr("counter", 5) == 5
+        async_spy.inject_conflicts = 2
+        assert await async_cache.incr("counter", 2) == 7
+    finally:
+        await async_cache.aclose()
