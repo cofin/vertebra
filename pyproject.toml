@@ -162,6 +162,7 @@ valkey = [
 # Fine-grained test subgroups composed into `test`
 test-core = [
     "click",
+    "hypothesis",
     "pytest",
     "pytest-cov",
     "pytest-databases",
