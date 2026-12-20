@@ -1,7 +1,7 @@
 """Asynchronous object storage operations."""
 
-import asyncio
 import contextlib
+import functools
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Buffer, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
@@ -12,7 +12,7 @@ from vertebra.storage import arrow
 from vertebra.storage._common import _BaseObjectStore
 from vertebra.storage.config import ObjectMeta, PutResult, StorageConfig
 from vertebra.storage.files import AsyncReadableFile, AsyncWritableFile
-from vertebra.utils.concurrency import shield_cleanup
+from vertebra.utils.concurrency import run_sync, shield_cleanup
 
 if TYPE_CHECKING:
     from vertebra.storage._native import AsyncObjectStore as NativeAsyncObjectStore
@@ -148,7 +148,7 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
         self, paths: Sequence[str | Path], destination_prefix: str = "", *, concurrency: int = 16
     ) -> list[PutResult]:
         """Asynchronously upload local files to keys formed from `destination_prefix` and each file name."""
-        sources = await asyncio.to_thread(self._upload_sources, paths, destination_prefix)
+        sources = await run_sync(self._upload_sources, paths, destination_prefix)
         if not sources:
             return []
         native_metas = await self._require_native().put_files(
@@ -251,7 +251,7 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
             return []
         root = Path(destination)
         local_paths = [root / name for _, name in targets]
-        await asyncio.to_thread(root.mkdir, parents=True, exist_ok=True)
+        await run_sync(functools.partial(root.mkdir, parents=True, exist_ok=True))
         await self._require_native().get_files(
             [(key, str(local)) for (key, _), local in zip(targets, local_paths, strict=True)], concurrency=concurrency
         )
@@ -263,15 +263,13 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
     ) -> AsyncGenerator[list[Path]]:
         """Asynchronously download objects into a staging directory and remove the staged files on exit."""
         targets = self._download_targets(keys)
-        owned_dir, staging_dir, staged, created = await asyncio.to_thread(
-            self._prepare_staged_download, targets, destination
-        )
+        owned_dir, staging_dir, staged, created = await run_sync(self._prepare_staged_download, targets, destination)
         try:
             if targets:
                 await self.download_many([key for key, _ in targets], staging_dir, concurrency=concurrency)
             yield staged
         finally:
-            await shield_cleanup(asyncio.to_thread(self._discard_staged, created, owned_dir))
+            await shield_cleanup(run_sync(self._discard_staged, created, owned_dir))
 
     async def get_view(self, path: str) -> memoryview:
         """Asynchronously read a zero-copy memoryview over an object payload."""

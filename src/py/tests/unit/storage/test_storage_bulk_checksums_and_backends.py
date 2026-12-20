@@ -1918,19 +1918,22 @@ async def test_async_download_many_and_staged_download_offload_fs_and_shield_can
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify AsyncObjectStore offloads local FS ops via asyncio.to_thread and shields staging cleanup on cancel."""
+    """Verify AsyncObjectStore offloads local FS ops via concurrency.run_sync and shields staging cleanup on cancel."""
+    from vertebra.storage import _async as storage_async
+    from vertebra.utils.concurrency import run_sync as real_run_sync
+
     store = AsyncObjectStore("memory://")
     await store.put("batch/a.txt", b"alpha")
     await store.put("batch/b.txt", b"beta")
 
-    real_to_thread = asyncio.to_thread
     offloaded: list[str] = []
 
-    async def tracking_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
-        offloaded.append(getattr(func, "__name__", repr(func)))
-        return await real_to_thread(func, *args, **kwargs)
+    async def tracking_run_sync(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        func_name = getattr(func, "__name__", getattr(getattr(func, "func", None), "__name__", repr(func)))
+        offloaded.append(func_name)
+        return await real_run_sync(func, *args, **kwargs)
 
-    monkeypatch.setattr(asyncio, "to_thread", tracking_to_thread)
+    monkeypatch.setattr(storage_async, "run_sync", tracking_run_sync)
 
     dest = tmp_path / "dl"
     paths = await store.download_many(["batch/a.txt", "batch/b.txt"], dest)
