@@ -2454,7 +2454,23 @@ impl RespEngine {
         if !self.config.cluster_enabled {
             return self.execute_standalone_or_sentinel(args).await;
         }
-        self.execute_cluster_single(args, keys, read_only).await
+        self.execute_cluster_single(args, keys, read_only)
+            .await
+            .map(|(reply, _)| reply)
+    }
+
+    async fn execute_cache_command(
+        &self,
+        args: Vec<Vec<u8>>,
+        key: &[u8],
+        read_only: bool,
+    ) -> Result<(RespValue, bool), RespError> {
+        self.ensure_open()?;
+        if self.config.cluster_enabled {
+            return self.execute_cluster_single(args, &[key], read_only).await;
+        }
+        let response = self.execute_standalone_or_sentinel(args).await?;
+        Ok((response, self.is_caching_active()))
     }
 
     async fn execute_standalone_or_sentinel(
@@ -2527,7 +2543,7 @@ impl RespEngine {
         args: Vec<Vec<u8>>,
         keys: &[&[u8]],
         read_only: bool,
-    ) -> Result<RespValue, RespError> {
+    ) -> Result<(RespValue, bool), RespError> {
         let slot = validate_cluster_keys_same_slot(keys)?;
         let _ = self.ensure_cluster_topology().await?;
 
@@ -2607,8 +2623,9 @@ impl RespEngine {
 
             match exec_res {
                 Ok(val) => {
+                    let tracked = conn.tracking_negotiated && !is_replica;
                     self.return_connection(route, conn).await;
-                    return Ok(val);
+                    return Ok((val, tracked));
                 }
                 Err(err) => {
                     if !is_connection_broken(&err) {
@@ -2710,6 +2727,28 @@ impl RespEngine {
         }
     }
 
+    fn invalidate_pipeline_writes(&self, commands: &[QueuedCommand]) {
+        let Some(cache) = &self.tracking_cache else {
+            return;
+        };
+        for command in commands {
+            if command.read_only {
+                continue;
+            }
+            if command.keys.is_empty()
+                || (matches!(command.decoder, PipelineDecoder::GenericPy)
+                    && !command
+                        .args
+                        .first()
+                        .is_some_and(|op| op.eq_ignore_ascii_case(b"SET")))
+            {
+                cache.invalidate_key(None);
+                return;
+            }
+            self.invalidate_local_cache_keys(&command.keys);
+        }
+    }
+
     fn cache_for_key(&self, key: &[u8]) -> Option<&TrackingCache> {
         let cache = self.tracking_cache.as_deref()?;
         if self.config.cluster_enabled && self.config.read_from_replicas {
@@ -2739,13 +2778,12 @@ impl RespEngine {
         }
 
         let cmd = vec![b"GET".to_vec(), key.clone()];
-        let key_refs = [key.as_slice()];
-        let resp = self.execute_command_routed(cmd, &key_refs, true).await?;
+        let (resp, tracked) = self.execute_cache_command(cmd, &key, true).await?;
         let out = match resp.into_result()? {
             RespValue::Null => None,
             val => val.as_bytes().map(Bytes::copy_from_slice),
         };
-        if let (Some((cache, revision)), Some(val_bytes)) = (tracking, &out) {
+        if tracked && let (Some((cache, revision)), Some(val_bytes)) = (tracking, &out) {
             cache.insert_if_current(revision, Bytes::from(key), val_bytes.clone(), None);
         }
         Ok(out)
@@ -2795,11 +2833,10 @@ impl RespEngine {
         let tracking = self
             .cache_for_key(&key)
             .map(|cache| (cache, cache.revision()));
-        let key_refs = [key.as_slice()];
-        let resp = self.execute_command_routed(cmd, &key_refs, false).await?;
+        let (resp, tracked) = self.execute_cache_command(cmd, &key, false).await?;
         let success = resp.as_bool_ok().unwrap_or(false);
         if let Some((cache, revision)) = tracking {
-            if success {
+            if success && tracked {
                 let ttl_override = px
                     .and_then(|ms| u64::try_from(ms).ok())
                     .map(Duration::from_millis)
@@ -2854,6 +2891,9 @@ impl RespEngine {
         let resp = self
             .execute_command_routed(cmd, &key_refs, read_only)
             .await?;
+        if !read_only && let Some(cache) = &self.tracking_cache {
+            cache.evict_local(&key);
+        }
         resp.as_i64()
             .ok_or_else(|| RespError::data(format!("Expected integer reply from {op}")))
     }
@@ -2956,7 +2996,6 @@ impl RespEngine {
             return Ok(0);
         }
 
-        self.invalidate_local_cache_keys(&collected);
         let mut deleted = 0i64;
         if self.config.cluster_enabled {
             let mut by_slot: HashMap<u16, Vec<Vec<u8>>> = HashMap::new();
@@ -2967,14 +3006,14 @@ impl RespEngine {
             for (_slot, slot_keys) in by_slot {
                 for chunk in slot_keys.chunks(128) {
                     deleted += self
-                        .multi_key_int_cmd("UNLINK", chunk.to_vec(), false)
+                        .multi_key_int_cmd("UNLINK", chunk.to_vec(), true)
                         .await?;
                 }
             }
         } else {
             for chunk in collected.chunks(128) {
                 deleted += self
-                    .multi_key_int_cmd("UNLINK", chunk.to_vec(), false)
+                    .multi_key_int_cmd("UNLINK", chunk.to_vec(), true)
                     .await?;
             }
         }
@@ -3029,7 +3068,7 @@ impl RespEngine {
     ) -> Result<RespValue, RespError> {
         let key_refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
         let sha_cmd = build_script_exec_cmd("EVALSHA", sha1.as_bytes(), &keys, &args);
-        match self.execute_command_routed(sha_cmd, &key_refs, false).await {
+        let reply = match self.execute_command_routed(sha_cmd, &key_refs, false).await {
             Ok(val) => Ok(val),
             Err(err) if err.is_noscript() => {
                 if let Some(script_bytes) = fallback_script {
@@ -3041,7 +3080,15 @@ impl RespEngine {
                 }
             }
             Err(err) => Err(err),
+        }?;
+        if keys.is_empty()
+            && let Some(cache) = &self.tracking_cache
+        {
+            cache.invalidate_key(None);
+        } else {
+            self.invalidate_local_cache_keys(&keys);
         }
+        Ok(reply)
     }
 
     /// Execute an arbitrary raw RESP command, classifying cluster key routing automatically.
@@ -3053,7 +3100,20 @@ impl RespEngine {
         }
         let (keys, read_only) = classify_generic_command(&cmd[0], &cmd);
         let key_refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
-        self.execute_command_routed(cmd, &key_refs, read_only).await
+        let single_set = cmd[0].eq_ignore_ascii_case(b"SET");
+        let reply = self
+            .execute_command_routed(cmd, &key_refs, read_only)
+            .await?;
+        if !read_only && let Some(cache) = &self.tracking_cache {
+            // Generic routing only identifies the first key. Unknown commands
+            // can change additional keys, including through scripts.
+            if single_set {
+                self.invalidate_local_cache_keys(&keys);
+            } else {
+                cache.invalidate_key(None);
+            }
+        }
+        Ok(reply)
     }
 
     /// Execute a list of raw commands as a pipeline (`atomic = true` wraps in `MULTI`/`EXEC`).
@@ -3278,11 +3338,7 @@ impl RespEngine {
             Err(err) => return Err(err),
         };
 
-        for c in &commands {
-            if !c.read_only {
-                self.invalidate_local_cache_keys(&c.keys);
-            }
-        }
+        self.invalidate_pipeline_writes(&commands);
 
         extract_pipeline_results(commands, raw_replies, transaction)
     }
@@ -3333,11 +3389,7 @@ impl RespEngine {
             self.return_connection(route, conn).await;
         }
         let raw_replies = replies?;
-        for c in &commands {
-            if !c.read_only {
-                self.invalidate_local_cache_keys(&c.keys);
-            }
-        }
+        self.invalidate_pipeline_writes(&commands);
         extract_pipeline_results(commands, raw_replies, true)
     }
 
@@ -3395,7 +3447,7 @@ impl RespEngine {
                         ) {
                             let cmd = &commands[cmd_idx];
                             let key_refs: Vec<&[u8]> = cmd.keys.iter().map(Vec::as_slice).collect();
-                            let redirected = self
+                            let (redirected, _) = self
                                 .execute_cluster_single(cmd.args.clone(), &key_refs, cmd.read_only)
                                 .await?;
                             results[cmd_idx] = Some((cmd.decoder.clone(), redirected));
@@ -3411,7 +3463,7 @@ impl RespEngine {
                     for &cmd_idx in &indices {
                         let cmd = &commands[cmd_idx];
                         let key_refs: Vec<&[u8]> = cmd.keys.iter().map(Vec::as_slice).collect();
-                        let reply = self
+                        let (reply, _) = self
                             .execute_cluster_single(cmd.args.clone(), &key_refs, cmd.read_only)
                             .await?;
                         results[cmd_idx] = Some((cmd.decoder.clone(), reply));
@@ -3420,11 +3472,7 @@ impl RespEngine {
             }
         }
 
-        for c in &commands {
-            if !c.read_only {
-                self.invalidate_local_cache_keys(&c.keys);
-            }
-        }
+        self.invalidate_pipeline_writes(&commands);
 
         let mut out = Vec::with_capacity(commands.len());
         for slot_res in results {
@@ -4546,6 +4594,110 @@ mod tests {
         let engine = RespEngine::new(Arc::new(config));
         assert!(engine.cache_for_key(b"app:key").is_some());
         assert!(engine.cache_for_key(b"other:key").is_none());
+    }
+
+    #[tokio::test]
+    async fn local_writes_evict_without_waiting_for_tracking_pushes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = BytesMut::new();
+            while let Some(parts) = read_next_cmd(&mut socket, &mut buf).await {
+                let reply: &[u8] = match parts[0].as_str() {
+                    "HELLO" => b"%1\r\n$5\r\nproto\r\n:3\r\n",
+                    "INCR" | "EVAL" | "UNLINK" => b":1\r\n",
+                    "EVALSHA" => b"-NOSCRIPT No matching script.\r\n",
+                    _ => b"+OK\r\n",
+                };
+                socket.write_all(reply).await.unwrap();
+            }
+        });
+        let mut config = test_mux_config(port, 1000);
+        config.shared_pubsub_socket = false;
+        config.client_tracking_enabled = true;
+        let engine = RespEngine::new(Arc::new(config));
+        let cache = engine.tracking_cache.as_ref().unwrap();
+        let seed = || cache.insert(Bytes::from_static(b"k"), Bytes::from_static(b"0"));
+        seed();
+        engine
+            .single_key_int_arg_cmd("INCR", b"k".to_vec(), None, false)
+            .await
+            .unwrap();
+        assert!(cache.is_empty());
+        seed();
+        engine
+            .execute_raw_command(vec![b"SET".to_vec(), b"k".to_vec(), b"1".to_vec()])
+            .await
+            .unwrap();
+        assert!(cache.is_empty());
+        seed();
+        engine
+            .eval_with_fallback(b"return 1".to_vec(), vec![b"k".to_vec()], vec![])
+            .await
+            .unwrap();
+        assert!(cache.is_empty());
+        seed();
+        engine
+            .multi_key_int_cmd("UNLINK", vec![b"k".to_vec()], true)
+            .await
+            .unwrap();
+        assert!(cache.is_empty());
+        for args in [
+            vec!["FLUSHDB"],
+            vec!["MSET", "other", "1", "k", "2"],
+            vec!["RENAME", "other", "k"],
+        ] {
+            seed();
+            let command = args
+                .into_iter()
+                .map(|arg| arg.as_bytes().to_vec())
+                .collect();
+            engine
+                .execute_raw_pipeline(vec![command], false)
+                .await
+                .unwrap();
+            assert!(cache.is_empty());
+        }
+        engine.close().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cluster_reply_requires_tracking_on_the_serving_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = BytesMut::new();
+            while let Some(parts) = read_next_cmd(&mut socket, &mut buf).await {
+                let reply: &[u8] = match parts[0].as_str() {
+                    "HELLO" => b"%1\r\n$5\r\nproto\r\n:3\r\n",
+                    "CLIENT" if parts[1] == "TRACKING" => b"-ERR unknown command 'CLIENT'\r\n",
+                    "GET" => b"$1\r\nx\r\n",
+                    _ => b"+OK\r\n",
+                };
+                socket.write_all(reply).await.unwrap();
+            }
+        });
+        let mut config = test_mux_config(port, 1000);
+        config.shared_pubsub_socket = false;
+        config.client_tracking_enabled = true;
+        config.cluster_enabled = true;
+        let engine = RespEngine::new(Arc::new(config));
+        *engine.topology.write() = Arc::new(ClusterTopology::initial_seed_fallback(
+            "127.0.0.1".into(),
+            port,
+        ));
+        let _other_primary = engine.tracking_cache.as_ref().unwrap().session();
+        engine.tracking_active.store(true, Ordering::Release);
+        assert_eq!(
+            engine.get_bytes(b"k".to_vec()).await.unwrap().as_deref(),
+            Some(b"x".as_slice())
+        );
+        assert!(engine.cached_keys().is_empty());
+        engine.close().await;
+        server.abort();
     }
 
     #[tokio::test]

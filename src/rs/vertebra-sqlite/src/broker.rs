@@ -175,16 +175,7 @@ struct SqliteBrokerPool {
 }
 
 fn cancellation_key(ctx: BrokerRequestContext) -> (u32, u64, u64) {
-    // A pinned lease serializes commands. Unpinned calls share a slot.
-    (
-        ctx.lease_slot,
-        ctx.lease_generation,
-        if ctx.lease_generation == 0 {
-            ctx.request_id
-        } else {
-            0
-        },
-    )
+    (ctx.lease_slot, ctx.lease_generation, ctx.request_id)
 }
 
 struct BrokerOperation<'a> {
@@ -426,8 +417,8 @@ impl BrokerDialect for SqliteBrokerDialect {
                 }
             },
             SqlitePinnedConn::Memory => {
-                let _gate = pool.memory_gate.lock();
                 let operation = pool.register(ctx)?;
+                let _gate = pool.memory_gate.lock();
                 match op {
                     BrokerPinnedOp::Begin(sql) => {
                         let mode = parse_begin_mode(sql, true);
@@ -711,6 +702,80 @@ mod tests {
     use vertebra_core::dbrpc::DbRpcOp;
     use vertebra_db::arrow_shm::read_shm_arrow_frame;
     use vertebra_db::dbrpc_test_codec::{decode_response, encode_request_frame};
+
+    #[test]
+    fn late_memory_cancel_preserves_the_next_request_on_the_same_lease() {
+        let dialect = SqliteBrokerDialect;
+        let pool = dialect.open_pool(":memory:", 1).unwrap();
+        let ctx = BrokerRequestContext {
+            pool_id: 1,
+            lease_slot: 2,
+            lease_generation: 1,
+            request_id: 5,
+            chunk_rows: 0,
+        };
+        let previous = pool.register(ctx).unwrap();
+        pool.pool
+            .execute_with_op_id(previous.id, "CREATE TABLE t(n)".into(), BoundParams::Empty)
+            .unwrap();
+        drop(previous);
+        let active = pool
+            .register(BrokerRequestContext {
+                request_id: 6,
+                ..ctx
+            })
+            .unwrap();
+        dialect.cancel_request(&pool, ctx).unwrap();
+        assert_eq!(
+            pool.pool
+                .execute_with_op_id(
+                    active.id,
+                    "INSERT INTO t VALUES (1)".into(),
+                    BoundParams::Empty
+                )
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn queued_memory_lease_can_be_cancelled_before_gate_opens() {
+        let dialect = SqliteBrokerDialect;
+        let pool = dialect.open_pool(":memory:", 1).unwrap();
+        let ctx = BrokerRequestContext {
+            pool_id: 1,
+            lease_slot: 2,
+            lease_generation: 1,
+            request_id: 5,
+            chunk_rows: 0,
+        };
+        std::thread::scope(|scope| {
+            let gate = pool.memory_gate.lock();
+            let task = scope.spawn(|| {
+                dialect.execute_pinned(
+                    &pool,
+                    &mut SqlitePinnedConn::Memory,
+                    BrokerPinnedOp::Begin(None),
+                    ctx,
+                )
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !pool.operations.lock().contains_key(&cancellation_key(ctx)) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "operation failed to register before gate"
+                );
+                std::thread::yield_now();
+            }
+            dialect.cancel_request(&pool, ctx).unwrap();
+            drop(gate);
+            assert!(matches!(
+                task.join().unwrap(),
+                Err(SqliteClientError::Cancelled(_))
+            ));
+        });
+        assert!(pool.operations.lock().is_empty());
+    }
 
     #[test]
     fn broker_cancel_targets_only_the_matching_memory_operation() {

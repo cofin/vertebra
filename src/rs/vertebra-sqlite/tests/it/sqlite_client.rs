@@ -918,9 +918,22 @@ fn test_run_in_memory_looks_facts_up_only_for_changes() {
     assert_eq!(pool.statement_facts_len(), 1);
 }
 
+fn with_python(test: impl FnOnce(Python<'_>)) {
+    // Warm the ABCs before concurrent PyMapping and PySequence type checks
+    // race the first import of collections in this embedded interpreter.
+    static IMPORTS: std::sync::Once = std::sync::Once::new();
+    IMPORTS.call_once(|| {
+        Python::attach(|py| {
+            py.import("collections.abc")
+                .expect("import collections.abc");
+        });
+    });
+    Python::attach(test);
+}
+
 #[test]
 fn test_bound_params_exact_containers() {
-    Python::attach(|py| {
+    with_python(|py| {
         for expr in [c"(1, 'a')", c"[1, 'a']"] {
             let obj = py.eval(expr, None, None).expect("eval positional");
             let params = BoundParams::from_py(Some(&obj)).expect("extract positional");
@@ -949,7 +962,7 @@ fn test_bound_params_exact_containers() {
 
 #[test]
 fn test_bound_params_empty_containers_are_empty() {
-    Python::attach(|py| {
+    with_python(|py| {
         let absent = BoundParams::from_py(None).expect("extract absent");
         assert!(
             matches!(absent, BoundParams::Empty),
@@ -969,7 +982,7 @@ fn test_bound_params_empty_containers_are_empty() {
 
 #[test]
 fn test_bound_params_subclasses_and_mappings_use_fallback() {
-    Python::attach(|py| {
+    with_python(|py| {
         for expr in [
             c"__import__('collections').namedtuple('Pair', ('a', 'b'))(1, 2)",
             c"type('SubList', (list,), {})([1, 2])",
@@ -1018,7 +1031,7 @@ fn test_bound_params_subclasses_and_mappings_use_fallback() {
 
 #[test]
 fn test_bound_params_rejects_generator_and_non_str_key() {
-    Python::attach(|py| {
+    with_python(|py| {
         let generator = py.eval(c"(x for x in [1])", None, None).expect("eval gen");
         let gen_err = BoundParams::from_py(Some(&generator)).expect_err("generator must fail");
         assert!(
@@ -1047,7 +1060,7 @@ fn test_bound_params_rejects_generator_and_non_str_key() {
 
 #[test]
 fn test_sqlite_value_conversion_order() {
-    Python::attach(|py| {
+    with_python(|py| {
         let cases: [(&std::ffi::CStr, SqliteValue); 11] = [
             (c"True", SqliteValue::Integer(1)),
             (c"False", SqliteValue::Integer(0)),
