@@ -79,7 +79,6 @@ def test_sync_oracle_driver_session_context_only_tracked_when_flagged(monkeypatc
     driver.close()
 
 
-
 def test_async_oracle_driver_session_context_tracking_and_plain_dml(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -110,7 +109,6 @@ def test_async_oracle_driver_session_context_tracking_and_plain_dml(
     asyncio.run(_run())
 
 
-
 def test_oracle_core_build_session_and_clear_context_set_identifier_default() -> None:
     """Verify default USERENV namespace builds DBMS_SESSION.SET_IDENTIFIER and CLEAR_IDENTIFIER."""
     cfg = OracleConfig()
@@ -125,7 +123,6 @@ def test_oracle_core_build_session_and_clear_context_set_identifier_default() ->
     clear_sql, clear_params = OracleCore.build_clear_context_sql()
     assert clear_sql == "BEGIN DBMS_SESSION.CLEAR_IDENTIFIER; END;"
     assert clear_params == {}
-
 
 
 def test_oracle_core_build_session_and_clear_context_trusted_package() -> None:
@@ -164,7 +161,6 @@ def test_oracle_core_build_session_and_clear_context_trusted_package() -> None:
     assert direct_clear_params == {"namespace": "VERTEBRA_CTX", "attribute": "tenant_id"}
 
 
-
 @pytest.mark.parametrize(
     "bad_proc",
     [
@@ -180,7 +176,6 @@ def test_oracle_core_rejects_malicious_context_package_proc(bad_proc: str) -> No
         OracleCore.build_session_context_sql("acme-42", context_package_proc=bad_proc)
     with pytest.raises(ValueError, match="Invalid"):
         OracleCore.build_clear_context_sql(context_clear_proc=bad_proc)
-
 
 
 async def test_tenant_connection_scope_resets_on_rollback_and_evicts_on_reset_error() -> None:
@@ -211,7 +206,6 @@ async def test_tenant_connection_scope_resets_on_rollback_and_evicts_on_reset_er
             pass
     assert async_bad.evicted is True
     assert [e[0] for e in async_bad.events] == ["enter", "exit", "evict"]
-
 
 
 async def test_sqlspec_oracle_drivers_declare_named_colon_and_compile_stack() -> None:
@@ -267,7 +261,6 @@ async def test_sqlspec_oracle_drivers_declare_named_colon_and_compile_stack() ->
         assert astack_results[1].result.data == [{"id": 9, "label": "nine"}]
 
 
-
 async def test_sqlspec_oracle_apply_tenant_predicate_and_driver_scope_dispatches() -> None:
     """Verify apply_tenant_predicate and driver tenant scope hooks issue SET_IDENTIFIER or trusted PL/SQL."""
     sync_stub = StubSyncOracleClient()
@@ -314,7 +307,6 @@ async def test_sqlspec_oracle_apply_tenant_predicate_and_driver_scope_dispatches
         assert ("APP_CTX", "tenant_id") not in async_trusted._session_context
         async_execs = [payload for kind, payload in trusted_async_stub.calls if kind == "execute"]
         assert async_execs[2]["sql"] == "BEGIN SEC_PKG.CLEAR_CTX(:namespace, :attribute); END;"
-
 
 
 class _SessionlessSyncClient(StubSyncOracleClient):
@@ -396,7 +388,6 @@ class _SessionlessSyncClient(StubSyncOracleClient):
         return self._pop_result(enable_lowercase_column_names)
 
 
-
 class _SessionlessAsyncClient(StubAsyncOracleClient):
     """Async stub client recording sessionless transaction, TXN_PRIORITY, and suspend_on_success calls."""
 
@@ -470,7 +461,6 @@ class _SessionlessAsyncClient(StubAsyncOracleClient):
         )
 
 
-
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_oracle_native_client_sessionless_and_priority_validation(mode: Literal["sync", "async"]) -> None:
     """Verify native SyncOracleClient/AsyncOracleClient sessionless validation and deferred state."""
@@ -526,7 +516,6 @@ async def test_oracle_native_client_sessionless_and_priority_validation(mode: Li
             await settle(mode, client.set_transaction_priority("URGENT"))
     finally:
         await settle(mode, client.close())
-
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -604,7 +593,6 @@ async def test_oracle_driver_sessionless_lifecycle_priority_and_pool_release_wit
     await settle(mode, pool.close())
 
 
-
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_oracle_driver_unpooled_sessionless_and_priority_lifecycle(mode: Literal["sync", "async"]) -> None:
     """Verify unpooled Sync/AsyncOracleDriver sessionless lifecycle, priority, and suspend_on_success."""
@@ -634,7 +622,6 @@ async def test_oracle_driver_unpooled_sessionless_and_priority_lifecycle(mode: L
     assert stub_client.rollback_calls == 0
 
     await settle(mode, driver.close())
-
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -671,7 +658,6 @@ async def test_oracle_driver_suspend_on_success_preserves_pinned_lease_on_error(
 
     await settle(mode, driver.close())
     await settle(mode, pool.close())
-
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -792,7 +778,6 @@ async def test_oracle_session_callback_variants_and_sqlspec_hooks() -> None:
     assert len(async_cb_calls) == 1
 
 
-
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("use_pool", [False, True])
 async def test_oracle_session_callback_runs_before_query_set_session_attrs(
@@ -887,4 +872,3 @@ async def test_oracle_session_callback_runs_before_query_set_session_attrs(
     await settle(mode, driver.close())
     if pool is not None:
         await settle(mode, pool.close())
-

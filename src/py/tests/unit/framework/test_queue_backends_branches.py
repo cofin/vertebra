@@ -363,7 +363,9 @@ async def test_memory_queue_backend_priority_expiry_heartbeat_cancel_dlq_and_pur
     res = await backend.aget_result("t-high")
     assert res is not None and res.result == {"ok": True}
 
-    tasks_filtered, total = await backend.list_tasks(status="ready", queue="q1", lane="io", task_name="demo.work", key="idem-1")
+    tasks_filtered, total = await backend.list_tasks(
+        status="ready", queue="q1", lane="io", task_name="demo.work", key="idem-1"
+    )
     assert total == 1 and tasks_filtered[0].task_id == "t-low"
     stats = await backend.get_statistics(queue="q1")
     assert stats["total"] >= 1
@@ -439,9 +441,15 @@ async def test_sql_base_helpers_and_fallback_branches() -> None:
     assert await backend.nack(env, error=RuntimeError("retryable"), delay_seconds=2.0) is None
 
     dlq_env = _make_envelope(task_id="dlq-1", idempotency_key="idem-dlq", lane="io")
-    dlq_entry_1 = msgspec.structs.replace(envelope_to_queue_entry(dlq_env), error="ValueError: bad", completed_at_ms=1000)
-    dlq_entry_2 = msgspec.structs.replace(envelope_to_queue_entry(_make_envelope(task_id="dlq-2", lane="io")), error="bare error")
-    dlq_entry_3 = msgspec.structs.replace(envelope_to_queue_entry(_make_envelope(task_id="dlq-3", lane="io")), error=None)
+    dlq_entry_1 = msgspec.structs.replace(
+        envelope_to_queue_entry(dlq_env), error="ValueError: bad", completed_at_ms=1000
+    )
+    dlq_entry_2 = msgspec.structs.replace(
+        envelope_to_queue_entry(_make_envelope(task_id="dlq-2", lane="io")), error="bare error"
+    )
+    dlq_entry_3 = msgspec.structs.replace(
+        envelope_to_queue_entry(_make_envelope(task_id="dlq-3", lane="io")), error=None
+    )
     store.dlq_entries.extend([dlq_entry_1, dlq_entry_2, dlq_entry_3])
 
     dlq_list = await backend.list_dlq(limit=3)
@@ -783,7 +791,9 @@ async def test_shared_queue_backend_branches(monkeypatch: pytest.MonkeyPatch) ->
     assert await backend.cancel_task("absent") is False
     assert await backend.ack(_make_envelope(task_id="no-handle")) is False
 
-    await backend.astore_result(TaskResultRecord(task_id="shm-res", status="completed", result={"ok": True}, completed_at=now))
+    await backend.astore_result(
+        TaskResultRecord(task_id="shm-res", status="completed", result={"ok": True}, completed_at=now)
+    )
     res = await backend.aget_result("shm-res")
     assert res is not None and res.result == {"ok": True}
     assert await backend.get_task("shm-res") is not None

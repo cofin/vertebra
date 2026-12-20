@@ -91,7 +91,9 @@ async def test_sqlite_real_driver_execution_dictionary_and_litestar(
                 ),
             )
             await settle(mode, driver.commit())
-            assert await settle(mode, driver.select_one("SELECT id, name FROM items WHERE id = :item_id", {"item_id": 2})) == {
+            assert await settle(
+                mode, driver.select_one("SELECT id, name FROM items WHERE id = :item_id", {"item_id": 2})
+            ) == {
                 "id": 2,
                 "name": "beta",
             }
@@ -301,7 +303,9 @@ async def test_sqlite_replicas_read_routing_and_select_to_storage(
                 "label": "written-primary"
             }
             export_path = tmp_path / f"sqlite_{mode}_export.parquet"
-            job = await settle(mode, pri_drv.select_to_storage("SELECT id, label FROM notes", export_path, format_hint="parquet"))
+            job = await settle(
+                mode, pri_drv.select_to_storage("SELECT id, label FROM notes", export_path, format_hint="parquet")
+            )
             assert export_path.exists()
             assert job.telemetry.get("rows_processed") == 2
     finally:
@@ -352,7 +356,9 @@ async def test_sqlite_reconcile_and_downgrade_live_stores(
                 ),
             )
             await settle(mode, driver.commit())
-            assert await settle(mode, driver.select_one("SELECT channel, status FROM vtb_events WHERE event_id = ?", ("ev-1",))) == {
+            assert await settle(
+                mode, driver.select_one("SELECT channel, status FROM vtb_events WHERE event_id = ?", ("ev-1",))
+            ) == {
                 "channel": "ch-a",
                 "status": "pending",
             }

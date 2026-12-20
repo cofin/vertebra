@@ -456,9 +456,7 @@ async def test_datafusion_config_registers_files_arrow_and_object_stores(
                 "id": 9,
                 "label": "from_store",
             }
-            table_names = {
-                t.get("table_name") for t in await settle(mode, session.data_dictionary.get_tables(session))
-            }
+            table_names = {t.get("table_name") for t in await settle(mode, session.data_dictionary.get_tables(session))}
             assert {"pq_ds", "csv_ds", "ndjson_ds", "arrow_ds", "store_ds"}.issubset(table_names)
 
         assert len(hook_calls) == 1

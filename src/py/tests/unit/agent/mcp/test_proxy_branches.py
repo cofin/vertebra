@@ -200,7 +200,9 @@ class _RichAsyncClient:
 class _StubCore:
     """Minimal MCPCore stub returning scripted raw JSON-RPC payloads for _CoreProxyBackend."""
 
-    def __init__(self, responses: list[bytes | None], *, resources_enabled: bool = True, prompts_enabled: bool = True) -> None:
+    def __init__(
+        self, responses: list[bytes | None], *, resources_enabled: bool = True, prompts_enabled: bool = True
+    ) -> None:
         self.config = MCPConfig(
             server_name="stub-core",
             resources_enabled=resources_enabled,
@@ -407,7 +409,10 @@ def test_normalizers_and_page_extractors() -> None:
     ]
     blob_res = _normalize_read_resource_result(memoryview(b"abc"), requested_uri="mem://bin", mount=mount)
     assert blob_res["contents"][0]["blob"] == base64.b64encode(b"abc").decode("ascii")
-    assert _normalize_read_resource_result("hello", requested_uri="mem://txt", mount=mount)["contents"][0]["text"] == "hello"
+    assert (
+        _normalize_read_resource_result("hello", requested_uri="mem://txt", mount=mount)["contents"][0]["text"]
+        == "hello"
+    )
 
     prompt_res = _normalize_get_prompt_result(
         core,
@@ -453,7 +458,10 @@ async def test_core_proxy_backend_rpc_errors_disabled_flags_and_pagination() -> 
     assert exc_list.value.error.code == INTERNAL_ERROR
 
     bool_code_backend = _CoreProxyBackend(
-        cast("Any", _StubCore([encode_json_bytes({"jsonrpc": "2.0", "id": "1", "error": {"code": True, "message": "bad"}})]))
+        cast(
+            "Any",
+            _StubCore([encode_json_bytes({"jsonrpc": "2.0", "id": "1", "error": {"code": True, "message": "bad"}})]),
+        )
     )
     with pytest.raises(JSONRPCException) as exc_bool:
         await bool_code_backend.call_tool("x", {}, None)

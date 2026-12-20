@@ -408,7 +408,9 @@ async def test_aiter_arrow_ipc_batches_sync_async_and_empty_branches() -> None:
     assert len(sync_chunks) == 2
     assert _decode_chunks(sync_chunks).equals(table)
 
-    async_mixed = _AsyncBatchSource([empty_batch, batch.slice(0, 2), _table_to_ipc_bytes(pa.Table.from_batches([batch.slice(2, 2)]))])
+    async_mixed = _AsyncBatchSource(
+        [empty_batch, batch.slice(0, 2), _table_to_ipc_bytes(pa.Table.from_batches([batch.slice(2, 2)]))]
+    )
     mixed_chunks = [chunk async for chunk in aiter_arrow_ipc_batches(async_mixed)]
     assert async_mixed.closed is True
     assert _decode_chunks(mixed_chunks).equals(table)
@@ -436,7 +438,10 @@ def test_load_arrow_sync_c_interface_ipc_and_error_cleanup(monkeypatch: pytest.M
     table = pa.Table.from_batches([batch])
 
     client = _FakeSyncClient(direct_rows=42)
-    assert load_arrow_sync(cast("Any", client), "events", _CStreamProvider(table), columns=("id",), schema_name="public") == 42
+    assert (
+        load_arrow_sync(cast("Any", client), "events", _CStreamProvider(table), columns=("id",), schema_name="public")
+        == 42
+    )
     assert load_arrow_sync(cast("Any", client), "events", _CArrayProvider(batch)) == 42
     assert len(client.direct_calls) == 2
 

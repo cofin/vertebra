@@ -278,9 +278,7 @@ def test_spa_sdk_aliases_relative_artifact_and_manifest(tmp_path: Path) -> None:
         spa_mod._manifest(stage, {"entry": ["app-1.js"], "paths": ["app-1.js"], "graph": {}})
 
 
-def test_spa_worker_and_service_worker_compilation_and_staging(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_spa_worker_and_service_worker_compilation_and_staging(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Exercise worker and service worker bundling, hashing, asset dedup, and collision guards."""
     scratch = tmp_path / "scratch"
     stage = tmp_path / "stage"
@@ -367,7 +365,9 @@ def test_spa_worker_and_service_worker_compilation_and_staging(
         lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 1, stdout="", stderr="boom"),
     )
     with pytest.raises(RuntimeError, match="boom"):
-        spa_mod._compile_worker("bun", tmp_path, worker_cfg, worker_src, scratch, "/", {}, minify=False, index=1, env=None)
+        spa_mod._compile_worker(
+            "bun", tmp_path, worker_cfg, worker_src, scratch, "/", {}, minify=False, index=1, env=None
+        )
 
     monkeypatch.setattr(
         subprocess,
@@ -375,7 +375,9 @@ def test_spa_worker_and_service_worker_compilation_and_staging(
         lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 0, stdout=encode_json({"entry": []}), stderr=""),
     )
     with pytest.raises(RuntimeError, match="emit one entry bundle"):
-        spa_mod._compile_worker("bun", tmp_path, worker_cfg, worker_src, scratch, "/", {}, minify=False, index=2, env=None)
+        spa_mod._compile_worker(
+            "bun", tmp_path, worker_cfg, worker_src, scratch, "/", {}, minify=False, index=2, env=None
+        )
 
     sw_cfg_reserved = BuildEntryConfig(src="sw.ts", target="service-worker", output="index.html")
     with pytest.raises(ValueError, match="reserved build file"):
@@ -404,9 +406,7 @@ def test_spa_worker_and_service_worker_compilation_and_staging(
         )
 
 
-def test_spa_html_rendering_public_copy_and_atomic_publish(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_spa_html_rendering_public_copy_and_atomic_publish(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Exercise HTML template injection, public copy guards, ownership checks, and rollback."""
     frontend = tmp_path / "fe"
     frontend.mkdir()
@@ -648,23 +648,33 @@ def test_standalone_freethreaded_wheel_and_lockfile_detection(tmp_path: Path) ->
     assert standalone_mod._platform_tag_matches("macosx_14_0_universal2", ft_darwin) is True
     assert standalone_mod._platform_tag_matches("linux_aarch64", ft_darwin) is False
     assert standalone_mod._platform_tag_matches("win_amd64", ft_win) is True
-    assert standalone_mod._platform_tag_matches("unknown_any", _make_target(os_name="freebsd", python_version="3.14t")) is False
+    assert (
+        standalone_mod._platform_tag_matches("unknown_any", _make_target(os_name="freebsd", python_version="3.14t"))
+        is False
+    )
 
-    assert standalone_mod._wheel_filename("https://files.example/pkg-1.0-py3-none-any.whl") == "pkg-1.0-py3-none-any.whl"
-    assert standalone_mod._wheel_filename({"url": "https://files.example/pkg-1.0-cp314-abi3t-macosx_14_0_arm64.whl"}) is not None
+    assert (
+        standalone_mod._wheel_filename("https://files.example/pkg-1.0-py3-none-any.whl") == "pkg-1.0-py3-none-any.whl"
+    )
+    assert (
+        standalone_mod._wheel_filename({"url": "https://files.example/pkg-1.0-cp314-abi3t-macosx_14_0_arm64.whl"})
+        is not None
+    )
     assert standalone_mod._wheel_filename({"filename": "notawheel.tar.gz"}) is None
     assert standalone_mod._wheel_filename(123) is None
     assert standalone_mod._parse_wheel_tags("bad.whl") is None
 
-    assert standalone_mod._wheel_entry_compatible(
-        "pkg-1.0-cp313-abi3t-macosx_14_0_arm64.whl", "cp314t", ft_darwin
-    ) is True
-    assert standalone_mod._wheel_entry_compatible(
-        "pkg-1.0-cp315-abi3t-macosx_14_0_arm64.whl", "cp314t", ft_darwin
-    ) is False
-    assert standalone_mod._wheel_entry_compatible(
-        "pkg-1.0-cp314-cp314-macosx_14_0_arm64.whl", "cp314t", ft_darwin
-    ) is False
+    assert (
+        standalone_mod._wheel_entry_compatible("pkg-1.0-cp313-abi3t-macosx_14_0_arm64.whl", "cp314t", ft_darwin) is True
+    )
+    assert (
+        standalone_mod._wheel_entry_compatible("pkg-1.0-cp315-abi3t-macosx_14_0_arm64.whl", "cp314t", ft_darwin)
+        is False
+    )
+    assert (
+        standalone_mod._wheel_entry_compatible("pkg-1.0-cp314-cp314-macosx_14_0_arm64.whl", "cp314t", ft_darwin)
+        is False
+    )
 
     (tmp_path / "uv.lock").write_text(
         """
@@ -752,7 +762,13 @@ def test_standalone_requirements_tar_binary_and_relocation_helpers(
         standalone_mod._stage_python(escaping_sym_tar, sym_digest, tmp_path / "u4", tmp_path / "r4")
 
     macho_bin = tmp_path / "macho"
-    macho_header = b"\xcf\xfa\xed\xfe" + (0x0100000C).to_bytes(4, "little") + b"\x00\x00\x00\x00" + (2).to_bytes(4, "little") + b"\x00\x00\x00\x00"
+    macho_header = (
+        b"\xcf\xfa\xed\xfe"
+        + (0x0100000C).to_bytes(4, "little")
+        + b"\x00\x00\x00\x00"
+        + (2).to_bytes(4, "little")
+        + b"\x00\x00\x00\x00"
+    )
     macho_bin.write_bytes(macho_header)
     darwin_target = _make_target(os_name="darwin", arch="aarch64", python_version="3.14")
     standalone_mod._check_native_binary(macho_bin, darwin_target, "Python runtime")
@@ -825,9 +841,7 @@ def test_standalone_requirements_tar_binary_and_relocation_helpers(
     )
 
 
-def test_standalone_builder_build_and_sidecar_validation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_standalone_builder_build_and_sidecar_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Exercise StandaloneBuilder.build(), sidecar validation errors, and sidecar bootstrap rendering."""
     target = _make_target(os_name="darwin", arch="aarch64", python_version="3.14t")
     missing_builder = StandaloneBuilder(tmp_path / "missing", target)
@@ -1061,9 +1075,7 @@ def test_standalone_builder_build_and_sidecar_validation(
     assert decode_json((sc_out / "manifest.json").read_bytes())["entry_kind"] == "command"
 
 
-def test_orchestrator_build_codegen_vite_and_native_branches(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_orchestrator_build_codegen_vite_and_native_branches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Exercise BuildOrchestrator production, static, Vite fallback, codegen, and dev watch paths."""
     project = tmp_path / "project"
     (project / "src").mkdir(parents=True)
@@ -1289,9 +1301,7 @@ def test_orchestrator_build_codegen_vite_and_native_branches(
     assert isinstance(BuildOrchestrator._render_routes_ts([]), str)
 
 
-def test_codegen_watcher_and_hmr_event_router_branches(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_codegen_watcher_and_hmr_event_router_branches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Exercise file classification, CodegenWatcher mtime/native loops, and HmrEventRouter."""
     assert classify_file("pyproject.toml") == "config"
     assert classify_file("app/views.py") == "python"

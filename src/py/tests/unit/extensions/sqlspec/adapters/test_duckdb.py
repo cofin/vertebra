@@ -347,7 +347,9 @@ async def test_duckdb_reconcile_and_downgrade_live_stores(mode: Literal["sync", 
                 ),
             )
             await settle(mode, driver.commit())
-            assert await settle(mode, driver.select_one("SELECT channel, status FROM vtb_events WHERE event_id = ?", ("ev-1",))) == {
+            assert await settle(
+                mode, driver.select_one("SELECT channel, status FROM vtb_events WHERE event_id = ?", ("ev-1",))
+            ) == {
                 "channel": "ch-a",
                 "status": "pending",
             }

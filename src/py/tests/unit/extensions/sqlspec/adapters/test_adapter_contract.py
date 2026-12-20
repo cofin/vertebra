@@ -946,9 +946,13 @@ ENGINE_CASES: dict[str, AdapterContractCase] = {
                 "dbo.sysindexes",
                 "EXECUTE(",
             ),
-            expected_drop_statements=("IF OBJECT_ID('[app].[custom_events]') IS NOT NULL DROP TABLE [app].[custom_events]",),
+            expected_drop_statements=(
+                "IF OBJECT_ID('[app].[custom_events]') IS NOT NULL DROP TABLE [app].[custom_events]",
+            ),
             drop_forbidden=("DROP TABLE IF EXISTS",),
-            litestar_drop_statements=("IF OBJECT_ID('[app].[vtb_sessions]') IS NOT NULL DROP TABLE [app].[vtb_sessions]",),
+            litestar_drop_statements=(
+                "IF OBJECT_ID('[app].[vtb_sessions]') IS NOT NULL DROP TABLE [app].[vtb_sessions]",
+            ),
             litestar_invalid_table_names=(
                 ("a.b.c", ValueError),
                 ("   ", ValueError),
@@ -1167,13 +1171,19 @@ def test_adapter_event_and_litestar_store_contracts(engine: str) -> None:
         for forbidden in expect.drop_forbidden:
             assert forbidden not in joined_drops
 
-        litestar_ddl = litestar_store._table_ddl() if hasattr(litestar_store, "_table_ddl") else litestar_store.create_statements()[0]
+        litestar_ddl = (
+            litestar_store._table_ddl()
+            if hasattr(litestar_store, "_table_ddl")
+            else litestar_store.create_statements()[0]
+        )
         for snippet in expect.litestar_table_ddl_substrings:
             assert snippet in litestar_ddl
         for forbidden in expect.litestar_table_ddl_forbidden:
             assert forbidden not in litestar_ddl
         if expect.litestar_drop_statements:
-            assert [item.statement for item in litestar_store.downgrade_drops()] == list(expect.litestar_drop_statements)
+            assert [item.statement for item in litestar_store.downgrade_drops()] == list(
+                expect.litestar_drop_statements
+            )
 
         for bad_name, expected_exc in expect.litestar_invalid_table_names:
             with pytest.raises(expected_exc):
@@ -1286,7 +1296,9 @@ def test_adapter_reconcile_hooks(engine: str) -> None:
                     assert forbidden not in companion.ddl
 
     for variant in case.reconcile_variants:
-        cfg_overrides: dict[str, Any] = {"extension_config": dict(variant.extension_config)} if variant.extension_config else {}
+        cfg_overrides: dict[str, Any] = (
+            {"extension_config": dict(variant.extension_config)} if variant.extension_config else {}
+        )
         cfg = case.make_sync_config(config_class=variant.config_class, **cfg_overrides)
 
         events_store = events_cls(cfg)
@@ -1844,12 +1856,28 @@ def test_bigquery_add_extension_migrations_runner_discovery_and_errors(tmp_path:
             upper = sql.upper()
             if "INFORMATION_SCHEMA.TABLES" in upper:
                 self._engine.executed_sql.append((sql, dict(parameters) if isinstance(parameters, Mapping) else {}))
-                return [{"table_catalog": "test-proj", "table_schema": "app_ds", "table_name": "vtb_sessions", "table_type": "BASE TABLE"}]
-            if "INFORMATION_SCHEMA.COLUMNS" in upper and isinstance(parameters, Mapping) and parameters.get("table_name") == "vtb_sessions":
+                return [
+                    {
+                        "table_catalog": "test-proj",
+                        "table_schema": "app_ds",
+                        "table_name": "vtb_sessions",
+                        "table_type": "BASE TABLE",
+                    }
+                ]
+            if (
+                "INFORMATION_SCHEMA.COLUMNS" in upper
+                and isinstance(parameters, Mapping)
+                and parameters.get("table_name") == "vtb_sessions"
+            ):
                 self._engine.executed_sql.append((sql, dict(parameters)))
                 return [
                     {"table_name": "vtb_sessions", "column_name": c, "data_type": t, "is_nullable": n}
-                    for c, t, n in (("session_id", "STRING", "NO"), ("data", "BYTES", "NO"), ("expires_at", "TIMESTAMP", "YES"), ("created_at", "TIMESTAMP", "NO"))
+                    for c, t, n in (
+                        ("session_id", "STRING", "NO"),
+                        ("data", "BYTES", "NO"),
+                        ("expires_at", "TIMESTAMP", "YES"),
+                        ("created_at", "TIMESTAMP", "NO"),
+                    )
                 ]
             return super().select(sql, parameters, schema_type=schema_type)
 
@@ -2203,7 +2231,9 @@ class _StubSyncDB2Conn(_StubDB2ConnBase, RecordingSyncConn):
         self.calls.append(("execute", sql, parameters))
         return self._rows_affected
 
-    def execute_with_description(self, sql: str, parameters: Any = None, **kwargs: Any) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+    def execute_with_description(
+        self, sql: str, parameters: Any = None, **kwargs: Any
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         _ = kwargs
         self.calls.append(("execute_with_description", sql, parameters))
         return self._run_select(sql)
@@ -2465,7 +2495,9 @@ class _ReconcileFakeSpannerClient(StoreFakeSpannerClient):
                 parts.append("".join(cur_buf).strip())
             cols: list[dict[str, Any]] = []
             for part in parts:
-                if not part or part.upper().lstrip().startswith(("PRIMARY KEY", "CONSTRAINT", "FOREIGN KEY", "CHECK", "UNIQUE")):
+                if not part or part.upper().lstrip().startswith(
+                    ("PRIMARY KEY", "CONSTRAINT", "FOREIGN KEY", "CHECK", "UNIQUE")
+                ):
                     continue
                 tokens = part.split(None, 1)
                 if len(tokens) < 2:
@@ -2597,7 +2629,8 @@ async def test_spanner_reconcile_and_downgrade_litestar_events(
             assert any("CREATE TABLE IF NOT EXISTS vtb_events" in s for s in executed)
             if dialect == "spangres":
                 assert any(
-                    "CREATE INDEX IF NOT EXISTS idx_vtb_sessions_expires_at" in s and "WHERE expires_at IS NOT NULL" in s
+                    "CREATE INDEX IF NOT EXISTS idx_vtb_sessions_expires_at" in s
+                    and "WHERE expires_at IS NOT NULL" in s
                     for s in executed
                 )
                 assert any(
@@ -2663,7 +2696,9 @@ def test_spanner_add_extension_migrations_runner_discovery_and_errors(tmp_path: 
             extension_config={"litestar": {"session_table": "vtb_sessions"}, "events": {"queue_table": "vtb_events"}},
         )
         for ext in ("litestar", "events"):
-            cfg.add_extension_migrations(ext, "vertebra.extensions.sqlspec:adapters/spanner", migration_mode="reconcile")
+            cfg.add_extension_migrations(
+                ext, "vertebra.extensions.sqlspec:adapters/spanner", migration_mode="reconcile"
+            )
         commands = cfg.get_migration_commands()
         assert isinstance(commands.runner, SyncMigrationRunner)
         with cfg.provide_session(transaction=False) as driver:
@@ -2736,7 +2771,10 @@ def test_spanner_event_queue_table_and_index_options() -> None:
             assert "OPTIONS" not in blank_ddl[0] and "OPTIONS" not in blank_ddl[1]
 
     for cfg_cls in (SpangresSyncConfig, SpangresAsyncConfig):
-        for key, value in (("table_options", "version_retention_period = '1d'"), ("index_options", "null_filtered = true")):
+        for key, value in (
+            ("table_options", "version_retention_period = '1d'"),
+            ("index_options", "null_filtered = true"),
+        ):
             with pytest.raises(ImproperConfigurationError, match=f"{key}.*spangres"):
                 SpannerEventQueueStore(
                     cfg_cls(**base_kwargs, extension_config={"events": {"queue_table": "vtb_events", key: value}})
@@ -2763,7 +2801,10 @@ async def test_sybase_event_queue_and_litestar_store_contracts(mode: Literal["sy
     unqualified_drops = SybaseEventQueueStore(
         SybaseSyncConfig(url, extension_config={"events": {"queue_table": "custom_events"}})
     ).downgrade_drops()
-    assert unqualified_drops[0].statement == "IF OBJECT_ID('[dbo].[custom_events]') IS NOT NULL DROP TABLE [dbo].[custom_events]"
+    assert (
+        unqualified_drops[0].statement
+        == "IF OBJECT_ID('[dbo].[custom_events]') IS NOT NULL DROP TABLE [dbo].[custom_events]"
+    )
 
     class _SyncIndexDriver:
         def __init__(self, existing: list[dict[str, Any]]) -> None:
@@ -2842,7 +2883,9 @@ async def test_sybase_event_queue_and_litestar_store_contracts(mode: Literal["sy
             columns=["data", "expires_at"],
         )
         ls = SybaseLitestarStore(
-            SybaseSyncConfig(connection_instance=sync_conn, extension_config={"litestar": {"session_table": "app.vtb_sessions"}})
+            SybaseSyncConfig(
+                connection_instance=sync_conn, extension_config={"litestar": {"session_table": "app.vtb_sessions"}}
+            )
         )
         assert ls._reconcile_after_create_table is True
         set_sql, set_params = ls._set_query("sid-1", b"payload", now)
@@ -2964,7 +3007,9 @@ async def test_adapter_cloud_arrow_missing_pyarrow_raises_missing_dependency_err
     if engine == "bigquery":
         cfg = cfg_cls(project_id="proj-test", dataset_id="ds_test", connection_instance=conn)
     else:
-        cfg = cfg_cls(project_id="proj-spanner", instance_id="inst-spanner", database_id="db-spanner", connection_instance=conn)
+        cfg = cfg_cls(
+            project_id="proj-spanner", instance_id="inst-spanner", database_id="db-spanner", connection_instance=conn
+        )
     async with enter_context(mode, cfg.provide_session()) as driver:
         with pytest.raises(MissingDependencyError, match="arrow"):
             if method_name == "select_to_arrow":

@@ -198,7 +198,9 @@ async def test_mysql_native_cursor_cache_hit_crud_json_error_and_dbapi(mode: Lit
         assert counts["execute"] == 0
         assert raw.execute("SELECT name FROM items WHERE id = 7").fetchone() == ("gamma",)
 
-        assert (await settle(mode, adapter.execute_many("INSERT INTO items (id, name) VALUES (?, ?)", []))).rows_affected == 0
+        assert (
+            await settle(mode, adapter.execute_many("INSERT INTO items (id, name) VALUES (?, ?)", []))
+        ).rows_affected == 0
         many = await settle(
             mode,
             adapter.execute_many(
@@ -298,7 +300,9 @@ async def test_mysql_replicas_routing_and_replica_session(mode: Literal["sync", 
     cfg_cls: type[Any] = MySQLAsyncConfig if mode == "async" else MySQLSyncConfig
     pri_conn = conn_cls(rows=[{"src": "primary"}], columns=["src"])
     rep_conn = conn_cls(rows=[{"src": "replica"}], columns=["src"])
-    replicas: Any = ["mysql://user:pw@127.0.0.3:3308/appdb"] if mode == "async" else [{"host": "127.0.0.2", "port": 3307}]
+    replicas: Any = (
+        ["mysql://user:pw@127.0.0.3:3308/appdb"] if mode == "async" else [{"host": "127.0.0.2", "port": 3307}]
+    )
     cfg = cfg_cls(
         url="mysql://user:pw@127.0.0.1:3306/appdb",
         share_pool=False,
@@ -410,7 +414,9 @@ class _RecordingMySQLReconcileSyncConn(RecordingSyncConn):
         super().__init__(scalar="8.4.3")
         self.existing_indexes = list(existing_indexes or [])
 
-    def execute_with_description(self, sql: str, parameters: Any = None, **kwargs: Any) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+    def execute_with_description(
+        self, sql: str, parameters: Any = None, **kwargs: Any
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         _ = kwargs
         self.calls.append(("execute_with_description", sql, parameters))
         return _mysql_catalog_result(self.existing_indexes, sql, parameters)
@@ -423,7 +429,9 @@ class _RecordingMySQLReconcileAsyncConn(RecordingAsyncConn):
         super().__init__()
         self.existing_indexes = list(existing_indexes or [])
 
-    async def execute_with_description(self, sql: str, parameters: Any = None, **kwargs: Any) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+    async def execute_with_description(
+        self, sql: str, parameters: Any = None, **kwargs: Any
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         _ = kwargs
         self.calls.append(("execute_with_description", sql, parameters))
         return _mysql_catalog_result(self.existing_indexes, sql, parameters)

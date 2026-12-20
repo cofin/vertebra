@@ -83,7 +83,6 @@ def test_oracle_pool_zero_io_init_and_bounds_validation(bad_kwargs: dict[str, An
         _oracle.AsyncOraclePool(host="nonexistent.invalid", **bad_kwargs)
 
 
-
 async def test_native_oracle_pool_fail_loud_connect_rolls_back_opening_slot() -> None:
     """Verify native `_oracle` pools raise ConnectionFailure on dead ports and release reserved opening slots."""
     closed_port = reserve_closed_local_port()
@@ -124,7 +123,6 @@ async def test_native_oracle_pool_fail_loud_connect_rolls_back_opening_slot() ->
     assert apool.borrowed_size == 0
     assert apool.idle_size == 0
     await apool.close()
-
 
 
 async def test_oracle_pool_acquire_release_exhaustion_rollback_and_evict() -> None:
@@ -176,7 +174,6 @@ async def test_oracle_pool_acquire_release_exhaustion_rollback_and_evict() -> No
     await apool.close()
 
 
-
 async def test_oracle_drcp_purity_validation_and_tag_matching() -> None:
     """Verify DRCP cclass, purity (SELF vs NEW), and connection_tag matching on pool checkout."""
     pool = SyncOraclePool(native_pool=StubSyncOraclePool(min_size=0, max_size=2, cclass="VTB_POOL", purity="SELF"))
@@ -213,7 +210,6 @@ async def test_oracle_drcp_purity_validation_and_tag_matching() -> None:
     assert ac_matched.connection_tag == "ASYNC_TAG"
     await apool.release_to_pool(ac_matched)
     await apool.close()
-
 
 
 async def test_python_oracle_pool_lease_and_driver_piggyback() -> None:
@@ -256,7 +252,6 @@ async def test_python_oracle_pool_lease_and_driver_piggyback() -> None:
         assert apool.borrowed_size == 0
         assert apool.idle_size == 1
     assert apool.closed is True
-
 
 
 async def test_oracle_driver_transaction_pins_lease_and_guards_child_tasks() -> None:
@@ -302,7 +297,6 @@ async def test_oracle_driver_transaction_pins_lease_and_guards_child_tasks() -> 
         await driver.close()
 
 
-
 async def test_oracle_driver_savepoint_and_rollback_to_savepoint() -> None:
     """Verify savepoint, rollback_to_savepoint, release_savepoint, and identifier validation."""
     sync_stub = StubSyncOracleClient()
@@ -342,7 +336,6 @@ async def test_oracle_driver_savepoint_and_rollback_to_savepoint() -> None:
             await async_driver.release_savepoint("bad;name")
 
 
-
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_oracle_driver_lease_no_broker_runs_no_lease_calls(mode: Literal["sync", "async"]) -> None:
     """Verify ten statements with broker=None never invoke lease attachment or release."""
@@ -357,7 +350,6 @@ async def test_oracle_driver_lease_no_broker_runs_no_lease_calls(mode: Literal["
     await settle(mode, driver.close())
     assert stub.attach_lease_calls == 0
     assert stub.release_lease_calls == 1
-
 
 
 def test_sync_oracle_driver_lease_pooled_transaction_and_error_discard() -> None:
@@ -391,7 +383,6 @@ def test_sync_oracle_driver_lease_pooled_transaction_and_error_discard() -> None
     pool.close()
 
 
-
 def test_sync_oracle_driver_lease_pool_attach_failure_releases_client() -> None:
     """Verify a raising lease attach returns the pooled client before propagating."""
     raw_pool = StubSyncOraclePool(min_size=0, max_size=2)
@@ -416,7 +407,6 @@ def test_sync_oracle_driver_lease_pool_attach_failure_releases_client() -> None:
     assert pool.idle_size == 1
     driver.close()
     pool.close()
-
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -460,7 +450,6 @@ async def test_oracle_driver_lease_unpooled_lifecycle_refusal_and_gc(mode: Liter
     del gc_driver
     gc.collect()
     assert len(gc_broker.release_calls) == 1
-
 
 
 @pytest.mark.parametrize(
@@ -513,9 +502,7 @@ def test_async_oracle_driver_lease_pooled_transaction_and_cancel(
     asyncio.run(_run())
 
 
-
 _SINGLE_CALL_NATIVE_METHODS: frozenset[str] = frozenset({"fetch_rows", "fetch_dicts", "fetch_value", "execute_dml"})
-
 
 
 _SYNC_SINGLE_CALL_CASES: list[tuple[str, str, str, Any]] = [
@@ -530,12 +517,10 @@ _SYNC_SINGLE_CALL_CASES: list[tuple[str, str, str, Any]] = [
 ]
 
 
-
 def _make_single_call_result(method_name: str) -> _oracle.OracleQueryResult:
     if method_name in {"execute", "execute_dml"}:
         return _oracle.OracleQueryResult([], [], rowcount=2)
     return _oracle.OracleQueryResult([_oracle.OracleColumn("A", "NUMBER")], [(1,)], rowcount=1)
-
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -569,7 +554,6 @@ async def test_oracle_driver_single_call_single_client(
     if mode == "async":
         assert stub.await_counter == [1]
     await settle(mode, driver.close())
-
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -612,7 +596,6 @@ async def test_oracle_driver_single_call_pooled_direct_route(
     await settle(mode, pool.close())
 
 
-
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_oracle_driver_single_call_pinned_transaction_route(mode: Literal["sync", "async"]) -> None:
     """Verify statements inside begin()/rollback() run on the pinned client without pool single-calls."""
@@ -650,7 +633,6 @@ async def test_oracle_driver_single_call_pinned_transaction_route(mode: Literal[
     assert pool.borrowed_size == 0
     await settle(mode, driver.close())
     await settle(mode, pool.close())
-
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -707,7 +689,6 @@ async def test_oracle_driver_query_methods_skip_checkout_generators(
     await settle(mode, driver.close())
     if pool is not None:
         await settle(mode, pool.close())
-
 
 
 @pytest.mark.parametrize("use_pool", [False, True])
@@ -767,7 +748,6 @@ def test_sync_oracle_driver_pending_session_attrs_then_direct_route(
     driver.close()
 
 
-
 def test_sync_oracle_driver_pooled_broker_autocommit_leases_and_fatal_discard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -815,7 +795,6 @@ def test_sync_oracle_driver_pooled_broker_autocommit_leases_and_fatal_discard(
     assert pool.borrowed_size == 0
     driver.close()
     pool.close()
-
 
 
 class _CountingAsyncOracleClient(StubAsyncOracleClient):
@@ -926,7 +905,6 @@ class _CountingAsyncOracleClient(StubAsyncOracleClient):
         )
 
 
-
 class _CountingAsyncOraclePool(StubAsyncOraclePool):
     """Async pool double returning `CountingAwaitable` from plain `def` single-call methods."""
 
@@ -1035,7 +1013,6 @@ class _CountingAsyncOraclePool(StubAsyncOraclePool):
         )
 
 
-
 @pytest.mark.parametrize(("method_name", "sql", "expected_native", "expected_result"), _SYNC_SINGLE_CALL_CASES)
 async def test_async_oracle_driver_single_call_pinned_each_method(
     monkeypatch: pytest.MonkeyPatch,
@@ -1073,7 +1050,6 @@ async def test_async_oracle_driver_single_call_pinned_each_method(
     assert pool.borrowed_size == 0
     await driver.close()
     await pool.close()
-
 
 
 @pytest.mark.parametrize("use_pool", [False, True])
@@ -1155,7 +1131,6 @@ def test_async_oracle_driver_pending_session_attrs_then_direct_route(
     asyncio.run(_run())
 
 
-
 def test_async_oracle_driver_pooled_broker_autocommit_cancel_and_fatal_discard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1231,10 +1206,6 @@ def test_async_oracle_driver_pooled_broker_autocommit_cancel_and_fatal_discard(
     asyncio.run(_run())
 
 
-
-
-
-
 async def test_oracle_pool_checkout_session_callbacks_and_driver_close() -> None:
     """Verify pool checkout session callbacks and driver close work directly on typed fakes."""
     sync_events: list[str | None] = []
@@ -1290,10 +1261,6 @@ async def test_oracle_pool_checkout_session_callbacks_and_driver_close() -> None
     await async_drv.close()
     assert async_drv.closed is True
     assert async_stub.closed is True
-
-
-
-
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -1367,4 +1334,3 @@ async def test_oracle_driver_close_rolls_back_uncommitted_pooled_transaction(
         assert pinned_client.in_transaction is False
 
     await settle(mode, pool.close())
-

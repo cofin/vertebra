@@ -180,7 +180,9 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(mode: L
         assert counts["execute"] == 0
         assert raw.execute("SELECT name FROM items WHERE id = 7").fetchone() == ("gamma",)
 
-        assert (await settle(mode, adapter.execute_many("INSERT INTO items (id, name) VALUES (?, ?)", []))).rows_affected == 0
+        assert (
+            await settle(mode, adapter.execute_many("INSERT INTO items (id, name) VALUES (?, ?)", []))
+        ).rows_affected == 0
         many = await settle(
             mode,
             adapter.execute_many("INSERT INTO items (id, name) VALUES (?, ?)", [(10, "x"), (11, "y"), (12, "z")]),
@@ -192,7 +194,9 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(mode: L
         ) == [{"id": 30}]
 
         with pytest.raises(UniqueViolationError):
-            await settle(mode, adapter.execute("INSERT INTO items (id, name) VALUES (7, 'dup') /* DUPLICATE_TRIGGER */"))
+            await settle(
+                mode, adapter.execute("INSERT INTO items (id, name) VALUES (7, 'dup') /* DUPLICATE_TRIGGER */")
+            )
 
         dbapi: Any = (
             AsyncDBAPIConnection("mssql+vtb_async://localhost/app", driver=native, share_pool=False)
@@ -368,7 +372,9 @@ class _RecordingMSSQLReconcileSyncConn(RecordingSyncConn):
         super().__init__()
         self.existing_indexes = list(existing_indexes or [])
 
-    def execute_with_description(self, sql: str, parameters: Any = None, **kwargs: Any) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+    def execute_with_description(
+        self, sql: str, parameters: Any = None, **kwargs: Any
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         _ = kwargs
         self.calls.append(("execute_with_description", sql, parameters))
         return _mssql_catalog_result(self.existing_indexes, sql, parameters)
@@ -381,7 +387,9 @@ class _RecordingMSSQLReconcileAsyncConn(RecordingAsyncConn):
         super().__init__()
         self.existing_indexes = list(existing_indexes or [])
 
-    async def execute_with_description(self, sql: str, parameters: Any = None, **kwargs: Any) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+    async def execute_with_description(
+        self, sql: str, parameters: Any = None, **kwargs: Any
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         _ = kwargs
         self.calls.append(("execute_with_description", sql, parameters))
         return _mssql_catalog_result(self.existing_indexes, sql, parameters)
@@ -832,9 +840,15 @@ async def test_mssql_driver_apply_tenant_predicate(mode: Literal["sync", "async"
     conn: Any = RecordingAsyncConn() if mode == "async" else RecordingSyncConn()
     driver: Any = (MSSQLAsyncDriver if mode == "async" else MSSQLSyncDriver)(conn)
     assert await settle(mode, driver.apply_tenant_predicate(default_predicate)) == "tenant_id = ?"
-    assert await settle(mode, driver.apply_tenant_predicate(scoped_predicate)) == "o.org_id = CAST(? AS UNIQUEIDENTIFIER)"
+    assert (
+        await settle(mode, driver.apply_tenant_predicate(scoped_predicate)) == "o.org_id = CAST(? AS UNIQUEIDENTIFIER)"
+    )
     assert conn.calls == [
-        ("execute", "EXEC sys.sp_set_session_context @key = ?, @value = ?, @read_only = ?", ("app.tenant_id", "tenant-42", 1)),
+        (
+            "execute",
+            "EXEC sys.sp_set_session_context @key = ?, @value = ?, @read_only = ?",
+            ("app.tenant_id", "tenant-42", 1),
+        ),
         ("execute", "EXEC sys.sp_set_session_context @key = ?, @value = ?, @read_only = ?", ("tenant_ctx", "org-9", 1)),
     ]
     with pytest.raises(ImproperConfigurationError):

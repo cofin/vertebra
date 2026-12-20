@@ -236,7 +236,9 @@ class _ArrowOptionsBigQueryClient:
         max_streams: int = 4,
         compression: str = "LZ4_FRAME",
     ) -> RustArrowCursor:
-        self.requests.append((project_id, dataset_id, table_id, selected_fields, row_restriction, max_streams, compression))
+        self.requests.append(
+            (project_id, dataset_id, table_id, selected_fields, row_restriction, max_streams, compression)
+        )
         raise RuntimeError("external Arrow read reached")
 
     def append_arrow(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -586,7 +588,9 @@ class _RecordingBigQueryAsyncNative:
     async def execute_script(self, sql: str, parameters: Any = None, **kwargs: Any) -> list[dict[str, Any]]:
         return self._sync.execute_script(sql, parameters, **kwargs)
 
-    async def execute_with_description(self, sql: str, parameters: Any = None, **kwargs: Any) -> tuple[list[Any], list[str]]:
+    async def execute_with_description(
+        self, sql: str, parameters: Any = None, **kwargs: Any
+    ) -> tuple[list[Any], list[str]]:
         return self._sync.execute_with_description(sql, parameters, **kwargs)
 
     async def select(self, sql: str, parameters: Any = None, **kwargs: Any) -> list[dict[str, Any]]:
@@ -674,7 +678,9 @@ async def test_bigquery_driver_zero_row_arrow_object_table_and_dry_run(mode: Lit
 
         arrow_res = await settle(
             mode,
-            driver.select_to_arrow("SELECT id, label FROM items", selected_fields=["id", "label"], max_streams=2, threshold_rows=10),
+            driver.select_to_arrow(
+                "SELECT id, label FROM items", selected_fields=["id", "label"], max_streams=2, threshold_rows=10
+            ),
         )
         assert isinstance(arrow_res.data, pa.Table) and arrow_res.rows_affected == 1
         assert native.calls[-1][0] == "select_to_arrow"
@@ -698,10 +704,17 @@ async def test_bigquery_driver_zero_row_arrow_object_table_and_dry_run(mode: Lit
             assert script_res.total_statements == 1 and script_res.successful_statements == 1
             assert native.calls[-1][0] == "execute" and native.calls[-1][1][0] == compound_sql
 
-            ot_cfg = ObjectTableConfig(table_name="`proj-test`.`ds_test`.`assets`", connection_id="us.conn", uris=("gs://bkt/*",))
+            ot_cfg = ObjectTableConfig(
+                table_name="`proj-test`.`ds_test`.`assets`", connection_id="us.conn", uris=("gs://bkt/*",)
+            )
             driver.create_object_table(ot_cfg)
             refs = driver.list_object_table_refs(ot_cfg, limit=5)
-            assert len(refs) == 1 and isinstance(refs[0], ObjectRef) and refs[0].uri == "gs://bkt/obj.json" and refs[0].version == "7"
+            assert (
+                len(refs) == 1
+                and isinstance(refs[0], ObjectRef)
+                and refs[0].uri == "gs://bkt/obj.json"
+                and refs[0].version == "7"
+            )
             with pytest.raises(NotImplementedError):
                 driver.create_savepoint("sp_unsupported")
 
@@ -852,7 +865,8 @@ async def test_bigquery_select_to_storage_native_export_and_streaming(mode: Lite
 
         if mode == "sync":
             s3_job = await settle(
-                mode, driver.select_to_storage("SELECT id, label FROM items", "s3://my-bucket/out/*.csv", format_hint="csv")
+                mode,
+                driver.select_to_storage("SELECT id, label FROM items", "s3://my-bucket/out/*.csv", format_hint="csv"),
             )
             assert s3_job.telemetry is not None and "WITH CONNECTION `proj-test.us.conn1`" in native.calls[-1][1][0]
 
@@ -1008,9 +1022,12 @@ async def test_bigquery_native_cursor_dml_execute_many_and_script(mode: Literal[
     many_conn = _CountingBigQueryConnection(asynchronous=(mode == "async"))
     script_conn = _CountingBigQueryConnection(asynchronous=(mode == "async"))
 
-    dml_res = await settle(mode, driver_cls(dml_conn).execute("UPDATE items SET active = @a WHERE id = @id", {"a": True, "id": 1}))
+    dml_res = await settle(
+        mode, driver_cls(dml_conn).execute("UPDATE items SET active = @a WHERE id = @id", {"a": True, "id": 1})
+    )
     many_res = await settle(
-        mode, driver_cls(many_conn).execute_many("INSERT INTO items (id) VALUES (@id)", [{"id": 1}, {"id": 2}, {"id": 3}])
+        mode,
+        driver_cls(many_conn).execute_many("INSERT INTO items (id) VALUES (@id)", [{"id": 1}, {"id": 2}, {"id": 3}]),
     )
     script_res = await settle(mode, driver_cls(script_conn).execute_script("SELECT 1; SELECT 2;"))
     assert dml_res.rows_affected == 5
@@ -1076,7 +1093,9 @@ def _instrument_bigquery_cache_hit_state(adapter: Any, *, asynchronous: bool) ->
         return _sync
 
     runner = BaseAsyncDriver._run_cached_statement if asynchronous else BaseSyncDriver._run_cached_statement
-    adapter.set_cached_statement_executor(runner, state=(_wrap(orig_fetch, "fetch"), _wrap(orig_dml, "dml"), orig_mapper))
+    adapter.set_cached_statement_executor(
+        runner, state=(_wrap(orig_fetch, "fetch"), _wrap(orig_dml, "dml"), orig_mapper)
+    )
     return counts
 
 
@@ -1096,7 +1115,9 @@ async def test_bigquery_cache_hit_makes_one_adapter_call_and_one_cursor(
     rowcount: int,
 ) -> None:
     """A cached BigQuery statement invokes one adapter callable and opens and closes one cursor."""
-    conn = _CountingBigQueryConnection(asynchronous=(mode == "async"), rows=rows, description=description, rowcount=rowcount)
+    conn = _CountingBigQueryConnection(
+        asynchronous=(mode == "async"), rows=rows, description=description, rowcount=rowcount
+    )
     adapter: Any = BigQueryAsyncDriver(conn) if mode == "async" else BigQuerySyncDriver(conn)
     counts = _instrument_bigquery_cache_hit_state(adapter, asynchronous=(mode == "async"))
     await settle(mode, adapter.execute(sql))
@@ -1112,7 +1133,9 @@ async def test_bigquery_cache_hit_makes_one_adapter_call_and_one_cursor(
     ("sql", "rows", "description", "rowcount"),
     [
         pytest.param("SELECT 1 AS a", [(1,)], (("a", None, None, None, None, None, None),), 0, id="select"),
-        pytest.param("SELECT 1 AS a WHERE FALSE", [], (("a", None, None, None, None, None, None),), 0, id="empty_select"),
+        pytest.param(
+            "SELECT 1 AS a WHERE FALSE", [], (("a", None, None, None, None, None, None),), 0, id="empty_select"
+        ),
         pytest.param("UPDATE items SET active = TRUE WHERE id = 1", None, None, 5, id="update"),
     ],
 )
@@ -1126,10 +1149,14 @@ async def test_bigquery_cache_hit_result_matches_method_path(
     """Cached BigQuery executor results match the method path across selects, empty selects, and DML."""
     driver_cls: type[Any] = BigQueryAsyncDriver if mode == "async" else BigQuerySyncDriver
     fast_adapter = driver_cls(
-        _CountingBigQueryConnection(asynchronous=(mode == "async"), rows=rows, description=description, rowcount=rowcount)
+        _CountingBigQueryConnection(
+            asynchronous=(mode == "async"), rows=rows, description=description, rowcount=rowcount
+        )
     )
     method_adapter = driver_cls(
-        _CountingBigQueryConnection(asynchronous=(mode == "async"), rows=rows, description=description, rowcount=rowcount)
+        _CountingBigQueryConnection(
+            asynchronous=(mode == "async"), rows=rows, description=description, rowcount=rowcount
+        )
     )
     method_adapter.set_cached_statement_executor(None)
     await settle(mode, fast_adapter.execute(sql))
@@ -1327,7 +1354,12 @@ async def test_bigquery_session_mode_propagates_tenant_id_and_reuses_session(
             if sql.lstrip().upper().startswith("SELECT"):
                 resp.update(
                     {
-                        "schema": {"fields": [{"name": "id", "type": "INT64", "mode": "NULLABLE"}, {"name": "name", "type": "STRING", "mode": "NULLABLE"}]},
+                        "schema": {
+                            "fields": [
+                                {"name": "id", "type": "INT64", "mode": "NULLABLE"},
+                                {"name": "name", "type": "STRING", "mode": "NULLABLE"},
+                            ]
+                        },
                         "rows": [{"f": [{"v": "1"}, {"v": "alpha"}]}, {"f": [{"v": "2"}, {"v": "beta"}]}],
                         "totalRows": "2",
                     }
@@ -1402,12 +1434,23 @@ async def test_bigquery_session_mode_propagates_tenant_id_and_reuses_session(
             def _assert_set_tenant(expected_tenant: str) -> None:
                 bodies = [req["body"] for req in requests_log if req["method"] == "POST"]
                 assert any(
-                    (cfg := body.get("configuration", {}).get("query", body)).get("query") == f"SET {expected_var} = @tenant_id"
+                    (cfg := body.get("configuration", {}).get("query", body)).get("query")
+                    == f"SET {expected_var} = @tenant_id"
                     and cfg["queryParameters"][0]["parameterValue"]["value"] == expected_tenant
                     for body in bodies
                 )
 
-            assert len(await settle(mode, driver.execute_stack(StatementStack().push_execute("SELECT id FROM metrics"), tenant_id="tenant-c"))) == 1
+            assert (
+                len(
+                    await settle(
+                        mode,
+                        driver.execute_stack(
+                            StatementStack().push_execute("SELECT id FROM metrics"), tenant_id="tenant-c"
+                        ),
+                    )
+                )
+                == 1
+            )
             _assert_set_tenant("tenant-c")
             many_res = await settle(
                 mode,
@@ -1419,7 +1462,9 @@ async def test_bigquery_session_mode_propagates_tenant_id_and_reuses_session(
             )
             assert many_res.rows_affected == 1
             _assert_set_tenant("tenant-d")
-            script_res = await settle(mode, driver.execute_script("SELECT id FROM metrics; SELECT name FROM metrics", tenant_id="tenant-e"))
+            script_res = await settle(
+                mode, driver.execute_script("SELECT id FROM metrics; SELECT name FROM metrics", tenant_id="tenant-e")
+            )
             assert script_res.rows_affected >= 0
             _assert_set_tenant("tenant-e")
             post_bodies = [req["body"] for req in requests_log if req["method"] == "POST"]

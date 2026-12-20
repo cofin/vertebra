@@ -56,7 +56,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-
 _SINGLE_CALL_NATIVE_METHODS: frozenset[str] = frozenset({"fetch_rows", "fetch_dicts", "fetch_value", "execute_dml"})
 
 
@@ -94,7 +93,6 @@ def test_oracle_native_client_constructor_validation_and_immutability(
         _oracle.SyncOracleClient(**bad_kwargs)
     with pytest.raises(InterfaceError, match=match_substr):
         _oracle.AsyncOracleClient(**bad_kwargs)
-
 
 
 def test_sync_oracle_client_fail_loud_connect_local_state_and_post_close() -> None:
@@ -150,7 +148,6 @@ def test_sync_oracle_client_fail_loud_connect_local_state_and_post_close() -> No
         client.execute("SELECT 1 FROM DUAL")
 
 
-
 async def test_async_oracle_client_drainer_fail_loud_connect_and_lifecycle() -> None:
     """Verify AsyncOracleClient completion drainer, fail-loud connect(), and post-close checks."""
     closed_port = reserve_closed_local_port()
@@ -194,7 +191,6 @@ async def test_async_oracle_client_drainer_fail_loud_connect_and_lifecycle() -> 
         await client.execute("SELECT 1 FROM DUAL")
 
 
-
 async def test_oracle_execute_many_batches_and_empty_short_circuit() -> None:
     """Verify execute_many dispatches a single batch call and short-circuits empty inputs."""
     batch = [(1, "a"), (2, "b"), (3, "c")]
@@ -216,7 +212,6 @@ async def test_oracle_execute_many_batches_and_empty_short_circuit() -> None:
     assert len(async_stub.calls) == 1
     assert async_stub.calls[0][0] == "execute_many"
     await async_driver.close()
-
 
 
 async def test_oracle_lowercase_column_names_toggle() -> None:
@@ -265,7 +260,6 @@ async def test_oracle_lowercase_column_names_toggle() -> None:
     await async_upper.close()
 
 
-
 async def test_oracle_arrow59_inline_and_shm_escalation() -> None:
     """Verify inline vs VTBARROW SHM escalation across SyncOracleDriver and AsyncOracleDriver."""
     query = "SELECT LEVEL AS ID, 'item_' AS NAME FROM DUAL CONNECT BY LEVEL <= 5"
@@ -306,7 +300,6 @@ async def test_oracle_arrow59_inline_and_shm_escalation() -> None:
     await async_driver.close()
 
 
-
 async def test_oracle_stream_arrow_batches_sync_and_async() -> None:
     """Verify stream_arrow_batches yields chunked ArrowCursor batches with matching IPC streams."""
     query = "SELECT LEVEL AS ID, 'item' AS NAME FROM DUAL CONNECT BY LEVEL <= 5"
@@ -334,7 +327,6 @@ async def test_oracle_stream_arrow_batches_sync_and_async() -> None:
             assert len(batch.buffer_view()) > 0
     assert async_lengths == [2, 2, 1]
     await async_driver.close()
-
 
 
 async def test_oracle_load_from_arrow_direct_path_and_identifier_validation() -> None:
@@ -367,7 +359,6 @@ async def test_oracle_load_from_arrow_direct_path_and_identifier_validation() ->
     await async_driver.close()
 
 
-
 def test_oracle_native_set_session_attrs_coalescing_and_ttc_frame_encoding() -> None:
     """Verify native `_oracle.SyncOracleClient.set_session_attrs` coalesces zero-I/O and encodes `[0x11, 0x6e]`."""
     client = _oracle.SyncOracleClient(host="nonexistent.invalid", service_name="FREEPDB1")
@@ -387,7 +378,6 @@ def test_oracle_native_set_session_attrs_coalescing_and_ttc_frame_encoding() -> 
     assert frame.startswith(b"\x11\x6e\x03")
 
 
-
 def test_oracle_driver_defers_native_extension_import() -> None:
     """Verify importing vertebra.db.adapters.oracle.driver does not eagerly import vertebra.db.adapters.oracle._native."""
     saved = {
@@ -402,7 +392,6 @@ def test_oracle_driver_defers_native_extension_import() -> None:
         assert isinstance(flag, bool)
     finally:
         sys.modules.update(saved)
-
 
 
 @pytest.mark.parametrize(
@@ -436,7 +425,6 @@ def test_relay_constructor_accepts_flag(cls: type[Any], is_async: bool) -> None:
     assert instance.closed is True
 
 
-
 @pytest.mark.parametrize(
     ("cls", "is_async"),
     [
@@ -467,7 +455,6 @@ def test_relay_constructor_default(cls: type[Any], is_async: bool) -> None:
     assert instance.closed is True
 
 
-
 @pytest.mark.parametrize(
     "cls",
     [
@@ -488,7 +475,6 @@ def test_relay_constructor_wrong_type(cls: type[Any]) -> None:
             password="test-token-placeholder",
             enable_reset_relay="no",
         )
-
 
 
 def test_sync_oracle_driver_execute_dml_ddl_tuples_out_bind_and_errors() -> None:
@@ -527,7 +513,6 @@ def test_sync_oracle_driver_execute_dml_ddl_tuples_out_bind_and_errors() -> None
     with pytest.raises(IntegrityError, match="ORA-00001"):
         driver.execute("INSERT INTO items (id) VALUES (1)")
     driver.close()
-
 
 
 def test_async_oracle_driver_execute_dml_many_out_bind_and_errors() -> None:
@@ -571,7 +556,6 @@ def test_async_oracle_driver_execute_dml_many_out_bind_and_errors() -> None:
         await driver.close()
 
     asyncio.run(_run())
-
 
 
 def test_sync_oracle_driver_typed_select_value_type_dml_and_out_binds_reset() -> None:
@@ -643,7 +627,6 @@ def test_sync_oracle_driver_typed_select_value_type_dml_and_out_binds_reset() ->
     out_binds = driver.out_binds
     assert out_binds is None
     driver.close()
-
 
 
 def test_async_oracle_driver_typed_select_value_type_returning_and_out_binds_reset() -> None:
@@ -746,7 +729,6 @@ def test_async_oracle_driver_typed_select_value_type_returning_and_out_binds_res
     asyncio.run(_run())
 
 
-
 @pytest.mark.parametrize("source_kind", ["table", "reader", "stream_capsule", "arrow_cursor"])
 async def test_oracle_load_from_arrow_routes_c_data_interface_directly(source_kind: str) -> None:
     """Verify sync and async Oracle load_from_arrow pass Arrow C Data Interface sources straight to native client."""
@@ -789,7 +771,6 @@ async def test_oracle_load_from_arrow_routes_c_data_interface_directly(source_ki
         assert arrow_calls[0]["direct_path"] is False
 
 
-
 def test_oracle_driver_and_pool_base_mro_and_shared_limits() -> None:
     """Verify sync and async Oracle pools report matching limits and stats."""
     cfg = OracleConfig(host="db.internal", service_name="FREEPDB1", pool_min_size=1, pool_max_size=4)
@@ -801,7 +782,6 @@ def test_oracle_driver_and_pool_base_mro_and_shared_limits() -> None:
         async_pool.size,
     )
     assert sync_pool.stats() == async_pool.stats()
-
 
 
 def test_oracle_tns_descriptor_and_wallet_extraction(tmp_path: "Path") -> None:
@@ -863,7 +843,6 @@ def test_oracle_tns_descriptor_and_wallet_extraction(tmp_path: "Path") -> None:
         OracleWallet.from_zip_bytes(b"not-a-zip")
 
 
-
 def test_oracle_26ai_vector_oson_and_ttc_piggyback_codecs() -> None:
     """Verify Oracle 26ai VECTOR (FLOAT32/FLOAT64/INT8/BINARY), OSON, TNS packets, and TTC session piggybacking."""
     vec_f32 = [0.25, -0.5, 1.0, 3.5]
@@ -920,7 +899,6 @@ def test_oracle_26ai_vector_oson_and_ttc_piggyback_codecs() -> None:
     assert decoded_attrs["ecid"] == "00af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
 
 
-
 async def test_oracle_embedding_pushdown_batches_via_utl_to_embeddings() -> None:
     """OracleEmbeddingPushdown batches multi-text calls into a single DBMS_VECTOR.UTL_TO_EMBEDDINGS query."""
 
@@ -950,7 +928,6 @@ async def test_oracle_embedding_pushdown_batches_via_utl_to_embeddings() -> None
     assert batch[0].to_list() == pytest.approx([0.6, 0.8, 0.0, 0.0])
     assert batch[1].to_list() == pytest.approx([0.0, 5.0 / 13.0, 12.0 / 13.0, 0.0])
     assert batch[2].to_list() == pytest.approx([8.0 / 17.0, 0.0, 15.0 / 17.0, 0.0])
-
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -999,4 +976,3 @@ async def test_oracle_driver_out_binds_preserved_when_supplied_and_reset_when_no
     final_out_binds: Any = driver.out_binds
     assert final_out_binds is None
     await settle(mode, driver.close())
-

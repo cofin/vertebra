@@ -492,9 +492,13 @@ async def test_postgres_events_backend_inline_spill_ack_nack_and_errors(mode: Li
         else _FakeSyncNotificationSource(listen_error=RuntimeError("pg listen failed"))
     )
     err_backend: Any = (
-        pg_events.PostgresAsyncEventsBackend(cast("Any", _FakeConfig(_FakeDriver(is_async=is_async), is_async=is_async)), source=err_source)
+        pg_events.PostgresAsyncEventsBackend(
+            cast("Any", _FakeConfig(_FakeDriver(is_async=is_async), is_async=is_async)), source=err_source
+        )
         if is_async
-        else pg_events.PostgresSyncEventsBackend(cast("Any", _FakeConfig(_FakeDriver(is_async=is_async), is_async=is_async)), source=err_source)
+        else pg_events.PostgresSyncEventsBackend(
+            cast("Any", _FakeConfig(_FakeDriver(is_async=is_async), is_async=is_async)), source=err_source
+        )
     )
     with pytest.raises(RuntimeError, match="pg listen failed"):
         await settle(mode, err_backend.dequeue("orders", 0.05))
@@ -551,7 +555,9 @@ async def test_oracle_event_queue_store_and_native_reconcile(mode: Literal["sync
     assert store.native_backend_targets("table_queue") == ()
     assert store.native_backend_targets("aq") == ("SQLSPEC_EVENTS_QUEUE",)
 
-    old_cfg = _FakeConfig(driver, is_async=is_async, version_cache=_MemoryVersionCache(SimpleNamespace(major=19), resolved=True))
+    old_cfg = _FakeConfig(
+        driver, is_async=is_async, version_cache=_MemoryVersionCache(SimpleNamespace(major=19), resolved=True)
+    )
     with pytest.raises(MigrationError, match="Oracle 21c or newer"):
         oracle_events.OracleEventQueueStore._oracle_native_backend_targets(old_cfg, {}, "aq")
 
@@ -575,7 +581,9 @@ async def test_oracle_event_queue_store_and_native_reconcile(mode: Literal["sync
     reconcile_native = store.reconcile_native_backend_async if is_async else store.reconcile_native_backend_sync
     await settle(mode, reconcile_native(driver, "aq", (), create_schema=True))
 
-    running_drv = _FakeDriver(is_async=is_async, select_rows=[{"name": "Q1", "enqueue_enabled": "YES", "dequeue_enabled": "YES"}])
+    running_drv = _FakeDriver(
+        is_async=is_async, select_rows=[{"name": "Q1", "enqueue_enabled": "YES", "dequeue_enabled": "YES"}]
+    )
     await settle(mode, reconcile_native(running_drv, "aq", ("Q1",), create_schema=False))
 
     stopped_drv = _FakeDriver(is_async=is_async, select_rows=[("Q1", "NO", "NO")])
@@ -596,7 +604,9 @@ async def test_oracle_event_queue_store_and_native_reconcile(mode: Literal["sync
     await settle(mode, reconcile_native(tx_drv, "txeventq", ("Q2",), create_schema=True))
     assert any("CREATE_TRANSACTIONAL_EVENT_QUEUE" in sql for sql, _ in tx_drv.executed)
 
-    priv_drv = _FakeDriver(is_async=is_async, select_rows=[], execute_error=RuntimeError("ORA-01031: insufficient privileges"))
+    priv_drv = _FakeDriver(
+        is_async=is_async, select_rows=[], execute_error=RuntimeError("ORA-01031: insufficient privileges")
+    )
     with pytest.raises(MigrationError, match="AQ_ADMINISTRATOR_ROLE"):
         await settle(mode, reconcile_native(priv_drv, "txeventq", ("Q2",), create_schema=True))
 
@@ -688,9 +698,7 @@ async def test_oracle_events_backend_source_and_table_paths(mode: Literal["sync"
     assert decoded_scalar.payload == {"value": 123}
 
 
-async def test_litestar_adapter_store_branches(
-    mode: Literal["sync", "async"], monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_litestar_adapter_store_branches(mode: Literal["sync", "async"], monkeypatch: pytest.MonkeyPatch) -> None:
     """Exercise AdapterLitestarStore CRUD, expiry, renewal, table-missing, and reconcile paths."""
     is_async = mode == "async"
     now = datetime.now(UTC)
@@ -823,7 +831,9 @@ def test_bigquery_core_parameters_scripts_config_and_exceptions() -> None:
     assert bq_core.encode_typed_bigquery_many([{"a": 1}]) == [{"a": 1}]
     assert bq_core.encode_typed_bigquery_many({"a": 1}) == [{"a": 1}]
 
-    sql_text, params = bq_core.compile_bigquery_statement(SQL("SELECT 1", statement_config=bq_core.BIGQUERY_STATEMENT_CONFIG))
+    sql_text, params = bq_core.compile_bigquery_statement(
+        SQL("SELECT 1", statement_config=bq_core.BIGQUERY_STATEMENT_CONFIG)
+    )
     assert "SELECT 1" in sql_text
     assert params is None
 
@@ -843,9 +853,7 @@ def test_bigquery_core_parameters_scripts_config_and_exceptions() -> None:
         bq_core.quote_bigquery_identifier("   ")
 
     nested_src = SimpleNamespace(
-        connection_instance=SimpleNamespace(
-            config=SimpleNamespace(effective_project_id="p-eff", dataset_id="ds1")
-        )
+        connection_instance=SimpleNamespace(config=SimpleNamespace(effective_project_id="p-eff", dataset_id="ds1"))
     )
     assert bq_core.resolve_project_id(nested_src) == "p-eff"
     assert bq_core.resolve_dataset_id(nested_src) == "ds1"
@@ -860,7 +868,10 @@ def test_bigquery_core_parameters_scripts_config_and_exceptions() -> None:
     assert "CLUSTER BY channel" in part
     assert "partition_expiration_days = 7" in opts
     assert "require_partition_filter = TRUE" in opts
-    assert bq_core.bigquery_partition_clauses("created_at", enabled=False, cluster_by=("id",)) == ("\nCLUSTER BY id", "")
+    assert bq_core.bigquery_partition_clauses("created_at", enabled=False, cluster_by=("id",)) == (
+        "\nCLUSTER BY id",
+        "",
+    )
 
     existing_cfg = BigQueryConfig(project_id="proj-a")
     assert bq_core.resolve_bigquery_config(existing_cfg) is existing_cfg
@@ -923,8 +934,12 @@ def test_bigquery_core_parameters_scripts_config_and_exceptions() -> None:
     assert isinstance(bq_core.map_bigquery_exception(BigQueryRowError("row")), DataError)
     assert isinstance(bq_core.map_bigquery_exception(RuntimeError("HTTP 403 denied")), PermissionDeniedError)
     assert isinstance(bq_core.map_bigquery_exception(RuntimeError("HTTP 404 missing")), NotFoundError)
-    assert isinstance(bq_core.map_bigquery_exception(RuntimeError("HTTP 408 query deadline exceeded")), QueryTimeoutError)
-    assert isinstance(bq_core.map_bigquery_exception(RuntimeError("HTTP 408 connect timed out")), ConnectionTimeoutError)
+    assert isinstance(
+        bq_core.map_bigquery_exception(RuntimeError("HTTP 408 query deadline exceeded")), QueryTimeoutError
+    )
+    assert isinstance(
+        bq_core.map_bigquery_exception(RuntimeError("HTTP 408 connect timed out")), ConnectionTimeoutError
+    )
     assert isinstance(bq_core.map_bigquery_exception(RuntimeError("HTTP 409 already exists")), IntegrityError)
     assert isinstance(bq_core.map_bigquery_exception(RuntimeError("HTTP 503 unavailable")), OperationalError)
     assert isinstance(bq_core.map_bigquery_exception(RuntimeError("HTTP 400 syntax error")), SQLParsingError)
@@ -972,7 +987,9 @@ def test_bigquery_connection_and_query_job_branches(monkeypatch: pytest.MonkeyPa
             calls.append("execute")
             return 3
 
-        def execute_with_description(self, _sql: str, _params: Any = None, **_kw: Any) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        def execute_with_description(
+            self, _sql: str, _params: Any = None, **_kw: Any
+        ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
             calls.append("execute_with_description")
             return [(1,)], ("id",)
 
@@ -1020,9 +1037,7 @@ def test_bigquery_connection_and_query_job_branches(monkeypatch: pytest.MonkeyPa
         assert len(job) == 1
 
         explicit_cursor = SimpleNamespace(to_arrow_table=lambda: "explicit-arrow")
-        job_with_cursor = bq_core.BigQueryConnectionQueryJob(
-            [{"id": 1}], {}, arrow_cursor=cast("Any", explicit_cursor)
-        )
+        job_with_cursor = bq_core.BigQueryConnectionQueryJob([{"id": 1}], {}, arrow_cursor=cast("Any", explicit_cursor))
         assert job_with_cursor.to_arrow() == "explicit-arrow"
         monkeypatch.setattr(
             ArrowCursor,

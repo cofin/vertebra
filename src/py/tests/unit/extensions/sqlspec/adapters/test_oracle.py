@@ -647,7 +647,9 @@ async def test_oracle_sqlspec_single_call_rows_dml_many_returning_and_errors(mod
     assert await settle(mode, session.select("SELECT 1 AS a FROM dual")) == [{"a": 1}]
     assert proxy.counts == {}
 
-    typed_res = await settle(mode, session.execute("UPDATE items SET name = :name", name=TypedParameter("updated", str)))
+    typed_res = await settle(
+        mode, session.execute("UPDATE items SET name = :name", name=TypedParameter("updated", str))
+    )
     assert typed_res.rows_affected == 2
 
     many_res = await settle(
@@ -804,10 +806,19 @@ async def test_oracle_cache_hit_makes_one_native_call_without_checkout(
 @pytest.mark.parametrize(
     ("sql", "result_factory"),
     [
-        ("SELECT 1 AS a FROM dual", lambda: _oracle_native.OracleQueryResult([_oracle_native.OracleColumn("A", "NUMBER")], [(1,)], rowcount=1)),
-        ("SELECT a FROM empty_items", lambda: _oracle_native.OracleQueryResult([_oracle_native.OracleColumn("A", "NUMBER")], [], rowcount=0)),
+        (
+            "SELECT 1 AS a FROM dual",
+            lambda: _oracle_native.OracleQueryResult([_oracle_native.OracleColumn("A", "NUMBER")], [(1,)], rowcount=1),
+        ),
+        (
+            "SELECT a FROM empty_items",
+            lambda: _oracle_native.OracleQueryResult([_oracle_native.OracleColumn("A", "NUMBER")], [], rowcount=0),
+        ),
         ("UPDATE t SET a = 2", lambda: _oracle_native.OracleQueryResult([], [], rowcount=2)),
-        ("INSERT INTO t (a) VALUES (1)", lambda: _oracle_native.OracleQueryResult([], [], rowcount=1, lastrowid="AAAR3sAAEAAAACXAAB")),
+        (
+            "INSERT INTO t (a) VALUES (1)",
+            lambda: _oracle_native.OracleQueryResult([], [], rowcount=1, lastrowid="AAAR3sAAEAAAACXAAB"),
+        ),
     ],
     ids=["select", "empty_select", "update", "insert"],
 )
@@ -834,7 +845,9 @@ async def test_oracle_cache_hit_result_matches_method_path(
 
     assert counts["fetch"] + counts["dml"] == 1
     assert exec_res.all() == method_res.all() and exec_res.column_names == method_res.column_names
-    assert exec_res.rows_affected == method_res.rows_affected and exec_res.last_inserted_id == method_res.last_inserted_id
+    assert (
+        exec_res.rows_affected == method_res.rows_affected and exec_res.last_inserted_id == method_res.last_inserted_id
+    )
     if sql.startswith("INSERT"):
         assert exec_res.last_inserted_id == "AAAR3sAAEAAAACXAAB"
 
@@ -902,7 +915,9 @@ async def test_oracle_cache_hit_not_registered_with_execution_args(
 ) -> None:
     """Verify Oracle adapters route cached runs through with_cursor when `statement_config.execution_args` is non-empty."""
     config = build_oracle_statement_config().replace(execution_args={"out_binds": {"out": "NUMBER"}})
-    adapter, _, _ = _build_oracle_cache_hit_fixture(mode, client_factory=_OracleMatrixStubClient, statement_config=config)
+    adapter, _, _ = _build_oracle_cache_hit_fixture(
+        mode, client_factory=_OracleMatrixStubClient, statement_config=config
+    )
     adapter_cls = type(adapter)
     with_cursor_calls = 0
     orig_with_cursor = adapter_cls.with_cursor
@@ -988,7 +1003,9 @@ async def test_oracle_suspend_on_success_skips_executor(mode: Literal["sync", "a
 
 
 @pytest.mark.parametrize("hook_name", ["with_cursor", "resolve_last_inserted_id"])
-async def test_oracle_subclass_overriding_watched_hook_declines_executor(mode: Literal["sync", "async"], hook_name: str) -> None:
+async def test_oracle_subclass_overriding_watched_hook_declines_executor(
+    mode: Literal["sync", "async"], hook_name: str
+) -> None:
     """Verify subclasses of OracleSyncDriver/OracleAsyncDriver overriding a watched hook invoke it on a cached execute."""
     base_cls: type[Any] = SQLSpecOracleSyncDriver if mode == "sync" else SQLSpecOracleAsyncDriver
     override_calls = 0
@@ -1078,7 +1095,9 @@ class _RealDriverSessionlessStubCursor(StubSyncOracleCursor):
         super().__init__(owner, **kwargs)
         self._owner = owner
 
-    def execute(self, sql: str, params: Any = (), *, out_binds: Any = None, suspend_on_success: bool = False) -> "_RealDriverSessionlessStubCursor":
+    def execute(
+        self, sql: str, params: Any = (), *, out_binds: Any = None, suspend_on_success: bool = False
+    ) -> "_RealDriverSessionlessStubCursor":
         _ = out_binds
         self._owner.executed.append((sql, params, suspend_on_success))
         self.rowcount = 1
@@ -1124,7 +1143,9 @@ class _RealDriverSessionlessSyncClient(StubSyncOracleClient):
         self.sessionless_ops.append(("begin", (txid, timeout, defer_round_trip)))
         return txid
 
-    def resume_sessionless_transaction(self, transaction_id: bytes, *, timeout: int = 60, defer_round_trip: bool = True) -> bytes:
+    def resume_sessionless_transaction(
+        self, transaction_id: bytes, *, timeout: int = 60, defer_round_trip: bool = True
+    ) -> bytes:
         self.in_transaction = True
         self.sessionless_ops.append(("resume", (transaction_id, timeout, defer_round_trip)))
         return transaction_id
