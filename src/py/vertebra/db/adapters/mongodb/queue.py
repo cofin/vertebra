@@ -456,9 +456,6 @@ class _BaseMongoDBQueueStore:
             return False
         return not (worker_id is not None and entry.worker_id is not None and entry.worker_id != worker_id)
 
-    def _update_cmd(self, query: Mapping[str, Any], update: Mapping[str, Any], *, multi: bool = False) -> dict[str, Any]:
-        return {"update": self._collection_name, "updates": [{"q": dict(query), "u": dict(update), "multi": multi}]}
-
     @staticmethod
     def _renewal_result(job_ids: Sequence[str], docs: Sequence[Mapping[str, Any]]) -> QueueHeartbeatResult:
         return build_renewal_result(job_ids, docs, id_column="job_id")

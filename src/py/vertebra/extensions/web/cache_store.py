@@ -315,11 +315,6 @@ class LockedCacheStoreAdapter:
         """Return the driver key ``<key_prefix>:<key>``."""
         return f"{self._key_prefix}:{key}"
 
-    @staticmethod
-    def _ttl_milliseconds(expires_in: int | timedelta | None) -> int | None:
-        """Convert ``expires_in`` to whole milliseconds, rounding up."""
-        return ttl_to_milliseconds(expires_in)
-
     def _on_driver_invalidate(self, keys: Any) -> None:
         """Evict local cache entries matching invalidated keys under lock."""
         with self._lock:

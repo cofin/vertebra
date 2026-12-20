@@ -648,24 +648,6 @@ class SubscriptionHandlers(CoreBase):
             else:
                 self._pending_event_subscriptions.pop(cap_key, None)
 
-    def _enforce_event_subscription_cap(self, owner_id: str | None, session_id: str | None) -> None:
-        max_subs = self.config.max_subscriptions_per_session
-        cap_key = (owner_id, session_id)
-        with self._event_subscriptions_lock:
-            active = sum(
-                1
-                for reg in self._event_subscriptions.values()
-                if not reg.closed and reg.owner_id == owner_id and reg.session_id == session_id
-            )
-            pending = self._pending_event_subscriptions.get(cap_key, 0)
-            if active + pending >= max_subs:
-                raise JSONRPCException(
-                    JSONRPCError(
-                        code=INVALID_PARAMS,
-                        message=f"Event subscriptions exceed max_subscriptions_per_session ({max_subs})",
-                    )
-                )
-
     async def _pump_event_subscription(self, reg: "EventPushRegistration") -> None:
         try:
             async for notification in reg.subscription:

@@ -923,12 +923,6 @@ class _BaseReflectionMixin:
         if not cast("Any", self).has_table(connection, table_name, schema=schema):
             self._raise_missing_table(schema, table_name)
 
-    @staticmethod
-    def _parse_is_nullable(raw: Any) -> bool:
-        if isinstance(raw, bool):
-            return raw
-        return str(raw).strip().upper() != "NO"
-
 
 def split_top_level_commas(expr: str) -> list[str]:
     """Split a complex SQL type expression on top-level commas outside (), <>, and backticks."""
