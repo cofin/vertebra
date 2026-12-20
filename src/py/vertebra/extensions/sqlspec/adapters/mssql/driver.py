@@ -1,6 +1,6 @@
 """SQL Server (MSSQL) synchronous and asynchronous SQLSpec drivers over Vertebra TDS 7.4."""
 
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, ClassVar, cast
 
 from sqlspec.core import ParameterStyle, StatementConfig
 from sqlspec.driver import validate_savepoint_name
@@ -18,45 +18,38 @@ from vertebra.extensions.sqlspec.adapters.mssql.data_dictionary import (
 )
 from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver
 
-if TYPE_CHECKING:
-    from vertebra.extensions.sqlspec.adapters.mssql._typing import MSSQLDriverFeatures
-
 __all__ = ("MSSQLAsyncDriver", "MSSQLSyncDriver")
 
 
-class MSSQLSyncDriver(BaseSyncDriver):
+class _MSSQLDriverMixin:
+    """Shared dialect hooks inherited by synchronous and asynchronous SQL Server drivers."""
+
+    __slots__ = ()
+
+    dialect: Any = "tsql"
+    _enable_raw_select_executor: ClassVar[bool] = True
+    _execution_parameter_style: ClassVar[ParameterStyle | None] = ParameterStyle.QMARK
+    _SAVEPOINT_SQL: ClassVar[tuple[str, str, str]] = (
+        "SAVE TRANSACTION {name}",
+        "",
+        "ROLLBACK TRANSACTION {name}",
+    )
+
+    @classmethod
+    def _default_statement_config(cls) -> StatementConfig:
+        """Build default SQL Server `StatementConfig` targeting `tsql` and `ParameterStyle.QMARK`."""
+        return default_statement_config()
+
+    def _map_exception(self, exc: BaseException) -> Exception | None:
+        return map_mssql_exception(exc)
+
+
+class MSSQLSyncDriver(_MSSQLDriverMixin, BaseSyncDriver):
     """Synchronous SQL Server SQLSpec driver backed by Vertebra `SyncMSSQLDriver` (`tsql`)."""
 
-    __slots__ = ("_data_dictionary",)
+    __slots__ = ()
 
-    dialect: str = "tsql"
-    _execution_parameter_style = ParameterStyle.QMARK
-
-    def __init__(
-        self,
-        connection: Any,
-        statement_config: StatementConfig | None = None,
-        driver_features: "MSSQLDriverFeatures | dict[str, Any] | None" = None,
-        observability: Any = None,
-        *,
-        shared_pool: bool = False,
-    ) -> None:
-        """Initialize the synchronous SQL Server SQLSpec driver with `?` -> `@P1` compilation."""
-        super().__init__(
-            connection,
-            statement_config=statement_config,
-            driver_features=cast("dict[str, Any] | None", driver_features),
-            observability=observability,
-            shared_pool=shared_pool,
-        )
-        self._data_dictionary: MSSQLSyncDataDictionary | None = None
-
-    @property
-    def data_dictionary(self) -> MSSQLSyncDataDictionary:
-        """Return lazily instantiated synchronous SQL Server data dictionary."""
-        if self._data_dictionary is None:
-            self._data_dictionary = MSSQLSyncDataDictionary()
-        return self._data_dictionary
+    _data_dictionary_cls = MSSQLSyncDataDictionary
 
     def create_savepoint(self, name: str) -> None:
         """Create a T-SQL savepoint via `SAVE TRANSACTION <name>`."""
@@ -74,63 +67,19 @@ class MSSQLSyncDriver(BaseSyncDriver):
         if callable(fn):
             fn(valid)
 
-    def rollback_to_savepoint(self, name: str) -> None:
-        """Roll back to a T-SQL savepoint via `ROLLBACK TRANSACTION <name>`."""
-        valid = validate_savepoint_name(name)
-        fn = getattr(self.connection, "rollback_to_savepoint", None)
-        if callable(fn):
-            fn(valid)
-            return
-        self.connection.execute(f"ROLLBACK TRANSACTION {valid}")
-
     def apply_tenant_predicate(self, predicate: TenantPredicate) -> str:
         """Bind SQL Server session context via ``sp_set_session_context`` and return predicate SQL."""
         sql, parameters = build_session_context_sql(str(predicate.tenant_value), predicate.config)
         self.connection.execute(sql, parameters)
         return build_tenant_predicate_sql(predicate)
 
-    @classmethod
-    def _default_statement_config(cls) -> StatementConfig:
-        """Build default SQL Server `StatementConfig` targeting `tsql` and `ParameterStyle.QMARK`."""
-        return default_statement_config()
 
-    def _map_exception(self, exc: BaseException) -> Exception | None:
-        return map_mssql_exception(exc)
-
-
-class MSSQLAsyncDriver(BaseAsyncDriver):
+class MSSQLAsyncDriver(_MSSQLDriverMixin, BaseAsyncDriver):
     """Asynchronous SQL Server SQLSpec driver backed by Vertebra `AsyncMSSQLDriver` (`tsql`)."""
 
-    __slots__ = ("_data_dictionary",)
+    __slots__ = ()
 
-    dialect: str = "tsql"
-    _execution_parameter_style = ParameterStyle.QMARK
-
-    def __init__(
-        self,
-        connection: Any,
-        statement_config: StatementConfig | None = None,
-        driver_features: "MSSQLDriverFeatures | dict[str, Any] | None" = None,
-        observability: Any = None,
-        *,
-        shared_pool: bool = False,
-    ) -> None:
-        """Initialize the asynchronous SQL Server SQLSpec driver with `?` -> `@P1` compilation."""
-        super().__init__(
-            connection,
-            statement_config=statement_config,
-            driver_features=cast("dict[str, Any] | None", driver_features),
-            observability=observability,
-            shared_pool=shared_pool,
-        )
-        self._data_dictionary: MSSQLAsyncDataDictionary | None = None
-
-    @property
-    def data_dictionary(self) -> MSSQLAsyncDataDictionary:
-        """Return lazily instantiated asynchronous SQL Server data dictionary."""
-        if self._data_dictionary is None:
-            self._data_dictionary = MSSQLAsyncDataDictionary()
-        return self._data_dictionary
+    _data_dictionary_cls = MSSQLAsyncDataDictionary
 
     async def create_savepoint(self, name: str) -> None:
         """Create a T-SQL savepoint asynchronously via `SAVE TRANSACTION <name>`."""
@@ -148,25 +97,8 @@ class MSSQLAsyncDriver(BaseAsyncDriver):
         if callable(fn):
             await cast("Any", fn)(valid)
 
-    async def rollback_to_savepoint(self, name: str) -> None:
-        """Roll back to a T-SQL savepoint asynchronously via `ROLLBACK TRANSACTION <name>`."""
-        valid = validate_savepoint_name(name)
-        fn = getattr(self.connection, "rollback_to_savepoint", None)
-        if callable(fn):
-            await cast("Any", fn)(valid)
-            return
-        await self.connection.execute(f"ROLLBACK TRANSACTION {valid}")
-
     async def apply_tenant_predicate(self, predicate: TenantPredicate) -> str:
         """Asynchronously bind SQL Server session context via ``sp_set_session_context`` and return predicate SQL."""
         sql, parameters = build_session_context_sql(str(predicate.tenant_value), predicate.config)
         await self.connection.execute(sql, parameters)
         return build_tenant_predicate_sql(predicate)
-
-    @classmethod
-    def _default_statement_config(cls) -> StatementConfig:
-        """Build default SQL Server `StatementConfig` targeting `tsql` and `ParameterStyle.QMARK`."""
-        return default_statement_config()
-
-    def _map_exception(self, exc: BaseException) -> Exception | None:
-        return map_mssql_exception(exc)

@@ -20,9 +20,6 @@ from vertebra.extensions.sqlspec.adapters.duckdb.data_dictionary import (
 )
 from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver
 
-if TYPE_CHECKING:
-    from vertebra.extensions.sqlspec.adapters.duckdb._typing import DuckDBDriverFeatures
-
 __all__ = ("DuckDBAsyncDriver", "DuckDBSyncDriver")
 
 
@@ -31,7 +28,9 @@ class _DuckDBDriverMixin:
 
     __slots__ = ()
 
+    dialect: Any = "duckdb"
     _enable_raw_select_executor: ClassVar[bool] = True
+    _execution_parameter_style: ClassVar[ParameterStyle | None] = ParameterStyle.QMARK
 
     if TYPE_CHECKING:
         connection: Any
@@ -96,36 +95,9 @@ class _DuckDBDriverMixin:
 class DuckDBSyncDriver(_DuckDBDriverMixin, BaseSyncDriver):
     """Synchronous DuckDB SQLSpec driver backed by Vertebra `SyncDuckDBDriver`."""
 
-    __slots__ = ("_data_dictionary",)
+    __slots__ = ()
 
-    dialect: str = "duckdb"
-    _execution_parameter_style = ParameterStyle.QMARK
-
-    def __init__(
-        self,
-        connection: Any,
-        statement_config: StatementConfig | None = None,
-        driver_features: "DuckDBDriverFeatures | dict[str, Any] | None" = None,
-        observability: Any = None,
-        *,
-        shared_pool: bool = False,
-    ) -> None:
-        """Initialize the synchronous DuckDB driver adapter preserving native Python `fetchall()` fidelity."""
-        super().__init__(
-            connection,
-            statement_config=statement_config,
-            driver_features=cast("dict[str, Any] | None", driver_features),
-            observability=observability,
-            shared_pool=shared_pool,
-        )
-        self._data_dictionary: DuckDBSyncDataDictionary | None = None
-
-    @property
-    def data_dictionary(self) -> DuckDBSyncDataDictionary:
-        """Return lazily instantiated synchronous DuckDB data dictionary."""
-        if self._data_dictionary is None:
-            self._data_dictionary = DuckDBSyncDataDictionary()
-        return self._data_dictionary
+    _data_dictionary_cls = DuckDBSyncDataDictionary
 
     def create_savepoint(self, name: str) -> None:
         """Create a DuckDB transactional savepoint."""
@@ -140,36 +112,9 @@ class DuckDBSyncDriver(_DuckDBDriverMixin, BaseSyncDriver):
 class DuckDBAsyncDriver(_DuckDBDriverMixin, BaseAsyncDriver):
     """Asynchronous DuckDB SQLSpec driver backed by Vertebra `AsyncDuckDBDriver`."""
 
-    __slots__ = ("_data_dictionary",)
+    __slots__ = ()
 
-    dialect: str = "duckdb"
-    _execution_parameter_style = ParameterStyle.QMARK
-
-    def __init__(
-        self,
-        connection: Any,
-        statement_config: StatementConfig | None = None,
-        driver_features: "DuckDBDriverFeatures | dict[str, Any] | None" = None,
-        observability: Any = None,
-        *,
-        shared_pool: bool = False,
-    ) -> None:
-        """Initialize the asynchronous DuckDB driver adapter preserving native Python `fetchall()` fidelity."""
-        super().__init__(
-            connection,
-            statement_config=statement_config,
-            driver_features=cast("dict[str, Any] | None", driver_features),
-            observability=observability,
-            shared_pool=shared_pool,
-        )
-        self._data_dictionary: DuckDBAsyncDataDictionary | None = None
-
-    @property
-    def data_dictionary(self) -> DuckDBAsyncDataDictionary:
-        """Return lazily instantiated asynchronous DuckDB data dictionary."""
-        if self._data_dictionary is None:
-            self._data_dictionary = DuckDBAsyncDataDictionary()
-        return self._data_dictionary
+    _data_dictionary_cls = DuckDBAsyncDataDictionary
 
     async def create_savepoint(self, name: str) -> None:
         """Create a DuckDB transactional savepoint asynchronously."""

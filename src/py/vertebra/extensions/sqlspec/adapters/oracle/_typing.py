@@ -257,35 +257,16 @@ class OracleDriverFeatures(TypedDict):
     """Disable native Rust transport optimizations for compatibility fallback."""
 
 
-class OracleSyncConnectionContext(_SyncConnectionBase):
-    """Synchronous connection context manager acquiring, configuring, and releasing Oracle leases."""
+class _OracleConnectionContextMixin:
+    """Shared lifecycle predicates for synchronous and asynchronous Oracle connection contexts."""
 
     __slots__ = ()
     _engine_label: ClassVar[str] = "Oracle"
     _run_on_connection_create: ClassVar[bool] = True
 
-    def _on_first_acquire(self, conn: Any) -> None:
-        session_cb = getattr(self._config.driver_config, "session_callback", None)
-        if session_cb is not None and not getattr(conn, "_session_callback_ran", False):
-            requested_tag = (
-                self._kwargs.get("tag")
-                or self._kwargs.get("connection_tag")
-                or self._config.driver_config.drcp.connection_tag
-            )
-            SyncOraclePool.invoke_session_callback(session_cb, conn, requested_tag)
-
-    def _on_acquire(self, conn: Any) -> Any:
-        initialized: InitializedConnections | None = getattr(self._config, "_initialized_conns", None)
-        was_initialized = initialized is not None and conn in initialized
-        conn = super()._on_acquire(conn)
-        session_cb = getattr(self._config.driver_config, "session_callback", None)
-        if session_cb is not None and was_initialized:
-            requested_tag = self._kwargs.get("tag") or self._kwargs.get("connection_tag")
-            current_tag = getattr(conn, "connection_tag", None)
-            if requested_tag is not None and current_tag != requested_tag:
-                SyncOraclePool.invoke_session_callback(session_cb, conn, requested_tag)
-        self._apply_checkout_sync(conn, self._config, self._kwargs)
-        return conn
+    if TYPE_CHECKING:
+        _config: Any
+        _kwargs: dict[str, Any]
 
     def _needs_cleanup(self, exc_type: type[BaseException] | None, reset_on_release: bool) -> bool:
         return (
@@ -296,6 +277,36 @@ class OracleSyncConnectionContext(_SyncConnectionBase):
 
     def _should_reset(self, reset_on_release: bool) -> bool:
         return reset_on_release or self._config.driver_features.get("session_context_hook") is not None
+
+    def _requested_first_tag(self) -> Any:
+        return (
+            self._kwargs.get("tag")
+            or self._kwargs.get("connection_tag")
+            or self._config.driver_config.drcp.connection_tag
+        )
+
+
+class OracleSyncConnectionContext(_OracleConnectionContextMixin, _SyncConnectionBase):
+    """Synchronous connection context manager acquiring, configuring, and releasing Oracle leases."""
+
+    __slots__ = ()
+
+    def _on_first_acquire(self, conn: Any) -> None:
+        session_cb = getattr(self._config.driver_config, "session_callback", None)
+        if session_cb is not None and not getattr(conn, "_session_callback_ran", False):
+            SyncOraclePool.invoke_session_callback(session_cb, conn, self._requested_first_tag())
+
+    def _on_acquire(self, conn: Any) -> Any:
+        initialized: InitializedConnections | None = getattr(self._config, "_initialized_conns", None)
+        was_initialized = initialized is not None and conn in initialized
+        conn = super()._on_acquire(conn)
+        session_cb = getattr(self._config.driver_config, "session_callback", None)
+        if session_cb is not None and was_initialized:
+            requested_tag = self._kwargs.get("tag") or self._kwargs.get("connection_tag")
+            if requested_tag is not None and getattr(conn, "connection_tag", None) != requested_tag:
+                SyncOraclePool.invoke_session_callback(session_cb, conn, requested_tag)
+        self._apply_checkout_sync(conn, self._config, self._kwargs)
+        return conn
 
     def _reset_conn(self, conn: Any) -> None:
         self._apply_release_sync(conn, self._config)
@@ -359,22 +370,15 @@ class OracleSyncConnectionContext(_SyncConnectionBase):
             raise primary_exc
 
 
-class OracleAsyncConnectionContext(_AsyncConnectionBase):
+class OracleAsyncConnectionContext(_OracleConnectionContextMixin, _AsyncConnectionBase):
     """Asynchronous connection context manager acquiring, configuring, and releasing Oracle leases."""
 
     __slots__ = ()
-    _engine_label: ClassVar[str] = "Oracle"
-    _run_on_connection_create: ClassVar[bool] = True
 
     async def _on_first_acquire(self, conn: Any) -> None:
         session_cb = getattr(self._config.driver_config, "session_callback", None)
         if session_cb is not None and not getattr(conn, "_session_callback_ran", False):
-            requested_tag = (
-                self._kwargs.get("tag")
-                or self._kwargs.get("connection_tag")
-                or self._config.driver_config.drcp.connection_tag
-            )
-            await AsyncOraclePool.invoke_session_callback(session_cb, conn, requested_tag)
+            await AsyncOraclePool.invoke_session_callback(session_cb, conn, self._requested_first_tag())
 
     async def _on_acquire(self, conn: Any) -> Any:
         initialized: InitializedConnections | None = getattr(self._config, "_initialized_conns", None)
@@ -383,21 +387,10 @@ class OracleAsyncConnectionContext(_AsyncConnectionBase):
         session_cb = getattr(self._config.driver_config, "session_callback", None)
         if session_cb is not None and was_initialized:
             requested_tag = self._kwargs.get("tag") or self._kwargs.get("connection_tag")
-            current_tag = getattr(conn, "connection_tag", None)
-            if requested_tag is not None and current_tag != requested_tag:
+            if requested_tag is not None and getattr(conn, "connection_tag", None) != requested_tag:
                 await AsyncOraclePool.invoke_session_callback(session_cb, conn, requested_tag)
         await self._apply_checkout_async(conn, self._config, self._kwargs)
         return conn
-
-    def _needs_cleanup(self, exc_type: type[BaseException] | None, reset_on_release: bool) -> bool:
-        return (
-            exc_type is not None
-            or reset_on_release
-            or self._config.driver_features.get("session_context_hook") is not None
-        )
-
-    def _should_reset(self, reset_on_release: bool) -> bool:
-        return reset_on_release or self._config.driver_features.get("session_context_hook") is not None
 
     async def _reset_conn(self, conn: Any) -> None:
         await self._apply_release_async(conn, self._config)
@@ -464,60 +457,56 @@ class OracleAsyncConnectionContext(_AsyncConnectionBase):
             raise primary_exc
 
 
-class OracleSyncSessionContext(_SyncSessionBase):
+class _OracleSessionContextMixin:
+    """Shared transaction and rollback predicates for sync/async Oracle session contexts."""
+
+    __slots__ = ()
+    _engine_label: ClassVar[str] = "Oracle"
+
+    if TYPE_CHECKING:
+        _config: Any
+
+    def _driver_in_transaction(self, driver: Any) -> bool:
+        return (
+            bool(cast("Any", super())._driver_in_transaction(driver))
+            or getattr(driver, "sessionless_transaction_id", None) is not None
+        )
+
+    def _needs_tx_rollback(
+        self,
+        exc_type: type[BaseException] | None,
+        primary_exc: BaseException | None,
+        pooled_state: bool,
+        reset_on_release: bool,
+    ) -> bool:
+        return (
+            bool(cast("Any", super())._needs_tx_rollback(exc_type, primary_exc, pooled_state, reset_on_release))
+            or self._config.driver_features.get("session_context_hook") is not None
+        )
+
+
+class OracleSyncSessionContext(_OracleSessionContextMixin, _SyncSessionBase):
     """Synchronous session context manager yielding a fresh `OracleSyncDriver` per entry."""
 
     __slots__ = ()
     _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = OracleSyncConnectionContext
-    _engine_label: ClassVar[str] = "Oracle"
-
-    def _driver_in_transaction(self, driver: Any) -> bool:
-        return super()._driver_in_transaction(driver) or getattr(driver, "sessionless_transaction_id", None) is not None
-
-    def _needs_tx_rollback(
-        self,
-        exc_type: type[BaseException] | None,
-        primary_exc: BaseException | None,
-        pooled_state: bool,
-        reset_on_release: bool,
-    ) -> bool:
-        return (
-            super()._needs_tx_rollback(exc_type, primary_exc, pooled_state, reset_on_release)
-            or self._config.driver_features.get("session_context_hook") is not None
-        )
 
 
-class OracleAsyncSessionContext(_AsyncSessionBase):
+class OracleAsyncSessionContext(_OracleSessionContextMixin, _AsyncSessionBase):
     """Asynchronous session context manager yielding a fresh `OracleAsyncDriver` per entry."""
 
     __slots__ = ()
     _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = OracleAsyncConnectionContext
-    _engine_label: ClassVar[str] = "Oracle"
-
-    def _driver_in_transaction(self, driver: Any) -> bool:
-        return super()._driver_in_transaction(driver) or getattr(driver, "sessionless_transaction_id", None) is not None
-
-    def _needs_tx_rollback(
-        self,
-        exc_type: type[BaseException] | None,
-        primary_exc: BaseException | None,
-        pooled_state: bool,
-        reset_on_release: bool,
-    ) -> bool:
-        return (
-            super()._needs_tx_rollback(exc_type, primary_exc, pooled_state, reset_on_release)
-            or self._config.driver_features.get("session_context_hook") is not None
-        )
 
 
-class OracleSyncSessionlessTransactionContext:
-    """Begin or resume an Oracle 26ai sessionless transaction and suspend on clean exit."""
+class _OracleSessionlessTransactionContextBase:
+    """Shared validation and state for sync/async Oracle 26ai sessionless transaction contexts."""
 
     __slots__ = ("_defer_round_trip", "_driver", "_resume", "_rollback_on_error", "_timeout", "_transaction_id")
 
     def __init__(
         self,
-        driver: "OracleSyncDriver",
+        driver: Any,
         *,
         transaction_id: str | bytes | None = None,
         timeout: int = 60,
@@ -540,18 +529,49 @@ class OracleSyncSessionlessTransactionContext:
         self._resume = resume
         self._rollback_on_error = rollback_on_error
 
+
+class OracleSyncSessionlessTransactionContext(_OracleSessionlessTransactionContextBase):
+    """Begin or resume an Oracle 26ai sessionless transaction and suspend on clean exit."""
+
+    __slots__ = ()
+
+    def __init__(
+        self,
+        driver: "OracleSyncDriver",
+        *,
+        transaction_id: str | bytes | None = None,
+        timeout: int = 60,
+        defer_round_trip: bool = True,
+        resume: bool = False,
+        rollback_on_error: bool = True,
+    ) -> None:
+        super().__init__(
+            driver,
+            transaction_id=transaction_id,
+            timeout=timeout,
+            defer_round_trip=defer_round_trip,
+            resume=resume,
+            rollback_on_error=rollback_on_error,
+        )
+
     def __enter__(self) -> bytes:
         """Begin a new sessionless transaction or resume a suspended one."""
         if self._resume:
-            return self._driver.resume_sessionless_transaction(
-                cast("str | bytes", self._transaction_id),
+            return cast(
+                "bytes",
+                self._driver.resume_sessionless_transaction(
+                    cast("str | bytes", self._transaction_id),
+                    timeout=self._timeout,
+                    defer_round_trip=self._defer_round_trip,
+                ),
+            )
+        return cast(
+            "bytes",
+            self._driver.begin_sessionless_transaction(
+                self._transaction_id,
                 timeout=self._timeout,
                 defer_round_trip=self._defer_round_trip,
-            )
-        return self._driver.begin_sessionless_transaction(
-            self._transaction_id,
-            timeout=self._timeout,
-            defer_round_trip=self._defer_round_trip,
+            ),
         )
 
     def __exit__(
@@ -578,10 +598,10 @@ class OracleSyncSessionlessTransactionContext:
         return False
 
 
-class OracleAsyncSessionlessTransactionContext:
+class OracleAsyncSessionlessTransactionContext(_OracleSessionlessTransactionContextBase):
     """Asynchronously begin or resume an Oracle 26ai sessionless transaction and suspend on clean exit."""
 
-    __slots__ = ("_defer_round_trip", "_driver", "_resume", "_rollback_on_error", "_timeout", "_transaction_id")
+    __slots__ = ()
 
     def __init__(
         self,
@@ -593,33 +613,33 @@ class OracleAsyncSessionlessTransactionContext:
         resume: bool = False,
         rollback_on_error: bool = True,
     ) -> None:
-        """Validate sessionless transaction parameters and bind target async driver."""
-        raw_resume: Any = resume
-        raw_rollback: Any = rollback_on_error
-        if not isinstance(raw_resume, bool) or not isinstance(raw_rollback, bool):
-            msg = "resume and rollback_on_error must be bool"
-            raise ImproperConfigurationError(msg)
-        self._transaction_id = validate_sessionless_transaction_args(
-            transaction_id, timeout=timeout, is_resume=resume, defer_round_trip=defer_round_trip
+        super().__init__(
+            driver,
+            transaction_id=transaction_id,
+            timeout=timeout,
+            defer_round_trip=defer_round_trip,
+            resume=resume,
+            rollback_on_error=rollback_on_error,
         )
-        self._driver = driver
-        self._timeout = timeout
-        self._defer_round_trip = defer_round_trip
-        self._resume = resume
-        self._rollback_on_error = rollback_on_error
 
     async def __aenter__(self) -> bytes:
         """Asynchronously begin a new sessionless transaction or resume a suspended one."""
         if self._resume:
-            return await self._driver.resume_sessionless_transaction(
-                cast("str | bytes", self._transaction_id),
+            return cast(
+                "bytes",
+                await self._driver.resume_sessionless_transaction(
+                    cast("str | bytes", self._transaction_id),
+                    timeout=self._timeout,
+                    defer_round_trip=self._defer_round_trip,
+                ),
+            )
+        return cast(
+            "bytes",
+            await self._driver.begin_sessionless_transaction(
+                self._transaction_id,
                 timeout=self._timeout,
                 defer_round_trip=self._defer_round_trip,
-            )
-        return await self._driver.begin_sessionless_transaction(
-            self._transaction_id,
-            timeout=self._timeout,
-            defer_round_trip=self._defer_round_trip,
+            ),
         )
 
     async def __aexit__(

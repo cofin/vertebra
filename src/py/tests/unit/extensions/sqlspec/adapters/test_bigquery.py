@@ -1075,7 +1075,7 @@ def test_bigquery_dbapi_cursor_is_native() -> None:
 def _instrument_bigquery_cache_hit_state(adapter: Any, *, asynchronous: bool) -> dict[str, int]:
     """Wrap adapter._cache_hit_state callables with invocation counters."""
     counts = {"fetch": 0, "dml": 0}
-    orig_fetch, orig_dml, orig_mapper = adapter._cache_hit_state
+    orig_fetch, orig_dml, orig_mapper, *rest = adapter._cache_hit_state
 
     def _wrap(fn: Any, key: str) -> Any:
         if asynchronous:
@@ -1094,7 +1094,7 @@ def _instrument_bigquery_cache_hit_state(adapter: Any, *, asynchronous: bool) ->
 
     runner = BaseAsyncDriver._run_cached_statement if asynchronous else BaseSyncDriver._run_cached_statement
     adapter.set_cached_statement_executor(
-        runner, state=(_wrap(orig_fetch, "fetch"), _wrap(orig_dml, "dml"), orig_mapper)
+        runner, state=(_wrap(orig_fetch, "fetch"), _wrap(orig_dml, "dml"), orig_mapper, *rest)
     )
     return counts
 
@@ -1557,3 +1557,36 @@ async def test_bigquery_pending_tenant_id_cleared_on_prepare_and_cursor_open_err
 
     await settle(mode, driver.select("SELECT 1 AS ok"))
     assert not any("tenant_id" in sql for sql in engine.executed_sql)
+
+
+def test_bigquery_open_cursor_signature_probe_is_cached(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Repeated `_open_cursor(..., create_session=True)` calls reuse cached signature detection."""
+    import inspect as inspect_mod
+
+    from vertebra.extensions.sqlspec.adapters.bigquery.driver import _open_cursor
+    from vertebra.extensions.sqlspec.driver import _helpers as helpers_mod
+
+    seen: list[bool] = []
+
+    class _SessionConn:
+        def cursor(self, *, create_session: bool = False) -> str:
+            seen.append(create_session)
+            return "cursor"
+
+    helpers_mod._fn_accepts_param_cached.cache_clear()
+    calls = 0
+    real_signature = inspect_mod.signature
+
+    def _counting_signature(obj: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return real_signature(obj, *args, **kwargs)
+
+    monkeypatch.setattr(inspect_mod, "signature", _counting_signature)
+    conn = _SessionConn()
+    assert _open_cursor(conn, create_session=True) == "cursor"
+    assert _open_cursor(conn, create_session=True) == "cursor"
+    assert _open_cursor(conn, create_session=True) == "cursor"
+    assert seen == [True, True, True]
+    assert calls == 1
+

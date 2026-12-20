@@ -166,10 +166,7 @@ class BigQuerySyncConnectionContext(_SyncConnectionBase):
             if getattr(conn, "_client", None) is not None and callable(getattr(conn, "execute", None)):
                 conn.execute("CALL BQ.ABORT_SESSION(@session_id)", {"session_id": str(session_id)})
         finally:
-            if hasattr(conn, "_session_id"):
-                conn._session_id = None
-            if hasattr(conn, "_in_transaction"):
-                conn._in_transaction = False
+            _clear_bq_session_state(conn)
 
 
 class BigQueryAsyncConnectionContext(_AsyncConnectionBase):
@@ -214,10 +211,7 @@ class BigQueryAsyncConnectionContext(_AsyncConnectionBase):
                 if inspect.isawaitable(res):
                     await shield_cleanup(res)
         finally:
-            if hasattr(conn, "_session_id"):
-                conn._session_id = None
-            if hasattr(conn, "_in_transaction"):
-                conn._in_transaction = False
+            _clear_bq_session_state(conn)
 
 
 class BigQuerySyncSessionContext(_SyncSessionBase):
@@ -234,6 +228,13 @@ class BigQueryAsyncSessionContext(_AsyncSessionBase):
     __slots__ = ()
     _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = BigQueryAsyncConnectionContext
     _engine_label: ClassVar[str] = "BigQuery"
+
+
+def _clear_bq_session_state(conn: Any) -> None:
+    if hasattr(conn, "_session_id"):
+        conn._session_id = None
+    if hasattr(conn, "_in_transaction"):
+        conn._in_transaction = False
 
 
 def _needs_connect(conn: Any) -> bool:

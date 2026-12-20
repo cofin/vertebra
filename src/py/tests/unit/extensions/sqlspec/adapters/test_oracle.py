@@ -750,7 +750,7 @@ def _build_oracle_cache_hit_fixture(
 def _wrap_oracle_cache_hit_state(adapter: Any, mode: str) -> dict[str, int]:
     """Wrap the first two callables in `adapter._cache_hit_state` to count cached invocations."""
     counts = {"fetch": 0, "dml": 0}
-    orig_fetch, orig_dml, mapper = adapter._cache_hit_state
+    orig_fetch, orig_dml, mapper, *rest = adapter._cache_hit_state
     is_async = mode == "async"
 
     def _wrap(fn: Any, key: str) -> Any:
@@ -769,7 +769,9 @@ def _wrap_oracle_cache_hit_state(adapter: Any, mode: str) -> dict[str, int]:
         return _sync
 
     runner = BaseAsyncDriver._run_cached_statement if is_async else BaseSyncDriver._run_cached_statement
-    adapter.set_cached_statement_executor(runner, state=(_wrap(orig_fetch, "fetch"), _wrap(orig_dml, "dml"), mapper))
+    adapter.set_cached_statement_executor(
+        runner, state=(_wrap(orig_fetch, "fetch"), _wrap(orig_dml, "dml"), mapper, *rest)
+    )
     return counts
 
 
@@ -879,7 +881,7 @@ async def test_oracle_cached_out_vars_require_cursors(mode: Literal["sync", "asy
     """An OUT descriptor on a cached statement still populates the variable and the connection."""
     adapter, proxy, _ = _build_oracle_cache_hit_fixture(mode, client_factory=_OracleMatrixStubClient)
     sql = "INSERT INTO items (name) VALUES (:name) RETURNING id INTO :id"
-    _, run_dml, _ = adapter._cache_hit_state
+    _, run_dml, *_ = adapter._cache_hit_state
     out = _oracle_native.OracleOutBindVar("NUMBER")
     rowcount, _ = await settle(mode, run_dml(sql, {"name": "b", "id": out}))
     assert proxy.checkout_calls == 1 and rowcount == 1 and out.getvalue() == 42 and proxy.out_binds == {"id": 42}
@@ -1654,3 +1656,32 @@ async def test_oracle_events_preserve_unacked_on_transient_failure_and_restart_p
         assert tx_source.rollbacks == 1
     finally:
         await settle(mode, backend.shutdown())
+
+
+def test_oracle_suspend_on_success_signature_probe_is_cached(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Repeated `_execute_accepts_suspend_on_success` checks reuse cached signature inspection."""
+    import inspect as inspect_mod
+
+    from vertebra.extensions.sqlspec.adapters.oracle.driver import _execute_accepts_suspend_on_success
+    from vertebra.extensions.sqlspec.driver import _helpers as helpers_mod
+
+    class _Conn:
+        def execute(self, sql: str, params: Any = None, *, suspend_on_success: bool = False) -> None:
+            _ = (sql, params, suspend_on_success)
+
+    helpers_mod._fn_accepts_param_cached.cache_clear()
+    calls = 0
+    real_signature = inspect_mod.signature
+
+    def _counting_signature(obj: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return real_signature(obj, *args, **kwargs)
+
+    monkeypatch.setattr(inspect_mod, "signature", _counting_signature)
+    conn = _Conn()
+    assert _execute_accepts_suspend_on_success(conn) is True
+    assert _execute_accepts_suspend_on_success(conn) is True
+    assert _execute_accepts_suspend_on_success(conn) is True
+    assert calls == 1
+

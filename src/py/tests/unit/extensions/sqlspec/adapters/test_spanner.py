@@ -1460,7 +1460,7 @@ def test_spanner_dbapi_cursor_is_native(spanner_url: str) -> None:
 def _instrument_spanner_cache_hit_state(adapter: Any, *, asynchronous: bool) -> dict[str, int]:
     """Wrap adapter._cache_hit_state callables with invocation counters."""
     counts = {"fetch": 0, "dml": 0}
-    orig_fetch, orig_dml, orig_mapper = adapter._cache_hit_state
+    orig_fetch, orig_dml, orig_mapper, *rest = adapter._cache_hit_state
 
     def _wrap(fn: Any, key: str) -> Any:
         if asynchronous:
@@ -1479,7 +1479,7 @@ def _instrument_spanner_cache_hit_state(adapter: Any, *, asynchronous: bool) -> 
 
     runner = BaseAsyncDriver._run_cached_statement if asynchronous else BaseSyncDriver._run_cached_statement
     adapter.set_cached_statement_executor(
-        runner, state=(_wrap(orig_fetch, "fetch"), _wrap(orig_dml, "dml"), orig_mapper)
+        runner, state=(_wrap(orig_fetch, "fetch"), _wrap(orig_dml, "dml"), orig_mapper, *rest)
     )
     return counts
 
@@ -1763,3 +1763,47 @@ async def test_spanner_configs_reuse_statement_config_and_cache_holder_across_se
 
     assert first_stmt is cfg.statement_config and second_stmt is cfg.statement_config
     assert first_holder is initial_holder and second_holder is initial_holder
+
+
+async def test_spanner_lazy_begin_signature_probe_is_cached(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated `begin(lazy_begin=True)` calls reuse cached `callable_accepts_param` without re-inspecting."""
+    import inspect as inspect_mod
+
+    from vertebra.extensions.sqlspec.driver import _helpers as helpers_mod
+
+    seen: list[bool] = []
+
+    class _SyncConn:
+        def begin(self, *, lazy_begin: bool = False) -> None:
+            seen.append(lazy_begin)
+
+        def commit(self) -> None:
+            return None
+
+    class _AsyncConn:
+        async def begin(self, *, lazy_begin: bool = False) -> None:
+            seen.append(lazy_begin)
+
+        async def commit(self) -> None:
+            return None
+
+    helpers_mod._fn_accepts_param_cached.cache_clear()
+    calls = 0
+    real_signature = inspect_mod.signature
+
+    def _counting_signature(obj: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return real_signature(obj, *args, **kwargs)
+
+    monkeypatch.setattr(inspect_mod, "signature", _counting_signature)
+    driver: Any = SpannerAsyncDriver(_AsyncConn()) if mode == "async" else SpannerSyncDriver(_SyncConn())
+    for _ in range(3):
+        await settle(mode, driver.begin(lazy_begin=True))
+        await settle(mode, driver.commit())
+    assert seen == [True, True, True]
+    assert calls == 1
+

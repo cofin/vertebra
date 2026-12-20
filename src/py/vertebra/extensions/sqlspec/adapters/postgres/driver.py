@@ -1,7 +1,7 @@
 """PostgreSQL synchronous and asynchronous SQLSpec drivers over Vertebra native Postgres."""
 
 from collections.abc import Mapping, Sequence
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 from sqlspec.core import ParameterStyle, StatementConfig
 from sqlspec.driver import validate_savepoint_name
@@ -28,6 +28,10 @@ class _PostgresDriverMixin:
 
     __slots__ = ()
 
+    dialect: Any = "postgres"
+    _enable_raw_select_executor: ClassVar[bool] = True
+    _execution_parameter_style: ClassVar[ParameterStyle | None] = ParameterStyle.NUMERIC
+
     def compile_numeric_transport(
         self,
         statement: Any,
@@ -52,14 +56,23 @@ class _PostgresDriverMixin:
     def _map_exception(self, exc: BaseException) -> Exception | None:
         return map_postgres_exception(exc)
 
+    def _build_arrow_load_job(self, table: str, rows_processed: int, telemetry: Any) -> StorageBridgeJob:
+        return cast(
+            "StorageBridgeJob",
+            cast("Any", self)._storage_job(
+                {"destination": table, "rows_processed": rows_processed, "format": "arrow"},
+                telemetry,
+                status="completed",
+            ),
+        )
+
 
 class PostgresSyncDriver(_PostgresDriverMixin, BaseSyncDriver):
     """Synchronous PostgreSQL SQLSpec driver emitting native `$1..$N` binds and Arrow COPY streams."""
 
-    __slots__ = ("_data_dictionary", "_savepoint_tokens")
+    __slots__ = ("_savepoint_tokens",)
 
-    dialect: str = "postgres"
-    _execution_parameter_style = ParameterStyle.NUMERIC
+    _data_dictionary_cls = PostgresSyncDataDictionary
 
     def __init__(
         self,
@@ -78,15 +91,7 @@ class PostgresSyncDriver(_PostgresDriverMixin, BaseSyncDriver):
             observability=observability,
             shared_pool=shared_pool,
         )
-        self._data_dictionary: PostgresSyncDataDictionary | None = None
         self._savepoint_tokens: dict[str, int] = {}
-
-    @property
-    def data_dictionary(self) -> PostgresSyncDataDictionary:
-        """Return lazily instantiated synchronous PostgreSQL data dictionary."""
-        if self._data_dictionary is None:
-            self._data_dictionary = PostgresSyncDataDictionary()
-        return self._data_dictionary
 
     def load_from_arrow(
         self,
@@ -121,15 +126,7 @@ class PostgresSyncDriver(_PostgresDriverMixin, BaseSyncDriver):
                 )
             )
         self._check_pending_exception(exc_handler)
-        return self._storage_job(
-            {
-                "destination": table,
-                "rows_processed": rows_processed,
-                "format": "arrow",
-            },
-            telemetry,
-            status="completed",
-        )
+        return self._build_arrow_load_job(table, rows_processed, telemetry)
 
     def create_savepoint(self, name: str) -> None:
         """Create a PostgreSQL transaction savepoint using native savepoint tokens or SQL."""
@@ -172,10 +169,9 @@ class PostgresSyncDriver(_PostgresDriverMixin, BaseSyncDriver):
 class PostgresAsyncDriver(_PostgresDriverMixin, BaseAsyncDriver):
     """Asynchronous PostgreSQL SQLSpec driver emitting native `$1..$N` binds and Arrow COPY streams."""
 
-    __slots__ = ("_data_dictionary", "_savepoint_tokens")
+    __slots__ = ("_savepoint_tokens",)
 
-    dialect: str = "postgres"
-    _execution_parameter_style = ParameterStyle.NUMERIC
+    _data_dictionary_cls = PostgresAsyncDataDictionary
 
     def __init__(
         self,
@@ -194,15 +190,7 @@ class PostgresAsyncDriver(_PostgresDriverMixin, BaseAsyncDriver):
             observability=observability,
             shared_pool=shared_pool,
         )
-        self._data_dictionary: PostgresAsyncDataDictionary | None = None
         self._savepoint_tokens: dict[str, int] = {}
-
-    @property
-    def data_dictionary(self) -> PostgresAsyncDataDictionary:
-        """Return lazily instantiated asynchronous PostgreSQL data dictionary."""
-        if self._data_dictionary is None:
-            self._data_dictionary = PostgresAsyncDataDictionary()
-        return self._data_dictionary
 
     async def load_from_arrow(
         self,
@@ -237,15 +225,7 @@ class PostgresAsyncDriver(_PostgresDriverMixin, BaseAsyncDriver):
                 )
             )
         self._check_pending_exception(exc_handler)
-        return self._storage_job(
-            {
-                "destination": table,
-                "rows_processed": rows_processed,
-                "format": "arrow",
-            },
-            telemetry,
-            status="completed",
-        )
+        return self._build_arrow_load_job(table, rows_processed, telemetry)
 
     async def create_savepoint(self, name: str) -> None:
         """Create an asynchronous PostgreSQL savepoint using native tokens or SQL."""
