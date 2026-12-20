@@ -1,5 +1,6 @@
 """Unit tests for tenant isolation predicates, RLS session GUC helpers, and SQLSpec adapter bindings."""
 
+import asyncio
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -16,6 +17,7 @@ from vertebra.db import TenantScopeConfig
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, PostgreSQLConfig, SyncPostgreSQLDriver
 from vertebra.db.adapters.postgres.core import PostgreSQLCore
 from vertebra.db.driver import NotSupportedError
+from vertebra.db.rls import AsyncTenantConnectionScope
 from vertebra.extensions.sqlspec.adapters import (
     OracleAsyncDriver,
     OracleSyncDriver,
@@ -331,3 +333,86 @@ async def test_oracle_tenant_predicate_sets_session_identifier_through_native_po
             {"value": "acme"},
         )
     ]
+
+
+async def test_async_tenant_connection_scope_shields_exit_on_cancellation() -> None:
+    """Cancelling inside AsyncTenantConnectionScope awaits exit_tenant_scope to completion before propagating."""
+    entered = asyncio.Event()
+    exit_started = asyncio.Event()
+    allow_exit_finish = asyncio.Event()
+    exit_completed = False
+    evict_called = False
+
+    class _SlowResetDriver:
+        async def enter_tenant_scope(self, tenant_value: str, config: TenantScopeConfig) -> object:
+            _ = (tenant_value, config)
+            return None
+
+        async def exit_tenant_scope(self, config: TenantScopeConfig) -> object:
+            nonlocal exit_completed
+            _ = config
+            exit_started.set()
+            await allow_exit_finish.wait()
+            exit_completed = True
+            return None
+
+        async def evict_connection(self) -> object:
+            nonlocal evict_called
+            evict_called = True
+            return None
+
+    async def _run_scope() -> None:
+        async with AsyncTenantConnectionScope(_SlowResetDriver(), "tenant-a"):
+            entered.set()
+            await asyncio.Event().wait()
+
+    task = asyncio.create_task(_run_scope())
+    await entered.wait()
+    task.cancel()
+    await exit_started.wait()
+    task.cancel()
+    allow_exit_finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert exit_completed is True
+    assert evict_called is False
+
+
+async def test_async_tenant_connection_scope_shields_evict_when_reset_fails_under_cancel() -> None:
+    """When exit_tenant_scope fails during cancellation, evict_connection still runs to completion under shield."""
+    entered = asyncio.Event()
+    evict_started = asyncio.Event()
+    allow_evict_finish = asyncio.Event()
+    evict_completed = False
+
+    class _FailingResetDriver:
+        async def enter_tenant_scope(self, tenant_value: str, config: TenantScopeConfig) -> object:
+            _ = (tenant_value, config)
+            return None
+
+        async def exit_tenant_scope(self, config: TenantScopeConfig) -> object:
+            _ = config
+            raise RuntimeError("reset failed")
+
+        async def evict_connection(self) -> object:
+            nonlocal evict_completed
+            evict_started.set()
+            await allow_evict_finish.wait()
+            evict_completed = True
+            return None
+
+    async def _run_scope() -> None:
+        async with AsyncTenantConnectionScope(_FailingResetDriver(), "tenant-b"):
+            entered.set()
+            await asyncio.Event().wait()
+
+    task = asyncio.create_task(_run_scope())
+    await entered.wait()
+    task.cancel()
+    await evict_started.wait()
+    task.cancel()
+    allow_evict_finish.set()
+    with pytest.raises(RuntimeError, match="reset failed") as exc_info:
+        await task
+    assert isinstance(exc_info.value.__cause__, asyncio.CancelledError)
+    assert evict_completed is True

@@ -1715,3 +1715,99 @@ async def test_postgres_pinned_and_unleased_cursor_contracts(
         assert broker.stats().total_released == 1
     finally:
         await settle(mode, driver.close())
+
+
+async def test_async_postgres_driver_isolates_tx_savepoint_and_tenant_state_per_task() -> None:
+    """Two concurrent tasks sharing one AsyncPostgreSQLDriver never observe each other's tx or tenant state."""
+
+    class _MultiSessionAsyncPool(FakeAsyncPostgresPool):
+        async def acquire(self) -> Any:
+            client = FakeAsyncPostgresClient(FakePostgresCluster(), release_hook=self._release_client)
+            self.active.append(client)
+            return client
+
+    cluster = FakePostgresCluster()
+    pool = _MultiSessionAsyncPool(cluster)
+    driver = AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool)
+    cfg = TenantScopeConfig(setting_name="app.tenant_id")
+
+    task_a_ready = asyncio.Event()
+    task_b_checked_tx_free = asyncio.Event()
+    task_b_in_tx = asyncio.Event()
+    release_all = asyncio.Event()
+
+    observed: dict[str, Any] = {}
+
+    async def worker_a() -> None:
+        async with AsyncTenantConnectionScope(driver, "tenant-a", cfg):
+            tenant_conn_a = driver._tenant_conn
+            assert tenant_conn_a is not None
+            await driver.begin()
+            sp_a = await driver.savepoint()
+            observed["a_tx_conn"] = driver._tx_conn
+            observed["a_tenant_conn"] = tenant_conn_a
+            observed["a_savepoints"] = list(driver._savepoint_tokens)
+            observed["a_context"] = dict(driver._session_context)
+            task_a_ready.set()
+            await asyncio.wait_for(release_all.wait(), timeout=5.0)
+            assert driver.in_transaction is True
+            assert driver._tx_conn is tenant_conn_a
+            assert driver._session_context == {"app.tenant_id": "tenant-a"}
+            assert driver._savepoint_tokens == [sp_a]
+            await driver.release_savepoint(sp_a)
+            await driver.commit()
+
+    async def worker_b() -> None:
+        await asyncio.wait_for(task_a_ready.wait(), timeout=5.0)
+        assert driver.in_transaction is False
+        assert driver._tx_conn is None
+        assert driver._tenant_conn is None
+        assert driver._state_var.get() is None
+        async with AsyncTenantConnectionScope(driver, "tenant-b", cfg):
+            tenant_conn_b = driver._tenant_conn
+            assert tenant_conn_b is not None
+            assert driver.in_transaction is False
+            assert driver._tx_conn is None
+            assert driver._session_context == {"app.tenant_id": "tenant-b"}
+            task_b_checked_tx_free.set()
+            await driver.begin()
+            sp_b = await driver.savepoint()
+            observed["b_tx_conn"] = driver._tx_conn
+            observed["b_tenant_conn"] = tenant_conn_b
+            observed["b_savepoints"] = list(driver._savepoint_tokens)
+            observed["b_context"] = dict(driver._session_context)
+            task_b_in_tx.set()
+            await asyncio.wait_for(release_all.wait(), timeout=5.0)
+            assert driver.in_transaction is True
+            assert driver._tx_conn is tenant_conn_b
+            assert driver._session_context == {"app.tenant_id": "tenant-b"}
+            assert driver._savepoint_tokens == [sp_b]
+            await driver.release_savepoint(sp_b)
+            await driver.commit()
+
+    async def read_only_worker() -> None:
+        await asyncio.wait_for(task_b_in_tx.wait(), timeout=5.0)
+        assert driver.in_transaction is False
+        assert driver._state_var.get() is None
+        assert await driver.select_value("SELECT 1") == 1
+        assert driver._state_var.get() is None
+
+    try:
+        t_a = asyncio.create_task(worker_a())
+        t_b = asyncio.create_task(worker_b())
+        t_ro = asyncio.create_task(read_only_worker())
+        await asyncio.wait_for(task_b_checked_tx_free.wait(), timeout=5.0)
+        await asyncio.wait_for(t_ro, timeout=5.0)
+        release_all.set()
+        await asyncio.wait_for(asyncio.gather(t_a, t_b), timeout=5.0)
+
+        assert observed["a_tx_conn"] is not observed["b_tx_conn"]
+        assert observed["a_tenant_conn"] is not observed["b_tenant_conn"]
+        assert observed["a_context"] == {"app.tenant_id": "tenant-a"}
+        assert observed["b_context"] == {"app.tenant_id": "tenant-b"}
+        assert observed["a_savepoints"] == [1]
+        assert observed["b_savepoints"] == [1]
+        assert len(pool.active) == 0
+    finally:
+        await driver.close()
+        assert driver._state_var.get() is None

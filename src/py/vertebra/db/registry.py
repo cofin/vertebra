@@ -8,6 +8,7 @@ import logging
 import os
 import secrets
 import threading
+import weakref
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast, overload
 from urllib.parse import urlparse
@@ -188,8 +189,10 @@ class DatabaseRegistry:
         "_drivers",
         "_key_locks",
         "_lock",
+        "_loop_key_locks",
         "_pool_routes",
         "_shared_async_drivers",
+        "_shared_async_drivers_no_loop",
         "_shared_dialers",
         "_shared_sync_drivers",
         "_sync_drivers",
@@ -217,12 +220,20 @@ class DatabaseRegistry:
         self._sync_drivers: dict[str, AnySyncDatabaseDriver] = {}
         self._pool_routes: dict[str, _RegistryPoolRoute] = {}
         self._shared_sync_drivers: dict[tuple[Any, ...], AnySyncDatabaseDriver] = {}
-        self._shared_async_drivers: dict[tuple[Any, ...], AnyDatabaseDriver] = {}
+        self._shared_async_drivers: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop,
+            dict[tuple[Any, ...], AnyDatabaseDriver],
+        ] = weakref.WeakKeyDictionary()
+        self._shared_async_drivers_no_loop: dict[tuple[Any, ...], AnyDatabaseDriver] = {}
         self._shared_dialers: dict[
             tuple[Any, ...],
             SyncCloudSQLDialer | AsyncCloudSQLDialer | SyncAlloyDBDialer | AsyncAlloyDBDialer,
         ] = {}
         self._key_locks: dict[tuple[Any, ...], threading.Lock] = {}
+        self._loop_key_locks: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop,
+            dict[tuple[Any, ...], threading.Lock],
+        ] = weakref.WeakKeyDictionary()
         self._broker = resolved_broker
         self._broker_host = resolved_host
         self._lock = threading.RLock()
@@ -446,12 +457,16 @@ class DatabaseRegistry:
                 if role == "primary" and replica_name is None
                 else self.resolve_pool_route(name, role=role, replica_name=replica_name)
             )
-            if target in self._drivers:
-                return self._drivers[target]
+            cached = self._drivers.get(target)
+            if cached is not None:
+                return cached
             config = self.get_config(target)
-            driver = self._build_async_driver(config)
-            self._drivers[target] = driver
-            return driver
+        return self._get_or_create_shared(
+            self._drivers,
+            target,
+            ("alias_async", target),
+            lambda: self._build_async_driver(config),
+        )
 
     def get_sync_driver(
         self,
@@ -467,12 +482,16 @@ class DatabaseRegistry:
                 if role == "primary" and replica_name is None
                 else self.resolve_pool_route(name, role=role, replica_name=replica_name)
             )
-            if target in self._sync_drivers:
-                return self._sync_drivers[target]
+            cached = self._sync_drivers.get(target)
+            if cached is not None:
+                return cached
             config = self.get_config(target)
-            driver = self._build_sync_driver(config)
-            self._sync_drivers[target] = driver
-            return driver
+        return self._get_or_create_shared(
+            self._sync_drivers,
+            target,
+            ("alias_sync", target),
+            lambda: self._build_sync_driver(config),
+        )
 
     async def aclose(self) -> None:
         """Snapshot and clear cached alias drivers under the lock, then close them outside the lock."""
@@ -550,16 +569,33 @@ class DatabaseRegistry:
         base_key = config.pool_key()
         if base_key is None:
             return self._build_async_driver(config)
-        loop_id = 0
+        loop: asyncio.AbstractEventLoop | None = None
         with contextlib.suppress(RuntimeError):
-            loop_id = id(asyncio.get_running_loop())
-        key = (*base_key, loop_id)
+            loop = asyncio.get_running_loop()
+        if loop is None:
+            return self._get_or_create_shared(
+                self._shared_async_drivers_no_loop,
+                base_key,
+                ("async_no_loop", *base_key),
+                lambda: self._build_async_driver(config),
+                is_alive=self._is_driver_open,
+            )
+        with self._lock:
+            loop_cache = self._shared_async_drivers.get(loop)
+            if loop_cache is None:
+                loop_cache = {}
+                self._shared_async_drivers[loop] = loop_cache
+            loop_locks = self._loop_key_locks.get(loop)
+            if loop_locks is None:
+                loop_locks = {}
+                self._loop_key_locks[loop] = loop_locks
         return self._get_or_create_shared(
-            self._shared_async_drivers,
-            key,
-            ("async", *key),
+            loop_cache,
+            base_key,
+            base_key,
             lambda: self._build_async_driver(config),
             is_alive=self._is_driver_open,
+            key_locks=loop_locks,
         )
 
     def get_shared_sync_driver(
@@ -586,21 +622,23 @@ class DatabaseRegistry:
         """Return True when a cached driver has not been marked closed."""
         return not getattr(driver, "_closed", False) and not getattr(driver, "closed", False)
 
-    def _get_or_create_shared[T](
+    def _get_or_create_shared[K, T](
         self,
-        cache: dict[tuple[Any, ...], T],
-        key: tuple[Any, ...],
+        cache: dict[K, T],
+        key: K,
         lock_key: tuple[Any, ...],
         builder: "Callable[[], T]",
         *,
         is_alive: "Callable[[T], bool] | None" = None,
+        key_locks: dict[tuple[Any, ...], threading.Lock] | None = None,
     ) -> T:
         """Lookup or construct a shared registry entry under a per-key lock without blocking warm reads."""
+        locks = self._key_locks if key_locks is None else key_locks
         with self._lock:
             cached = cache.get(key)
             if cached is not None and (is_alive is None or is_alive(cached)):
                 return cached
-            key_lock = self._key_locks.setdefault(lock_key, threading.Lock())
+            key_lock = locks.setdefault(lock_key, threading.Lock())
         with key_lock:
             with self._lock:
                 cached = cache.get(key)
@@ -658,7 +696,11 @@ class DatabaseRegistry:
             try:
                 return LeaseBroker.open_named(name)
             except _BROKER_ATTACH_ERRORS:
-                broker, _ = LeaseBroker.open_or_create_named(name, pool_size, max_overflow)
+                try:
+                    broker, _ = LeaseBroker.open_or_create_named(name, pool_size, max_overflow)
+                except _BROKER_ATTACH_ERRORS as exc:
+                    _logger.warning("shared-memory broker %s unavailable, pools stay per process: %s", name, exc)
+                    return LeaseBroker(pool_size=pool_size, max_overflow=max_overflow)
                 return broker
         name = f"/vtb-pool-{os.getpid()}-{secrets.token_hex(3)}"
         try:

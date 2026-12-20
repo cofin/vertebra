@@ -17,6 +17,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from operator import attrgetter
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, cast
 
@@ -96,6 +97,31 @@ _EXECUTE_DML = attrgetter("execute_dml")
 _U32_MAX = 0xFFFF_FFFF
 
 
+class _PGSessionState[ClientT]:
+    """Per-context mutable PostgreSQL transaction, savepoint, and tenant session state."""
+
+    __slots__ = (
+        "active_client",
+        "in_transaction",
+        "next_savepoint_token",
+        "savepoint_tokens",
+        "session_context",
+        "tenant_conn",
+        "tx_conn",
+        "tx_owns_conn",
+    )
+
+    def __init__(self) -> None:
+        self.in_transaction: bool = False
+        self.tx_conn: ClientT | None = None
+        self.tx_owns_conn: bool = False
+        self.tenant_conn: ClientT | None = None
+        self.active_client: ClientT | None = None
+        self.savepoint_tokens: list[int] = []
+        self.next_savepoint_token: int = 0
+        self.session_context: dict[str, str] = {}
+
+
 class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
     """Shared configuration, codecs, state bookkeeping, and direct async event helpers for PostgreSQL drivers."""
 
@@ -104,23 +130,16 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
     dialect: ClassVar[str] = "postgres"
     dialect_tag: ClassVar[int] = POSTGRES_DIALECT_TAG
 
-    _active_client: ClientT | None
     _client_factory: Callable[..., Any] | None
     _dialer: Any
     _events: EventSessionRegistry
     _fast_pool: PoolT | None
-    _in_transaction: bool
     _lease_at_checkout: bool
-    _next_savepoint_token: int
     _owns_pool: bool
     _pool: PoolT | None
     _pool_token: str | None
     _pool_validated: bool
-    _savepoint_tokens: list[int]
-    _session_context: dict[str, str]
-    _tenant_conn: ClientT | None
-    _tx_conn: ClientT | None
-    _tx_owns_conn: bool
+    _state_var: ContextVar[_PGSessionState[ClientT] | None]
 
     def __init__(
         self,
@@ -146,14 +165,121 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
         object.__setattr__(self, "_dialer", dialer)
         object.__setattr__(self, "_client_factory", client_factory)
         object.__setattr__(self, "_events", EventSessionRegistry())
-        object.__setattr__(self, "_in_transaction", False)
-        object.__setattr__(self, "_tx_conn", None)
-        object.__setattr__(self, "_tx_owns_conn", False)
-        object.__setattr__(self, "_tenant_conn", None)
-        object.__setattr__(self, "_active_client", None)
-        object.__setattr__(self, "_savepoint_tokens", [])
-        object.__setattr__(self, "_next_savepoint_token", 0)
-        object.__setattr__(self, "_session_context", {})
+        object.__setattr__(self, "_state_var", ContextVar(f"_pg_session_state_{id(self)}", default=None))
+
+    def _ensure_session_state(self) -> _PGSessionState[ClientT]:
+        """Return or lazily allocate the current context's mutable session state container."""
+        state = self._state_var.get()
+        if state is None:
+            state = _PGSessionState()
+            self._state_var.set(state)
+        return state
+
+    @property
+    def _in_transaction(self) -> bool:
+        state = self._state_var.get()
+        return state.in_transaction if state is not None else False
+
+    @_in_transaction.setter
+    def _in_transaction(self, value: bool) -> None:
+        state = self._state_var.get()
+        if state is None:
+            if not value:
+                return
+            state = _PGSessionState()
+            self._state_var.set(state)
+        state.in_transaction = value
+
+    @property
+    def _tx_conn(self) -> ClientT | None:
+        state = self._state_var.get()
+        return state.tx_conn if state is not None else None
+
+    @_tx_conn.setter
+    def _tx_conn(self, value: ClientT | None) -> None:
+        state = self._state_var.get()
+        if state is None:
+            if value is None:
+                return
+            state = _PGSessionState()
+            self._state_var.set(state)
+        state.tx_conn = value
+
+    @property
+    def _tx_owns_conn(self) -> bool:
+        state = self._state_var.get()
+        return state.tx_owns_conn if state is not None else False
+
+    @_tx_owns_conn.setter
+    def _tx_owns_conn(self, value: bool) -> None:
+        state = self._state_var.get()
+        if state is None:
+            if not value:
+                return
+            state = _PGSessionState()
+            self._state_var.set(state)
+        state.tx_owns_conn = value
+
+    @property
+    def _tenant_conn(self) -> ClientT | None:
+        state = self._state_var.get()
+        return state.tenant_conn if state is not None else None
+
+    @_tenant_conn.setter
+    def _tenant_conn(self, value: ClientT | None) -> None:
+        state = self._state_var.get()
+        if state is None:
+            if value is None:
+                return
+            state = _PGSessionState()
+            self._state_var.set(state)
+        state.tenant_conn = value
+
+    @property
+    def _active_client(self) -> ClientT | None:
+        state = self._state_var.get()
+        return state.active_client if state is not None else None
+
+    @_active_client.setter
+    def _active_client(self, value: ClientT | None) -> None:
+        state = self._state_var.get()
+        if state is None:
+            if value is None:
+                return
+            state = _PGSessionState()
+            self._state_var.set(state)
+        state.active_client = value
+
+    @property
+    def _savepoint_tokens(self) -> list[int]:
+        return self._ensure_session_state().savepoint_tokens
+
+    @_savepoint_tokens.setter
+    def _savepoint_tokens(self, value: list[int]) -> None:
+        self._ensure_session_state().savepoint_tokens = value
+
+    @property
+    def _next_savepoint_token(self) -> int:
+        state = self._state_var.get()
+        return state.next_savepoint_token if state is not None else 0
+
+    @_next_savepoint_token.setter
+    def _next_savepoint_token(self, value: int) -> None:
+        state = self._state_var.get()
+        if state is None:
+            if value == 0:
+                return
+            state = _PGSessionState()
+            self._state_var.set(state)
+        state.next_savepoint_token = value
+
+    @property
+    def _session_context(self) -> dict[str, str]:
+        return self._ensure_session_state().session_context
+
+    @_session_context.setter
+    def _session_context(self, value: dict[str, str]) -> None:
+        self._ensure_session_state().session_context = value
 
     @property
     def pool(self) -> PoolT | None:
@@ -214,7 +340,10 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
 
     def _native_cursor_if_available(self) -> Any | None:
         """Return a native cursor from an already-bound session or pool without opening network connections."""
-        target: Any = self._tx_conn or self._tenant_conn or self._pool
+        state = self._state_var.get()
+        target: Any = (state.tx_conn or state.tenant_conn) if state is not None else None
+        if target is None:
+            target = self._pool
         if target is None or type(target).__module__ != "vertebra.db.adapters.postgres._native":
             return None
         return target.cursor()
@@ -227,9 +356,9 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
 
     def _next_token(self) -> int:
         """Return the next monotonic numeric savepoint identifier."""
-        next_token = self._next_savepoint_token + 1
-        object.__setattr__(self, "_next_savepoint_token", next_token)
-        return next_token
+        state = self._ensure_session_state()
+        state.next_savepoint_token += 1
+        return state.next_savepoint_token
 
     async def _open_direct_async_client(self, *, feature: str) -> "AsyncPostgresClient":
         """Dial a dedicated non-pooled ``AsyncPostgresClient`` for event streaming."""
@@ -335,23 +464,16 @@ class SyncPostgreSQLDriver(
     """Synchronous PostgreSQL driver directly wrapping ``SyncPostgresPool`` and ``SyncPostgresClient``."""
 
     __slots__ = (
-        "_active_client",
         "_client_factory",
         "_dialer",
         "_events",
         "_fast_pool",
-        "_in_transaction",
         "_lease_at_checkout",
-        "_next_savepoint_token",
         "_owns_pool",
         "_pool",
         "_pool_token",
         "_pool_validated",
-        "_savepoint_tokens",
-        "_session_context",
-        "_tenant_conn",
-        "_tx_conn",
-        "_tx_owns_conn",
+        "_state_var",
     )
 
     def connect(self) -> "SyncPostgreSQLDriver":
@@ -384,12 +506,15 @@ class SyncPostgreSQLDriver(
 
     def commit(self) -> None:
         """Commit the active transaction and release its pinned pooled lease."""
-        self._savepoint_tokens.clear()
-        client = self._tx_conn
-        owns_conn = self._tx_owns_conn
-        self._tx_conn = None
-        self._tx_owns_conn = False
-        self._in_transaction = False
+        state = self._state_var.get()
+        if state is None:
+            return
+        state.savepoint_tokens.clear()
+        client = state.tx_conn
+        owns_conn = state.tx_owns_conn
+        state.tx_conn = None
+        state.tx_owns_conn = False
+        state.in_transaction = False
         if client is None:
             return
         try:
@@ -404,12 +529,15 @@ class SyncPostgreSQLDriver(
 
     def rollback(self) -> None:
         """Roll back the active transaction, evicting tainted sessions if rollback fails."""
-        self._savepoint_tokens.clear()
-        client = self._tx_conn
-        owns_conn = self._tx_owns_conn
-        self._tx_conn = None
-        self._tx_owns_conn = False
-        self._in_transaction = False
+        state = self._state_var.get()
+        if state is None:
+            return
+        state.savepoint_tokens.clear()
+        client = state.tx_conn
+        owns_conn = state.tx_owns_conn
+        state.tx_conn = None
+        state.tx_owns_conn = False
+        state.in_transaction = False
         if client is None:
             return
         try:
@@ -485,20 +613,23 @@ class SyncPostgreSQLDriver(
 
     def exit_tenant_scope(self, config: TenantScopeConfig = PostgreSQLCore.DEFAULT_TENANT_SCOPE) -> None:
         """Reset the tenant session setting, evicting the physical session on reset failure."""
+        state = self._state_var.get()
+        if state is None:
+            return
         sql, params = PostgreSQLCore.build_session_guc_sql(
             "",
             config,
-            is_local=self._tx_conn is not None,
+            is_local=state.tx_conn is not None,
         )
-        self._session_context.pop(params[0], None)
-        if self._tx_conn is not None:
+        state.session_context.pop(params[0], None)
+        if state.tx_conn is not None:
             try:
                 self.execute(sql, params)
             except BaseException:
                 self.evict_connection()
                 raise
             return
-        tenant_conn = self._tenant_conn
+        tenant_conn = state.tenant_conn
         if tenant_conn is None:
             return
         try:
@@ -506,13 +637,15 @@ class SyncPostgreSQLDriver(
         except BaseException:
             self.evict_connection()
             raise
-        if not self._session_context:
-            self._tenant_conn = None
+        if not state.session_context:
+            state.tenant_conn = None
             self._release_pooled_client(tenant_conn, evict=False)
 
     def evict_connection(self) -> None:
         """Clear session tenant context and discard any pinned physical connection."""
-        self._session_context.clear()
+        state = self._state_var.get()
+        if state is not None:
+            state.session_context.clear()
         self._evict_pinned_connections()
 
     def cancel(self) -> None:
@@ -538,6 +671,7 @@ class SyncPostgreSQLDriver(
                 _logger.debug("Sync PostgreSQL close rollback failed", exc_info=True)
                 tx_error = exc
         self._evict_pinned_connections()
+        self._state_var.set(None)
         try:
             self._close_events()
         except BaseException as exc:
@@ -1077,13 +1211,16 @@ class SyncPostgreSQLDriver(
 
     def _evict_pinned_connections(self) -> None:
         """Evict any pinned transaction or tenant-scoped session from the pool."""
-        tx_conn = self._tx_conn
-        tenant_conn = self._tenant_conn
-        self._tx_conn = None
-        self._tx_owns_conn = False
-        self._tenant_conn = None
-        self._in_transaction = False
-        self._savepoint_tokens.clear()
+        state = self._state_var.get()
+        if state is None:
+            return
+        tx_conn = state.tx_conn
+        tenant_conn = state.tenant_conn
+        state.tx_conn = None
+        state.tx_owns_conn = False
+        state.tenant_conn = None
+        state.in_transaction = False
+        state.savepoint_tokens.clear()
         if tx_conn is not None:
             with contextlib.suppress(Exception):
                 self._release_pooled_client(tx_conn, evict=True)
@@ -1117,7 +1254,10 @@ class SyncPostgreSQLDriver(
         parameter_oids = kwargs.pop("parameter_oids", None)
         annotated_sql = self._annotate_sql(sql, **kwargs)
         params: Sequence[Any] | Mapping[str, Any] = parameters or ()
-        target = self._tx_conn or self._tenant_conn or self._fast_pool
+        state = self._state_var.get()
+        target: Any = (state.tx_conn or state.tenant_conn) if state is not None else None
+        if target is None:
+            target = self._fast_pool
         if target is not None and options is None:
             return pick(target)(annotated_sql, params, parameter_oids=parameter_oids, timeout=timeout)
         if options is None:
@@ -1309,23 +1449,16 @@ class AsyncPostgreSQLDriver(
     """Asynchronous PostgreSQL driver directly wrapping ``AsyncPostgresPool`` and ``AsyncPostgresClient``."""
 
     __slots__ = (
-        "_active_client",
         "_client_factory",
         "_dialer",
         "_events",
         "_fast_pool",
-        "_in_transaction",
         "_lease_at_checkout",
-        "_next_savepoint_token",
         "_owns_pool",
         "_pool",
         "_pool_token",
         "_pool_validated",
-        "_savepoint_tokens",
-        "_session_context",
-        "_tenant_conn",
-        "_tx_conn",
-        "_tx_owns_conn",
+        "_state_var",
     )
 
     async def connect(self) -> "AsyncPostgreSQLDriver":
@@ -1358,12 +1491,15 @@ class AsyncPostgreSQLDriver(
 
     async def commit(self) -> None:
         """Commit the active async transaction and release its pinned pooled lease."""
-        self._savepoint_tokens.clear()
-        client = self._tx_conn
-        owns_conn = self._tx_owns_conn
-        self._tx_conn = None
-        self._tx_owns_conn = False
-        self._in_transaction = False
+        state = self._state_var.get()
+        if state is None:
+            return
+        state.savepoint_tokens.clear()
+        client = state.tx_conn
+        owns_conn = state.tx_owns_conn
+        state.tx_conn = None
+        state.tx_owns_conn = False
+        state.in_transaction = False
         if client is None:
             return
         try:
@@ -1378,12 +1514,15 @@ class AsyncPostgreSQLDriver(
 
     async def rollback(self) -> None:
         """Roll back the active async transaction, shielding eviction if cancelled or reset fails."""
-        self._savepoint_tokens.clear()
-        client = self._tx_conn
-        owns_conn = self._tx_owns_conn
-        self._tx_conn = None
-        self._tx_owns_conn = False
-        self._in_transaction = False
+        state = self._state_var.get()
+        if state is None:
+            return
+        state.savepoint_tokens.clear()
+        client = state.tx_conn
+        owns_conn = state.tx_owns_conn
+        state.tx_conn = None
+        state.tx_owns_conn = False
+        state.in_transaction = False
         if client is None:
             return
 
@@ -1463,20 +1602,23 @@ class AsyncPostgreSQLDriver(
 
     async def exit_tenant_scope(self, config: TenantScopeConfig = PostgreSQLCore.DEFAULT_TENANT_SCOPE) -> None:
         """Reset the tenant session setting asynchronously, evicting tainted connections on error."""
+        state = self._state_var.get()
+        if state is None:
+            return
         sql, params = PostgreSQLCore.build_session_guc_sql(
             "",
             config,
-            is_local=self._tx_conn is not None,
+            is_local=state.tx_conn is not None,
         )
-        self._session_context.pop(params[0], None)
-        if self._tx_conn is not None:
+        state.session_context.pop(params[0], None)
+        if state.tx_conn is not None:
             try:
                 await self.execute(sql, params)
             except BaseException:
                 await shield_cleanup(self.evict_connection())
                 raise
             return
-        tenant_conn = self._tenant_conn
+        tenant_conn = state.tenant_conn
         if tenant_conn is None:
             return
         try:
@@ -1484,13 +1626,15 @@ class AsyncPostgreSQLDriver(
         except BaseException:
             await shield_cleanup(self.evict_connection())
             raise
-        if not self._session_context:
-            self._tenant_conn = None
+        if not state.session_context:
+            state.tenant_conn = None
             await shield_cleanup(self._release_pooled_client(tenant_conn, evict=False))
 
     async def evict_connection(self) -> None:
         """Clear session tenant context and discard any pinned physical connection."""
-        self._session_context.clear()
+        state = self._state_var.get()
+        if state is not None:
+            state.session_context.clear()
         await shield_cleanup(self._evict_pinned_connections())
 
     async def cancel(self) -> None:
@@ -1519,6 +1663,7 @@ class AsyncPostgreSQLDriver(
                     _logger.debug("Async PostgreSQL close rollback failed", exc_info=True)
                     tx_error = exc
             await self._evict_pinned_connections()
+            self._state_var.set(None)
             try:
                 await self._events.close_all()
             except BaseException as exc:
@@ -2096,13 +2241,16 @@ class AsyncPostgreSQLDriver(
 
     async def _evict_pinned_connections(self) -> None:
         """Evict any pinned async transaction or tenant-scoped session from the pool."""
-        tx_conn = self._tx_conn
-        tenant_conn = self._tenant_conn
-        self._tx_conn = None
-        self._tx_owns_conn = False
-        self._tenant_conn = None
-        self._in_transaction = False
-        self._savepoint_tokens.clear()
+        state = self._state_var.get()
+        if state is None:
+            return
+        tx_conn = state.tx_conn
+        tenant_conn = state.tenant_conn
+        state.tx_conn = None
+        state.tx_owns_conn = False
+        state.tenant_conn = None
+        state.in_transaction = False
+        state.savepoint_tokens.clear()
         if tx_conn is not None:
             with contextlib.suppress(Exception):
                 await self._release_pooled_client(tx_conn, evict=True)
@@ -2123,7 +2271,10 @@ class AsyncPostgreSQLDriver(
         parameter_oids = kwargs.pop("parameter_oids", None)
         annotated_sql = self._annotate_sql(sql, **kwargs)
         params: Sequence[Any] | Mapping[str, Any] = parameters or ()
-        target = self._tx_conn or self._tenant_conn or self._fast_pool
+        state = self._state_var.get()
+        target: Any = (state.tx_conn or state.tenant_conn) if state is not None else None
+        if target is None:
+            target = self._fast_pool
         if target is not None and options is None:
             return pick(target)(annotated_sql, params, parameter_oids=parameter_oids, timeout=timeout)
         if options is None:

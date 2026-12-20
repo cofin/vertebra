@@ -1,9 +1,13 @@
 """Unit tests for DatabaseRegistry URL parsing, pool isolation, lazy exports, and shared SHM broker resolution."""
 
+import asyncio
+import gc
 import importlib
 import multiprocessing as mp
 import os
 import sys
+import threading
+import weakref
 from pathlib import Path
 from typing import Any, cast
 
@@ -804,3 +808,146 @@ def test_cdc_listen_notify_spill_and_logical_emit() -> None:
     assert hydrated.spilled is True
     assert hydrated.payload == large_payload
     assert len(bridge.replay_since(1)) == 1
+
+
+def test_database_registry_concurrent_get_driver_and_get_dialer_no_deadlock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent get_driver and get_dialer calls enforce single lock order with zero AB-BA deadlock."""
+    from vertebra.db import registry as registry_mod
+
+    reg = DatabaseRegistry()
+    csql_cfg = CloudSQLConfig(instance_connection_name="proj:us-central1:inst-race")
+    pg_cfg = PostgreSQLConfig(
+        dsn="postgresql://app@127.0.0.1:5432/db",
+        cloud_sql_instance="proj:us-central1:inst-race",
+    )
+    reg.register("csql_pg", pg_cfg)
+
+    orig_async_dialer = registry_mod.AsyncCloudSQLDialer
+    orig_sync_dialer = registry_mod.SyncCloudSQLDialer
+    barrier = threading.Barrier(2, timeout=5.0)
+    dialer_entered = threading.Event()
+
+    class _TracingAsyncDialer(orig_async_dialer):
+        def __init__(self, cfg: CloudSQLConfig) -> None:
+            dialer_entered.set()
+            super().__init__(cfg)
+
+    class _TracingSyncDialer(orig_sync_dialer):
+        def __init__(self, cfg: CloudSQLConfig) -> None:
+            super().__init__(cfg)
+
+    monkeypatch.setattr(registry_mod, "AsyncCloudSQLDialer", _TracingAsyncDialer)
+    monkeypatch.setattr(registry_mod, "SyncCloudSQLDialer", _TracingSyncDialer)
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _call_get_driver() -> tuple[Any, Any]:
+        barrier.wait()
+        return reg.get_driver("csql_pg"), reg.get_sync_driver("csql_pg")
+
+    def _call_get_dialer() -> tuple[Any, Any]:
+        barrier.wait()
+        return reg.get_dialer(csql_cfg, sync=False), reg.get_dialer(csql_cfg, sync=True)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        fut_driver = executor.submit(_call_get_driver)
+        fut_dialer = executor.submit(_call_get_dialer)
+        async_drv, sync_drv = fut_driver.result(timeout=5.0)
+        async_dlr, sync_dlr = fut_dialer.result(timeout=5.0)
+
+    assert dialer_entered.is_set()
+    assert isinstance(async_drv, AsyncPostgreSQLDriver)
+    assert isinstance(sync_drv, SyncPostgreSQLDriver)
+    assert isinstance(async_dlr, AsyncCloudSQLDialer)
+    assert isinstance(sync_dlr, SyncCloudSQLDialer)
+    assert async_drv.dialer is async_dlr
+    assert sync_drv.dialer is sync_dlr
+
+
+def test_database_registry_weak_loop_cache_evicts_closed_gc_loops(tmp_path: Path) -> None:
+    """Closing and garbage-collecting an event loop evicts its shared driver and lock map entries."""
+    reg = DatabaseRegistry()
+    cfg = SQLiteConfig(path=str(tmp_path / "loop_gc.db"))
+
+    async def _fetch() -> Any:
+        return reg.get_shared_driver(cfg)
+
+    loop1 = asyncio.new_event_loop()
+    loop1_ref = weakref.ref(loop1)
+    try:
+        drv1 = loop1.run_until_complete(_fetch())
+        assert loop1.run_until_complete(_fetch()) is drv1
+        assert len(reg._shared_async_drivers) == 1
+        assert len(reg._loop_key_locks) == 1
+        loop1.run_until_complete(drv1.close())
+    finally:
+        loop1.close()
+    del loop1
+    gc.collect()
+    assert loop1_ref() is None
+    assert len(reg._shared_async_drivers) == 0
+    assert len(reg._loop_key_locks) == 0
+
+    loop2 = asyncio.new_event_loop()
+    try:
+        drv2 = loop2.run_until_complete(_fetch())
+        assert drv2 is not drv1
+        loop2.run_until_complete(drv2.close())
+    finally:
+        loop2.close()
+
+
+def test_database_registry_default_broker_eperm_fallback(
+    clean_env: pytest.MonkeyPatch,
+) -> None:
+    """PermissionError in named SHM open/create falls back cleanly to an in-process LeaseBroker."""
+    from vertebra.db import registry as registry_mod
+
+    class _EpermLeaseBroker:
+        @staticmethod
+        def from_env() -> LeaseBroker | None:
+            return None
+
+        @staticmethod
+        def open_named(_name: str) -> LeaseBroker:
+            raise PermissionError(1, "Operation not permitted")
+
+        @staticmethod
+        def open_or_create_named(_name: str, _pool_size: int, _max_overflow: int) -> tuple[LeaseBroker, bool]:
+            raise PermissionError(1, "Operation not permitted")
+
+        def __new__(cls, *, pool_size: int = 32, max_overflow: int = 16) -> LeaseBroker:
+            return LeaseBroker(pool_size=pool_size, max_overflow=max_overflow)
+
+    clean_env.setattr(registry_mod, "LeaseBroker", _EpermLeaseBroker)
+    broker = DatabaseRegistry._resolve_default_broker(2, 0)
+    assert isinstance(broker, LeaseBroker)
+    grant = broker.try_acquire(os.getpid())
+    assert grant is not None
+    broker.release(grant.slot_index, grant.generation)
+
+    clean_env.setenv(BROKER_NAME_ENV, "/vtb-eperm-test")
+    broker2 = DatabaseRegistry._resolve_default_broker(2, 0)
+    assert isinstance(broker2, LeaseBroker)
+    grant2 = broker2.try_acquire(os.getpid())
+    assert grant2 is not None
+    broker2.release(grant2.slot_index, grant2.generation)
+
+
+def test_sqlspec_resolve_share_pool_memory_defaults() -> None:
+    """In-memory SQLSpec connection targets default share_pool to False unless explicitly enabled."""
+    from vertebra.extensions.sqlspec.driver.config import _AdapterLifecycleMixin
+
+    assert _AdapterLifecycleMixin._resolve_share_pool(None, {"database": ":memory:"}) is False
+    assert _AdapterLifecycleMixin._resolve_share_pool(None, {"path": ":memory:"}) is False
+    assert _AdapterLifecycleMixin._resolve_share_pool(None, {"database": "file::memory:"}) is False
+    assert _AdapterLifecycleMixin._resolve_share_pool(None, {"url": "file::memory:?cache=shared"}) is False
+    assert _AdapterLifecycleMixin._resolve_share_pool(None, {"url": "sqlite:///:memory:"}) is False
+    assert _AdapterLifecycleMixin._resolve_share_pool(None, {"dsn": "duckdb:///:memory:"}) is False
+
+    assert _AdapterLifecycleMixin._resolve_share_pool(True, {"database": ":memory:"}) is True
+    assert _AdapterLifecycleMixin._resolve_share_pool(None, {"database": ":memory:", "share_pool": True}) is True
+    assert _AdapterLifecycleMixin._resolve_share_pool(None, {"database": "/tmp/app.db"}) is True
+    assert _AdapterLifecycleMixin._resolve_share_pool(False, {"database": "/tmp/app.db"}) is False

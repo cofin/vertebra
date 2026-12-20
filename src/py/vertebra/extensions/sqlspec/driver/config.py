@@ -150,13 +150,30 @@ class _AdapterLifecycleMixin:
         return None
 
     @staticmethod
-    def _resolve_share_pool(share_pool: bool | None, raw_conn: Mapping[str, Any]) -> bool:
-        """Normalize `share_pool` from explicit argument, connection mapping, or default `True`."""
+    def _is_memory_connection_target(raw_conn: Mapping[str, Any]) -> bool:
+        """Return whether `raw_conn` targets an in-memory database such as `:memory:` or `file::memory:`."""
+        for key in ("database", "path", "url", "dsn", "conninfo", "connection_string"):
+            candidate = raw_conn.get(key)
+            if not isinstance(candidate, str):
+                continue
+            normalized = candidate.strip().lower()
+            if (
+                normalized == ":memory:"
+                or normalized.startswith("file::memory:")
+                or normalized.endswith(":memory:")
+                or "/:memory:" in normalized
+            ):
+                return True
+        return False
+
+    @classmethod
+    def _resolve_share_pool(cls, share_pool: bool | None, raw_conn: Mapping[str, Any]) -> bool:
+        """Normalize `share_pool`, defaulting `:memory:` targets to `False` unless explicitly enabled."""
         if share_pool is not None:
             return bool(share_pool)
         if "share_pool" in raw_conn:
             return bool(raw_conn["share_pool"])
-        return True
+        return not cls._is_memory_connection_target(raw_conn)
 
     @classmethod
     def _resolve_engine_config[ConfigT](
@@ -378,7 +395,12 @@ class _AdapterLifecycleMixin:
         """Remove a closed shared driver entry from the default `DatabaseRegistry` caches."""
         reg = DatabaseRegistry.default()
         with reg._lock:
-            for cache in (reg._shared_sync_drivers, reg._shared_async_drivers):
+            caches: list[dict[Any, Any]] = [
+                reg._shared_sync_drivers,
+                reg._shared_async_drivers_no_loop,
+                *reg._shared_async_drivers.values(),
+            ]
+            for cache in caches:
                 stale_keys = [cache_key for cache_key, cached in cache.items() if cached is native_driver]
                 for cache_key in stale_keys:
                     cache.pop(cache_key, None)
