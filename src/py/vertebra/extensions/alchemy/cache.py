@@ -61,16 +61,16 @@ __all__ = (
 )
 
 
-class SyncCacheRegion:
-    """Synchronous cache region implementing Advanced Alchemy's ``SyncCacheRegionProtocol``."""
+class _BaseCacheRegion[StoreT]:
+    """Shared expiration state and configuration for sync and async cache regions."""
 
     __slots__ = ("_expiration_time", "_store")
 
     _expiration_time: int
-    _store: SyncCacheStore
+    _store: StoreT
 
-    def __init__(self, store: SyncCacheStore, *, expiration_time: int = 3600) -> None:
-        """Initialize a synchronous cache region backed by ``store``."""
+    def __init__(self, store: StoreT, *, expiration_time: int = 3600) -> None:
+        """Initialize a cache region backed by ``store``."""
         self._store = store
         self._expiration_time = expiration_time
 
@@ -87,13 +87,21 @@ class SyncCacheRegion:
             self._expiration_time = expiration_time
         return self
 
+    def _ttl(self, expiration_time: int | None = None) -> float | None:
+        """Resolve effective store TTL seconds for ``expiration_time`` or the region default."""
+        return _normalize_ttl(self._expiration_time if expiration_time is None else expiration_time)
+
+
+class SyncCacheRegion(_BaseCacheRegion[SyncCacheStore]):
+    """Synchronous cache region implementing Advanced Alchemy's ``SyncCacheRegionProtocol``."""
+
+    __slots__ = ()
+
     def get(self, key: str, expiration_time: int | None = None) -> object:
         """Fetch and decode ``key``, returning upstream ``NO_VALUE`` on miss."""
         _ = expiration_time
         raw = self._store.get(key)
-        if raw is None:
-            return NO_VALUE
-        return decode_msgpack(raw)
+        return NO_VALUE if raw is None else decode_msgpack(raw)
 
     def get_or_create[T](
         self,
@@ -106,13 +114,12 @@ class SyncCacheRegion:
         if raw is not None:
             return cast("T", decode_msgpack(raw))
         value = creator()
-        resolved_expiration = self._expiration_time if expiration_time is None else expiration_time
-        self._store.set(key, encode_msgpack_bytes(value), ttl=_normalize_ttl(resolved_expiration))
+        self._store.set(key, encode_msgpack_bytes(value), ttl=self._ttl(expiration_time))
         return value
 
     def set(self, key: str, value: object) -> None:
         """Encode and store ``value`` under ``key`` using the region default TTL."""
-        self._store.set(key, encode_msgpack_bytes(value), ttl=_normalize_ttl(self._expiration_time))
+        self._store.set(key, encode_msgpack_bytes(value), ttl=self._ttl())
 
     def delete(self, key: str) -> None:
         """Remove ``key`` from the underlying store."""
@@ -123,39 +130,16 @@ class SyncCacheRegion:
         self._store.clear()
 
 
-class AsyncCacheRegion:
+class AsyncCacheRegion(_BaseCacheRegion[AsyncCacheStore]):
     """Asynchronous cache region implementing Advanced Alchemy's ``AsyncCacheRegionProtocol``."""
 
-    __slots__ = ("_expiration_time", "_store")
-
-    _expiration_time: int
-    _store: AsyncCacheStore
-
-    def __init__(self, store: AsyncCacheStore, *, expiration_time: int = 3600) -> None:
-        """Initialize an asynchronous cache region backed by ``store``."""
-        self._store = store
-        self._expiration_time = expiration_time
-
-    def configure(
-        self,
-        backend: str = "",
-        expiration_time: int | None = None,
-        arguments: Mapping[str, object] | None = None,
-        **kwargs: object,
-    ) -> Self:
-        """Update region expiration configuration and return ``self``."""
-        _ = (backend, arguments, kwargs)
-        if expiration_time is not None:
-            self._expiration_time = expiration_time
-        return self
+    __slots__ = ()
 
     async def get(self, key: str, expiration_time: int | None = None) -> object:
         """Asynchronously fetch and decode ``key``, returning upstream ``NO_VALUE`` on miss."""
         _ = expiration_time
         raw = await self._store.get(key)
-        if raw is None:
-            return NO_VALUE
-        return decode_msgpack(raw)
+        return NO_VALUE if raw is None else decode_msgpack(raw)
 
     async def get_or_create[T](
         self,
@@ -168,13 +152,12 @@ class AsyncCacheRegion:
         if raw is not None:
             return cast("T", decode_msgpack(raw))
         value = await creator()
-        resolved_expiration = self._expiration_time if expiration_time is None else expiration_time
-        await self._store.set(key, encode_msgpack_bytes(value), ttl=_normalize_ttl(resolved_expiration))
+        await self._store.set(key, encode_msgpack_bytes(value), ttl=self._ttl(expiration_time))
         return value
 
     async def set(self, key: str, value: object) -> None:
         """Asynchronously encode and store ``value`` under ``key`` using the region default TTL."""
-        await self._store.set(key, encode_msgpack_bytes(value), ttl=_normalize_ttl(self._expiration_time))
+        await self._store.set(key, encode_msgpack_bytes(value), ttl=self._ttl())
 
     async def delete(self, key: str) -> None:
         """Asynchronously remove ``key`` from the underlying store."""
@@ -231,19 +214,20 @@ def msgspec_model_deserializer[T](
 
     if schema_type is None:
         if isinstance(raw_obj, dict):
-            raw_dict = cast("dict[object, object]", raw_obj)
-            return {str(k): v for k, v in raw_dict.items() if k not in (_MODEL_KEY, _TABLE_KEY)}
+            parsed = _ensure_str_keys(cast("dict[object, object]", raw_obj), known_str=is_json)
+            parsed.pop(_MODEL_KEY, None)
+            parsed.pop(_TABLE_KEY, None)
+            return parsed
         return raw_obj
 
     if not isinstance(raw_obj, dict):
         return msgspec.convert(raw_obj, type=schema_type)
 
-    raw_mapping = cast("dict[object, object]", raw_obj)
-    parsed: dict[str, object] = {str(k): v for k, v in raw_mapping.items()}
+    parsed = _ensure_str_keys(cast("dict[object, object]", raw_obj), known_str=is_json)
     serialized_model = parsed.pop(_MODEL_KEY, None)
     parsed.pop(_TABLE_KEY, None)
 
-    if sa_inspect(schema_type, raiseerr=False) is not None:
+    if _mapped_model_columns(schema_type) is not None:
         if serialized_model and serialized_model != schema_type.__name__:
             msg = f"Cannot deserialize {serialized_model} data as {schema_type.__name__}"
             raise ValueError(msg)
@@ -260,44 +244,6 @@ class SchemaServiceMixin:
     """Mixin for Advanced Alchemy repository services accelerating ``to_schema`` via C-API vectorcall."""
 
     __slots__ = ()
-
-    @overload
-    def to_schema(
-        self,
-        data: "ModelOrRowMappingT",
-        *,
-        schema_type: None = None,
-        format: Literal["msgpack", "json"] = "msgpack",
-    ) -> "ModelOrRowMappingT": ...
-
-    @overload
-    def to_schema(
-        self,
-        data: "ModelProtocol | RowMapping | Row[*tuple[Any, ...]] | Mapping[str, object]",
-        *,
-        schema_type: "type[ModelDTOT]",
-        format: Literal["msgpack", "json"] = "msgpack",
-    ) -> "ModelDTOT": ...
-
-    @overload
-    def to_schema(
-        self,
-        data: "ModelOrRowMappingT",
-        total: int | None = None,
-        *,
-        schema_type: None = None,
-        format: Literal["msgpack", "json"] = "msgpack",
-    ) -> "ModelOrRowMappingT": ...
-
-    @overload
-    def to_schema(
-        self,
-        data: "ModelProtocol | RowMapping | Row[*tuple[Any, ...]] | Mapping[str, object]",
-        total: int | None = None,
-        *,
-        schema_type: "type[ModelDTOT]",
-        format: Literal["msgpack", "json"] = "msgpack",
-    ) -> "ModelDTOT": ...
 
     @overload
     def to_schema(
@@ -334,28 +280,11 @@ class SchemaServiceMixin:
     def to_schema(
         self,
         data: "Sequence[ModelOrRowMappingT]",
-        *,
-        schema_type: None = None,
-        format: Literal["msgpack", "json"] = "msgpack",
-    ) -> "OffsetPagination[ModelOrRowMappingT]": ...
-
-    @overload
-    def to_schema(
-        self,
-        data: "Sequence[ModelProtocol] | Sequence[RowMapping] | Sequence[Row[*tuple[Any, ...]]] | Sequence[Mapping[str, object]]",
-        *,
-        schema_type: "type[ModelDTOT]",
-        format: Literal["msgpack", "json"] = "msgpack",
-    ) -> "OffsetPagination[ModelDTOT]": ...
-
-    @overload
-    def to_schema(
-        self,
-        data: "Sequence[ModelOrRowMappingT]",
         total: int | None = None,
         filters: "Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None" = None,
         *,
         schema_type: None = None,
+        pagination_type: Literal["limit_offset"] | None = None,
         format: Literal["msgpack", "json"] = "msgpack",
     ) -> "OffsetPagination[ModelOrRowMappingT]": ...
 
@@ -367,6 +296,7 @@ class SchemaServiceMixin:
         filters: "Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None" = None,
         *,
         schema_type: "type[ModelDTOT]",
+        pagination_type: Literal["limit_offset"] | None = None,
         format: Literal["msgpack", "json"] = "msgpack",
     ) -> "OffsetPagination[ModelDTOT]": ...
 
@@ -397,30 +327,6 @@ class SchemaServiceMixin:
     @overload
     def to_schema(
         self,
-        data: "Sequence[ModelOrRowMappingT]",
-        total: int | None = None,
-        filters: "Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None" = None,
-        *,
-        schema_type: None = None,
-        pagination_type: Literal["limit_offset"],
-        format: Literal["msgpack", "json"] = "msgpack",
-    ) -> "OffsetPagination[ModelOrRowMappingT]": ...
-
-    @overload
-    def to_schema(
-        self,
-        data: "Sequence[ModelProtocol] | Sequence[RowMapping] | Sequence[Row[*tuple[Any, ...]]] | Sequence[Mapping[str, object]]",
-        total: int | None = None,
-        filters: "Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None" = None,
-        *,
-        schema_type: "type[ModelDTOT]",
-        pagination_type: Literal["limit_offset"],
-        format: Literal["msgpack", "json"] = "msgpack",
-    ) -> "OffsetPagination[ModelDTOT]": ...
-
-    @overload
-    def to_schema(
-        self,
         data: CursorPagination[Any],
         *,
         schema_type: "type[ModelDTOT]",
@@ -440,44 +346,18 @@ class SchemaServiceMixin:
         """Convert ORM model instance(s) into ``schema_type``, ``OffsetPagination``, or ``CursorPagination``."""
         _ = format
         if isinstance(data, CursorPagination):
-            if schema_type is None:
-                return cast("CursorPagination[ModelOrRowMappingT]", data)
-            projected_cursor_items = _project_sequence_items(self, list(data.items), schema_type)
-            return cast(
-                "CursorPagination[ModelDTOT]",
-                CursorPagination(
-                    items=projected_cursor_items,
-                    limit=data.limit,
-                    next_cursor=data.next_cursor,
-                    previous_cursor=data.previous_cursor,
-                    has_next=data.has_next,
-                    has_previous=data.has_previous,
-                ),
-            )
+            return _project_cursor_page(self, data, schema_type)
 
-        resolved_filters = filters if filters is not None else ()
         cursor_page = ResultConverter._to_cursor_page(
             cast("ResultConverter", self),
             data,
-            resolved_filters,
+            filters if filters is not None else (),
             None,
             pagination_type,
         )
         if cursor_page is not None:
-            if schema_type is None:
-                return cast("CursorPagination[ModelOrRowMappingT]", cursor_page)
-            projected_items = _project_sequence_items(self, list(cursor_page.items), schema_type)
-            return cast(
-                "CursorPagination[ModelDTOT]",
-                CursorPagination(
-                    items=projected_items,
-                    limit=cursor_page.limit,
-                    next_cursor=cursor_page.next_cursor,
-                    previous_cursor=cursor_page.previous_cursor,
-                    has_next=cursor_page.has_next,
-                    has_previous=cursor_page.has_previous,
-                ),
-            )
+            return _project_cursor_page(self, cursor_page, schema_type)
+
         if schema_type is None:
             if _is_batch_sequence(data):
                 return cast(
@@ -561,6 +441,7 @@ def create_cache_config(
 
 _MODEL_KEY = "__aa_model__"
 _TABLE_KEY = "__aa_table__"
+_PRIMITIVE_TYPES: Final[frozenset[type[Any]]] = frozenset((str, int, float, bool, bytes, type(None)))
 _EXT_UUID: Final[int] = 1
 _EXT_DATETIME: Final[int] = 2
 _EXT_DATE: Final[int] = 3
@@ -574,6 +455,13 @@ _EXT_TIMEDELTA: Final[int] = 10
 _MODEL_COLUMNS_CACHE_MAX_SIZE: Final[int] = 1024
 _MODEL_COLUMNS_CACHE_LOCK: Final[threading.Lock] = threading.Lock()
 _MODEL_COLUMNS_CACHE: dict[type[Any], tuple[str, str, tuple[str, ...]]] = {}
+
+
+def _ensure_str_keys(raw_mapping: dict[object, object], *, known_str: bool) -> dict[str, object]:
+    """Return ``raw_mapping`` without copying when keys are already ``str``."""
+    if known_str or all(type(k) is str for k in raw_mapping):
+        return cast("dict[str, object]", raw_mapping)
+    return {str(k): v for k, v in raw_mapping.items()}
 
 
 def _mapped_model_columns(model_cls: type[Any]) -> tuple[str, str, tuple[str, ...]] | None:
@@ -636,6 +524,27 @@ def _resolve_enum_type(target_path: str) -> type[enum.Enum]:
     return target
 
 
+def _decode_timedelta_parts(raw: object, label: str) -> dt.timedelta:
+    """Validate and construct a ``timedelta`` from a 3-integer sequence payload."""
+    if (
+        not isinstance(raw, list)
+        or len(raw) != 3
+        or not all(isinstance(part, int) and not isinstance(part, bool) for part in raw)
+    ):
+        msg = f"Invalid {label} payload: {raw!r}"
+        raise ValueError(msg)
+    return dt.timedelta(days=raw[0], seconds=raw[1], microseconds=raw[2])
+
+
+def _decode_enum_parts(raw: object, label: str, *, decode_val: Callable[[object], object] | None = None) -> enum.Enum:
+    """Validate and construct an ``Enum`` member from a ``[path, value]`` sequence payload."""
+    if not isinstance(raw, list) or len(raw) != 2 or not isinstance(raw[0], str):
+        msg = f"Invalid {label} payload: {raw!r}"
+        raise ValueError(msg)
+    enum_cls = _resolve_enum_type(raw[0])
+    return enum_cls(decode_val(raw[1]) if decode_val is not None else raw[1])
+
+
 def _msgpack_enc_hook(value: object) -> object:
     """Delegate unsupported MessagePack values to column Ext encoding or standard fallback."""
     encoded = _encode_msgpack_column_value(value)
@@ -646,6 +555,8 @@ def _msgpack_enc_hook(value: object) -> object:
 
 def _encode_msgpack_column_value(value: object) -> object:
     """Convert non-primitive column values into compact MessagePack ``Ext`` payloads."""
+    if type(value) in _PRIMITIVE_TYPES:
+        return value
     if isinstance(value, uuid.UUID):
         return msgspec.msgpack.Ext(_EXT_UUID, value.bytes)
     if isinstance(value, dt.datetime):
@@ -666,22 +577,11 @@ def _encode_msgpack_column_value(value: object) -> object:
     if isinstance(value, enum.Enum):
         cls = type(value)
         payload = (f"{cls.__module__}:{cls.__qualname__}", _encode_msgpack_column_value(value.value))
-        return msgspec.msgpack.Ext(
-            _EXT_ENUM,
-            msgspec.msgpack.encode(payload, enc_hook=_msgpack_enc_hook),
-        )
-    if isinstance(value, set):
+        return msgspec.msgpack.Ext(_EXT_ENUM, msgspec.msgpack.encode(payload, enc_hook=_msgpack_enc_hook))
+    if isinstance(value, (set, frozenset)):
+        ext_code = _EXT_SET if isinstance(value, set) else _EXT_FROZENSET
         items = [_encode_msgpack_column_value(item) for item in value]
-        return msgspec.msgpack.Ext(
-            _EXT_SET,
-            msgspec.msgpack.encode(items, enc_hook=_msgpack_enc_hook),
-        )
-    if isinstance(value, frozenset):
-        items = [_encode_msgpack_column_value(item) for item in value]
-        return msgspec.msgpack.Ext(
-            _EXT_FROZENSET,
-            msgspec.msgpack.encode(items, enc_hook=_msgpack_enc_hook),
-        )
+        return msgspec.msgpack.Ext(ext_code, msgspec.msgpack.encode(items, enc_hook=_msgpack_enc_hook))
     if isinstance(value, list):
         return [_encode_msgpack_column_value(item) for item in value]
     if isinstance(value, tuple):
@@ -691,55 +591,48 @@ def _encode_msgpack_column_value(value: object) -> object:
     return value
 
 
+_MSGPACK_SCALAR_DECODERS: Final[dict[int, Callable[[bytes], object]]] = {
+    _EXT_UUID: lambda b: uuid.UUID(bytes=b),
+    _EXT_DATETIME: lambda b: dt.datetime.fromisoformat(b.decode("ascii")),
+    _EXT_DATE: lambda b: dt.date.fromisoformat(b.decode("ascii")),
+    _EXT_TIME: lambda b: dt.time.fromisoformat(b.decode("ascii")),
+    _EXT_DECIMAL: lambda b: decimal.Decimal(b.decode("ascii")),
+    _EXT_PATH: lambda b: pathlib.Path(b.decode("utf-8")),
+}
+
+_JSON_SCALAR_DECODERS: Final[dict[str, Callable[[object], object]]] = {
+    "__vtb_uuid__": lambda v: uuid.UUID(str(v)),
+    "__vtb_dt__": lambda v: dt.datetime.fromisoformat(str(v)),
+    "__vtb_date__": lambda v: dt.date.fromisoformat(str(v)),
+    "__vtb_time__": lambda v: dt.time.fromisoformat(str(v)),
+    "__vtb_dec__": lambda v: decimal.Decimal(str(v)),
+    "__vtb_path__": lambda v: pathlib.Path(str(v)),
+}
+
+
 def _decode_msgpack_ext(code: int, data: memoryview) -> object:
     """Restore compact MessagePack ``Ext`` payloads back to Python domain types."""
-    if code == _EXT_UUID:
-        return uuid.UUID(bytes=bytes(data))
-    if code == _EXT_DATETIME:
-        return dt.datetime.fromisoformat(bytes(data).decode("ascii"))
-    if code == _EXT_DATE:
-        return dt.date.fromisoformat(bytes(data).decode("ascii"))
-    if code == _EXT_TIME:
-        return dt.time.fromisoformat(bytes(data).decode("ascii"))
+    if (scalar_decoder := _MSGPACK_SCALAR_DECODERS.get(code)) is not None:
+        return scalar_decoder(bytes(data))
     if code == _EXT_TIMEDELTA:
-        decoded_td = decode_msgpack(data)
-        if (
-            not isinstance(decoded_td, list)
-            or len(decoded_td) != 3
-            or not all(isinstance(part, int) and not isinstance(part, bool) for part in decoded_td)
-        ):
-            msg = f"Invalid MessagePack timedelta payload: {decoded_td!r}"
-            raise ValueError(msg)
-        return dt.timedelta(days=decoded_td[0], seconds=decoded_td[1], microseconds=decoded_td[2])
-    if code == _EXT_DECIMAL:
-        return decimal.Decimal(bytes(data).decode("ascii"))
-    if code == _EXT_SET:
+        return _decode_timedelta_parts(decode_msgpack(data), "MessagePack timedelta")
+    if code in (_EXT_SET, _EXT_FROZENSET):
         decoded_items = decode_msgpack(data, ext_hook=_decode_msgpack_ext)
         if not isinstance(decoded_items, list):
-            msg = f"Invalid MessagePack set payload: {decoded_items!r}"
+            kind = "set" if code == _EXT_SET else "frozenset"
+            msg = f"Invalid MessagePack {kind} payload: {decoded_items!r}"
             raise ValueError(msg)
-        return set(decoded_items)
-    if code == _EXT_FROZENSET:
-        decoded_items = decode_msgpack(data, ext_hook=_decode_msgpack_ext)
-        if not isinstance(decoded_items, list):
-            msg = f"Invalid MessagePack frozenset payload: {decoded_items!r}"
-            raise ValueError(msg)
-        return frozenset(decoded_items)
-    if code == _EXT_PATH:
-        return pathlib.Path(bytes(data).decode("utf-8"))
+        return set(decoded_items) if code == _EXT_SET else frozenset(decoded_items)
     if code == _EXT_ENUM:
-        decoded_enum = decode_msgpack(data, ext_hook=_decode_msgpack_ext)
-        if not isinstance(decoded_enum, list) or len(decoded_enum) != 2 or not isinstance(decoded_enum[0], str):
-            msg = f"Invalid MessagePack Enum payload: {decoded_enum!r}"
-            raise ValueError(msg)
-        enum_cls = _resolve_enum_type(decoded_enum[0])
-        return enum_cls(decoded_enum[1])
+        return _decode_enum_parts(decode_msgpack(data, ext_hook=_decode_msgpack_ext), "MessagePack Enum")
     msg = f"Unsupported MessagePack extension code: {code}"
     raise NotImplementedError(msg)
 
 
 def _encode_column_value(value: object) -> object:
     """Convert non-primitive column values into msgspec-serializable markers."""
+    if type(value) in _PRIMITIVE_TYPES:
+        return value
     if isinstance(value, uuid.UUID):
         return {"__vtb_uuid__": str(value)}
     if isinstance(value, dt.datetime):
@@ -756,19 +649,11 @@ def _encode_column_value(value: object) -> object:
         return {"__vtb_path__": os.fspath(value)}
     if isinstance(value, enum.Enum):
         cls = type(value)
-        return {
-            "__vtb_enum__": [
-                f"{cls.__module__}:{cls.__qualname__}",
-                _encode_column_value(value.value),
-            ]
-        }
-    if isinstance(value, set):
-        return {"__vtb_set__": [_encode_column_value(item) for item in value]}
-    if isinstance(value, frozenset):
-        return {"__vtb_frozenset__": [_encode_column_value(item) for item in value]}
-    if isinstance(value, list):
-        return [_encode_column_value(item) for item in value]
-    if isinstance(value, tuple):
+        return {"__vtb_enum__": [f"{cls.__module__}:{cls.__qualname__}", _encode_column_value(value.value)]}
+    if isinstance(value, (set, frozenset)):
+        marker = "__vtb_set__" if isinstance(value, set) else "__vtb_frozenset__"
+        return {marker: [_encode_column_value(item) for item in value]}
+    if isinstance(value, (list, tuple)):
         return [_encode_column_value(item) for item in value]
     if isinstance(value, dict):
         return {k: _encode_column_value(v) for k, v in value.items()}
@@ -781,50 +666,40 @@ def _decode_column_value(value: object) -> object:
         return [_decode_column_value(item) for item in value]
     if isinstance(value, dict):
         if len(value) == 1:
-            typed_dict = cast("dict[str, object]", value)
-            if "__vtb_uuid__" in typed_dict:
-                return uuid.UUID(str(typed_dict["__vtb_uuid__"]))
-            if "__vtb_dt__" in typed_dict:
-                return dt.datetime.fromisoformat(str(typed_dict["__vtb_dt__"]))
-            if "__vtb_date__" in typed_dict:
-                return dt.date.fromisoformat(str(typed_dict["__vtb_date__"]))
-            if "__vtb_time__" in typed_dict:
-                return dt.time.fromisoformat(str(typed_dict["__vtb_time__"]))
-            if "__vtb_td__" in typed_dict:
-                raw_td = typed_dict["__vtb_td__"]
-                if (
-                    not isinstance(raw_td, list)
-                    or len(raw_td) != 3
-                    or not all(isinstance(part, int) and not isinstance(part, bool) for part in raw_td)
-                ):
-                    msg = f"Invalid timedelta marker payload: {raw_td!r}"
+            ((key, inner),) = cast("dict[str, object]", value).items()
+            if (scalar_decoder := _JSON_SCALAR_DECODERS.get(key)) is not None:
+                return scalar_decoder(inner)
+            if key == "__vtb_td__":
+                return _decode_timedelta_parts(inner, "timedelta marker")
+            if key == "__vtb_enum__":
+                return _decode_enum_parts(inner, "Enum marker", decode_val=_decode_column_value)
+            if key in ("__vtb_set__", "__vtb_frozenset__"):
+                if not isinstance(inner, list):
+                    kind = "set" if key == "__vtb_set__" else "frozenset"
+                    msg = f"Invalid {kind} marker payload: {inner!r}"
                     raise ValueError(msg)
-                return dt.timedelta(days=raw_td[0], seconds=raw_td[1], microseconds=raw_td[2])
-            if "__vtb_dec__" in typed_dict:
-                return decimal.Decimal(str(typed_dict["__vtb_dec__"]))
-            if "__vtb_path__" in typed_dict:
-                return pathlib.Path(str(typed_dict["__vtb_path__"]))
-            if "__vtb_enum__" in typed_dict:
-                raw_enum = typed_dict["__vtb_enum__"]
-                if not isinstance(raw_enum, list) or len(raw_enum) != 2 or not isinstance(raw_enum[0], str):
-                    msg = f"Invalid Enum marker payload: {raw_enum!r}"
-                    raise ValueError(msg)
-                enum_cls = _resolve_enum_type(raw_enum[0])
-                return enum_cls(_decode_column_value(raw_enum[1]))
-            if "__vtb_set__" in typed_dict:
-                raw_set = typed_dict["__vtb_set__"]
-                if not isinstance(raw_set, list):
-                    msg = f"Invalid set marker payload: {raw_set!r}"
-                    raise ValueError(msg)
-                return {_decode_column_value(item) for item in raw_set}
-            if "__vtb_frozenset__" in typed_dict:
-                raw_frozenset = typed_dict["__vtb_frozenset__"]
-                if not isinstance(raw_frozenset, list):
-                    msg = f"Invalid frozenset marker payload: {raw_frozenset!r}"
-                    raise ValueError(msg)
-                return frozenset(_decode_column_value(item) for item in raw_frozenset)
+                items = (_decode_column_value(item) for item in inner)
+                return set(items) if key == "__vtb_set__" else frozenset(items)
         return {k: _decode_column_value(v) for k, v in value.items()}
     return value
+
+
+def _project_cursor_page(
+    converter: object,
+    page: CursorPagination[Any],
+    schema_type: Any,
+) -> CursorPagination[Any]:
+    """Project cursor pagination items when ``schema_type`` is provided, otherwise return ``page``."""
+    if schema_type is None:
+        return page
+    return CursorPagination(
+        items=_project_sequence_items(converter, list(page.items), schema_type),
+        limit=page.limit,
+        next_cursor=page.next_cursor,
+        previous_cursor=page.previous_cursor,
+        has_next=page.has_next,
+        has_previous=page.has_previous,
+    )
 
 
 def _build_pagination[T](
@@ -834,14 +709,11 @@ def _build_pagination[T](
 ) -> OffsetPagination[T]:
     """Build an ``OffsetPagination`` using ``LimitOffsetFilter`` from ``filters`` and explicit ``total``."""
     limit_offset = find_filter(LimitOffsetFilter, filters=filters or ())
-    limit = limit_offset.limit if limit_offset is not None else len(items)
-    offset = limit_offset.offset if limit_offset is not None else 0
-    resolved_total = len(items) if total is None else total
     return OffsetPagination(
         items=items,
-        limit=limit,
-        offset=offset,
-        total=resolved_total,
+        limit=limit_offset.limit if limit_offset is not None else len(items),
+        offset=limit_offset.offset if limit_offset is not None else 0,
+        total=len(items) if total is None else total,
     )
 
 

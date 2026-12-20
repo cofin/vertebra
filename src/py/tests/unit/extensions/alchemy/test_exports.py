@@ -1450,3 +1450,71 @@ def test_normalize_alchemy_url_rejects_tls_downgrade_on_secure_schemes(
     """Verify normalize_alchemy_url raises ImproperConfigurationError when db2s:// or sybases:// disables TLS."""
     with pytest.raises(ImproperConfigurationError, match="require TLS"):
         normalize_alchemy_url(raw_url, is_async=is_async)
+
+
+async def test_async_session_broker_non_blocking_sync_transport_and_zero_alloc_in_use(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify AsyncSessionBroker offloads blocking SyncBrokerTransport acquire and uses active_lease_count in in_use."""
+    import asyncio
+    import threading
+    import time
+
+    transport = SyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=2000))
+    broker = AsyncSessionBroker(transport=transport, bind_key="nonblock")
+
+    def _forbid_metrics() -> Any:
+        msg = "in_use must not allocate BrokerMetrics via transport.metrics()"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(transport, "metrics", _forbid_metrics)
+
+    first_lease = await broker.acquire_lease()
+    assert broker.in_use == 1
+
+    loop_ticks = 0
+
+    async def _ticker() -> None:
+        nonlocal loop_ticks
+        for _ in range(5):
+            await asyncio.sleep(0.01)
+            loop_ticks += 1
+
+    async def _releaser() -> None:
+        await asyncio.sleep(0.04)
+        await broker.release_lease(first_lease)
+
+    async def _waiter() -> Any:
+        return await broker.acquire_lease()
+
+    waiter_task = asyncio.create_task(_waiter())
+    ticker_task = asyncio.create_task(_ticker())
+    releaser_task = asyncio.create_task(_releaser())
+    second_lease, _, _ = await asyncio.gather(waiter_task, ticker_task, releaser_task)
+    assert loop_ticks == 5
+    assert broker.in_use == 1
+    await broker.release_lease(second_lease)
+    assert broker.in_use == 0
+
+    main_tid = threading.get_ident()
+    rollback_tid: int | None = None
+    close_tid: int | None = None
+
+    class _BlockingSyncSession:
+        def rollback(self) -> None:
+            nonlocal rollback_tid
+            time.sleep(0.01)
+            rollback_tid = threading.get_ident()
+
+        def close(self) -> None:
+            nonlocal close_tid
+            time.sleep(0.01)
+            close_tid = threading.get_ident()
+
+    with pytest.raises(RuntimeError, match="boom"):
+        async with broker.provide_session(_BlockingSyncSession):
+            raise RuntimeError("boom")
+
+    assert rollback_tid is not None and rollback_tid != main_tid
+    assert close_tid is not None and close_tid != main_tid
+    assert broker.in_use == 0

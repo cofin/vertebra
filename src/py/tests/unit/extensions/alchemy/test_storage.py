@@ -612,3 +612,51 @@ def test_alchemy_object_store_backend_lifecycle_and_uri_prefix(tmp_path: Path) -
             await owned_async.exists_async("one.bin")
 
     asyncio.run(_run_async())
+
+
+async def test_alchemy_storage_save_object_async_offloads_path_and_sync_reader_io(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify save_object_async offloads Path stat/read/chunk I/O and sync readers via run_sync."""
+    import io
+    import threading
+
+    import vertebra.extensions.alchemy.storage as storage_mod
+
+    main_tid = threading.get_ident()
+    offloaded_tids: list[int] = []
+    orig_run_sync = storage_mod.run_sync
+
+    async def _tracking_run_sync(fn: Any, *args: Any) -> Any:
+        def _wrapped(*inner_args: Any) -> Any:
+            offloaded_tids.append(threading.get_ident())
+            return fn(*inner_args)
+
+        return await orig_run_sync(_wrapped, *args)
+
+    monkeypatch.setattr(storage_mod, "run_sync", _tracking_run_sync)
+
+    src_file = tmp_path / "payload.bin"
+    payload = b"vertebra-async-offload-bytes" * 4
+    src_file.write_bytes(payload)
+
+    async with AlchemyObjectStoreBackend(key="offload", fs="memory://") as backend:
+        small_obj = FileObject(backend="offload", filename="small.bin", content_type="application/octet-stream")
+        saved_small = await backend.save_object_async(small_obj, src_file, use_multipart=False, chunk_size=1024)
+        assert saved_small.size == len(payload)
+        assert saved_small.etag is not None
+        assert await backend.get_content_async(saved_small.path) == payload
+
+        stream_obj = FileObject(backend="offload", filename="stream.bin", content_type="application/octet-stream")
+        saved_stream = await backend.save_object_async(stream_obj, src_file, use_multipart=True, chunk_size=32)
+        assert saved_stream.size == len(payload)
+        assert await backend.get_content_async(saved_stream.path) == payload
+
+        reader_obj = FileObject(backend="offload", filename="reader.bin", content_type="application/octet-stream")
+        saved_reader = await backend.save_object_async(reader_obj, io.BytesIO(payload), chunk_size=32)
+        assert saved_reader.size == len(payload)
+        assert await backend.get_content_async(saved_reader.path) == payload
+
+    assert offloaded_tids
+    assert all(tid != main_tid for tid in offloaded_tids)

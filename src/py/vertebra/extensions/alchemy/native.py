@@ -3,21 +3,18 @@
 import copy
 import inspect
 import logging
-import threading
-from collections.abc import AsyncGenerator, Callable, Generator, MutableMapping, Sequence
-from typing import TYPE_CHECKING, Annotated, Any, cast, get_args, get_origin
+from collections.abc import Callable, Iterable, MutableMapping, Sequence
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast, get_args, get_origin
 
-from vertebra._vertebra import Request, Response
 from vertebra.extensions.alchemy.config import (
     AlchemyConfig,
     AsyncAlchemyConfig,
     SyncAlchemyConfig,
 )
 from vertebra.extensions.alchemy.exceptions import create_repository_exception_handler
-from vertebra.framework.di import Dependency, Provider
+from vertebra.framework.di import Dependency, DependencyKey, DIContext, DIRegistry, Provider
 from vertebra.framework.plugins import CLIPlugin, FieldDefinition, InitPlugin, OpenAPISchemaPlugin
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
-from vertebra.utils.concurrency import run_sync
 from vertebra.utils.module_loader import import_string
 from vertebra.utils.serializers import resolve_uuid_utils_type
 
@@ -30,7 +27,6 @@ try:
         CursorDefaults,
         finalize_async_session,
         finalize_sync_session,
-        finalize_sync_session_async,
         resolve_cursor_defaults,
     )
     from sqlalchemy import Engine
@@ -45,23 +41,75 @@ except ImportError as exc:
 if TYPE_CHECKING:
     from vertebra.framework.app import Vertebra
     from vertebra.framework.config import AppConfig
-    from vertebra.server.responses import _AsyncErrorStub
 
 __all__ = ("AlchemyPlugin",)
 
 logger = logging.getLogger(__name__)
 
+_ADAPT_COPY_ATTRS: tuple[str, ...] = ("session_config", "engine_config", "alembic_config")
+_ADAPT_DIRECT_ATTRS: tuple[str, ...] = (
+    "create_engine_callable",
+    "session_maker_class",
+    "session_maker",
+    "engine_instance",
+    "create_all",
+    "metadata",
+    "bind_key",
+    "enable_touch_updated_timestamp_listener",
+    "enable_file_object_listener",
+    "file_object_raise_on_error",
+    "cache_config",
+    "cache_manager",
+    "pagination_cursor_secret",
+    "pagination_cursor_ttl",
+    "pagination_cursor_encrypted",
+    "encryption_key",
+    "routing_config",
+)
+_ADAPT_OPTIONAL_ATTRS: tuple[str, ...] = (
+    "session_dependency_key",
+    "engine_dependency_key",
+    "engine_app_state_key",
+    "session_maker_app_state_key",
+    "set_default_exception_handler",
+)
+
+
+class _ActiveSessionHandle:
+    """Bind per-request SQLAlchemy session finalization to its owning DI scope."""
+
+    __slots__ = ("cfg", "session")
+
+    def __init__(self, cfg: AlchemyConfig, session: Any) -> None:
+        self.cfg = cfg
+        self.session = session
+
+    def close(self, scope: DIContext, exc: BaseException | None) -> None:
+        """Apply the request outcome and always close a synchronous session."""
+        should_commit = exc is None and self._should_commit(scope.response_status)
+        finalize_sync_session(self.session, should_commit=should_commit, logger=logger, close=True)
+
+    async def aclose(self, scope: DIContext, exc: BaseException | None) -> None:
+        """Apply the request outcome and always close an asynchronous session."""
+        should_commit = exc is None and self._should_commit(scope.response_status)
+        await finalize_async_session(self.session, should_commit=should_commit, logger=logger, close=True)
+
+    def _should_commit(self, status: int | None) -> bool:
+        """Standalone scopes have no HTTP status and commit on clean exit unless manual."""
+        if status is None:
+            return self.cfg.commit_mode != "manual"
+        return self.cfg.should_commit(status)
+
 
 class AlchemyPlugin(InitPlugin, CLIPlugin, OpenAPISchemaPlugin):
-    """Native Vertebra plugin wiring Advanced Alchemy configs, DI, session lifecycle, OpenAPI, and CLI."""
+    """Native Vertebra plugin wiring Advanced Alchemy configs, DI, route-scoped teardown, OpenAPI, and CLI."""
 
     __slots__ = (
-        "_active_sessions",
         "_app",
         "_app_state_fallback",
         "_configs",
         "_cursor_defaults",
-        "_lock",
+        "_session_dependency_keys",
     )
 
     def __init__(
@@ -83,8 +131,7 @@ class AlchemyPlugin(InitPlugin, CLIPlugin, OpenAPISchemaPlugin):
         _validate_multi_config(adapted)
         self._configs: tuple[AlchemyConfig, ...] = adapted
         self._cursor_defaults: CursorDefaults = resolve_cursor_defaults(self._configs)
-        self._lock: threading.Lock = threading.Lock()
-        self._active_sessions: tuple[dict[int, Any], ...] = tuple({} for _ in self._configs)
+        self._session_dependency_keys: frozenset[DependencyKey] = frozenset()
         self._app: Vertebra | None = None
         self._app_state_fallback: MutableMapping[str, Any] = {}
 
@@ -99,15 +146,13 @@ class AlchemyPlugin(InitPlugin, CLIPlugin, OpenAPISchemaPlugin):
         return self._cursor_defaults
 
     def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
-        """Register state, encoders, lifecycle hooks, DI providers, session hooks, and RFC 9457 handlers."""
+        """Register state, encoders, lifecycle hooks, DI providers, and RFC 9457 handlers."""
         self._app_state_fallback = app_config.state
         app_config.state["alchemy_plugin"] = self
         if self._bind_app not in app_config.on_app_ready:
             app_config.on_app_ready.append(self._bind_app)
 
-        aa_encoders = _build_aa_type_encoders()
-        app_config.type_encoders = {**aa_encoders, **app_config.type_encoders}
-
+        app_config.type_encoders = {**_build_aa_type_encoders(), **app_config.type_encoders}
         app_config.on_startup.append(self._startup)
         app_config.on_shutdown.append(self._shutdown)
 
@@ -116,6 +161,11 @@ class AlchemyPlugin(InitPlugin, CLIPlugin, OpenAPISchemaPlugin):
 
         configure_exc_handler = False
         fk_status_code = 409
+        session_keys: set[DependencyKey] = set()
+
+        def _register_session(key: DependencyKey, provider: Provider) -> None:
+            if app_config.dependencies.setdefault(key, provider) is provider:
+                session_keys.add(key)
 
         for idx, cfg in enumerate(self._configs):
             if cfg.set_default_exception_handler:
@@ -125,42 +175,24 @@ class AlchemyPlugin(InitPlugin, CLIPlugin, OpenAPISchemaPlugin):
 
             is_async = isinstance(cfg, AsyncAlchemyConfig)
             is_default_kind = idx == (default_async_idx if is_async else default_sync_idx)
-            active_bucket = self._active_sessions[idx]
 
-            engine_provider = _make_engine_provider(cfg)
-            app_config.dependencies.setdefault(cfg.engine_dependency_key, engine_provider)
+            app_config.dependencies.setdefault(cfg.engine_dependency_key, _make_engine_provider(cfg))
             if is_default_kind:
                 engine_type: type[Any] = AsyncEngine if is_async else Engine
                 app_config.dependencies.setdefault(
                     engine_type,
-                    _make_engine_type_alias(cfg.engine_dependency_key, engine_type),
+                    _make_type_alias(cfg.engine_dependency_key, engine_type, scope="app"),
                 )
 
-            session_provider = _make_session_provider(
-                cfg,
-                active_sessions=active_bucket,
-                lock=self._lock,
-            )
-            app_config.dependencies.setdefault(cfg.session_dependency_key, session_provider)
+            _register_session(cfg.session_dependency_key, _make_session_provider(cfg))
             if is_default_kind:
                 session_type: type[Any] = AsyncSession if is_async else Session
-                app_config.dependencies.setdefault(
+                _register_session(
                     session_type,
-                    _make_session_type_alias(cfg.session_dependency_key, session_type),
+                    _make_type_alias(cfg.session_dependency_key, session_type, scope="request"),
                 )
 
-            before_send_hook = _make_before_send_hook(
-                cfg,
-                active_sessions=active_bucket,
-                lock=self._lock,
-            )
-            after_exc_hook = _make_after_exception_hook(
-                cfg,
-                active_sessions=active_bucket,
-                lock=self._lock,
-            )
-            app_config.before_send.append(before_send_hook)
-            app_config.after_exception.append(after_exc_hook)
+        self._session_dependency_keys = frozenset(session_keys)
 
         if configure_exc_handler:
             app_config.exception_handlers.setdefault(
@@ -173,6 +205,34 @@ class AlchemyPlugin(InitPlugin, CLIPlugin, OpenAPISchemaPlugin):
             )
 
         return app_config
+
+    def route_requires_session_teardown(
+        self,
+        registry: DIRegistry | None,
+        direct_keys: Iterable[DependencyKey],
+        *,
+        has_di_context: bool = False,
+    ) -> bool:
+        """Check at startup whether a route can acquire an Alchemy session directly or through DI."""
+        if has_di_context:
+            return True
+        if registry is None:
+            return False
+        plans = registry.plans
+        pending = list(direct_keys)
+        visited: set[DependencyKey] = set()
+        while pending:
+            key = pending.pop()
+            if key in visited:
+                continue
+            visited.add(key)
+            plan = plans.get(key)
+            if plan is None:
+                continue
+            if key in self._session_dependency_keys or plan.is_subgraph_context_aware:
+                return True
+            pending.extend(dep_key for _, dep_key in plan.dep_params)
+        return False
 
     def is_plugin_supported_field(self, field_definition: Any) -> bool:
         """Return True when ``field_definition`` resolves to ``FileObject``."""
@@ -219,25 +279,8 @@ class AlchemyPlugin(InitPlugin, CLIPlugin, OpenAPISchemaPlugin):
                 cfg.startup(state)
 
     async def _shutdown(self) -> None:
-        """Roll back any lingering active sessions and dispose all configured engines."""
+        """Dispose all configured engines in reverse startup order."""
         state = self._resolve_state()
-        for idx, cfg in enumerate(self._configs):
-            bucket = self._active_sessions[idx]
-            with self._lock:
-                lingering = list(bucket.values())
-                bucket.clear()
-            for session in lingering:
-                if isinstance(cfg, AsyncAlchemyConfig):
-                    await finalize_async_session(session, should_commit=False, logger=logger, close=True)
-                else:
-                    await finalize_sync_session_async(
-                        session,
-                        should_commit=False,
-                        logger=logger,
-                        run_sync=run_sync,
-                        close=True,
-                    )
-
         for cfg in reversed(self._configs):
             if isinstance(cfg, AsyncAlchemyConfig):
                 await cfg.shutdown(state)
@@ -260,40 +303,14 @@ def _adapt_base_config(config: object) -> AlchemyConfig:
         )
         raise ImproperConfigurationError(msg)
 
-    has_routing = config.routing_config is not None
-    has_engine = config.engine_instance is not None
-    conn_str = None if (has_routing or has_engine) else config.connection_string
+    has_routing_or_engine = config.routing_config is not None or config.engine_instance is not None
     extra: dict[str, Any] = {
-        "create_engine_callable": config.create_engine_callable,
-        "session_config": copy.copy(config.session_config),
-        "session_maker_class": config.session_maker_class,
-        "connection_string": conn_str,
-        "engine_config": copy.copy(config.engine_config),
-        "session_maker": config.session_maker,
-        "engine_instance": config.engine_instance,
-        "create_all": config.create_all,
-        "metadata": config.metadata,
-        "bind_key": config.bind_key,
-        "enable_touch_updated_timestamp_listener": config.enable_touch_updated_timestamp_listener,
-        "enable_file_object_listener": config.enable_file_object_listener,
-        "file_object_raise_on_error": config.file_object_raise_on_error,
-        "cache_config": config.cache_config,
-        "cache_manager": config.cache_manager,
-        "pagination_cursor_secret": config.pagination_cursor_secret,
-        "pagination_cursor_ttl": config.pagination_cursor_ttl,
-        "pagination_cursor_encrypted": config.pagination_cursor_encrypted,
-        "encryption_key": config.encryption_key,
-        "alembic_config": copy.copy(config.alembic_config),
-        "routing_config": config.routing_config,
+        "connection_string": None if has_routing_or_engine else config.connection_string,
         "normalize_url": False,
+        **{attr: copy.copy(getattr(config, attr)) for attr in _ADAPT_COPY_ATTRS},
+        **{attr: getattr(config, attr) for attr in _ADAPT_DIRECT_ATTRS},
     }
-    for attr in (
-        "session_dependency_key",
-        "engine_dependency_key",
-        "engine_app_state_key",
-        "session_maker_app_state_key",
-        "set_default_exception_handler",
-    ):
+    for attr in _ADAPT_OPTIONAL_ATTRS:
         value = getattr(config, attr, None)
         if value is not None:
             extra[attr] = value
@@ -304,20 +321,10 @@ def _validate_multi_config(configs: tuple[AlchemyConfig, ...]) -> None:
     """Ensure multi-config registrations define unique dependency keys and bind keys."""
     if len(configs) <= 1:
         return
-    session_keys = {cfg.session_dependency_key for cfg in configs}
-    engine_keys = {cfg.engine_dependency_key for cfg in configs}
-    bind_keys = {cfg.bind_key for cfg in configs}
-    if len(session_keys) != len(configs):
-        msg = "When configuring multiple AlchemyPlugin configs, 'session_dependency_key' must be unique across all configs"
-        raise ImproperConfigurationError(msg)
-    if len(engine_keys) != len(configs):
-        msg = (
-            "When configuring multiple AlchemyPlugin configs, 'engine_dependency_key' must be unique across all configs"
-        )
-        raise ImproperConfigurationError(msg)
-    if len(bind_keys) != len(configs):
-        msg = "When configuring multiple AlchemyPlugin configs, 'bind_key' must be unique across all configs"
-        raise ImproperConfigurationError(msg)
+    for attr in ("session_dependency_key", "engine_dependency_key", "bind_key"):
+        if len({getattr(cfg, attr) for cfg in configs}) != len(configs):
+            msg = f"When configuring multiple AlchemyPlugin configs, '{attr}' must be unique across all configs"
+            raise ImproperConfigurationError(msg)
 
 
 def _select_default_index(configs: tuple[AlchemyConfig, ...], *, is_async: bool) -> int | None:
@@ -349,14 +356,10 @@ def _resolve_pgproto_uuid_type() -> type[Any] | None:
 
 def _build_aa_type_encoders() -> dict[Any, Callable[[Any], Any]]:
     """Build default Advanced Alchemy JSON type encoders."""
-    encoders: dict[Any, Callable[[Any], Any]] = {
-        FileObject: _encode_file_object,
-    }
-    uuid_utils_type = resolve_uuid_utils_type()
-    if uuid_utils_type is not None:
+    encoders: dict[Any, Callable[[Any], Any]] = {FileObject: _encode_file_object}
+    if (uuid_utils_type := resolve_uuid_utils_type()) is not None:
         encoders[uuid_utils_type] = str
-    pgproto_uuid_type = _resolve_pgproto_uuid_type()
-    if pgproto_uuid_type is not None:
+    if (pgproto_uuid_type := _resolve_pgproto_uuid_type()) is not None:
         encoders[pgproto_uuid_type] = str
     return encoders
 
@@ -378,72 +381,70 @@ def _make_engine_provider(cfg: AlchemyConfig) -> Provider:
     )
 
 
-def _make_engine_type_alias(engine_dependency_key: str, engine_type: type[Any]) -> Provider:
-    """Create an app-scoped type-keyed provider delegating to the named engine provider."""
-    annotation: Any = Annotated[engine_type, Dependency(key=engine_dependency_key)]
+def _make_type_alias(
+    dependency_key: str,
+    target_type: type[Any],
+    *,
+    scope: Literal["app", "request"],
+) -> Provider:
+    """Create a type-keyed DI provider delegating to ``dependency_key`` at ``scope``."""
+    annotation: Any = Annotated[target_type, Dependency(key=dependency_key)]
 
-    def _provide_engine_by_type(engine: Any) -> Any:
-        return engine
+    def _provide_by_type(value: Any) -> Any:
+        return value
 
     sig = inspect.Signature(
         parameters=[
             inspect.Parameter(
-                name="engine",
+                name="value",
                 kind=inspect.Parameter.POSITIONAL_OR_KEYWORD,
                 annotation=annotation,
             )
         ],
-        return_annotation=engine_type,
+        return_annotation=target_type,
     )
-    _provide_engine_by_type.__name__ = f"provide_{engine_type.__name__}"
-    _provide_engine_by_type.__annotations__ = {"engine": annotation, "return": engine_type}
+    _provide_by_type.__name__ = f"provide_{target_type.__name__}"
+    _provide_by_type.__annotations__ = {"value": annotation, "return": target_type}
     return Provider(
-        fn=_provide_engine_by_type,
-        key=engine_type,
-        scope="app",
+        fn=_provide_by_type,
+        key=target_type,
+        scope=scope,
         sync_to_thread=False,
         signature=sig,
-        return_type=engine_type,
+        return_type=target_type,
     )
 
 
-def _make_session_provider(
-    cfg: AlchemyConfig,
-    *,
-    active_sessions: dict[int, Any],
-    lock: threading.Lock,
-) -> Provider:
-    """Create a request-scoped dual HTTP and non-HTTP session generator provider for ``cfg``."""
+def _make_session_provider(cfg: AlchemyConfig) -> Provider:
+    """Create a request-scoped session provider using ADR-011 teardown and cached sessionmaker."""
+    cached_maker: Any = None
+    cached_source: Any = None
+
+    def _get_session_maker() -> Any:
+        nonlocal cached_maker, cached_source
+        current = cfg.session_maker
+        if current is not None:
+            if current is not cached_source:
+                cached_maker = current
+                cached_source = current
+            return cached_maker
+        if cached_maker is None or cached_source is not None:
+            cached_maker = cfg.create_session_maker()
+            cached_source = cfg.session_maker
+        return cached_maker
+
     if isinstance(cfg, AsyncAlchemyConfig):
 
-        async def _provide_async_session(
-            request: Request | None = None,
-        ) -> AsyncGenerator[AsyncSession, None]:
+        async def _provide_async_session(di_context: DIContext) -> AsyncSession:
             reset_routing_context()
-            session_maker = cfg.create_session_maker()
-            session = session_maker()
-            if request is None:
-                should_commit = cfg.commit_mode != "manual"
-                try:
-                    yield session
-                except BaseException:
-                    await finalize_async_session(session, should_commit=False, logger=logger, close=True)
-                    raise
-                else:
-                    await finalize_async_session(session, should_commit=should_commit, logger=logger, close=True)
-                return
-
-            req_id = request.request_id
-            with lock:
-                active_sessions[req_id] = session
+            session = _get_session_maker()()
             try:
-                yield session
+                handle = _ActiveSessionHandle(cfg, session)
+                di_context.add_teardown(handle.aclose, is_async=True)
             except BaseException:
-                with lock:
-                    tracked = active_sessions.pop(req_id, None)
-                if tracked is not None:
-                    await finalize_async_session(tracked, should_commit=False, logger=logger, close=True)
+                await finalize_async_session(session, should_commit=False, logger=logger, close=True)
                 raise
+            return cast("AsyncSession", session)
 
         _provide_async_session.__name__ = f"provide_{cfg.session_dependency_key}"
         return Provider(
@@ -453,34 +454,16 @@ def _make_session_provider(
             return_type=AsyncSession,
         )
 
-    def _provide_sync_session(
-        request: Request | None = None,
-    ) -> Generator[Session, None, None]:
+    def _provide_sync_session(di_context: DIContext) -> Session:
         reset_routing_context()
-        session_maker = cfg.create_session_maker()
-        session = session_maker()
-        if request is None:
-            should_commit = cfg.commit_mode != "manual"
-            try:
-                yield session
-            except BaseException:
-                finalize_sync_session(session, should_commit=False, logger=logger, close=True)
-                raise
-            else:
-                finalize_sync_session(session, should_commit=should_commit, logger=logger, close=True)
-            return
-
-        req_id = request.request_id
-        with lock:
-            active_sessions[req_id] = session
+        session = _get_session_maker()()
         try:
-            yield session
+            handle = _ActiveSessionHandle(cfg, session)
+            di_context.add_teardown(handle.close)
         except BaseException:
-            with lock:
-                tracked = active_sessions.pop(req_id, None)
-            if tracked is not None:
-                finalize_sync_session(tracked, should_commit=False, logger=logger, close=True)
+            finalize_sync_session(session, should_commit=False, logger=logger, close=True)
             raise
+        return cast("Session", session)
 
     _provide_sync_session.__name__ = f"provide_{cfg.session_dependency_key}"
     return Provider(
@@ -490,127 +473,6 @@ def _make_session_provider(
         sync_to_thread=False,
         return_type=Session,
     )
-
-
-def _make_session_type_alias(session_dependency_key: str, session_type: type[Any]) -> Provider:
-    """Create a request-scoped type-keyed provider delegating to the named session provider."""
-    annotation: Any = Annotated[session_type, Dependency(key=session_dependency_key)]
-
-    def _provide_session_by_type(session: Any) -> Any:
-        return session
-
-    sig = inspect.Signature(
-        parameters=[
-            inspect.Parameter(
-                name="session",
-                kind=inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                annotation=annotation,
-            )
-        ],
-        return_annotation=session_type,
-    )
-    _provide_session_by_type.__name__ = f"provide_{session_type.__name__}"
-    _provide_session_by_type.__annotations__ = {"session": annotation, "return": session_type}
-    return Provider(
-        fn=_provide_session_by_type,
-        key=session_type,
-        scope="request",
-        sync_to_thread=False,
-        signature=sig,
-        return_type=session_type,
-    )
-
-
-def _make_before_send_hook(
-    cfg: AlchemyConfig,
-    *,
-    active_sessions: dict[int, Any],
-    lock: threading.Lock,
-) -> "Callable[[Response, Request | _AsyncErrorStub], Any]":
-    """Create a before_send hook preserving same-thread finalization for sync sessions."""
-    is_async = isinstance(cfg, AsyncAlchemyConfig)
-
-    if is_async:
-
-        async def _before_send_async(response: Response, request: "Request | _AsyncErrorStub") -> Response:
-            req_id = request.request_id
-            with lock:
-                session = active_sessions.pop(req_id, None)
-            if session is None:
-                return response
-            status = int(getattr(response, "status", 200))
-            should_commit = cfg.should_commit(status)
-            await finalize_async_session(session, should_commit=should_commit, logger=logger, close=True)
-            return response
-
-        async def _on_direct_submit_async(request: "Request | _AsyncErrorStub", status_code: int) -> None:
-            req_id = request.request_id
-            with lock:
-                session = active_sessions.pop(req_id, None)
-            if session is None:
-                return
-            should_commit = cfg.should_commit(status_code)
-            await finalize_async_session(session, should_commit=should_commit, logger=logger, close=True)
-
-        cast("Any", _before_send_async).on_direct_submit = _on_direct_submit_async
-        return _before_send_async
-
-    def _before_send_sync(response: Response, request: "Request | _AsyncErrorStub") -> Response:
-        req_id = request.request_id
-        with lock:
-            session = active_sessions.pop(req_id, None)
-        if session is None:
-            return response
-        status = int(getattr(response, "status", 200))
-        should_commit = cfg.should_commit(status)
-        finalize_sync_session(session, should_commit=should_commit, logger=logger, close=True)
-        return response
-
-    def _on_direct_submit_sync(request: "Request | _AsyncErrorStub", status_code: int) -> None:
-        req_id = request.request_id
-        with lock:
-            session = active_sessions.pop(req_id, None)
-        if session is None:
-            return
-        should_commit = cfg.should_commit(status_code)
-        finalize_sync_session(session, should_commit=should_commit, logger=logger, close=True)
-
-    cast("Any", _before_send_sync).on_direct_submit = _on_direct_submit_sync
-    return _before_send_sync
-
-
-def _make_after_exception_hook(
-    cfg: AlchemyConfig,
-    *,
-    active_sessions: dict[int, Any],
-    lock: threading.Lock,
-) -> "Callable[[Exception, Request | _AsyncErrorStub], Any]":
-    """Create an after_exception hook rolling back and closing any un-finalized request session."""
-    is_async = isinstance(cfg, AsyncAlchemyConfig)
-
-    if is_async:
-
-        async def _after_exception_async(exc: Exception, request: "Request | _AsyncErrorStub") -> None:
-            _ = exc
-            req_id = request.request_id
-            with lock:
-                session = active_sessions.pop(req_id, None)
-            if session is None:
-                return
-            await finalize_async_session(session, should_commit=False, logger=logger, close=True)
-
-        return _after_exception_async
-
-    def _after_exception_sync(exc: Exception, request: "Request | _AsyncErrorStub") -> None:
-        _ = exc
-        req_id = request.request_id
-        with lock:
-            session = active_sessions.pop(req_id, None)
-        if session is None:
-            return
-        finalize_sync_session(session, should_commit=False, logger=logger, close=True)
-
-    return _after_exception_sync
 
 
 def _unwrap_field_type(field_definition: Any) -> Any:
