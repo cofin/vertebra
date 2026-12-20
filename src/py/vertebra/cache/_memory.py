@@ -122,7 +122,11 @@ class _MemoryState:
             if not self.capacity or (effective_ttl is not None and effective_ttl <= 0):
                 self.entries.pop(key, None)
                 return
-            expires_at, now = self._compute_expiry(effective_ttl, None)
+            if effective_ttl is None:
+                now = expires_at = None
+            else:
+                now = self.clock()
+                expires_at = now + effective_ttl
             existing = self.entries.get(key)
             if existing is not None:
                 existing.value = value

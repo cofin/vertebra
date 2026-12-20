@@ -275,16 +275,10 @@ class RequestParams:
                 return None
             ordered_field_names.append(field_name)
 
-        if (
-            self._dec_hook is None
-            and not self._cookie_decls
-            and not self._query_multi_decls
-            and len(param_keys) == len(self.canonical_declarations)
-        ):
-            decl_by_key = {decl.param_key: decl for decl in self.canonical_declarations}
-            ordered_decls = tuple(decl_by_key[key] for key in param_keys)
-            if all(_is_unconstrained_scalar_decl(decl) for decl in ordered_decls):
-                return _compile_scalar_positional_extractor(ordered_decls)
+        if self._dec_hook is None and len(param_keys) == len(self.canonical_declarations) == 1:
+            decl = self.canonical_declarations[0]
+            if _is_unconstrained_scalar_decl(decl):
+                return _compile_scalar_positional_extractor(decl)
 
         is_single = len(ordered_field_names) == 1
         field0 = ordered_field_names[0]
@@ -728,96 +722,48 @@ def _make_scalar_resolver(decl: "ParamDeclaration") -> Callable[[Any], Any]:
 
 
 def _compile_scalar_positional_extractor(
-    ordered_decls: "tuple[ParamDeclaration, ...]",
+    decl: "ParamDeclaration",
 ) -> "Callable[[Request, Mapping[str, Any]], tuple[Any, ...]]":
-    """Compile a specialized positional tuple extractor for unconstrained scalar path/query/header routes."""
-    if len(ordered_decls) == 1:
-        decl = ordered_decls[0]
-        loc = decl.location
-        wire_name = decl.wire_name
-        resolve = _make_scalar_resolver(decl)
+    """Extract one scalar directly, leaving multi-field conversion to msgspec."""
+    loc = decl.location
+    wire_name = decl.wire_name
+    resolve = _make_scalar_resolver(decl)
 
-        if loc == "path":
+    if loc == "path":
 
-            def _extract_single_path(
-                request: "Request",
-                path_map: "Mapping[str, Any]" = _EMPTY_MAPPING,
-            ) -> tuple[Any, ...]:
-                resolved_path: Mapping[str, Any] = path_map or request.path_params
-                return (resolve(resolved_path.get(wire_name, _MISSING)),)
+        def _extract_single_path(
+            request: "Request",
+            path_map: "Mapping[str, Any]" = _EMPTY_MAPPING,
+        ) -> tuple[Any, ...]:
+            resolved_path: Mapping[str, Any] = path_map or request.path_params
+            return (resolve(resolved_path.get(wire_name, _MISSING)),)
 
-            return _extract_single_path
+        return _extract_single_path
 
-        if loc == "query":
+    if loc == "query":
 
-            def _extract_single_query(
-                request: "Request",
-                _path_map: "Mapping[str, Any]" = _EMPTY_MAPPING,
-            ) -> tuple[Any, ...]:
-                raw_query = request.query
-                return (resolve(_parse_query_dict(raw_query).get(wire_name, _MISSING) if raw_query else _MISSING),)
-
-            return _extract_single_query
-
-        def _extract_single_header(
+        def _extract_single_query(
             request: "Request",
             _path_map: "Mapping[str, Any]" = _EMPTY_MAPPING,
         ) -> tuple[Any, ...]:
-            headers = request.headers
-            get_last = getattr(headers, "get_last", None)
-            if get_last is not None:
-                raw_val = get_last(wire_name)
-                return (resolve(_MISSING if raw_val is None else raw_val),)
-            values = headers.get_all(wire_name)
-            return (resolve(values[-1] if values else _MISSING),)
-
-        return _extract_single_header
-
-    specs = tuple((decl.location, decl.wire_name, _make_scalar_resolver(decl)) for decl in ordered_decls)
-    has_path = any(loc == "path" for loc, _, _ in specs)
-    has_query = any(loc == "query" for loc, _, _ in specs)
-    header_count = sum(1 for loc, _, _ in specs if loc == "header")
-    use_direct_headers = header_count <= _DIRECT_HEADER_LOOKUP_LIMIT
-
-    def _extract_multi_scalar(
-        request: "Request",
-        path_map: "Mapping[str, Any]" = _EMPTY_MAPPING,
-    ) -> tuple[Any, ...]:
-        resolved_path: Mapping[str, Any] = (path_map or request.path_params) if has_path else _EMPTY_MAPPING
-        if has_query:
             raw_query = request.query
-            query_dict: Mapping[str, str] = _parse_query_dict(raw_query) if raw_query else _EMPTY_MAPPING
-        else:
-            query_dict = _EMPTY_MAPPING
+            return (resolve(_parse_query_dict(raw_query).get(wire_name, _MISSING) if raw_query else _MISSING),)
 
-        headers: Any = None
-        get_last: Any = None
-        header_dict: Mapping[str, str] | None = None
-        if header_count:
-            headers = request.headers
-            if use_direct_headers:
-                get_last = getattr(headers, "get_last", None)
-            else:
-                header_dict = headers.as_dict()
+        return _extract_single_query
 
-        out: list[Any] = []
-        for loc, wire_name, resolve in specs:
-            if loc == "path":
-                val: Any = resolved_path.get(wire_name, _MISSING)
-            elif loc == "query":
-                val = query_dict.get(wire_name, _MISSING)
-            elif header_dict is not None:
-                val = header_dict.get(wire_name, _MISSING)
-            elif get_last is not None:
-                raw_val = get_last(wire_name)
-                val = _MISSING if raw_val is None else raw_val
-            else:
-                values = headers.get_all(wire_name)
-                val = values[-1] if values else _MISSING
-            out.append(resolve(val))
-        return tuple(out)
+    def _extract_single_header(
+        request: "Request",
+        _path_map: "Mapping[str, Any]" = _EMPTY_MAPPING,
+    ) -> tuple[Any, ...]:
+        headers = request.headers
+        get_last = getattr(headers, "get_last", None)
+        if get_last is not None:
+            raw_val = get_last(wire_name)
+            return (resolve(_MISSING if raw_val is None else raw_val),)
+        values = headers.get_all(wire_name)
+        return (resolve(values[-1] if values else _MISSING),)
 
-    return _extract_multi_scalar
+    return _extract_single_header
 
 
 def _merge_compatible_declarations(
@@ -1041,6 +987,9 @@ def _parse_query_dict(raw_query: str | None) -> dict[str, str]:
         return {}
     if "%" in qs or "+" in qs:
         return dict(parse_qsl(qs, keep_blank_values=True))
+    if "&" not in qs:
+        key, _, value = qs.partition("=")
+        return {key: value}
     result: dict[str, str] = {}
     for part in qs.split("&"):
         if part:

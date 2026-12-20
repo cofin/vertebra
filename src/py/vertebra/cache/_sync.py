@@ -807,7 +807,9 @@ class SyncCacheStore(_BaseCacheStore):
     def _bind_backend(self, backend: _SyncCacheBackend) -> None:
         self._backend = backend
         self._get = backend.get
-        self._set = backend.set
+        self._set = (
+            self._state.set if self._state is not None and isinstance(backend, _SyncMemoryBackend) else backend.set
+        )
 
 
 _logger = logging.getLogger(__name__)
