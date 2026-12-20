@@ -199,13 +199,14 @@ def test_ci_workflow_runs_integration_db_stage_in_parallel() -> None:
 
     stage2_paths = "src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings"
 
-    for job_name in ("canary-python", "test-python-matrix"):
+    for job_name, expected_count in (("canary-python", 1), ("test-python-matrix", 2)):
         steps: list[dict[str, Any]] = jobs[job_name]["steps"]
         stage2_lines = [
             line.strip() for step in steps for line in str(step.get("run", "")).splitlines() if stage2_paths in line
         ]
-        assert len(stage2_lines) == 1, f"Expected one Stage 2 integration pytest line in {job_name}"
-        line = stage2_lines[0]
-        assert "-n auto --dist loadscope" in line
-        if job_name == "canary-python":
-            assert "--cov --cov-append --cov-report=" in line
+        assert len(stage2_lines) == expected_count, (
+            f"Expected {expected_count} Stage 2 integration pytest line(s) in {job_name}"
+        )
+        for line in stage2_lines:
+            assert "-n auto --dist loadscope" in line
+        assert any("--cov --cov-append --cov-report=" in line for line in stage2_lines)

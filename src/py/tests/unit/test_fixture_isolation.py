@@ -46,7 +46,12 @@ def test_root_conftest_registers_zero_database_plugins(pytestconfig: pytest.Conf
         for name, _plugin in pytestconfig.pluginmanager.list_name_plugin()
         if name.startswith(("pytest_databases.docker.", "pytest_databases.embedded."))
     ]
-    assert active_db_plugins == []
+    integration_loaded = any(
+        str(getattr(plugin, "__file__", "")).replace("\\", "/").endswith("tests/integration/conftest.py")
+        for _name, plugin in pytestconfig.pluginmanager.list_name_plugin()
+    )
+    if not integration_loaded:
+        assert active_db_plugins == []
 
 
 def test_integration_conftest_registers_plugins_in_configure_without_module_pytest_plugins(

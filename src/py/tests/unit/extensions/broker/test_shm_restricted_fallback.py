@@ -317,8 +317,9 @@ def test_owner_named_segment_attach_errors_map_to_broker_attach_error(
         _make_fake_lease_broker_cls(open_or_create_fn=fail_open, probe_owner_pid_fn=lambda _name: None),
     )
 
+    shm_name = f"/vtb-denied-owner-{id(fail_open)}"
     with pytest.raises(BrokerAttachError, match="failed to attach owner broker segment"):
-        SyncBrokerTransport(BrokerConfig(role="owner", shm_name="/vtb-denied-owner"))
+        SyncBrokerTransport(BrokerConfig(role="owner", shm_name=shm_name))
 
 
 def test_owner_named_segment_collision_preserves_owner_pid_from_probe(
@@ -335,10 +336,11 @@ def test_owner_named_segment_collision_preserves_owner_pid_from_probe(
         _make_fake_lease_broker_cls(open_or_create_fn=fail_exists, probe_owner_pid_fn=lambda _name: 98765),
     )
 
+    shm_name = f"/vtb-busy-owner-{id(fail_exists)}"
     with pytest.raises(BrokerSegmentInUseError) as exc_info:
-        SyncBrokerTransport(BrokerConfig(role="owner", shm_name="/vtb-busy-owner"))
+        SyncBrokerTransport(BrokerConfig(role="owner", shm_name=shm_name))
 
-    assert exc_info.value.segment_name == "/vtb-busy-owner"
+    assert exc_info.value.segment_name == shm_name
     assert exc_info.value.owner_pid == 98765
 
 
@@ -356,10 +358,11 @@ def test_owner_named_segment_collision_parses_owner_pid_from_message(
         _make_fake_lease_broker_cls(open_or_create_fn=fail_in_use, probe_owner_pid_fn=lambda _name: None),
     )
 
+    shm_name = f"/vtb-msg-owner-{id(fail_in_use)}"
     with pytest.raises(BrokerSegmentInUseError) as exc_info:
-        AsyncBrokerTransport(BrokerConfig(role="owner", shm_name="/vtb-msg-owner"))
+        AsyncBrokerTransport(BrokerConfig(role="owner", shm_name=shm_name))
 
-    assert exc_info.value.segment_name == "/vtb-msg-owner"
+    assert exc_info.value.segment_name == shm_name
     assert exc_info.value.owner_pid == 54321
 
 
@@ -377,8 +380,9 @@ def test_worker_named_segment_attach_error_and_in_use_mapping(
         _make_fake_lease_broker_cls(open_named_fn=fail_not_found, probe_owner_pid_fn=lambda _name: 777),
     )
 
+    missing_name = f"/vtb-missing-worker-{id(fail_not_found)}"
     with pytest.raises(BrokerAttachError, match="worker failed to attach"):
-        SyncBrokerTransport(BrokerConfig(role="worker", shm_name="/vtb-missing-worker"))
+        SyncBrokerTransport(BrokerConfig(role="worker", shm_name=missing_name))
 
     def fail_busy(*_args: Any, **_kwargs: Any) -> Any:
         raise RuntimeError("size mismatch owner_pid=31337")
@@ -389,8 +393,9 @@ def test_worker_named_segment_attach_error_and_in_use_mapping(
         _make_fake_lease_broker_cls(open_named_fn=fail_busy, probe_owner_pid_fn=lambda _name: None),
     )
 
+    busy_name = f"/vtb-busy-worker-{id(fail_busy)}"
     with pytest.raises(BrokerSegmentInUseError) as exc_info:
-        AsyncBrokerTransport(BrokerConfig(role="worker", shm_name="/vtb-busy-worker"))
+        AsyncBrokerTransport(BrokerConfig(role="worker", shm_name=busy_name))
 
     assert exc_info.value.owner_pid == 31337
 
@@ -409,8 +414,10 @@ def test_named_segment_attach_success_paths(monkeypatch: pytest.MonkeyPatch) -> 
         ),
     )
 
-    owner_transport = SyncBrokerTransport(BrokerConfig(role="owner", shm_name="/vtb-ok-owner"))
-    worker_transport = AsyncBrokerTransport(BrokerConfig(role="worker", shm_name="/vtb-ok-worker"))
+    owner_name = f"/vtb-ok-owner-{id(fake_owner)}"
+    worker_name = f"/vtb-ok-worker-{id(fake_worker)}"
+    owner_transport = SyncBrokerTransport(BrokerConfig(role="owner", shm_name=owner_name))
+    worker_transport = AsyncBrokerTransport(BrokerConfig(role="worker", shm_name=worker_name))
 
     assert owner_transport.created is True
     assert owner_transport.owner_pid == 101
