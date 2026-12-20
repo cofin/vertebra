@@ -18,7 +18,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 /// Result of an SSR render call.
-#[pyclass(name = "SSRResult", immutable_type, from_py_object)]
+#[pyclass(name = "SSRResult", frozen, immutable_type, from_py_object)]
 #[derive(Clone, Debug)]
 pub struct SSRResult {
     /// Head tags emitted by the component (e.g. `<title>`, `<meta>`).
@@ -37,6 +37,21 @@ impl SSRResult {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RenderCacheKey {
+    component: Arc<str>,
+    page_json: Arc<str>,
+}
+
+impl RenderCacheKey {
+    fn new(component: &str, page_json: &str) -> Self {
+        Self {
+            component: Arc::from(component),
+            page_json: Arc::from(page_json),
+        }
+    }
+}
+
 /// Cached render entry with TTL tracking.
 #[derive(Clone)]
 struct CachedRender {
@@ -46,8 +61,8 @@ struct CachedRender {
 }
 
 struct BoundedRenderCache {
-    entries: HashMap<u64, CachedRender>,
-    order: VecDeque<u64>,
+    entries: HashMap<RenderCacheKey, CachedRender>,
+    order: VecDeque<RenderCacheKey>,
     capacity: usize,
     ttl: Duration,
 }
@@ -62,43 +77,55 @@ impl BoundedRenderCache {
         }
     }
 
-    fn get(&mut self, key: u64, generation: u64) -> Option<SSRResult> {
-        if let Some(entry) = self.entries.get(&key) {
+    fn get(&mut self, key: &RenderCacheKey, generation: u64) -> Option<SSRResult> {
+        if let Some(entry) = self.entries.get(key) {
             if entry.generation == generation && entry.created_at.elapsed() < self.ttl {
                 return Some(entry.result.clone());
             }
-            // Expired entry
-            self.entries.remove(&key);
+            self.entries.remove(key);
+            self.order.retain(|existing| existing != key);
         }
         None
     }
 
-    fn insert(&mut self, key: u64, result: SSRResult, generation: u64) {
-        if self.entries.len() >= self.capacity && !self.entries.contains_key(&key) {
-            // Evict expired first
-            let mut evicted = false;
-            let ttl = self.ttl;
-            self.entries.retain(|_, v| {
-                if !evicted && (v.generation != generation || v.created_at.elapsed() >= ttl) {
-                    evicted = true;
-                    false
-                } else {
-                    true
-                }
-            });
+    fn insert(&mut self, key: RenderCacheKey, result: SSRResult, generation: u64) {
+        if self.capacity == 0 {
+            return;
+        }
 
-            // If still full, evict oldest from queue
+        if self.entries.contains_key(&key) {
+            self.order.retain(|existing| existing != &key);
+            self.entries.insert(
+                key.clone(),
+                CachedRender {
+                    result,
+                    created_at: Instant::now(),
+                    generation,
+                },
+            );
+            self.order.push_back(key);
+            return;
+        }
+
+        if self.entries.len() >= self.capacity {
+            let ttl = self.ttl;
+            self.entries
+                .retain(|_, v| v.generation == generation && v.created_at.elapsed() < ttl);
+            self.order
+                .retain(|existing| self.entries.contains_key(existing));
+
             while self.entries.len() >= self.capacity {
                 if let Some(oldest_key) = self.order.pop_front() {
                     self.entries.remove(&oldest_key);
                 } else {
+                    self.entries.clear();
                     break;
                 }
             }
         }
 
         self.entries.insert(
-            key,
+            key.clone(),
             CachedRender {
                 result,
                 created_at: Instant::now(),
@@ -135,7 +162,7 @@ struct SsrSlot {
 }
 
 /// Pool of independent QuickJS runtimes and contexts for SSR rendering.
-#[pyclass(name = "SSRPool", immutable_type)]
+#[pyclass(name = "SSRPool", frozen, immutable_type)]
 pub struct SSRPool {
     bundle_path: PathBuf,
     bundle_source: RwLock<Arc<str>>,
@@ -281,7 +308,7 @@ impl SSRPool {
         let cache_key = self.cache_key(component, page_json);
 
         if let Ok(mut cache_guard) = self.cache.lock()
-            && let Some(res) = cache_guard.get(cache_key, current_gen)
+            && let Some(res) = cache_guard.get(&cache_key, current_gen)
         {
             return Ok(res);
         }
@@ -490,17 +517,8 @@ impl SSRPool {
         self.cache.lock().map(|c| c.len()).unwrap_or(0)
     }
 
-    fn cache_key(&self, component: &str, page_json: &str) -> u64 {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for byte in component
-            .bytes()
-            .chain(b":".iter().copied())
-            .chain(page_json.bytes())
-        {
-            hash ^= byte as u64;
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-        hash
+    fn cache_key(&self, component: &str, page_json: &str) -> RenderCacheKey {
+        RenderCacheKey::new(component, page_json)
     }
 }
 
@@ -508,8 +526,13 @@ impl SSRPool {
 impl SSRPool {
     #[new]
     #[pyo3(signature = (bundle_path, pool_size=4, timeout_ms=1000))]
-    fn py_new(bundle_path: &str, pool_size: usize, timeout_ms: u64) -> PyResult<Self> {
-        Ok(Self::new_with_timeout(bundle_path, pool_size, timeout_ms)?)
+    fn py_new(
+        py: Python<'_>,
+        bundle_path: &str,
+        pool_size: usize,
+        timeout_ms: u64,
+    ) -> PyResult<Self> {
+        Ok(py.detach(|| Self::new_with_timeout(bundle_path, pool_size, timeout_ms))?)
     }
 
     #[pyo3(name = "render")]
@@ -519,13 +542,13 @@ impl SSRPool {
     }
 
     #[pyo3(name = "invalidate")]
-    fn py_invalidate(&self) {
-        self.invalidate();
+    fn py_invalidate(&self, py: Python<'_>) {
+        py.detach(|| self.invalidate());
     }
 
     #[pyo3(name = "shutdown")]
-    fn py_shutdown(&self) {
-        self.shutdown();
+    fn py_shutdown(&self, py: Python<'_>) {
+        py.detach(|| self.shutdown());
     }
 
     #[getter]
@@ -876,5 +899,51 @@ mod tests {
             .render("Clean", "{}")
             .expect("Next render should rebuild a clean slot");
         assert_eq!(next.body, "orphan=undefined");
+    }
+
+    #[test]
+    fn test_bounded_render_cache_full_key_equality_and_bounded_order() {
+        let mut cache = BoundedRenderCache::new(4, Duration::from_secs(60));
+        let k1 = RenderCacheKey::new("a:b", "c");
+        let k2 = RenderCacheKey::new("a", "b:c");
+        assert_ne!(k1, k2);
+
+        cache.insert(k1.clone(), SSRResult::new(vec![], "first".to_string()), 0);
+        cache.insert(k2.clone(), SSRResult::new(vec![], "second".to_string()), 0);
+        assert_eq!(cache.get(&k1, 0).unwrap().body, "first");
+        assert_eq!(cache.get(&k2, 0).unwrap().body, "second");
+        assert_eq!(cache.order.len(), 2);
+
+        for i in 0..50 {
+            cache.insert(
+                k1.clone(),
+                SSRResult::new(vec![], format!("overwrite-{i}")),
+                0,
+            );
+            assert!(cache.order.len() <= cache.capacity);
+            assert_eq!(cache.order.len(), cache.entries.len());
+        }
+        assert_eq!(cache.get(&k1, 0).unwrap().body, "overwrite-49");
+
+        // Generation mismatch in get() removes from both entries and order.
+        assert!(cache.get(&k1, 1).is_none());
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.order.len(), 1);
+
+        // Stale-generation churn during insert() prunes order alongside entries.
+        for i in 0..32 {
+            let key = RenderCacheKey::new("Comp", &format!(r#"{{"i":{i}}}"#));
+            cache.insert(key, SSRResult::new(vec![], format!("body-{i}")), i as u64);
+            assert!(cache.order.len() <= cache.capacity);
+            assert_eq!(cache.order.len(), cache.entries.len());
+        }
+
+        // TTL expiry in get() removes from both entries and order.
+        let mut zero_ttl = BoundedRenderCache::new(2, Duration::ZERO);
+        let ek = RenderCacheKey::new("Expired", "{}");
+        zero_ttl.insert(ek.clone(), SSRResult::new(vec![], "gone".to_string()), 0);
+        assert!(zero_ttl.get(&ek, 0).is_none());
+        assert!(zero_ttl.entries.is_empty());
+        assert!(zero_ttl.order.is_empty());
     }
 }

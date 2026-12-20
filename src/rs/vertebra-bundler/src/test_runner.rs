@@ -641,7 +641,7 @@ const TEST_HARNESS_JS: &str = r#"
 "#;
 
 /// Outcome of a single JavaScript/TypeScript test case.
-#[pyclass(immutable_type, from_py_object)]
+#[pyclass(frozen, immutable_type, from_py_object)]
 #[derive(Clone, Debug)]
 pub struct JsTestCaseResult {
     /// Test case name.
@@ -706,7 +706,7 @@ impl JsTestCaseResult {
 }
 
 /// Aggregated execution result for a single test file.
-#[pyclass(immutable_type, from_py_object)]
+#[pyclass(frozen, immutable_type, from_py_object)]
 #[derive(Clone, Debug)]
 pub struct JsTestFileResult {
     /// Test file path.
@@ -771,7 +771,7 @@ impl JsTestFileResult {
 }
 
 /// Aggregated report across all executed JS/TS test files.
-#[pyclass(immutable_type, from_py_object)]
+#[pyclass(frozen, immutable_type, from_py_object)]
 #[derive(Clone, Debug)]
 pub struct JsTestReport {
     /// Per-file test results in input order.

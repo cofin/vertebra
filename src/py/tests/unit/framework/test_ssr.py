@@ -541,3 +541,51 @@ async def test_stdio_ipc_transport_large_payload_cancellation_cleanup_and_reader
         assert _is_running(bounded_transport) is True
     finally:
         await bounded_transport.close()
+
+
+def test_native_ssr_pool_concurrent_render_invalidate_and_full_key_isolation(tmp_path: Path) -> None:
+    """Native SSRPool isolates separator-ambiguous cache keys and supports concurrent render/invalidate calls."""
+    native = pytest.importorskip("vertebra.build._native")
+
+    bundle_file = tmp_path / "ssr-concurrent.js"
+    bundle_file.write_text(
+        """
+        globalThis.__ssr_render = function(component, props) {
+            return {
+                head: ["<title>" + component + "</title>"],
+                body: component + "|" + JSON.stringify(props)
+            };
+        };
+        """,
+        encoding="utf-8",
+    )
+
+    pool = native.SSRPool(str(bundle_file), pool_size=2)
+    try:
+        res_a = pool.render("a:b", '{"v":"c"}')
+        res_b = pool.render("a", '{"v":"b:c"}')
+        assert res_a.body == 'a:b|{"v":"c"}'
+        assert res_b.body == 'a|{"v":"b:c"}'
+        assert pool.cache_len == 2
+
+        thread_count = 6
+        barrier = threading.Barrier(thread_count)
+
+        def _worker(idx: int) -> None:
+            barrier.wait()
+            for step in range(4):
+                if idx == 0 and step % 2 == 0:
+                    pool.invalidate()
+                rendered = pool.render(f"Comp{idx}", f'{{"step":{step}}}')
+                assert rendered.body == f'Comp{idx}|{{"step":{step}}}'
+
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=thread_count) as executor:
+            futures = [executor.submit(_worker, i) for i in range(thread_count)]
+            for future in futures:
+                future.result()
+
+        assert pool.generation >= 2
+    finally:
+        pool.shutdown()

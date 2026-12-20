@@ -273,7 +273,7 @@ impl Default for BundleDevConfig {
 }
 
 /// Result returned from a bundler build
-#[pyclass(immutable_type, from_py_object)]
+#[pyclass(frozen, immutable_type, from_py_object)]
 #[derive(Clone, Debug)]
 pub struct BundleResult {
     /// Output files generated
@@ -311,7 +311,7 @@ impl BundleResult {
 }
 
 /// Single output file produced by a bundler build
-#[pyclass(immutable_type, from_py_object)]
+#[pyclass(frozen, immutable_type, from_py_object)]
 #[derive(Clone, Debug)]
 pub struct BundleOutput {
     /// Output path relative to outdir

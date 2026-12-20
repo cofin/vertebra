@@ -149,7 +149,7 @@ struct WatcherState {
 }
 
 /// Python-visible wrapper around `SourceWatcher` with non-blocking event polling.
-#[pyclass(name = "SourceWatcher", immutable_type)]
+#[pyclass(name = "SourceWatcher", frozen, immutable_type)]
 pub struct SourceWatcherHandle {
     state: Mutex<WatcherState>,
 }

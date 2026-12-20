@@ -1079,3 +1079,83 @@ def test_codegen_reload_without_pyproject_uses_serialized_snapshot(tmp_path: Pat
     assert orch._run_codegen_subprocess() is True
     doc = decode_json((tmp_path / "snap_out" / "openapi.json").read_text(encoding="utf-8"))
     assert doc["info"]["title"] == "Snapshot API"
+
+
+def test_frozen_bundler_concurrent_access_and_mutable_config_setters(tmp_path: Path) -> None:
+    """Frozen Bundler allows concurrent build/transform/dev calls without BorrowMutError while config DTOs remain mutable."""
+    native = pytest.importorskip("vertebra.build._native")
+
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    entry_path = src_dir / "main.ts"
+    entry_path.write_text("export const answer: number = 42;\n", encoding="utf-8")
+
+    entry_spec = native.BundleEntrySpec(str(entry_path))
+    entry_spec.hash = True
+    entry_spec.output_name = "app.js"
+    assert entry_spec.hash is True
+    assert entry_spec.output_name == "app.js"
+
+    bundle_cfg = native.BundleConfig(entry=str(entry_path), outdir=str(tmp_path / "dist-0"), minify=False)
+    bundle_cfg.minify = True
+    bundle_cfg.manifest = True
+    assert bundle_cfg.minify is True
+    assert bundle_cfg.manifest is True
+
+    dev_cfg = native.BundleDevConfig(entry=str(entry_path), watch_dirs=[str(src_dir)])
+    dev_cfg.hmr_port = 5199
+    dev_cfg.debounce_ms = 50
+    assert dev_cfg.hmr_port == 5199
+    assert dev_cfg.debounce_ms == 50
+
+    npm_cfg = native.NpmInstallConfig(str(tmp_path), {"preact": "^10.0.0"})
+    npm_cfg.offline = True
+    npm_cfg.frozen = True
+    assert npm_cfg.offline is True
+    assert npm_cfg.frozen is True
+
+    ssr_bundle = tmp_path / "ssr.js"
+    ssr_bundle.write_text(
+        'globalThis.__ssr_render = (c, p) => ({ head: [], body: c + ":" + (p.id ?? 0) });\n',
+        encoding="utf-8",
+    )
+    ssr_pool = native.SSRPool(str(ssr_bundle), pool_size=2)
+    bundler = native.Bundler(bundle_cfg, dev_config=dev_cfg)
+
+    thread_count = 6
+    barrier = threading.Barrier(thread_count)
+
+    def _worker(idx: int) -> None:
+        barrier.wait()
+        transformed = bundler.transform_file(f"mod_{idx}.ts", f"export const v{idx}: number = {idx};\n")
+        assert f"v{idx}" in transformed
+        per_thread_cfg = native.BundleConfig(
+            entry=str(entry_path),
+            outdir=str(tmp_path / f"dist-{idx}"),
+            minify=False,
+        )
+        res = bundler.build(per_thread_cfg)
+        assert res.outputs
+        rendered = ssr_pool.render("Page", f'{{"id": {idx}}}')
+        assert rendered.body == f"Page:{idx}"
+        if idx == 0:
+            bundler.start_dev()
+            assert bundler.is_dev_mode() is True
+            assert bundler.hmr_url() == "ws://localhost:5199/hmr"
+            bundler.poll_events(1)
+            bundler.stop_dev()
+            assert bundler.is_dev_mode() is False
+        else:
+            bundler.poll_events(1)
+            _ = bundler.is_dev_mode()
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    try:
+        with ThreadPoolExecutor(max_workers=thread_count) as executor:
+            futures = [executor.submit(_worker, i) for i in range(thread_count)]
+            for future in futures:
+                future.result()
+    finally:
+        bundler.stop_dev()
+        ssr_pool.shutdown()
