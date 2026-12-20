@@ -113,6 +113,7 @@ fn start_mock_mssql_server() -> LoopbackServer {
                         tokio::pin!(notified);
                         ctx.faults.mark_blocked_entered();
                         tokio::select! {
+                            () = tokio::time::sleep(Duration::from_secs(10)) => panic!("broker query was neither cancelled nor released"),
                             attn = read_tds_message(&mut stream) => {
                                 if matches!(attn, Ok((PKT_ATTENTION, _))) {
                                     ctx.events.push(conn_id, "ATTENTION");

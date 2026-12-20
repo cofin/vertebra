@@ -56,6 +56,9 @@ pub trait CancellableFixture: BrokerPinningFixture {
     /// Release any remaining blocked slow queries so they complete normally.
     fn release_slow_queries(&self);
 
+    /// Check the driver-specific error class and SQLSTATE when available.
+    fn assert_cancel_error(&self, _response: &[u8]) {}
+
     /// Optional backend-specific post-assertion verifying cancellation targeted only the cancelled slot.
     fn assert_cancel_targeted_only_cancelled_slot(&self) {}
 }
@@ -185,6 +188,7 @@ pub fn assert_broker_per_lease_cancel_and_fencing<F: CancellableFixture>(fixture
         assert_eq!(decode_response_status(&cancel_slot0), (0, None));
 
         let resp_a = handle_a.join().expect("slot 0 thread join");
+        fixture.assert_cancel_error(&resp_a);
         let (status_a, msg_a) = decode_response_status(&resp_a);
         assert_ne!(status_a, 0, "slot 0 query must fail after targeted Cancel");
         assert!(

@@ -463,7 +463,7 @@ test: rs-test py-test ts-test                       ## Run all tests (Rust, Pyth
 coverage:                                           ## Run Python tests with branch coverage report and enforce thresholds
 	@rm -rf .coverage .coverage.* coverage.xml coverage.json htmlcov
 	@uv run --no-sync pytest -n auto --dist loadscope $(PYTEST_ARGS) src/py/tests --cov --cov-report= --quiet
-	@for f in .coverage.*; do if [ -e "$$f" ]; then uv run --no-sync coverage combine; break; fi; done
+	@for f in .coverage.*; do if [ -e "$$f" ]; then uv run --no-sync coverage combine --append; break; fi; done
 	@uv run --no-sync coverage xml -i
 	@uv run --no-sync coverage json -o coverage.json
 	@uv run --no-sync coverage html -i

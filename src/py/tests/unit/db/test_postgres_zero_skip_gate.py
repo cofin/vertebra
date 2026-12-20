@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from tests.integration.conftest import (
+from tests.integration.conformance_plugin import (
     evaluate_postgres_zero_skip_gate,
     is_postgres_conformance_nodeid,
     pytest_terminal_summary,
