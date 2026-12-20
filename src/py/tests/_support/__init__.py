@@ -1,11 +1,12 @@
 """Shared test support utilities and protocol conformance helpers."""
 
 import inspect
-from collections.abc import AsyncIterator, Awaitable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Sequence
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, asynccontextmanager
 from typing import Any, Generic, Literal, Protocol, cast
 
 __all__ = (
+    "CountingAwaitable",
     "assert_conforms_protocol",
     "enter_context",
     "settle",
@@ -156,3 +157,44 @@ def assert_conforms_protocol(
         if not hasattr(instance, attr_name):
             msg = f"{type(instance).__name__} is missing required attribute {attr_name!r} for {protocol.__name__}"
             raise AssertionError(msg)
+
+
+class CountingAwaitable:
+    """Awaitable wrapper tracking await counts and optional start/end hooks."""
+
+    def __init__(
+        self,
+        inner: "Awaitable[Any]",
+        counter: list[int] | None = None,
+        *,
+        on_start: "Callable[[], None] | None" = None,
+        on_end: "Callable[[], None] | None" = None,
+    ) -> None:
+        self._inner = inner
+        self._counter = counter
+        self._on_start = on_start
+        self._on_end = on_end
+        self.await_count = 0
+
+    def __await__(self) -> "Generator[Any, None, Any]":
+        """Increment counters and delegate to the wrapped awaitable."""
+        if self._on_end is not None:
+            return self._await_with_hooks()
+        self.await_count += 1
+        if self._counter is not None:
+            self._counter[0] += 1
+        if self._on_start is not None:
+            self._on_start()
+        return self._inner.__await__()
+
+    def _await_with_hooks(self) -> "Generator[Any, None, Any]":
+        self.await_count += 1
+        if self._counter is not None:
+            self._counter[0] += 1
+        if self._on_start is not None:
+            self._on_start()
+        try:
+            return (yield from self._inner.__await__())
+        finally:
+            if self._on_end is not None:
+                self._on_end()

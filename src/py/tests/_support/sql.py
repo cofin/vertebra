@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self, cast
 from sqlspec.config import AsyncDatabaseConfig, NoPoolAsyncConfig, NoPoolSyncConfig, SyncDatabaseConfig
 from sqlspec.core import ParameterStyle, StatementConfig
 
-from tests._support import enter_context, settle
+from tests._support import CountingAwaitable, enter_context, settle
 from tests._support.sql_adapters.bigquery import MockBigQueryRestServer
 from tests._support.sql_adapters.spanner import (
     ClosableFakeSpannerClient,
@@ -39,7 +39,6 @@ if TYPE_CHECKING:
     from collections.abc import (
         AsyncGenerator,
         AsyncIterator,
-        Awaitable,
         Callable,
         Generator,
         Iterable,
@@ -199,47 +198,6 @@ class _CursorBufferMixin:
         chunk = self._rows[:size]
         self._rows = self._rows[size:]
         return chunk
-
-
-class CountingAwaitable:
-    """Awaitable wrapper tracking await counts and optional start/end hooks."""
-
-    def __init__(
-        self,
-        inner: "Awaitable[Any]",
-        counter: list[int] | None = None,
-        *,
-        on_start: "Callable[[], None] | None" = None,
-        on_end: "Callable[[], None] | None" = None,
-    ) -> None:
-        self._inner = inner
-        self._counter = counter
-        self._on_start = on_start
-        self._on_end = on_end
-        self.await_count = 0
-
-    def __await__(self) -> "Generator[Any, None, Any]":
-        """Increment counters and delegate to the wrapped awaitable."""
-        if self._on_end is not None:
-            return self._await_with_hooks()
-        self.await_count += 1
-        if self._counter is not None:
-            self._counter[0] += 1
-        if self._on_start is not None:
-            self._on_start()
-        return self._inner.__await__()
-
-    def _await_with_hooks(self) -> "Generator[Any, None, Any]":
-        self.await_count += 1
-        if self._counter is not None:
-            self._counter[0] += 1
-        if self._on_start is not None:
-            self._on_start()
-        try:
-            return (yield from self._inner.__await__())
-        finally:
-            if self._on_end is not None:
-                self._on_end()
 
 
 class CountingClient:
