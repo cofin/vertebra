@@ -5,7 +5,7 @@ chapter_id: ch04-contracts-monoliths-and-coverage
 title: "Chapter 04: Contract Matrices, Monolith Splits, and Polyglot Coverage"
 description: "Parametrize sync/async and SQLSpec adapter contracts, split >2,300-LOC monoliths and tiny test files, enforce Python/Rust/TS line and branch coverage gates, and close verified blind spots."
 status: stable
-state: active
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -16,8 +16,8 @@ replan_trigger: null
 plan_revision: 3
 plan_commit: f9db7db3
 current_task: null
-last_verified_checkpoint: 0dc8feb7
-last_reviewed_commit: null
+last_verified_checkpoint: 1a878142
+last_reviewed_commit: 1a878142
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:50:00Z"
@@ -218,8 +218,8 @@ uv run --no-sync ruff check src/py/tests/unit/extensions/sqlspec tools/scripts/c
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `active` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`, `last_verified_checkpoint: 0dc8feb7`).
-- **Remaining tasks**: None — all 11 tasks (`ch04:t01`–`ch04:t11`) are `completed` and awaiting independent chapter review.
+- **State**: `completed` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`, `last_verified_checkpoint: 1a878142`, `last_reviewed_commit: 1a878142`).
+- **Remaining tasks**: None — all 11 tasks (`ch04:t01`–`ch04:t11`) are `completed` and independently reviewed.
 - **Documentation**: `[8/8 files documented]` synced in `0dc8feb7`.
 
 [^root-spec]: `../../spec.md`

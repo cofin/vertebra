@@ -4,7 +4,7 @@ flow_id: polyglot-test-suite-overhaul
 title: "Polyglot Test Suite Overhaul: Coverage, Isolation, and Maintainability"
 description: "Four-chapter overhaul of Python, Rust, and TypeScript test suites delivering higher line and branch coverage, full pytest-xdist parallelization, 71-to-17 Cargo integration binary consolidation, and 30-40% less sprawl and duplication."
 status: stable
-state: active
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 has_chapters: true
@@ -13,7 +13,7 @@ chapters:
   - ch02-xdist-isolation-and-runners
   - ch03-rust-binary-consolidation
   - ch04-contracts-monoliths-and-coverage
-current_chapter: ch04-contracts-monoliths-and-coverage
+current_chapter: null
 current_task: null
 parent_flow: null
 chapter_id: null
@@ -22,9 +22,9 @@ depends_on_chapters: []
 replan_trigger: null
 plan_revision: 3
 plan_commit: f9db7db3
-last_verified_checkpoint: 35816640
-last_reviewed_chapter: ch03-rust-binary-consolidation
-last_reviewed_commit: 35816640
+last_verified_checkpoint: 1a878142
+last_reviewed_chapter: ch04-contracts-monoliths-and-coverage
+last_reviewed_commit: 1a878142
 research:
   - research/polyglot-test-suite-overhaul_20261219.md
 generated:
@@ -159,16 +159,16 @@ Objectives:
 
 ## 3. Documentation & OKF Knowledge Plan
 
-Tracking `[0/8 files documented]`:
+Tracking `[8/8 files documented]`:
 
-- [ ] `.agents/bundles/knowledge/testing/polyglot-test-matrix.md` (`ch04:t11`) — Document integration-only Docker plugins, `tests/_support/`, xdist isolation, 17 Cargo binaries, `vertebra-test-support`, and polyglot coverage commands.
-- [ ] `.agents/bundles/knowledge/workflow.md` (`ch04:t11`) — Document unified `%-test` pattern rule, `make rs-coverage`, `make ts-coverage`, and auto-detected `cargo nextest`.
-- [ ] `.agents/bundles/knowledge/testing/agentic-review.md` (`ch04:t11`) — Document branch-coverage and test-strength expectations.
-- [ ] `.agents/bundles/knowledge/domains/framework/distributed-queues-and-email.md` (`ch04:t11`) — Update retired `test_queue_backends_and_channels.py` citations to split `test_queue_backends_{sql,resp,shm_memory}.py` and `test_channels.py`.
-- [ ] `.agents/bundles/knowledge/domains/framework/live-state.md` (`ch04:t11`) — Update retired `unit/testing/test_client.py` citations to split `test_client_{http,realtime,di_overrides}.py`.
-- [ ] `.agents/bundles/knowledge/domains/telemetry/logging-tracing-and-genai.md` (`ch04:t11`) — Replace retired `test_db_propagation.py` source, link, and footnote with `src/py/tests/unit/telemetry/test_otel.py`.
-- [ ] `.agents/bundles/knowledge/domains/data/database-driver-limitations.md` (`ch04:t11`) — Update retired `adapters/{spanner,bigquery}/_doubles.py` prose paths to `src/py/tests/_support/sql_adapters/{spanner,bigquery}.py`.
-- [ ] `AGENTS.md` (`ch04:t11`) — Update Quick Verification Commands for `rs-coverage`, `ts-coverage`, and unified `<engine>-test`.
+- [x] `.agents/bundles/knowledge/testing/polyglot-test-matrix.md` (`ch04:t11`) — Document integration-only Docker plugins, `tests/_support/`, xdist isolation, 17 Cargo binaries, `vertebra-test-support`, and polyglot coverage commands.
+- [x] `.agents/bundles/knowledge/workflow.md` (`ch04:t11`) — Document unified `%-test` pattern rule, `make rs-coverage`, `make ts-coverage`, and auto-detected `cargo nextest`.
+- [x] `.agents/bundles/knowledge/testing/agentic-review.md` (`ch04:t11`) — Document branch-coverage and test-strength expectations.
+- [x] `.agents/bundles/knowledge/domains/framework/distributed-queues-and-email.md` (`ch04:t11`) — Update retired `test_queue_backends_and_channels.py` citations to split `test_queue_backends_{sql,resp,shm_memory}.py` and `test_channels.py`.
+- [x] `.agents/bundles/knowledge/domains/framework/live-state.md` (`ch04:t11`) — Update retired `unit/testing/test_client.py` citations to split `test_client_{http,realtime,di_overrides}.py`.
+- [x] `.agents/bundles/knowledge/domains/telemetry/logging-tracing-and-genai.md` (`ch04:t11`) — Replace retired `test_db_propagation.py` source, link, and footnote with `src/py/tests/unit/telemetry/test_otel.py`.
+- [x] `.agents/bundles/knowledge/domains/data/database-driver-limitations.md` (`ch04:t11`) — Update retired `adapters/{spanner,bigquery}/_doubles.py` prose paths to `src/py/tests/_support/sql_adapters/{spanner,bigquery}.py`.
+- [x] `AGENTS.md` (`ch04:t11`) — Update Quick Verification Commands for `rs-coverage`, `ts-coverage`, and unified `<engine>-test`.
 
 ## 4. Requirement-to-Task Traceability Matrix
 
@@ -184,7 +184,7 @@ Tracking `[0/8 files documented]`:
 - [x] [4f674f8e] `ch01-fixtures-and-test-doubles` — Move 22 Docker plugins to integration conftest, extract `Resp3FakeServer`, and unify `tests/_support/` protocol-verified doubles (`chapters/ch01-fixtures-and-test-doubles/spec.md`)
 - [x] [7aabb8ff] `ch02-xdist-isolation-and-runners` — Fix `ConformanceGate` xdist aggregation, isolate integration tables/schemas and unit globals, and unify Makefile runners (`chapters/ch02-xdist-isolation-and-runners/spec.md`)
 - [x] [35816640] `ch03-rust-binary-consolidation` — Merge 71 Cargo integration binaries into 17, create `vertebra-test-support` + generic broker pinning harness, and add `nextest` auto-detect (`chapters/ch03-rust-binary-consolidation/spec.md`)
-- [~] `ch04-contracts-monoliths-and-coverage` — Parametrize sync/async & SQLSpec contracts, split monoliths, enable Python/Rust/TS line+branch coverage gates, and close low-coverage blind spots (`chapters/ch04-contracts-monoliths-and-coverage/spec.md`)
+- [x] [1a878142] `ch04-contracts-monoliths-and-coverage` — Parametrize sync/async & SQLSpec contracts, split monoliths, enable Python/Rust/TS line+branch coverage gates, and close low-coverage blind spots (`chapters/ch04-contracts-monoliths-and-coverage/spec.md`)
 
 ### Chapter Recovery Checkpoints (`< 60s` Fast Chapter Gate)
 
@@ -195,9 +195,9 @@ Tracking `[0/8 files documented]`:
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `active` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`, `last_reviewed_chapter: ch03-rust-binary-consolidation`, `last_reviewed_commit: 35816640`).
-- **Completed chapters**: `3/4` (`ch01-fixtures-and-test-doubles`, `ch02-xdist-isolation-and-runners`, `ch03-rust-binary-consolidation`).
-- **Next step**: Complete `ch04-contracts-monoliths-and-coverage`, run the full release gate, and archive `polyglot-test-suite-overhaul`.
+- **State**: `completed` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`, `last_reviewed_chapter: ch04-contracts-monoliths-and-coverage`, `last_reviewed_commit: 1a878142`).
+- **Completed chapters**: `4/4` (`ch01-fixtures-and-test-doubles`, `ch02-xdist-isolation-and-runners`, `ch03-rust-binary-consolidation`, `ch04-contracts-monoliths-and-coverage`).
+- **Remaining Plan**: None — all 4 chapters and 35 tasks are completed and reviewed; ready for full release gate and archive.
 
 [^test-audit]: `research/polyglot-test-suite-overhaul_20261219.md`
 [^root-conftest]: `src/py/tests/conftest.py`
