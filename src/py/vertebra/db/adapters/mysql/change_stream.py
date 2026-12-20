@@ -1,22 +1,24 @@
 """MySQL and MariaDB binary-log change-stream sources, checkpoints, and ChangeFeed integration."""
 
-import asyncio
-import contextlib
-import math
 import re
-import threading
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
-from types import TracebackType
-from typing import TYPE_CHECKING, Any, Final, Protocol, Self, runtime_checkable
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
 from vertebra.db.cdc import CDCConfig, ChangeEvent, ChangeFeed
 from vertebra.db.driver import (
-    AsyncChangeSource,
     DatabaseError,
     OperationalError,
     ProgrammingError,
     SerializationFailure,
-    SyncChangeSource,
+)
+from vertebra.db.driver.change_stream import (
+    _AsyncPollingChangeStreamSource,
+    _BasePollingChangeStreamSource,
+    _lookup_field,
+    _SyncMemoryCASCheckpointStore,
+    _SyncPollingChangeStreamSource,
+    _validate_int_min,
+    _validate_non_negative_float,
 )
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError
 
@@ -93,19 +95,9 @@ class MySQLChangeConfig(FrozenBaseStruct, frozen=True, gc=False):
         """Validate binary-log filename, starting offset, and polling bounds."""
         if self.log_file is not None:
             _validate_log_file(self.log_file, "log_file")
-        if isinstance(self.start_position, bool) or self.start_position < _MIN_BINLOG_POSITION:
-            msg = "start_position must be >= 4"
-            raise ImproperConfigurationError(msg)
-        if (
-            isinstance(self.poll_interval_seconds, bool)
-            or not math.isfinite(self.poll_interval_seconds)
-            or self.poll_interval_seconds < 0.0
-        ):
-            msg = "poll_interval_seconds must be >= 0.0"
-            raise ImproperConfigurationError(msg)
-        if isinstance(self.batch_limit, bool) or self.batch_limit < 1:
-            msg = "batch_limit must be >= 1"
-            raise ImproperConfigurationError(msg)
+        _validate_int_min(self.start_position, "start_position", _MIN_BINLOG_POSITION)
+        _validate_non_negative_float(self.poll_interval_seconds, "poll_interval_seconds")
+        _validate_int_min(self.batch_limit, "batch_limit", 1)
         if not self.stream_key.strip():
             msg = "stream_key must not be empty"
             raise ImproperConfigurationError(msg)
@@ -135,15 +127,9 @@ class MySQLCheckpoint(FrozenBaseStruct, frozen=True, gc=False):
             msg = "stream_key must not be empty"
             raise ValueError(msg)
         _validate_log_file(self.log_file, "log_file")
-        if isinstance(self.position, bool) or self.position < _MIN_BINLOG_POSITION:
-            msg = "position must be >= 4"
-            raise ValueError(msg)
-        if isinstance(self.next_event_id, bool) or self.next_event_id < 1:
-            msg = "next_event_id must be >= 1"
-            raise ValueError(msg)
-        if isinstance(self.version, bool) or self.version < 1:
-            msg = "version must be >= 1"
-            raise ValueError(msg)
+        _validate_int_min(self.position, "position", _MIN_BINLOG_POSITION, error_cls=ValueError)
+        _validate_int_min(self.next_event_id, "next_event_id", 1, error_cls=ValueError)
+        _validate_int_min(self.version, "version", 1, error_cls=ValueError)
 
     def advance(self, *, log_file: str, position: int, next_event_id: int) -> "MySQLCheckpoint":
         """Return the next monotonic checkpoint with ``version + 1``."""
@@ -181,83 +167,38 @@ class MySQLCheckpointStore(Protocol):
         ...
 
 
-class MemoryMySQLCheckpointStore:
+class MemoryMySQLCheckpointStore(_SyncMemoryCASCheckpointStore[str, MySQLCheckpoint]):
     """Thread-safe in-memory optimistic CAS checkpoint store for MySQL binary-log streams."""
 
-    __slots__ = ("_checkpoints", "_lock")
+    __slots__ = ()
 
-    def __init__(self) -> None:
-        """Initialize an empty in-memory checkpoint table."""
-        self._checkpoints: dict[str, MySQLCheckpoint] = {}
-        self._lock = threading.Lock()
+    _key_field = "stream_key"
 
     def load(self, stream_key: str) -> MySQLCheckpoint | None:
         """Return the persisted checkpoint for ``stream_key`` if present."""
-        with self._lock:
-            return self._checkpoints.get(stream_key)
+        return self._load(stream_key)
 
-    def save(
+    def _get_key(self, checkpoint: MySQLCheckpoint) -> str:
+        return checkpoint.stream_key
+
+    def _build_conflict(
         self,
-        checkpoint: MySQLCheckpoint,
-        *,
-        expected: MySQLCheckpoint | None,
-    ) -> MySQLCheckpoint:
-        """Persist ``checkpoint`` using strict expected-version and monotonicity checks."""
-        with self._lock:
-            current = self._checkpoints.get(checkpoint.stream_key)
-            if expected is None:
-                if current is not None:
-                    raise MySQLCheckpointConflictError(
-                        "Checkpoint already exists for stream_key",
-                        stream_key=checkpoint.stream_key,
-                        expected_version=None,
-                        actual_version=current.version,
-                    )
-                if checkpoint.version != 1:
-                    raise MySQLCheckpointConflictError(
-                        "Initial checkpoint save requires version == 1",
-                        stream_key=checkpoint.stream_key,
-                        expected_version=1,
-                        actual_version=checkpoint.version,
-                    )
-            else:
-                if expected.stream_key != checkpoint.stream_key:
-                    raise MySQLCheckpointConflictError(
-                        "Checkpoint stream_key does not match expected checkpoint",
-                        stream_key=checkpoint.stream_key,
-                        expected_version=expected.version,
-                        actual_version=current.version if current is not None else None,
-                    )
-                if current is None or current.version != expected.version:
-                    raise MySQLCheckpointConflictError(
-                        "Stale checkpoint writer detected during CAS save",
-                        stream_key=checkpoint.stream_key,
-                        expected_version=expected.version,
-                        actual_version=current.version if current is not None else None,
-                    )
-                if checkpoint.version != expected.version + 1:
-                    raise MySQLCheckpointConflictError(
-                        "Checkpoint CAS version must increment by 1",
-                        stream_key=checkpoint.stream_key,
-                        expected_version=expected.version + 1,
-                        actual_version=checkpoint.version,
-                    )
-                if checkpoint.log_file == current.log_file and checkpoint.position < current.position:
-                    raise MySQLCheckpointConflictError(
-                        "Checkpoint position cannot regress within the same log_file",
-                        stream_key=checkpoint.stream_key,
-                        expected_version=expected.version,
-                        actual_version=current.version,
-                    )
-                if checkpoint.next_event_id < current.next_event_id:
-                    raise MySQLCheckpointConflictError(
-                        "Checkpoint next_event_id cannot regress",
-                        stream_key=checkpoint.stream_key,
-                        expected_version=expected.version,
-                        actual_version=current.version,
-                    )
-            self._checkpoints[checkpoint.stream_key] = checkpoint
-            return checkpoint
+        message: str,
+        key: str,
+        expected_version: int | None,
+        actual_version: int | None,
+    ) -> Exception:
+        return MySQLCheckpointConflictError(
+            message,
+            stream_key=key,
+            expected_version=expected_version,
+            actual_version=actual_version,
+        )
+
+    def _check_monotonic(self, checkpoint: MySQLCheckpoint, current: MySQLCheckpoint) -> str | None:
+        if checkpoint.log_file == current.log_file and checkpoint.position < current.position:
+            return "Checkpoint position cannot regress within the same log_file"
+        return None
 
 
 class _SyncMySQLSelectDriver(Protocol):
@@ -280,20 +221,15 @@ class _AsyncMySQLSelectDriver(Protocol):
     ) -> list[Any]: ...
 
 
-class _BaseMySQLChangeStreamSource[DriverT]:
+class _BaseMySQLChangeStreamSource[DriverT](
+    _BasePollingChangeStreamSource[DriverT, MySQLChangeConfig, MySQLCheckpoint, MySQLCheckpointStore]
+):
     """Shared MySQL binary-log query builders, ChangeFeed wiring, and checkpoint state."""
 
     __slots__ = (
-        "_checkpoint",
-        "_checkpoint_store",
-        "_closed",
-        "_config",
         "_cursor_log_file",
         "_cursor_position",
-        "_driver",
-        "_feed",
         "_include_event_types",
-        "_initialized",
     )
 
     def __init__(
@@ -307,45 +243,16 @@ class _BaseMySQLChangeStreamSource[DriverT]:
     ) -> None:
         """Bind the MySQL driver, validated config, checkpoint store, and ChangeFeed."""
         resolved_config = config or MySQLChangeConfig()
-        self._driver = driver
-        self._config = resolved_config
-        self._checkpoint_store: MySQLCheckpointStore = checkpoint_store or MemoryMySQLCheckpointStore()
+        resolved_store: MySQLCheckpointStore = checkpoint_store or MemoryMySQLCheckpointStore()
         resolved_cdc = resolved_config.cdc_config or CDCConfig(
             channel=resolved_config.stream_key,
             spill_prefix="cdc/mysql",
         )
-        self._feed = feed if feed is not None else ChangeFeed(resolved_cdc, store=store)
+        resolved_feed = feed if feed is not None else ChangeFeed(resolved_cdc, store=store)
+        super().__init__(driver, resolved_config, resolved_store, resolved_feed)
         self._include_event_types: frozenset[str] = frozenset(resolved_config.include_event_types)
-        self._checkpoint: MySQLCheckpoint | None = None
         self._cursor_log_file: str | None = None
         self._cursor_position: int | None = None
-        self._closed = False
-        self._initialized = False
-
-    @property
-    def config(self) -> MySQLChangeConfig:
-        """Return the ``MySQLChangeConfig`` for this source."""
-        return self._config
-
-    @property
-    def checkpoint(self) -> MySQLCheckpoint | None:
-        """Return the latest durable ``MySQLCheckpoint`` known to this source."""
-        return self._checkpoint
-
-    @property
-    def checkpoint_store(self) -> MySQLCheckpointStore:
-        """Return the backing ``MySQLCheckpointStore``."""
-        return self._checkpoint_store
-
-    @property
-    def feed(self) -> ChangeFeed:
-        """Return the backing ``ChangeFeed`` managing history replay and spill."""
-        return self._feed
-
-    @property
-    def closed(self) -> bool:
-        """Return whether this change source has been closed."""
-        return self._closed
 
     @property
     def stream_key(self) -> str:
@@ -355,26 +262,10 @@ class _BaseMySQLChangeStreamSource[DriverT]:
     def build_binlog_events_query(self, log_file: str, position: int, limit: int | None = None) -> str:
         """Build a validated ``SHOW BINLOG EVENTS IN '<file>' FROM <pos> LIMIT <limit>`` query."""
         validated_file = _validate_log_file(log_file, "log_file")
-        if isinstance(position, bool) or position < _MIN_BINLOG_POSITION:
-            msg = "position must be >= 4"
-            raise ImproperConfigurationError(msg)
+        _validate_int_min(position, "position", _MIN_BINLOG_POSITION)
         resolved_limit = self._config.batch_limit if limit is None else limit
-        if isinstance(resolved_limit, bool) or resolved_limit < 1:
-            msg = "limit must be >= 1"
-            raise ImproperConfigurationError(msg)
+        _validate_int_min(resolved_limit, "limit", 1)
         return f"SHOW BINLOG EVENTS IN '{validated_file}' FROM {int(position)} LIMIT {int(resolved_limit)}"
-
-    def replay_since(self, last_event_id: int) -> list[ChangeEvent]:
-        """Return buffered ``ChangeEvent`` items emitted after ``last_event_id``."""
-        return self._feed.replay_since(last_event_id)
-
-    def _is_closed(self) -> bool:
-        return self._closed
-
-    def _ensure_open(self) -> None:
-        if self._closed:
-            msg = f"{type(self).__name__} is closed"
-            raise OperationalError(msg)
 
     def _ensure_initialized(self) -> None:
         if self._initialized:
@@ -384,8 +275,7 @@ class _BaseMySQLChangeStreamSource[DriverT]:
             self._checkpoint = loaded
             self._cursor_log_file = loaded.log_file
             self._cursor_position = loaded.position
-            with self._feed._id_lock:
-                self._feed._next_id = max(self._feed._next_id, 1, int(loaded.next_event_id))
+            self._sync_feed_cursor(loaded.next_event_id)
         elif self._config.log_file is not None:
             self._cursor_log_file = self._config.log_file
             self._cursor_position = self._config.start_position
@@ -441,6 +331,10 @@ class _BaseMySQLChangeStreamSource[DriverT]:
         self._cursor_log_file = saved.log_file
         self._cursor_position = saved.position
         return saved
+
+    def _commit_batch(self, token: tuple[str, int, int]) -> None:
+        log_file, position, next_event_id = token
+        self._persist_checkpoint(log_file, position, next_event_id)
 
     def _acknowledge_target(
         self,
@@ -511,13 +405,10 @@ class _BaseMySQLChangeStreamSource[DriverT]:
         if resolved_pos is None:
             msg = "No MySQL binlog position available to acknowledge"
             raise OperationalError(msg)
-        if isinstance(resolved_pos, bool) or resolved_pos < _MIN_BINLOG_POSITION:
-            msg = "position must be >= 4"
-            raise ImproperConfigurationError(msg)
+        _validate_int_min(resolved_pos, "position", _MIN_BINLOG_POSITION)
 
         if resolved_next_id is None:
-            with self._feed._id_lock:
-                resolved_next_id = self._feed._next_id
+            resolved_next_id = self._read_feed_next_id()
         return validated_file, int(resolved_pos), max(1, int(resolved_next_id))
 
     @staticmethod
@@ -566,7 +457,7 @@ class _BaseMySQLChangeStreamSource[DriverT]:
         rows: Sequence[Any],
         active_log_file: str,
         active_position: int,
-    ) -> tuple[list[ChangeEvent], str, int, int]:
+    ) -> tuple[list[ChangeEvent], tuple[str, int, int]]:
         pending_events: list[tuple[str, dict[str, Any]]] = []
         current_log_file = active_log_file
         current_pos = active_position
@@ -602,29 +493,18 @@ class _BaseMySQLChangeStreamSource[DriverT]:
                     break
 
         emitted = [self._feed.publish_event(operation, payload)[1] for operation, payload in pending_events]
-        with self._feed._id_lock:
-            next_event_id = max(1, self._feed._next_id)
-        return emitted, current_log_file, current_pos, next_event_id
+        return emitted, (current_log_file, current_pos, self._read_feed_next_id())
 
 
-class SyncMySQLChangeStreamSource(_BaseMySQLChangeStreamSource[_SyncMySQLSelectDriver], SyncChangeSource):
+class SyncMySQLChangeStreamSource(
+    _BaseMySQLChangeStreamSource[_SyncMySQLSelectDriver],
+    _SyncPollingChangeStreamSource[
+        _SyncMySQLSelectDriver, MySQLChangeConfig, MySQLCheckpoint, MySQLCheckpointStore, tuple[str, int, int]
+    ],
+):
     """Synchronous MySQL and MariaDB binary-log stream reader backed by ``ChangeFeed``."""
 
-    __slots__ = ("_op_lock", "_stop_event")
-
-    def __init__(
-        self,
-        driver: _SyncMySQLSelectDriver,
-        config: MySQLChangeConfig | None = None,
-        checkpoint_store: MySQLCheckpointStore | None = None,
-        *,
-        feed: ChangeFeed | None = None,
-        store: "SyncObjectStore | None" = None,
-    ) -> None:
-        """Initialize the synchronous MySQL binary-log change stream source."""
-        super().__init__(driver, config, checkpoint_store, feed=feed, store=store)
-        self._op_lock = threading.Lock()
-        self._stop_event = threading.Event()
+    __slots__ = ()
 
     def acknowledge(
         self,
@@ -645,47 +525,7 @@ class SyncMySQLChangeStreamSource(_BaseMySQLChangeStreamSource[_SyncMySQLSelectD
                 next_event_id=next_event_id,
             )
 
-    def poll_once(self) -> list[ChangeEvent]:
-        """Poll ``SHOW BINLOG EVENTS`` once synchronously, publish events, and advance checkpoint."""
-        events, current_log_file, current_pos, next_event_id = self._poll_batch()
-        with self._op_lock:
-            self._persist_checkpoint(current_log_file, current_pos, next_event_id)
-        return events
-
-    def stream(self) -> Iterator[ChangeEvent]:
-        """Yield ``ChangeEvent`` items synchronously as MySQL binary-log events arrive."""
-        while not self._is_closed():
-            events, current_log_file, current_pos, next_event_id = self._poll_batch()
-            for event in events:
-                if self._is_closed():
-                    return
-                yield event
-            with self._op_lock:
-                self._persist_checkpoint(current_log_file, current_pos, next_event_id)
-            if self._is_closed():
-                return
-            if self._config.poll_interval_seconds > 0.0:
-                self._stop_event.wait(self._config.poll_interval_seconds)
-
-    def close(self) -> None:
-        """Close the change source and wake any sleeping synchronous stream loop."""
-        self._closed = True
-        self._stop_event.set()
-
-    def __enter__(self) -> Self:
-        """Enter a synchronous context manager returning this source."""
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None = None,
-        exc_val: BaseException | None = None,
-        exc_tb: TracebackType | None = None,
-    ) -> None:
-        """Close the change stream source on context exit."""
-        self.close()
-
-    def _poll_batch(self) -> tuple[list[ChangeEvent], str, int, int]:
+    def _poll_batch(self) -> tuple[list[ChangeEvent], tuple[str, int, int] | None]:
         with self._op_lock:
             self._ensure_open()
             self._ensure_initialized()
@@ -708,24 +548,15 @@ class SyncMySQLChangeStreamSource(_BaseMySQLChangeStreamSource[_SyncMySQLSelectD
         return log_file, position
 
 
-class AsyncMySQLChangeStreamSource(_BaseMySQLChangeStreamSource[_AsyncMySQLSelectDriver], AsyncChangeSource):
+class AsyncMySQLChangeStreamSource(
+    _BaseMySQLChangeStreamSource[_AsyncMySQLSelectDriver],
+    _AsyncPollingChangeStreamSource[
+        _AsyncMySQLSelectDriver, MySQLChangeConfig, MySQLCheckpoint, MySQLCheckpointStore, tuple[str, int, int]
+    ],
+):
     """Asynchronous MySQL and MariaDB binary-log stream reader backed by ``ChangeFeed``."""
 
-    __slots__ = ("_op_lock", "_stop_event")
-
-    def __init__(
-        self,
-        driver: _AsyncMySQLSelectDriver,
-        config: MySQLChangeConfig | None = None,
-        checkpoint_store: MySQLCheckpointStore | None = None,
-        *,
-        feed: ChangeFeed | None = None,
-        store: "SyncObjectStore | None" = None,
-    ) -> None:
-        """Initialize the asynchronous MySQL binary-log change stream source."""
-        super().__init__(driver, config, checkpoint_store, feed=feed, store=store)
-        self._op_lock = asyncio.Lock()
-        self._stop_event: asyncio.Event | None = None
+    __slots__ = ()
 
     async def acknowledge(
         self,
@@ -746,59 +577,7 @@ class AsyncMySQLChangeStreamSource(_BaseMySQLChangeStreamSource[_AsyncMySQLSelec
                 next_event_id=next_event_id,
             )
 
-    async def poll_once(self) -> list[ChangeEvent]:
-        """Poll ``SHOW BINLOG EVENTS`` once asynchronously, publish events, and advance checkpoint."""
-        events, current_log_file, current_pos, next_event_id = await self._poll_batch()
-        async with self._op_lock:
-            self._persist_checkpoint(current_log_file, current_pos, next_event_id)
-        return events
-
-    async def stream(self) -> AsyncIterator[ChangeEvent]:
-        """Yield ``ChangeEvent`` items asynchronously as MySQL binary-log events arrive."""
-        stop_event = self._get_stop_event()
-        while not self._is_closed():
-            events, current_log_file, current_pos, next_event_id = await self._poll_batch()
-            for event in events:
-                if self._is_closed():
-                    return
-                yield event
-            async with self._op_lock:
-                self._persist_checkpoint(current_log_file, current_pos, next_event_id)
-            if self._is_closed():
-                return
-            if self._config.poll_interval_seconds > 0.0:
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(stop_event.wait(), timeout=self._config.poll_interval_seconds)
-            else:
-                await asyncio.sleep(0)
-
-    async def aclose(self) -> None:
-        """Close the change source and wake any sleeping asynchronous stream loop."""
-        self._closed = True
-        if self._stop_event is not None:
-            self._stop_event.set()
-
-    async def __aenter__(self) -> Self:
-        """Enter an asynchronous context manager returning this source."""
-        return self
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None = None,
-        exc_val: BaseException | None = None,
-        exc_tb: TracebackType | None = None,
-    ) -> None:
-        """Close the change stream source on asynchronous context exit."""
-        await self.aclose()
-
-    def _get_stop_event(self) -> asyncio.Event:
-        if self._stop_event is None:
-            self._stop_event = asyncio.Event()
-            if self._closed:
-                self._stop_event.set()
-        return self._stop_event
-
-    async def _poll_batch(self) -> tuple[list[ChangeEvent], str, int, int]:
+    async def _poll_batch(self) -> tuple[list[ChangeEvent], tuple[str, int, int] | None]:
         async with self._op_lock:
             self._ensure_open()
             self._ensure_initialized()
@@ -840,22 +619,6 @@ def _extract_rotate_log_file(info: Any) -> str:
         msg = f"Invalid MySQL Rotate event Info: {info!r}"
         raise ImproperConfigurationError(msg)
     return _validate_log_file(match.group(1).strip(), "rotated log_file")
-
-
-def _lookup_field(row: Mapping[str, Any], target: str) -> Any:
-    """Fetch a column value from a mapping row with case-insensitive fallback."""
-    if target in row:
-        return row[target]
-    lowered = target.lower()
-    if lowered in row:
-        return row[lowered]
-    uppered = target.upper()
-    if uppered in row:
-        return row[uppered]
-    for key, value in row.items():
-        if str(key).lower() == lowered:
-            return value
-    return None
 
 
 def _is_binary_log_status_unsupported(exc: BaseException) -> bool:

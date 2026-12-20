@@ -102,41 +102,42 @@ class ChangeFeed:
         with self._id_lock:
             event_id = self._next_id
             self._next_id += 1
-            if spilled:
-                prefix = self._config.spill_prefix.rstrip("/")
-                spill_key = f"{prefix}/{event_id}.json" if prefix else f"{event_id}.json"
-                if self._store is not None:
-                    self._store.put(spill_key, encoded)
-                else:
-                    self._spill_store[event_id] = payload
-                    if len(self._spill_store) > self._config.max_memory_spills:
-                        self._spill_store.popitem(last=False)
-                wire_envelope = encode_json(
-                    {
-                        "event_id": event_id,
-                        "channel": self._config.channel,
-                        "operation": operation,
-                        "spilled": True,
-                        "spill_key": spill_key,
-                    }
-                )
-            else:
-                wire_envelope = encode_json(
-                    {
-                        "event_id": event_id,
-                        "channel": self._config.channel,
-                        "operation": operation,
-                        "spilled": False,
-                        "payload": payload,
-                    }
-                )
-            evt = ChangeEvent(
-                event_id=event_id,
-                channel=self._config.channel,
-                operation=operation,
-                payload=payload,
-                spilled=spilled,
+        if spilled:
+            prefix = self._config.spill_prefix.rstrip("/")
+            spill_key = f"{prefix}/{event_id}.json" if prefix else f"{event_id}.json"
+            if self._store is not None:
+                self._store.put(spill_key, encoded)
+            wire_envelope = encode_json(
+                {
+                    "event_id": event_id,
+                    "channel": self._config.channel,
+                    "operation": operation,
+                    "spilled": True,
+                    "spill_key": spill_key,
+                }
             )
+        else:
+            wire_envelope = encode_json(
+                {
+                    "event_id": event_id,
+                    "channel": self._config.channel,
+                    "operation": operation,
+                    "spilled": False,
+                    "payload": payload,
+                }
+            )
+        evt = ChangeEvent(
+            event_id=event_id,
+            channel=self._config.channel,
+            operation=operation,
+            payload=payload,
+            spilled=spilled,
+        )
+        with self._id_lock:
+            if spilled and self._store is None:
+                self._spill_store[event_id] = payload
+                if len(self._spill_store) > self._config.max_memory_spills:
+                    self._spill_store.popitem(last=False)
             self._history.append(evt)
             listeners = tuple(self._listeners)
         for listener in listeners:
