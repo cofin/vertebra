@@ -5,7 +5,7 @@ chapter_id: ch03-rust-binary-consolidation
 title: "Chapter 03: Rust Integration Binary Consolidation and vertebra-test-support"
 description: "Consolidate 71 Cargo integration test binaries into 17, create workspace dev-only crate vertebra-test-support with a generic broker-pinning conformance macro, and align local rs-test with cargo nextest."
 status: stable
-state: active
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -14,8 +14,8 @@ replan_trigger: null
 plan_revision: 3
 plan_commit: f9db7db3
 current_task: null
-last_verified_checkpoint: null
-last_reviewed_commit: null
+last_verified_checkpoint: 35816640
+last_reviewed_commit: 35816640
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:50:00Z"
@@ -23,6 +23,9 @@ verified:
   - by: agent:spec-reviewer
     at: "2026-12-19T21:35:00Z"
     commit: f9db7db3
+  - by: agent:chapter-reviewer
+    at: "2026-12-20T01:59:00Z"
+    commit: 35816640
 sources:
   - id: root-spec
     resource: ../../spec.md
@@ -195,9 +198,9 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-db -p vertebra-postgres
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `active` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`).
-- **Completed**: `6 / 6` tasks (`ch03:t01` through `ch03:t06`), pending independent chapter review.
-- **Next step**: Complete independent chapter review over `2e4ec70e^..HEAD` and stamp `last_reviewed_commit`.
+- **State**: `completed` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`, `last_reviewed_commit: 35816640`).
+- **Completed**: `6 / 6` tasks completed and independently reviewed (`ch03:t01` through `ch03:t06`; 17 integration binaries, `-3,196` broker-pinning LOC / `-3,517` LOC including `pg/support`).
+- **Next step**: Complete `ch04-contracts-monoliths-and-coverage`.
 
 [^root-spec]: `../../spec.md`
 [^test-audit]: `../../research/polyglot-test-suite-overhaul_20261219.md`
