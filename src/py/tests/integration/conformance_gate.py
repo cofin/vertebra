@@ -24,6 +24,7 @@ class ConformanceGate:
     POSTGRES_ZERO_SKIP_ENV: ClassVar[str] = "VERTEBRA_CONFORMANCE_POSTGRES_REQUIRE_ZERO_SKIPS"
     ENGINE_MARKER: ClassVar[str] = "driver_engine"
     LEGACY_MARKER: ClassVar[str] = "conformance"
+    ENGINES_PROPERTY: ClassVar[str] = "vtb_conformance_engines"
     SUPPORTED_ENGINES: ClassVar[frozenset[str]] = frozenset(
         {
             "bigquery",
@@ -107,6 +108,17 @@ class ConformanceGate:
                     if isinstance(engine_attr, str) and engine_attr.strip():
                         discovered.add(engine_attr.strip().lower())
         return frozenset(discovered)
+
+    @classmethod
+    def report_engines(cls, report: "TestReport") -> frozenset[str]:
+        """Extract normalized conformance engine names from ``report.user_properties``."""
+        user_properties = getattr(report, "user_properties", ())
+        for key, value in user_properties:
+            if key == cls.ENGINES_PROPERTY and isinstance(value, (list, tuple, set, frozenset)):
+                return frozenset(
+                    token for engine in value if isinstance(engine, str) and (token := engine.strip().lower())
+                )
+        return frozenset()
 
     def selects(self, item: "Item", integration_root: Path) -> bool:
         """Return ``True`` when ``item`` should remain selected in the current pytest session."""

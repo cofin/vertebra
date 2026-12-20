@@ -1,9 +1,12 @@
 """Clientless pytest-databases Docker harnesses for database, cache, and storage integration tests."""
 
 import importlib.util
+import itertools
 import os
 import platform
-from collections.abc import Generator, Mapping
+import re
+import secrets
+from collections.abc import Callable, Generator, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import quote
@@ -40,6 +43,10 @@ if TYPE_CHECKING:
 _ZERO_SKIP_ENV = "VERTEBRA_CONFORMANCE_POSTGRES_REQUIRE_ZERO_SKIPS"
 _INTEGRATION_ROOT = Path(__file__).resolve().parent
 _GATE_STASH_KEY = pytest.StashKey[ConformanceGate]()
+_CONFORMANCE_ENGINES_PROP: Final[str] = ConformanceGate.ENGINES_PROPERTY
+_CONTROLLER_PLUGIN_NAME: Final[str] = "vtb_conformance_gate_controller"
+_IDENT_COUNTER: Final[Iterator[int]] = itertools.count(1)
+_IDENT_SEED: Final[int] = secrets.randbits(24)
 _CANDIDATE_DB_PLUGINS: Final[tuple[str, ...]] = (
     "pytest_databases.docker.postgres",
     "pytest_databases.embedded.postgres",
@@ -66,6 +73,55 @@ _CANDIDATE_DB_PLUGINS: Final[tuple[str, ...]] = (
 )
 
 
+class _ConformanceGateControllerPlugin:
+    """Controller-side pytest plugin aggregating conformance outcomes across xdist workers."""
+
+    def __init__(self, gate: ConformanceGate) -> None:
+        self._gate = gate
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        """Record serialized worker or local reports carrying conformance engine metadata."""
+        engines = ConformanceGate.report_engines(report)
+        if engines:
+            self._gate.record(report.nodeid, engines, report)
+
+
+def _sanitize_worker_id(worker_id: str) -> str:
+    """Normalize an xdist worker identifier to lowercase ``[a-z0-9_]``."""
+    sanitized = re.sub(r"[^a-z0-9_]+", "_", worker_id.strip().lower()).strip("_")
+    return sanitized or "master"
+
+
+def make_unique_identifier(
+    prefix: str,
+    stem: str = "tbl",
+    *,
+    max_len: int = 63,
+    uppercase: bool = False,
+) -> str:
+    """Build a SQL-safe ``<prefix>_<stem>_<hex6>`` identifier bounded by ``max_len``."""
+    clean_prefix = re.sub(r"[^A-Za-z0-9_]+", "_", prefix).strip("_")
+    if not clean_prefix:
+        clean_prefix = "vtb"
+    elif not clean_prefix[0].isalpha():
+        clean_prefix = f"vtb_{clean_prefix}"
+
+    clean_stem = re.sub(r"[^A-Za-z0-9_]+", "_", stem).strip("_") or "tbl"
+    suffix = f"{(_IDENT_SEED + next(_IDENT_COUNTER)) & 0xFFFFFF:06x}"
+
+    stem_budget = max_len - len(clean_prefix) - len(suffix) - 2
+    if stem_budget >= 1:
+        truncated_stem = clean_stem[:stem_budget].rstrip("_") or "t"
+        identifier = f"{clean_prefix}_{truncated_stem}_{suffix}"
+    elif len(clean_prefix) + len(suffix) + 1 <= max_len:
+        identifier = f"{clean_prefix}_{suffix}"
+    else:
+        msg = f"max_len={max_len} is too small for prefix {clean_prefix!r} and 6-char hex suffix"
+        raise ValueError(msg)
+
+    return identifier.upper() if uppercase else identifier.lower()
+
+
 def _register_database_plugins(config: pytest.Config) -> None:
     """Register installed ``pytest_databases`` plugins on ``config`` during integration runs."""
     if importlib.util.find_spec("pytest_databases") is None:
@@ -89,7 +145,14 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "conformance(engine): mark integration test with its target conformance database engine",
     )
-    config.stash[_GATE_STASH_KEY] = ConformanceGate.from_environ(os.environ)
+    gate = ConformanceGate.from_environ(os.environ)
+    config.stash[_GATE_STASH_KEY] = gate
+    if (
+        gate.active
+        and not hasattr(config, "workerinput")
+        and not config.pluginmanager.has_plugin(_CONTROLLER_PLUGIN_NAME)
+    ):
+        config.pluginmanager.register(_ConformanceGateControllerPlugin(gate), name=_CONTROLLER_PLUGIN_NAME)
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
@@ -111,18 +174,21 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[None]) -> Generator[None, Any, None]:
-    """Record setup and call outcomes for items matching ``VERTEBRA_CONFORMANCE_ENGINES``."""
+    """Attach serializable conformance engine metadata to reports for controller aggregation."""
     _ = call
     outcome = yield
     gate = item.config.stash.get(_GATE_STASH_KEY, None)
     if gate is not None and gate.active:
         report: pytest.TestReport = outcome.get_result()
-        gate.record(item.nodeid, ConformanceGate.item_engines(item), report)
+        if not any(key == _CONFORMANCE_ENGINES_PROP for key, _ in report.user_properties):
+            report.user_properties.append((_CONFORMANCE_ENGINES_PROP, sorted(ConformanceGate.item_engines(item))))
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
-    """Fail the pytest session when ``ConformanceGate`` records skips, xfails, or zero runs."""
+    """Fail the controller pytest session when ``ConformanceGate`` records skips, xfails, or zero runs."""
     _ = exitstatus
+    if hasattr(session.config, "workerinput"):
+        return
     gate = session.config.stash.get(_GATE_STASH_KEY, None)
     if gate is not None and gate.active and gate.failures():
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
@@ -198,6 +264,8 @@ def evaluate_postgres_zero_skip_gate(
 def pytest_terminal_summary(terminalreporter: Any, exitstatus: int, config: pytest.Config) -> None:
     """Fail the pytest session when zero-skip conformance enforcement detects skips or zero runs."""
     _ = exitstatus
+    if hasattr(config, "workerinput"):
+        return
     failures: list[str] = []
     pg_failure = evaluate_postgres_zero_skip_gate(terminalreporter)
     if pg_failure is not None:
@@ -223,6 +291,27 @@ def postgres_gucs() -> dict[str, str]:
         "full_page_writes": "off",
         "checkpoint_timeout": "1h",
     }
+
+
+@pytest.fixture(scope="session")
+def worker_table_prefix(worker_id: str) -> str:
+    """Return a session-scoped SQL-safe table prefix derived from the xdist worker id."""
+    return f"vtb_{_sanitize_worker_id(worker_id)}"
+
+
+@pytest.fixture
+def unique_table_name(worker_table_prefix: str) -> Callable[..., str]:
+    """Return a factory producing worker-prefixed unique SQL identifiers."""
+
+    def _factory(stem: str = "tbl", *, max_len: int = 63, uppercase: bool = False) -> str:
+        return make_unique_identifier(
+            worker_table_prefix,
+            stem,
+            max_len=max_len,
+            uppercase=uppercase,
+        )
+
+    return _factory
 
 
 @pytest.fixture(scope="session")
