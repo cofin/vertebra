@@ -248,6 +248,7 @@ class RESPStreamQueueBackend:
         "_entry_locations",
         "_last_autoclaim_at",
         "_last_promote_at",
+        "_next_scheduled_due",
         "_notification_source",
         "_prefix",
         "_script_shas",
@@ -283,6 +284,7 @@ class RESPStreamQueueBackend:
         self._entry_locations: dict[str, tuple[str, str]] = {}
         self._created_groups: set[tuple[str, str]] = set()
         self._last_promote_at: float = 0.0
+        self._next_scheduled_due: float | None = None
         self._last_autoclaim_at: dict[str, float] = {}
         self._script_shas: dict[str, str] = {}
 
@@ -320,6 +322,7 @@ class RESPStreamQueueBackend:
         if envelope.scheduled_at is not None and envelope.scheduled_at > now:
             scheduled_key = f"{self._prefix}:scheduled"
             sync_cli.zadd(scheduled_key, {encoded_str: envelope.scheduled_at})
+            self._record_scheduled_due(envelope.scheduled_at)
             return envelope
 
         stream_key = f"{self._prefix}:lane:{envelope.lane}"
@@ -351,6 +354,7 @@ class RESPStreamQueueBackend:
         if envelope.scheduled_at is not None and envelope.scheduled_at > now:
             scheduled_key = f"{self._prefix}:scheduled"
             await self._client.zadd(scheduled_key, {encoded_str: envelope.scheduled_at})
+            self._record_scheduled_due(envelope.scheduled_at)
             return envelope
 
         stream_key = f"{self._prefix}:lane:{envelope.lane}"
@@ -415,7 +419,8 @@ class RESPStreamQueueBackend:
         """Claim tasks across lanes using throttled XAUTOCLAIM visibility recovery then XREADGROUP."""
         interval = self._maintenance_interval()
         mono_now = time.monotonic()
-        if self._last_promote_at == 0.0 or interval <= 0.0 or (mono_now - self._last_promote_at) >= interval:
+        due_now = self._next_scheduled_due is not None and time.time() >= self._next_scheduled_due
+        if self._last_promote_at == 0.0 or interval <= 0.0 or (mono_now - self._last_promote_at) >= interval or due_now:
             await self.promote_scheduled()
             self._last_promote_at = mono_now
 
@@ -713,9 +718,16 @@ class RESPStreamQueueBackend:
                 )
                 retry_payload = encode_json_bytes(retry_env).decode("utf-8")
                 scheduled_key = f"{self._prefix}:scheduled"
-                await self._client.zadd(scheduled_key, {retry_payload: now + delay})
+                due_at = now + delay
+                await self._client.zadd(scheduled_key, {retry_payload: due_at})
+                self._record_scheduled_due(due_at)
 
         return result
+
+    def _record_scheduled_due(self, due_at: float) -> None:
+        """Track the earliest locally scheduled timestamp so due retries bypass promotion throttling."""
+        if self._next_scheduled_due is None or due_at < self._next_scheduled_due:
+            self._next_scheduled_due = due_at
 
     async def promote_scheduled(self, *, now: float | None = None, batch_size: int = 100) -> int:
         """Promote due items from ZSET into respective lane streams via atomic Lua."""
@@ -729,6 +741,8 @@ class RESPStreamQueueBackend:
             self._prefix,
             batch_size,
         )
+        if self._next_scheduled_due is not None and current_time >= self._next_scheduled_due:
+            self._next_scheduled_due = None
         return int(result or 0)
 
     async def list_dlq(self, *, limit: int = 100) -> list[DeadLetterEntry]:
