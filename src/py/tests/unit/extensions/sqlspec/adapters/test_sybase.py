@@ -24,7 +24,13 @@ from sqlspec.exceptions import (
     UniqueViolationError,
 )
 
-from tests.unit.extensions.sqlspec.adapters._doubles import RecordingAsyncConn, RecordingSyncConn
+from tests._support import settle
+from tests._support.sql import (
+    RecordingAsyncConn,
+    RecordingSyncConn,
+    SavepointAsyncConn,
+    SavepointSyncConn,
+)
 from vertebra._vertebra import ConnectionFailure as NativeConnectionFailure
 from vertebra._vertebra import NotFoundError as NativeNotFoundError
 from vertebra._vertebra import NotSupportedError as NativeNotSupportedError
@@ -214,40 +220,6 @@ class _AsyncPingAndResetConn(RecordingAsyncConn):
             msg = "async reset sql failed"
             raise RuntimeError(msg)
         return await super().execute(sql, parameters, **kwargs)
-
-
-class _NativeSavepointSyncConn(RecordingSyncConn):
-    """Sync connection double exposing native savepoint hook methods."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.savepoint_events: list[tuple[str, str]] = []
-
-    def savepoint(self, name: str) -> None:
-        self.savepoint_events.append(("savepoint", name))
-
-    def release_savepoint(self, name: str) -> None:
-        self.savepoint_events.append(("release_savepoint", name))
-
-    def rollback_to_savepoint(self, name: str) -> None:
-        self.savepoint_events.append(("rollback_to_savepoint", name))
-
-
-class _NativeSavepointAsyncConn(RecordingAsyncConn):
-    """Async connection double exposing native savepoint hook methods."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.savepoint_events: list[tuple[str, str]] = []
-
-    async def savepoint(self, name: str) -> None:
-        self.savepoint_events.append(("savepoint", name))
-
-    async def release_savepoint(self, name: str) -> None:
-        self.savepoint_events.append(("release_savepoint", name))
-
-    async def rollback_to_savepoint(self, name: str) -> None:
-        self.savepoint_events.append(("rollback_to_savepoint", name))
 
 
 def test_sybase_driver_profile_statement_config_and_placeholders() -> None:
@@ -546,8 +518,6 @@ async def test_sybase_connection_context_rollback_reset_and_error_propagation(
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sybase_driver_queries_transactions_savepoints_and_errors(mode: Literal["sync", "async"]) -> None:
     """Verify Sybase sync/async drivers execute queries, transactions, ASE savepoints, and exception mapping."""
-    from tests.unit.db._doubles import settle
-
     conn: Any = (
         RecordingSyncConn(rows=[{"id": 1, "name": "alpha"}], columns=["id", "name"])
         if mode == "sync"
@@ -579,15 +549,15 @@ async def test_sybase_driver_queries_transactions_savepoints_and_errors(mode: Li
     with pytest.raises(SQLSpecError):
         await settle(mode, driver.create_savepoint("bad name; DROP TABLE users"))
 
-    native_conn: Any = _NativeSavepointSyncConn() if mode == "sync" else _NativeSavepointAsyncConn()
+    native_conn: Any = SavepointSyncConn() if mode == "sync" else SavepointAsyncConn()
     native_driver: Any = SybaseSyncDriver(native_conn) if mode == "sync" else SybaseAsyncDriver(native_conn)
     await settle(mode, native_driver.create_savepoint("sp_native"))
     await settle(mode, native_driver.release_savepoint("sp_native"))
     await settle(mode, native_driver.rollback_to_savepoint("sp_native"))
-    assert native_conn.savepoint_events == [
+    assert native_conn.savepoints == [
         ("savepoint", "sp_native"),
-        ("release_savepoint", "sp_native"),
-        ("rollback_to_savepoint", "sp_native"),
+        ("release", "sp_native"),
+        ("rollback", "sp_native"),
     ]
 
     if mode == "sync":

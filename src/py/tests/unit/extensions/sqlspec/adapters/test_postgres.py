@@ -7,12 +7,12 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from tests._support.sql import TrackingStream
 from tests.unit.db.adapters.postgres._doubles.ports import (
     FakeAsyncPostgresPool,
     FakePostgresCluster,
     FakeSyncPostgresPool,
 )
-from tests.unit.extensions.sqlspec._doubles import TrackingStream
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, PostgreSQLConfig, SyncPostgreSQLDriver
 from vertebra.db.adapters.postgres.types import PostgresQueryResult
 from vertebra.extensions.sqlspec.adapters import (

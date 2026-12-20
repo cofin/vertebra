@@ -24,19 +24,17 @@ from sqlspec.exceptions import (
 )
 from sqlspec.utils.adapters import resolve_adapter_name
 
-from tests.unit.db._doubles import settle
-from tests.unit.db.adapters.spanner._doubles import (
+from tests._support import settle
+from tests._support.sql import (
     ClosableFakeSpannerClient,
-    FakeAsyncSpannerClient,
-    in_process_spanner_wire_server,
-)
-from tests.unit.extensions.sqlspec._doubles import (
     CountingAsyncCursor,
     CountingSyncCursor,
+    FakeAsyncSpannerClient,
     RecordingAsyncCursor,
     RecordingSyncCursor,
+    StoreFakeSpannerClient,
 )
-from tests.unit.extensions.sqlspec.adapters._doubles import StoreFakeSpannerClient
+from tests._support.sql_adapters.spanner import in_process_spanner_wire_server
 from vertebra._vertebra import SpannerError
 from vertebra.db.adapters.spanner import (
     AsyncSpannerDriver,

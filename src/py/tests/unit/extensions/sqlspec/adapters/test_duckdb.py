@@ -18,9 +18,8 @@ from sqlspec.exceptions import (
 from sqlspec.migrations.context import MigrationContext
 from sqlspec.utils.schema import to_schema as sqlspec_to_schema
 
-from tests.unit.db._doubles import settle
-from tests.unit.extensions.sqlspec._doubles import TrackingStream, enter_context
-from tests.unit.extensions.sqlspec.adapters._doubles import RecordingAsyncConn, RecordingSyncConn
+from tests._support import enter_context, settle
+from tests._support.sql import RecordingAsyncConn, RecordingSyncConn, TrackingStream
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.duckdb import AsyncDuckDBDriver, DuckDBConfig, DuckDBSecretConfig, SyncDuckDBDriver
 from vertebra.extensions.sqlspec.adapters.duckdb import (

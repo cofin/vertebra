@@ -23,7 +23,7 @@ from sqlspec.exceptions import (
     UniqueViolationError,
 )
 
-from tests.unit.extensions.sqlspec.adapters._doubles import RecordingAsyncConn, RecordingSyncConn
+from tests._support.sql import RecordingAsyncConn, RecordingSyncConn
 from vertebra.db.adapters.datafusion.config import DataFusionConfig, TableRegistration
 from vertebra.db.adapters.datafusion.driver import DataFusionEngine
 from vertebra.db.driver import ConnectionFailure, NotSupportedError, QueryCancelledError, SerializationFailure
@@ -473,7 +473,10 @@ async def test_datafusion_driver_rejects_transactions_and_savepoints(
 
 async def test_datafusion_driver_delegates_to_recording_doubles() -> None:
     """Verify sync and async drivers delegate `.cursor()`, `select_to_arrow()`, and tx hooks on doubles."""
-    sync_conn = RecordingSyncConn(rows=[{"id": 1, "label": "alpha"}, {"id": 2, "label": "beta"}])
+    sync_conn = RecordingSyncConn(
+        rows=[{"id": 1, "label": "alpha"}, {"id": 2, "label": "beta"}],
+        columns=["id", "label"],
+    )
     sync_driver = DataFusionSyncDriver(sync_conn)
     sync_driver.begin()
     sync_driver.commit()
@@ -484,7 +487,10 @@ async def test_datafusion_driver_delegates_to_recording_doubles() -> None:
     assert isinstance(sync_arrow.data, pa.Table)
     assert sync_arrow.data.to_pylist() == [{"id": 1, "label": "alpha"}, {"id": 2, "label": "beta"}]
 
-    async_conn = RecordingAsyncConn(rows=[{"id": 3, "label": "gamma"}])
+    async_conn = RecordingAsyncConn(
+        rows=[{"id": 3, "label": "gamma"}],
+        columns=["id", "label"],
+    )
     async_driver = DataFusionAsyncDriver(async_conn)
     await async_driver.begin()
     await async_driver.commit()

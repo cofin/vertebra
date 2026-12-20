@@ -8,7 +8,7 @@ import pytest
 from sqlspec.exceptions import MigrationError
 from sqlspec.migrations.context import MigrationContext
 
-from tests.unit.extensions.sqlspec.adapters._doubles import RecordingAsyncConn, RecordingSyncConn
+from tests._support.sql import RecordingAsyncConn, RecordingSyncConn
 from vertebra.extensions.sqlspec.adapters.db2 import reconcile as db2_reconcile
 from vertebra.extensions.sqlspec.adapters.db2.config import DB2AsyncConfig, DB2SyncConfig
 from vertebra.extensions.sqlspec.adapters.db2.driver import DB2AsyncDriver, DB2SyncDriver

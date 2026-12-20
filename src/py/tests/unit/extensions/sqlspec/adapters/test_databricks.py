@@ -23,8 +23,11 @@ from sqlspec.exceptions import (
     SQLSpecError,
 )
 
-from tests.unit.extensions.sqlspec._doubles import FakeAsyncPool, FakeSyncPool
-from tests.unit.extensions.sqlspec.adapters._doubles import (
+from tests._support.sql import (
+    FakeAsyncDataDictionaryDriver,
+    FakeAsyncPool,
+    FakeDataDictionaryDriver,
+    FakeSyncPool,
     RecordingAsyncConn,
     RecordingSyncConn,
 )
@@ -174,60 +177,6 @@ class _DatabricksAsyncConnDouble(RecordingAsyncConn):
         cols = self.columns or (list(self.rows[0].keys()) if self.rows else ["id", "name"])
         tuple_rows = [tuple(row[col] for col in cols) for row in self.rows]
         return ArrowCursor.from_rows(tuple_rows, columns=cols, threshold_rows=1)
-
-
-class _FakeSyncDataDictionaryDriver:
-    """Minimal sync driver double for `DatabricksSyncDataDictionary` queries."""
-
-    def __init__(self, responses: dict[str, Any], *, version: str | None = "15.4.0") -> None:
-        self.responses = responses
-        self.version = version
-        self.calls: list[tuple[str, dict[str, Any]]] = []
-
-    def select_value_or_none(self, sql: Any, **kwargs: Any) -> Any:
-        self.calls.append((str(sql), kwargs))
-        return self.version
-
-    def select_one_or_none(self, sql: Any, **kwargs: Any) -> dict[str, Any] | None:
-        self.calls.append((str(sql), kwargs))
-        return {"catalog_name": "main", "schema_name": "analytics"}
-
-    def select(self, sql: Any, **kwargs: Any) -> list[Any]:
-        text = str(sql)
-        self.calls.append((text, kwargs))
-        for key, value in self.responses.items():
-            if key in text:
-                if isinstance(value, Exception):
-                    raise value
-                return list(value)
-        return []
-
-
-class _FakeAsyncDataDictionaryDriver:
-    """Minimal async driver double for `DatabricksAsyncDataDictionary` queries."""
-
-    def __init__(self, responses: dict[str, Any], *, version: str | None = "15.4.0") -> None:
-        self.responses = responses
-        self.version = version
-        self.calls: list[tuple[str, dict[str, Any]]] = []
-
-    async def select_value_or_none(self, sql: Any, **kwargs: Any) -> Any:
-        self.calls.append((str(sql), kwargs))
-        return self.version
-
-    async def select_one_or_none(self, sql: Any, **kwargs: Any) -> dict[str, Any] | None:
-        self.calls.append((str(sql), kwargs))
-        return {"catalog_name": "main", "schema_name": "analytics"}
-
-    async def select(self, sql: Any, **kwargs: Any) -> list[Any]:
-        text = str(sql)
-        self.calls.append((text, kwargs))
-        for key, value in self.responses.items():
-            if key in text:
-                if isinstance(value, Exception):
-                    raise value
-                return list(value)
-        return []
 
 
 def test_databricks_driver_profile_and_statement_config_isolation() -> None:
@@ -448,7 +397,7 @@ async def test_databricks_data_dictionaries_sync_and_async() -> None:
     assert sync_dd.list_available_features() == async_dd.list_available_features()
     assert len(async_dd.list_available_features()) > 0
 
-    sync_driver = _FakeSyncDataDictionaryDriver(
+    sync_driver = FakeDataDictionaryDriver(
         {
             "tables": [{"table_name": "orders", "table_schema": "analytics", "table_catalog": "main"}],
             "columns": [{"column_name": "id", "data_type": "BIGINT", "is_nullable": "NO"}],
@@ -457,7 +406,7 @@ async def test_databricks_data_dictionaries_sync_and_async() -> None:
     assert sync_dd.get_optimal_type(sync_driver, "json") == await async_dd.get_optimal_type(sync_driver, "json")
     assert sync_dd.get_indexes(sync_driver, "orders") == []
 
-    async_driver = _FakeAsyncDataDictionaryDriver(
+    async_driver = FakeAsyncDataDictionaryDriver(
         {
             "information_schema.tables": [
                 {"table_name": "orders", "schema_name": "analytics", "table_catalog": "main"}
@@ -481,7 +430,7 @@ async def test_databricks_data_dictionaries_sync_and_async() -> None:
     assert columns[0].get("column_name") == "id"
     assert await async_dd.get_foreign_keys(async_driver, table="orders", schema="main.analytics") == []
 
-    fallback_driver = _FakeAsyncDataDictionaryDriver(
+    fallback_driver = FakeAsyncDataDictionaryDriver(
         {
             "information_schema": PermissionDeniedError("system.information_schema denied"),
             "SHOW TABLES": [{"database": "legacy", "tableName": "events", "isTemporary": False}],

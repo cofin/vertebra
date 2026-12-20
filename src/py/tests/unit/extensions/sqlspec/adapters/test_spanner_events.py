@@ -12,8 +12,7 @@ from sqlspec.core import ParameterStyle
 from sqlspec.migrations.context import MigrationContext
 from sqlspec.migrations.runner import SyncMigrationRunner
 
-from tests.unit.db.adapters.spanner._doubles import FakeAsyncSpannerClient
-from tests.unit.extensions.sqlspec.adapters._doubles import StoreFakeSpannerClient
+from tests._support.sql import FakeAsyncSpannerClient, StoreFakeSpannerClient
 from vertebra.db.adapters.spanner import AsyncSpannerDriver, SpannerConfig, SyncSpannerDriver
 from vertebra.extensions.sqlspec.adapters.spanner import (
     SpangresAsyncConfig,

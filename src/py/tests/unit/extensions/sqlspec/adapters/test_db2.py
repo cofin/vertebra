@@ -31,10 +31,13 @@ from sqlspec.exceptions import (
     UniqueViolationError,
 )
 
-from tests.unit.extensions.sqlspec._doubles import FakeAsyncPool, FakeSyncPool
-from tests.unit.extensions.sqlspec.adapters._doubles import (
+from tests._support.sql import (
+    FakeAsyncPool,
+    FakeSyncPool,
     RecordingAsyncConn,
     RecordingSyncConn,
+    SavepointAsyncConn,
+    SavepointSyncConn,
 )
 from vertebra._vertebra import (
     ConnectionFailure,
@@ -104,40 +107,6 @@ class _AttrError(Exception):
             self.sqlstate = sqlstate
         if sqlcode is not None:
             self.sqlcode = sqlcode
-
-
-class _SavepointSyncConn(RecordingSyncConn):
-    """Sync recording double exposing native Db2 savepoint methods."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.savepoints: list[tuple[str, str]] = []
-
-    def savepoint(self, name: str) -> None:
-        self.savepoints.append(("savepoint", name))
-
-    def release_savepoint(self, name: str) -> None:
-        self.savepoints.append(("release", name))
-
-    def rollback_to_savepoint(self, name: str) -> None:
-        self.savepoints.append(("rollback", name))
-
-
-class _SavepointAsyncConn(RecordingAsyncConn):
-    """Async recording double exposing native Db2 savepoint methods."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.savepoints: list[tuple[str, str]] = []
-
-    async def savepoint(self, name: str) -> None:
-        self.savepoints.append(("savepoint", name))
-
-    async def release_savepoint(self, name: str) -> None:
-        self.savepoints.append(("release", name))
-
-    async def rollback_to_savepoint(self, name: str) -> None:
-        self.savepoints.append(("rollback", name))
 
 
 class _ResetHookSyncConn(RecordingSyncConn):
@@ -543,7 +512,7 @@ def test_db2_sync_driver_queries_savepoints_transactions_and_raw_json() -> None:
     with pytest.raises(TransactionError):
         driver.create_savepoint("bad; DROP TABLE users")
 
-    native_sp_conn = _SavepointSyncConn()
+    native_sp_conn = SavepointSyncConn()
     native_driver = DB2SyncDriver(native_sp_conn)
     native_driver.create_savepoint("sp_native")
     native_driver.rollback_to_savepoint("sp_native")
@@ -593,7 +562,7 @@ async def test_db2_async_driver_queries_savepoints_transactions_and_raw_json() -
     with pytest.raises(TransactionError):
         await driver.create_savepoint("invalid-name!")
 
-    native_sp_conn = _SavepointAsyncConn()
+    native_sp_conn = SavepointAsyncConn()
     native_driver = DB2AsyncDriver(native_sp_conn)
     await native_driver.create_savepoint("sp_native")
     await native_driver.rollback_to_savepoint("sp_native")

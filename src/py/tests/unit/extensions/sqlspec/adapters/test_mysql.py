@@ -17,10 +17,16 @@ from sqlspec.exceptions import (
 )
 from sqlspec.migrations.context import MigrationContext
 
-from tests.unit.extensions.sqlspec._doubles import FakeAsyncPool, FakeSyncPool, TrackingStream
-from tests.unit.extensions.sqlspec.adapters._doubles import (
+from tests._support.sql import (
+    CountingAsyncCursor,
+    CountingSyncCursor,
+    FailingRollbackAsyncConn,
+    FailingRollbackSyncConn,
+    FakeAsyncPool,
+    FakeSyncPool,
     RecordingAsyncConn,
     RecordingSyncConn,
+    TrackingStream,
 )
 from vertebra._vertebra import IntegrityError as NativeIntegrityError
 from vertebra.db.adapters.mysql import AsyncMySQLDriver, MySQLConfig, SyncMySQLDriver
@@ -119,41 +125,22 @@ async def test_mysql_native_cursor_cache_hit_crud_json_error_and_dbapi(asynchron
             return val.isoformat()
         return val
 
-    class _SyncCountingMySQLCursor:
+    class _SyncCountingMySQLCursor(CountingSyncCursor):
         def __init__(self) -> None:
-            self._cur = raw.cursor()
-
-        @property
-        def description(self) -> Any:
-            return self._cur.description
-
-        @property
-        def rowcount(self) -> int:
-            return int(self._cur.rowcount)
-
-        @property
-        def lastrowid(self) -> Any:
-            return self._cur.lastrowid
+            super().__init__(raw.cursor(), counts)
 
         def execute(self, sql: str, params: Any = None) -> Any:
-            counts["execute"] += 1
             if "DUPLICATE_TRIGGER" in sql:
+                self._bump("execute")
                 raise NativeIntegrityError("ERROR 1062 (23000): Duplicate entry '7' for key 'PRIMARY'")
             bound = [_adapt_param(p) for p in params] if params else ()
-            self._cur.execute(sql, bound)
+            super().execute(sql, bound)
             return self
 
-        def executemany(self, sql: str, param_sets: Any) -> Any:
-            adapted = [[_adapt_param(p) for p in row] for row in param_sets]
-            self._cur.executemany(sql, adapted)
+        def executemany(self, sql: str, params_seq: Any) -> Any:
+            adapted = [[_adapt_param(p) for p in row] for row in params_seq]
+            super().executemany(sql, adapted)
             return self
-
-        def fetchall(self) -> list[tuple[Any, ...]]:
-            counts["fetchall"] += 1
-            return list(self._cur.fetchall())
-
-        def close(self) -> None:
-            self._cur.close()
 
     class _SyncFakeMySQLClient:
         in_transaction: bool = False
@@ -170,36 +157,6 @@ async def test_mysql_native_cursor_cache_hit_crud_json_error_and_dbapi(asynchron
         def close(self) -> None:
             raw.close()
 
-    class _AsyncCountingMySQLCursor:
-        def __init__(self) -> None:
-            self._inner = _SyncCountingMySQLCursor()
-
-        @property
-        def description(self) -> Any:
-            return self._inner.description
-
-        @property
-        def rowcount(self) -> int:
-            return self._inner.rowcount
-
-        @property
-        def lastrowid(self) -> Any:
-            return self._inner.lastrowid
-
-        async def execute(self, sql: str, params: Any = None) -> Any:
-            self._inner.execute(sql, params)
-            return self
-
-        async def executemany(self, sql: str, param_sets: Any) -> Any:
-            self._inner.executemany(sql, param_sets)
-            return self
-
-        async def fetchall(self) -> list[tuple[Any, ...]]:
-            return self._inner.fetchall()
-
-        async def close(self) -> None:
-            self._inner.close()
-
     class _AsyncFakeMySQLClient:
         in_transaction: bool = False
         is_closed: bool = False
@@ -208,9 +165,9 @@ async def test_mysql_native_cursor_cache_hit_crud_json_error_and_dbapi(asynchron
             direct_writes.append(params)
             return raw.execute(sql, params).rowcount, None
 
-        def cursor(self, *, lazy_begin: bool = False) -> _AsyncCountingMySQLCursor:
+        def cursor(self, *, lazy_begin: bool = False) -> CountingAsyncCursor:
             _ = lazy_begin
-            return _AsyncCountingMySQLCursor()
+            return CountingAsyncCursor(_SyncCountingMySQLCursor())
 
         async def close(self) -> None:
             raw.close()
@@ -230,7 +187,8 @@ async def test_mysql_native_cursor_cache_hit_crud_json_error_and_dbapi(asynchron
             assert await adapter_async.select("SELECT id, name FROM items WHERE id = ?", 7) == [
                 {"id": 7, "name": "alpha"}
             ]
-            assert counts == {"execute": 1, "fetchall": 1}
+            assert counts["execute"] == 1
+            assert counts["fetchall"] == 1
 
             upd = await adapter_async.execute("UPDATE items SET name = ? WHERE id = ?", ("beta", 7))
             assert upd.rows_affected == 1
@@ -274,7 +232,7 @@ async def test_mysql_native_cursor_cache_hit_crud_json_error_and_dbapi(asynchron
             dbapi_async = AsyncDBAPIConnection("mysql+vtb_async://localhost/app", driver=native_async, share_pool=False)
             try:
                 cur = dbapi_async.cursor()
-                assert isinstance(cur, _AsyncCountingMySQLCursor)
+                assert isinstance(cur, CountingAsyncCursor)
             finally:
                 await dbapi_async.close()
         finally:
@@ -289,7 +247,8 @@ async def test_mysql_native_cursor_cache_hit_crud_json_error_and_dbapi(asynchron
         counts["execute"] = 0
         counts["fetchall"] = 0
         assert adapter_sync.select("SELECT id, name FROM items WHERE id = ?", 7) == [{"id": 7, "name": "alpha"}]
-        assert counts == {"execute": 1, "fetchall": 1}
+        assert counts["execute"] == 1
+        assert counts["fetchall"] == 1
 
         upd = adapter_sync.execute("UPDATE items SET name = ? WHERE id = ?", ("beta", 7))
         assert upd.rows_affected == 1
@@ -481,16 +440,7 @@ async def test_mysql_replicas_routing_and_replica_session() -> None:
 
 async def test_mysql_session_exit_closes_streams_when_rollback_raises_and_chains_notes() -> None:
     """Verify MySQL session exit closes streams even if rollback raises and chains notes via `add_note`."""
-
-    class _FailingSyncRollbackConn(RecordingSyncConn):
-        def rollback(self) -> None:
-            raise RuntimeError("sync rollback failure")
-
-    class _FailingAsyncRollbackConn(RecordingAsyncConn):
-        async def rollback(self) -> None:
-            raise RuntimeError("async rollback failure")
-
-    sync_conn = _FailingSyncRollbackConn()
+    sync_conn = FailingRollbackSyncConn()
     sync_cfg = MySQLSyncConfig(
         url="mysql://user:pw@127.0.0.1:3306/appdb",
         share_pool=False,
@@ -507,7 +457,7 @@ async def test_mysql_session_exit_closes_streams_when_rollback_raises_and_chains
     with pytest.raises(SQLSpecImproperConfigurationError, match="already closed"):
         _ = s_drv.connection.execute("SELECT 1")
 
-    async_conn = _FailingAsyncRollbackConn()
+    async_conn = FailingRollbackAsyncConn()
     async_cfg = MySQLAsyncConfig(
         url="mysql://user:pw@127.0.0.1:3306/appdb",
         share_pool=False,

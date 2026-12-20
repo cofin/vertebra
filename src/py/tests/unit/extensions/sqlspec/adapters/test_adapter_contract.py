@@ -1442,7 +1442,7 @@ def test_gcp_resolve_config_forwards_token_cache(
 @pytest.mark.parametrize("mode", ["sync", "async"])
 def test_gcp_resolve_last_inserted_id_returns_none(engine: str, mode: str) -> None:
     """BigQuery and Spanner SQLSpec drivers override resolve_last_inserted_id to return None."""
-    from tests.unit.extensions.sqlspec._doubles import FakeCursorWithRowId
+    from tests._support.sql import FakeCursorWithRowId
 
     case = _get_case(engine)
     pkg = import_module(case.module_path)

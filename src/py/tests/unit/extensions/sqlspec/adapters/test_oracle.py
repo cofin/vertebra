@@ -16,16 +16,16 @@ from sqlspec.exceptions import DialectNotSupportedError as SQLSpecDialectNotSupp
 from sqlspec.exceptions import MigrationError, UniqueViolationError
 
 import vertebra.db.adapters.oracle._native as _oracle_native
-from tests.unit.db.adapters.oracle._doubles import (
-    _reserve_closed_local_port,
-    _StubAsyncOracleClient,
-    _StubAsyncOracleCursor,
-    _StubAsyncOraclePool,
-    _StubSyncOracleClient,
-    _StubSyncOracleCursor,
-    _StubSyncOraclePool,
+from tests._support.sql import CountingAsyncCursor, CountingSyncCursor, TrackingStream
+from tests._support.sql_adapters.oracle import (
+    StubAsyncOracleClient,
+    StubAsyncOracleCursor,
+    StubAsyncOraclePool,
+    StubSyncOracleClient,
+    StubSyncOracleCursor,
+    StubSyncOraclePool,
+    reserve_closed_local_port,
 )
-from tests.unit.extensions.sqlspec._doubles import TrackingStream
 from vertebra._vertebra import IntegrityError as NativeIntegrityError
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.oracle import AsyncOracleDriver, OracleConfig, SyncOracleDriver
@@ -670,76 +670,34 @@ async def test_oracle_26ai_sessionless_transaction_priority_and_unsupported_erro
         await unsupported_async.execute("UPDATE orders SET status = :s", s="done", suspend_on_success=True)
 
 
-class _CountingOracleSyncCursor:
+class _CountingOracleSyncCursor(CountingSyncCursor):
     """Proxy around a sync Oracle cursor counting native execute and fetchall calls."""
 
     def __init__(self, inner: Any, counts: dict[str, int]) -> None:
-        self._inner = inner
-        self._counts = counts
+        super().__init__(inner, counts)
 
     def execute(self, sql: str, params: Any = (), *, out_binds: Any = None) -> Any:
-        self._counts["execute"] = self._counts.get("execute", 0) + 1
         if out_binds is not None:
+            self._bump("execute")
             return self._inner.execute(sql, params, out_binds=out_binds)
-        return self._inner.execute(sql, params)
-
-    def executemany(self, sql: str, seq_of_params: Any) -> Any:
-        self._counts["executemany"] = self._counts.get("executemany", 0) + 1
-        return self._inner.executemany(sql, seq_of_params)
-
-    def fetchall(self) -> Any:
-        self._counts["fetchall"] = self._counts.get("fetchall", 0) + 1
-        return self._inner.fetchall()
-
-    @property
-    def description(self) -> Any:
-        return self._inner.description
-
-    @property
-    def rowcount(self) -> int:
-        return int(self._inner.rowcount)
-
-    @property
-    def lastrowid(self) -> Any:
-        return self._inner.lastrowid
+        return super().execute(sql, params)
 
     @property
     def out_binds(self) -> Any:
         return self._inner.out_binds
 
 
-class _CountingOracleAsyncCursor:
+class _CountingOracleAsyncCursor(CountingAsyncCursor):
     """Proxy around an async Oracle cursor counting native execute and fetchall calls."""
 
     def __init__(self, inner: Any, counts: dict[str, int]) -> None:
-        self._inner = inner
-        self._counts = counts
+        super().__init__(inner, counts)
 
     async def execute(self, sql: str, params: Any = (), *, out_binds: Any = None) -> Any:
-        self._counts["execute"] = self._counts.get("execute", 0) + 1
         if out_binds is not None:
+            self._bump("execute")
             return await self._inner.execute(sql, params, out_binds=out_binds)
-        return await self._inner.execute(sql, params)
-
-    async def executemany(self, sql: str, seq_of_params: Any) -> Any:
-        self._counts["executemany"] = self._counts.get("executemany", 0) + 1
-        return await self._inner.executemany(sql, seq_of_params)
-
-    async def fetchall(self) -> Any:
-        self._counts["fetchall"] = self._counts.get("fetchall", 0) + 1
-        return await self._inner.fetchall()
-
-    @property
-    def description(self) -> Any:
-        return self._inner.description
-
-    @property
-    def rowcount(self) -> int:
-        return int(self._inner.rowcount)
-
-    @property
-    def lastrowid(self) -> Any:
-        return self._inner.lastrowid
+        return await super().execute(sql, params)
 
     @property
     def out_binds(self) -> Any:
@@ -806,7 +764,7 @@ class _CountingOracleAsyncDriverProxy:
         return self._last_out_binds
 
 
-class _OracleMatrixStubClient(_StubSyncOracleClient):
+class _OracleMatrixStubClient(StubSyncOracleClient):
     """Stub Oracle client servicing SELECT, UPDATE, execute_many, RETURNING INTO, and ORA-00001."""
 
     def query(
@@ -889,7 +847,7 @@ async def test_oracle_sqlspec_single_call_rows_dml_many_returning_and_errors(
             session.execute("INSERT INTO DUP_FAIL (id) VALUES (:id)", id=1)
         return
 
-    async_stub = _StubAsyncOracleClient()
+    async_stub = StubAsyncOracleClient()
     async_stub._sync = _OracleMatrixStubClient()
     async_native = AsyncOracleDriver(OracleConfig(), client=async_stub)
     async_proxy = _CountingOracleAsyncDriverProxy(async_native)
@@ -931,7 +889,7 @@ async def test_oracle_sqlspec_pooled_session_checks_out_and_returns_one_client_p
 ) -> None:
     """Verify two statements on a pooled Oracle SQLSpec session each check out and return one client."""
 
-    class _CountingSyncPool(_StubSyncOraclePool):
+    class _CountingSyncPool(StubSyncOraclePool):
         def __init__(self) -> None:
             super().__init__(min_size=1, max_size=4)
             self.acquire_count = 0
@@ -940,7 +898,7 @@ async def test_oracle_sqlspec_pooled_session_checks_out_and_returns_one_client_p
             self.acquire_count += 1
             return super().acquire(**kwargs)
 
-    class _CountingAsyncPool(_StubAsyncOraclePool):
+    class _CountingAsyncPool(StubAsyncOraclePool):
         def __init__(self) -> None:
             super().__init__(min_size=1, max_size=4)
             self.acquire_count = 0
@@ -967,7 +925,7 @@ async def test_oracle_sqlspec_pooled_session_checks_out_and_returns_one_client_p
         return
 
     async_pool = _CountingAsyncPool()
-    async_client = _StubAsyncOracleClient()
+    async_client = StubAsyncOracleClient()
     async_client._sync = _OracleMatrixStubClient()
     async_pool._idle = [async_client]
     async_pool.created_clients = [async_client]
@@ -990,17 +948,17 @@ class _NoCheckoutCursorOracleConnection:
 def _build_oracle_cache_hit_fixture(
     mode: str,
     *,
-    client_factory: Callable[[], _StubSyncOracleClient] | None = None,
+    client_factory: Callable[[], StubSyncOracleClient] | None = None,
     statement_config: StatementConfig | None = None,
 ) -> tuple[Any, Any, Any]:
     """Build `(adapter, proxy, stub_client)` for sync or async Oracle cache-hit tests."""
     if mode == "sync":
-        client = client_factory() if client_factory is not None else _StubSyncOracleClient()
+        client = client_factory() if client_factory is not None else StubSyncOracleClient()
         native = SyncOracleDriver(OracleConfig(), client=client)
         proxy: Any = _CountingOracleSyncDriverProxy(native)
         adapter: Any = SQLSpecOracleSyncDriver(proxy, statement_config=statement_config)
         return adapter, proxy, client
-    async_client = _StubAsyncOracleClient()
+    async_client = StubAsyncOracleClient()
     if client_factory is not None:
         async_client._sync = client_factory()
     async_native = AsyncOracleDriver(OracleConfig(), client=async_client)
@@ -1414,7 +1372,7 @@ def test_oracle_event_queue_store_native_backend_targets() -> None:
         OracleEventQueueStore(old_oracle_cfg).native_backend_targets("aq")
 
 
-class _RealDriverSessionlessStubCursor(_StubSyncOracleCursor):
+class _RealDriverSessionlessStubCursor(StubSyncOracleCursor):
     """Sync cursor double exposing `suspend_on_success` matching native `SyncOracleCursor`."""
 
     def __init__(
@@ -1453,7 +1411,7 @@ class _RealDriverSessionlessStubCursor(_StubSyncOracleCursor):
         return self
 
 
-class _RealDriverSessionlessAsyncStubCursor(_StubAsyncOracleCursor):
+class _RealDriverSessionlessAsyncStubCursor(StubAsyncOracleCursor):
     """Async cursor double exposing `suspend_on_success` matching native `AsyncOracleCursor`."""
 
     def __init__(self, sync_cursor: _RealDriverSessionlessStubCursor) -> None:
@@ -1472,7 +1430,7 @@ class _RealDriverSessionlessAsyncStubCursor(_StubAsyncOracleCursor):
         return self
 
 
-class _RealDriverSessionlessSyncClient(_StubSyncOracleClient):
+class _RealDriverSessionlessSyncClient(StubSyncOracleClient):
     """Sync client double backing real `SyncOracleDriver` sessionless/priority tests."""
 
     def __init__(self) -> None:
@@ -1530,7 +1488,7 @@ class _RealDriverSessionlessSyncClient(_StubSyncOracleClient):
         self.sessionless_ops.append(("suspend", None))
 
 
-class _RealDriverSessionlessAsyncClient(_StubAsyncOracleClient):
+class _RealDriverSessionlessAsyncClient(StubAsyncOracleClient):
     """Async client double backing real `AsyncOracleDriver` sessionless/priority tests."""
 
     def __init__(self) -> None:
@@ -1591,7 +1549,7 @@ async def test_oracle_sqlspec_detects_native_suspend_on_success_and_priority(is_
     """SQLSpec Oracle drivers detect native suspend_on_success and set_transaction_priority on real drivers."""
     native_cfg = OracleConfig(
         host="127.0.0.1",
-        port=_reserve_closed_local_port(),
+        port=reserve_closed_local_port(),
         service_name="FREEPDB1",
         user="hr",
         password="test-token-placeholder",
@@ -2089,8 +2047,8 @@ async def test_oracle_aq_events_ack_commit_and_nack_rollback_or_reenqueue(is_asy
     finally:
         await async_tx_backend.shutdown()
 
-    async_client1 = _StubAsyncOracleClient()
-    async_client2 = _StubAsyncOracleClient()
+    async_client1 = StubAsyncOracleClient()
+    async_client2 = StubAsyncOracleClient()
     async_client2._sync.aq_queues = async_client1._sync.aq_queues
     async_src1 = AsyncOracleNotificationSource(
         AsyncOracleDriver(OracleConfig(), client=async_client1),

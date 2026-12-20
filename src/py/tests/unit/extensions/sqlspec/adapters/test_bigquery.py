@@ -22,10 +22,14 @@ from sqlspec.exceptions import (
     StackExecutionError,
 )
 
-from tests.unit.db._doubles import settle
-from tests.unit.db.adapters.bigquery._doubles import MockBigQueryRestServer
-from tests.unit.extensions.sqlspec.adapters._doubles import (
+from tests._support import settle
+from tests._support.sql import (
+    CountingAsyncCursor,
+    CountingSyncCursor,
     InMemoryBigQueryEngine,
+    MockBigQueryRestServer,
+    RecordingAsyncCursor,
+    RecordingSyncCursor,
     SimulatedAsyncCoreDriver,
     SimulatedSyncCoreDriver,
 )
@@ -590,96 +594,40 @@ async def test_bigquery_execute_many_compiles_parameters_and_maps_arrow_dry_run_
         await failing_async.dry_run("SELECT * FROM metrics")
 
 
-class _RecordingBigQuerySyncCursor:
+class _RecordingBigQuerySyncCursor(RecordingSyncCursor):
     """PEP 249 cursor adapter recording calls onto `_RecordingBigQuerySyncNative`."""
 
     def __init__(self, driver: "_RecordingBigQuerySyncNative") -> None:
-        self._driver = driver
-        self.description: tuple[tuple[Any, ...], ...] | None = None
-        self.rowcount: int = -1
+        super().__init__(driver, group_call_args=True, fallback_column=None, select_rowcount=None)
         self.query_metadata: dict[str, Any] | None = None
-        self._rows: list[tuple[Any, ...]] = []
 
-    def execute(self, sql: str, parameters: Any = None) -> None:
-        self._driver.calls.append(("execute", (sql, parameters), {}))
-        upper = sql.lstrip().upper()
-        if upper.startswith(("SELECT", "WITH")):
-            cols = list(self._driver.description_cols)
-            raw_rows = self._driver.description_rows
-            if not cols and raw_rows and isinstance(raw_rows[0], dict):
-                cols = list(raw_rows[0].keys())
-            self.description = tuple((str(col), None, None, None, None, None, None) for col in cols)
-            self._rows = [
-                tuple(row.get(col) for col in cols) if isinstance(row, dict) else tuple(row) for row in raw_rows
-            ]
-            self.rowcount = len(self._rows)
-        else:
-            self.description = None
-            self._rows = []
-            self.rowcount = 1
+    def execute(self, sql: str, parameters: Any = None) -> "_RecordingBigQuerySyncCursor":
+        super().execute(sql, parameters)
         self.query_metadata = dict(self._driver.last_query_metadata)
+        return self
 
-    def executemany(self, sql: str, seq_of_parameters: Any) -> None:
-        batch = list(seq_of_parameters or [])
-        self._driver.calls.append(("executemany", (sql, batch), {}))
-        self.description = None
-        self._rows = []
-        self.rowcount = len(batch)
+    def executemany(self, sql: str, parameter_sets: Any) -> "_RecordingBigQuerySyncCursor":
+        super().executemany(sql, list(parameter_sets or []))
         self.query_metadata = dict(self._driver.last_query_metadata)
-
-    def fetchall(self) -> list[tuple[Any, ...]]:
-        rows = list(self._rows)
-        self._rows.clear()
-        return rows
-
-    def close(self) -> None:
-        self._rows.clear()
+        return self
 
 
-class _RecordingBigQueryAsyncCursor:
+class _RecordingBigQueryAsyncCursor(RecordingAsyncCursor):
     """Async PEP 249 cursor adapter recording calls onto `_RecordingBigQueryAsyncNative`."""
 
     def __init__(self, driver: "_RecordingBigQueryAsyncNative") -> None:
-        self._driver = driver
-        self.description: tuple[tuple[Any, ...], ...] | None = None
-        self.rowcount: int = -1
+        super().__init__(driver, group_call_args=True, fallback_column=None, select_rowcount=None)
         self.query_metadata: dict[str, Any] | None = None
-        self._rows: list[tuple[Any, ...]] = []
 
-    async def execute(self, sql: str, parameters: Any = None) -> None:
-        self._driver.calls.append(("execute", (sql, parameters), {}))
-        upper = sql.lstrip().upper()
-        if upper.startswith(("SELECT", "WITH")):
-            cols = list(self._driver.description_cols)
-            raw_rows = self._driver.description_rows
-            if not cols and raw_rows and isinstance(raw_rows[0], dict):
-                cols = list(raw_rows[0].keys())
-            self.description = tuple((str(col), None, None, None, None, None, None) for col in cols)
-            self._rows = [
-                tuple(row.get(col) for col in cols) if isinstance(row, dict) else tuple(row) for row in raw_rows
-            ]
-            self.rowcount = len(self._rows)
-        else:
-            self.description = None
-            self._rows = []
-            self.rowcount = 1
+    async def execute(self, sql: str, parameters: Any = None) -> "_RecordingBigQueryAsyncCursor":
+        await super().execute(sql, parameters)
         self.query_metadata = dict(getattr(self._driver, "last_query_metadata", {}))
+        return self
 
-    async def executemany(self, sql: str, seq_of_parameters: Any) -> None:
-        batch = list(seq_of_parameters or [])
-        self._driver.calls.append(("executemany", (sql, batch), {}))
-        self.description = None
-        self._rows = []
-        self.rowcount = len(batch)
+    async def executemany(self, sql: str, parameter_sets: Any) -> "_RecordingBigQueryAsyncCursor":
+        await super().executemany(sql, list(parameter_sets or []))
         self.query_metadata = dict(getattr(self._driver, "last_query_metadata", {}))
-
-    async def fetchall(self) -> list[tuple[Any, ...]]:
-        rows = list(self._rows)
-        self._rows.clear()
-        return rows
-
-    async def close(self) -> None:
-        self._rows.clear()
+        return self
 
 
 class _RecordingBigQuerySyncNative:
@@ -1266,7 +1214,7 @@ def test_bigquery_select_to_storage_native_export_and_streaming() -> None:
     asyncio.run(_run_async_storage())
 
 
-class _CountingBigQueryCursor:
+class _CountingBigQueryCursor(CountingSyncCursor):
     """Sync counting PEP 249 cursor verifying single-execute, fetchall, close, and metadata behavior."""
 
     def __init__(
@@ -1278,51 +1226,27 @@ class _CountingBigQueryCursor:
         query_metadata: dict[str, Any] | None = None,
         error: BaseException | None = None,
     ) -> None:
-        self._initial_rows = list(rows or [])
-        self._rows: list[tuple[Any, ...]] = []
-        self._initial_description = description
-        self.description: tuple[tuple[Any, ...], ...] | None = None
-        self._initial_rowcount = rowcount
-        self.rowcount: int = -1
+        super().__init__(rows=rows, description=description, rowcount=rowcount, error=error)
         self._initial_metadata = dict(query_metadata) if query_metadata is not None else None
         self.query_metadata: dict[str, Any] | None = None
-        self._error = error
-        self.execute_calls: list[tuple[str, Any]] = []
-        self.executemany_calls: list[tuple[str, list[Any]]] = []
-        self.fetchall_calls: int = 0
-        self.close_calls: int = 0
 
-    def execute(self, sql: str, params: Any = None) -> None:
-        self.execute_calls.append((sql, params))
-        if self._error is not None:
-            raise self._error
-        self.description = self._initial_description
-        self._rows = list(self._initial_rows)
-        self.rowcount = len(self._rows) if self.description is not None else self._initial_rowcount
+    def execute(self, sql: str, params: Any = None) -> Any:
+        super().execute(sql, params)
         self.query_metadata = dict(self._initial_metadata) if self._initial_metadata is not None else None
+        return self
 
-    def executemany(self, sql: str, seq_of_params: Any) -> None:
-        batch = list(seq_of_params)
-        self.executemany_calls.append((sql, batch))
+    def executemany(self, sql: str, params_seq: Any) -> Any:
+        batch = list(params_seq)
         if self._error is not None:
+            self.executemany_calls.append((sql, batch))
             raise self._error
-        self.description = None
-        self._rows = []
-        self.rowcount = len(batch)
+        super().executemany(sql, batch)
         self.query_metadata = dict(self._initial_metadata) if self._initial_metadata is not None else None
-
-    def fetchall(self) -> list[tuple[Any, ...]]:
-        self.fetchall_calls += 1
-        rows = list(self._rows)
-        self._rows.clear()
-        return rows
-
-    def close(self) -> None:
-        self.close_calls += 1
+        return self
 
 
-class _AsyncCountingBigQueryCursor:
-    """Async counting PEP 249 cursor mirroring `_CountingBigQueryCursor`."""
+class _AsyncCountingBigQueryCursor(CountingAsyncCursor):
+    """Async counting PEP 249 cursor delegating to `_CountingBigQueryCursor`."""
 
     def __init__(
         self,
@@ -1333,53 +1257,18 @@ class _AsyncCountingBigQueryCursor:
         query_metadata: dict[str, Any] | None = None,
         error: BaseException | None = None,
     ) -> None:
-        self._inner = _CountingBigQueryCursor(
-            rows=rows,
-            description=description,
-            rowcount=rowcount,
-            query_metadata=query_metadata,
-            error=error,
+        super().__init__(
+            _CountingBigQueryCursor(
+                rows=rows,
+                description=description,
+                rowcount=rowcount,
+                query_metadata=query_metadata,
+                error=error,
+            )
         )
 
-    @property
-    def description(self) -> tuple[tuple[Any, ...], ...] | None:
-        return self._inner.description
-
-    @property
-    def rowcount(self) -> int:
-        return self._inner.rowcount
-
-    @property
-    def query_metadata(self) -> dict[str, Any] | None:
-        return self._inner.query_metadata
-
-    @property
-    def execute_calls(self) -> list[tuple[str, Any]]:
-        return self._inner.execute_calls
-
-    @property
-    def executemany_calls(self) -> list[tuple[str, list[Any]]]:
-        return self._inner.executemany_calls
-
-    @property
-    def fetchall_calls(self) -> int:
-        return self._inner.fetchall_calls
-
-    @property
-    def close_calls(self) -> int:
-        return self._inner.close_calls
-
-    async def execute(self, sql: str, params: Any = None) -> None:
-        self._inner.execute(sql, params)
-
-    async def executemany(self, sql: str, seq_of_params: Any) -> None:
-        self._inner.executemany(sql, seq_of_params)
-
-    async def fetchall(self) -> list[tuple[Any, ...]]:
-        return self._inner.fetchall()
-
-    async def close(self) -> None:
-        self._inner.close()
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
 
 
 class _CountingBigQueryConnection:

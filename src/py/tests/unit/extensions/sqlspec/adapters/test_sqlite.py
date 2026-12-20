@@ -13,8 +13,7 @@ from sqlspec.core import SQL, ParameterStyle
 from sqlspec.core._pipeline import StatementPipelineRegistry
 from sqlspec.migrations.context import MigrationContext
 
-from tests.unit.db._doubles import settle
-from tests.unit.extensions.sqlspec._doubles import enter_context
+from tests._support import enter_context, settle
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQLiteDriver
 from vertebra.extensions.sqlspec.adapters.sqlite import (

@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from tests.unit.extensions.sqlspec.adapters._doubles import RecordingAsyncConn, RecordingSyncConn
+from tests._support.sql import RecordingAsyncConn, RecordingSyncConn
 from vertebra.extensions.sqlspec.adapters.sybase.config import SybaseAsyncConfig, SybaseSyncConfig
 from vertebra.extensions.sqlspec.adapters.sybase.events import SybaseEventQueueStore
 from vertebra.extensions.sqlspec.adapters.sybase.litestar import SybaseLitestarStore

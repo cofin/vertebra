@@ -12,10 +12,14 @@ from sqlspec.exceptions import (
 )
 from sqlspec.migrations.context import MigrationContext
 
-from tests.unit.extensions.sqlspec._doubles import FakeAsyncPool, FakeSyncPool, TrackingStream
-from tests.unit.extensions.sqlspec.adapters._doubles import (
+from tests._support.sql import (
+    CountingAsyncCursor,
+    CountingSyncCursor,
+    FakeAsyncPool,
+    FakeSyncPool,
     RecordingAsyncConn,
     RecordingSyncConn,
+    TrackingStream,
 )
 from vertebra._vertebra import IntegrityError as NativeIntegrityError
 from vertebra.db.adapters.mssql import AsyncMSSQLDriver, MSSQLConfig, SyncMSSQLDriver
@@ -111,44 +115,25 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchr
     direct_writes: list[tuple[Any, ...]] = []
     counts = {"execute": 0, "fetchall": 0}
 
-    class _SyncCountingMSSQLCursor:
+    class _SyncCountingMSSQLCursor(CountingSyncCursor):
         def __init__(self) -> None:
-            self._cur = raw.cursor()
-
-        @property
-        def description(self) -> Any:
-            return self._cur.description
-
-        @property
-        def rowcount(self) -> int:
-            return int(self._cur.rowcount)
-
-        @property
-        def lastrowid(self) -> Any:
-            return self._cur.lastrowid
+            super().__init__(raw.cursor(), counts)
 
         def execute(self, sql: str, params: Any = None) -> Any:
-            counts["execute"] += 1
             if "DUPLICATE_TRIGGER" in sql:
+                self._bump("execute")
                 raise NativeIntegrityError("Msg 2627, Level 14, State 1: Violation of PRIMARY KEY constraint")
             bound = tuple(params) if params else ()
             if "OUTPUT INSERTED.id" in sql:
                 translated = sql.replace(" OUTPUT INSERTED.id", "") + " RETURNING id"
-                self._cur.execute(translated, bound)
+                super().execute(translated, bound)
                 return self
-            self._cur.execute(sql, bound)
+            super().execute(sql, bound)
             return self
 
-        def executemany(self, sql: str, param_sets: Any) -> Any:
-            self._cur.executemany(sql, [tuple(row) for row in param_sets])
+        def executemany(self, sql: str, params_seq: Any) -> Any:
+            super().executemany(sql, [tuple(row) for row in params_seq])
             return self
-
-        def fetchall(self) -> list[tuple[Any, ...]]:
-            counts["fetchall"] += 1
-            return list(self._cur.fetchall())
-
-        def close(self) -> None:
-            self._cur.close()
 
     class _SyncFakeMSSQLClient:
         in_transaction: bool = False
@@ -165,36 +150,6 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchr
         def close(self) -> None:
             raw.close()
 
-    class _AsyncCountingMSSQLCursor:
-        def __init__(self) -> None:
-            self._inner = _SyncCountingMSSQLCursor()
-
-        @property
-        def description(self) -> Any:
-            return self._inner.description
-
-        @property
-        def rowcount(self) -> int:
-            return self._inner.rowcount
-
-        @property
-        def lastrowid(self) -> Any:
-            return self._inner.lastrowid
-
-        async def execute(self, sql: str, params: Any = None) -> Any:
-            self._inner.execute(sql, params)
-            return self
-
-        async def executemany(self, sql: str, param_sets: Any) -> Any:
-            self._inner.executemany(sql, param_sets)
-            return self
-
-        async def fetchall(self) -> list[tuple[Any, ...]]:
-            return self._inner.fetchall()
-
-        async def close(self) -> None:
-            self._inner.close()
-
     class _AsyncFakeMSSQLClient:
         in_transaction: bool = False
         closed: bool = False
@@ -203,9 +158,9 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchr
             direct_writes.append(params)
             return raw.execute(sql, params).rowcount
 
-        def cursor(self, *, lazy_begin: bool = False) -> _AsyncCountingMSSQLCursor:
+        def cursor(self, *, lazy_begin: bool = False) -> CountingAsyncCursor:
             _ = lazy_begin
-            return _AsyncCountingMSSQLCursor()
+            return CountingAsyncCursor(_SyncCountingMSSQLCursor())
 
         async def close(self) -> None:
             raw.close()
@@ -223,7 +178,8 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchr
             assert await adapter_async.select("SELECT id, name FROM items WHERE id = ?", 7) == [
                 {"id": 7, "name": "alpha"}
             ]
-            assert counts == {"execute": 1, "fetchall": 1}
+            assert counts["execute"] == 1
+            assert counts["fetchall"] == 1
 
             upd = await adapter_async.execute("UPDATE items SET name = ? WHERE id = ?", ("beta", 7))
             assert upd.rows_affected == 1
@@ -259,7 +215,7 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchr
             dbapi_async = AsyncDBAPIConnection("mssql+vtb_async://localhost/app", driver=native_async, share_pool=False)
             try:
                 cur = dbapi_async.cursor()
-                assert isinstance(cur, _AsyncCountingMSSQLCursor)
+                assert isinstance(cur, CountingAsyncCursor)
             finally:
                 await dbapi_async.close()
         finally:
@@ -274,7 +230,8 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchr
         counts["execute"] = 0
         counts["fetchall"] = 0
         assert adapter_sync.select("SELECT id, name FROM items WHERE id = ?", 7) == [{"id": 7, "name": "alpha"}]
-        assert counts == {"execute": 1, "fetchall": 1}
+        assert counts["execute"] == 1
+        assert counts["fetchall"] == 1
 
         upd = adapter_sync.execute("UPDATE items SET name = ? WHERE id = ?", ("beta", 7))
         assert upd.rows_affected == 1

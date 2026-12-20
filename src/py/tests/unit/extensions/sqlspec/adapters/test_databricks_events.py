@@ -1,12 +1,14 @@
 """Unit tests for Vertebra SQLSpec Databricks events, Litestar, reconcile, and lazy exports."""
 
-from collections.abc import Sequence
+import contextlib
+from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 from sqlspec.migrations.schema import DropStatement, SchemaTarget
 
+from tests._support.sql import ScriptedAsyncDriver, ScriptedSyncDriver
 from vertebra.extensions.sqlspec.adapters.databricks import (
     DatabricksAsyncConfig,
     DatabricksEventQueueStore,
@@ -25,157 +27,33 @@ class _MissingTableError(Exception):
         self.error_class = "TABLE_OR_VIEW_NOT_FOUND"
 
 
-class _ScriptedResult:
-    """Minimal driver execution result exposing ``rows_affected``."""
-
-    def __init__(self, rows_affected: int | None = 1) -> None:
-        self.rows_affected = rows_affected
-
-
-class _ScriptedSyncDriver:
-    """Scripted synchronous driver double recording SQL/params and returning queued rows."""
-
-    def __init__(
-        self,
-        *,
-        one_results: Sequence[Any] = (),
-        many_results: Sequence[list[Any]] = (),
-        execute_results: Sequence[int | None] = (),
-        fail_with: Exception | None = None,
-    ) -> None:
-        self._one_queue = list(one_results)
-        self._many_queue = list(many_results)
-        self._exec_queue = list(execute_results)
-        self._fail_with = fail_with
-        self.executed: list[tuple[str, tuple[Any, ...]]] = []
-        self.selected: list[tuple[str, tuple[Any, ...]]] = []
-
-    def execute(self, sql: str, *params: Any) -> _ScriptedResult:
-        if self._fail_with is not None:
-            raise self._fail_with
-        self.executed.append((sql, params))
-        affected = self._exec_queue.pop(0) if self._exec_queue else 1
-        return _ScriptedResult(rows_affected=affected)
-
-    def execute_script(self, sql: str) -> _ScriptedResult:
-        return self.execute(sql)
-
-    def select_one_or_none(self, sql: str, *params: Any) -> Any:
-        if self._fail_with is not None:
-            raise self._fail_with
-        self.selected.append((sql, params))
-        return self._one_queue.pop(0) if self._one_queue else None
-
-    def select(self, sql: str, *params: Any) -> list[Any]:
-        if self._fail_with is not None:
-            raise self._fail_with
-        self.selected.append((sql, params))
-        return self._many_queue.pop(0) if self._many_queue else []
-
-    def commit(self) -> None:
-        return None
-
-    def rollback(self) -> None:
-        return None
-
-
-class _ScriptedAsyncDriver:
-    """Scripted asynchronous driver double recording SQL/params and returning queued rows."""
-
-    def __init__(
-        self,
-        *,
-        one_results: Sequence[Any] = (),
-        many_results: Sequence[list[Any]] = (),
-        execute_results: Sequence[int | None] = (),
-        fail_with: Exception | None = None,
-    ) -> None:
-        self._sync = _ScriptedSyncDriver(
-            one_results=one_results,
-            many_results=many_results,
-            execute_results=execute_results,
-            fail_with=fail_with,
-        )
-
-    @property
-    def executed(self) -> list[tuple[str, tuple[Any, ...]]]:
-        return self._sync.executed
-
-    @property
-    def selected(self) -> list[tuple[str, tuple[Any, ...]]]:
-        return self._sync.selected
-
-    async def execute(self, sql: str, *params: Any) -> _ScriptedResult:
-        return self._sync.execute(sql, *params)
-
-    async def execute_script(self, sql: str) -> _ScriptedResult:
-        return self._sync.execute_script(sql)
-
-    async def select_one_or_none(self, sql: str, *params: Any) -> Any:
-        return self._sync.select_one_or_none(sql, *params)
-
-    async def select(self, sql: str, *params: Any) -> list[Any]:
-        return self._sync.select(sql, *params)
-
-    async def commit(self) -> None:
-        return None
-
-    async def rollback(self) -> None:
-        return None
-
-
-class _SyncSessionCM:
-    """Context manager yielding a scripted sync driver."""
-
-    def __init__(self, driver: _ScriptedSyncDriver) -> None:
-        self._driver = driver
-
-    def __enter__(self) -> _ScriptedSyncDriver:
-        return self._driver
-
-    def __exit__(self, *args: object) -> None:
-        _ = args
-
-
-class _AsyncSessionCM:
-    """Async context manager yielding a scripted async driver."""
-
-    def __init__(self, driver: _ScriptedAsyncDriver) -> None:
-        self._driver = driver
-
-    async def __aenter__(self) -> _ScriptedAsyncDriver:
-        return self._driver
-
-    async def __aexit__(self, *args: object) -> None:
-        _ = args
-
-
 class _ScriptedSyncConfig(DatabricksSyncConfig):
     """DatabricksSyncConfig subclass yielding a scripted sync driver per session."""
 
-    def __init__(self, driver: _ScriptedSyncDriver, **kwargs: Any) -> None:
+    def __init__(self, driver: ScriptedSyncDriver, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self._scripted_driver = driver
 
     def provide_session(self, *args: Any, **kwargs: Any) -> Any:
         _ = args, kwargs
-        return _SyncSessionCM(self._scripted_driver)
+        return contextlib.nullcontext(self._scripted_driver)
 
 
 class _ScriptedAsyncConfig(DatabricksAsyncConfig):
     """DatabricksAsyncConfig subclass yielding a scripted async driver per session."""
 
-    def __init__(self, driver: _ScriptedAsyncDriver, **kwargs: Any) -> None:
+    def __init__(self, driver: ScriptedAsyncDriver, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self._scripted_driver = driver
 
-    def provide_session(self, *args: Any, **kwargs: Any) -> Any:
+    @contextlib.asynccontextmanager
+    async def provide_session(self, *args: Any, **kwargs: Any) -> AsyncGenerator[ScriptedAsyncDriver, None]:
         _ = args, kwargs
-        return _AsyncSessionCM(self._scripted_driver)
+        yield self._scripted_driver
 
 
 def _make_sync_config(
-    driver: _ScriptedSyncDriver,
+    driver: ScriptedSyncDriver,
     *,
     catalog: str | None = "main",
     schema: str | None = "analytics",
@@ -194,7 +72,7 @@ def _make_sync_config(
 
 
 def _make_async_config(
-    driver: _ScriptedAsyncDriver,
+    driver: ScriptedAsyncDriver,
     *,
     catalog: str | None = "main",
     schema: str | None = "analytics",
@@ -229,7 +107,7 @@ async def test_databricks_event_queue_store_delta_ddl_and_drops(
     expected_schema: str | None,
 ) -> None:
     """DatabricksEventQueueStore generates Delta Lake DDL without secondary indexes and supports 1-3 part names."""
-    driver = _ScriptedSyncDriver()
+    driver = ScriptedSyncDriver()
     cfg = _make_sync_config(
         driver,
         catalog=catalog,
@@ -286,7 +164,7 @@ async def test_databricks_event_queue_store_delta_ddl_and_drops(
 )
 def test_databricks_litestar_store_decode_binary(raw_value: Any, expected: bytes) -> None:
     """DatabricksLitestarStore decodes raw bytes and hex-encoded Databricks BINARY values."""
-    cfg = _make_sync_config(_ScriptedSyncDriver())
+    cfg = _make_sync_config(ScriptedSyncDriver())
     store = DatabricksLitestarStore(cfg)
     assert store._decode_binary(raw_value) == expected
     assert store._coerce_bytes(raw_value) == expected
@@ -296,7 +174,7 @@ async def test_databricks_litestar_store_crud_and_expiry() -> None:
     """DatabricksLitestarStore executes Delta MERGE INTO, hex decoding, expiry checks, and missing-table handling."""
     future_iso = (datetime.now(UTC) + timedelta(minutes=10)).isoformat()
     past_iso = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
-    driver = _ScriptedAsyncDriver(
+    driver = ScriptedAsyncDriver(
         one_results=[
             {"data": b"hello-session".hex(), "expires_at": future_iso},
             {"expires_at": future_iso},
@@ -352,7 +230,7 @@ async def test_databricks_litestar_store_crud_and_expiry() -> None:
     await store.delete("sid-1")
     await store.delete_all()
 
-    missing_driver = _ScriptedAsyncDriver(fail_with=_MissingTableError())
+    missing_driver = ScriptedAsyncDriver(fail_with=_MissingTableError())
     missing_store = DatabricksLitestarStore(_make_async_config(missing_driver))
     assert await missing_store.get("sid-1") is None
     assert await missing_store.exists("sid-1") is False
@@ -389,6 +267,6 @@ def test_databricks_reconcile_exports() -> None:
 
 def test_databricks_events_table_ddl_enables_column_defaults_feature() -> None:
     """DatabricksEventQueueStore._table_ddl must enable delta.feature.allowColumnDefaults for DEFAULT clauses."""
-    store = DatabricksEventQueueStore(_make_sync_config(_ScriptedSyncDriver()))
+    store = DatabricksEventQueueStore(_make_sync_config(ScriptedSyncDriver()))
     ddl = store._table_ddl()
     assert "TBLPROPERTIES ('delta.feature.allowColumnDefaults' = 'supported')" in ddl

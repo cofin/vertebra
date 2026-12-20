@@ -10,7 +10,7 @@ import pytest
 from sqlspec.migrations.context import MigrationContext
 from sqlspec.migrations.runner import SyncMigrationRunner
 
-from tests.unit.extensions.sqlspec.adapters._doubles import (
+from tests._support.sql import (
     InMemoryBigQueryEngine,
     SimulatedAsyncCoreDriver,
     SimulatedSyncCoreDriver,
