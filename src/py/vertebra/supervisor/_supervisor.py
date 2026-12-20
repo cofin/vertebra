@@ -32,6 +32,9 @@ __all__ = (
 
 logger = logging.getLogger("vertebra.supervisor")
 
+_SERVER_BINARY_NAMES: tuple[str, ...] = ("vertebra-server", "vertebra-server.exe")
+_LOADER_PATH_VARS: dict[str, str] = {"win32": "PATH", "darwin": "DYLD_LIBRARY_PATH"}
+
 
 def resolve_shutdown_timeout_ms(
     drain_timeout_ms: int,
@@ -120,15 +123,10 @@ class EmbeddedPythonRuntime(msgspec.Struct, frozen=True, gc=False):
 
         is_static_archive = library_name is not None and library_name.endswith(".a")
         is_macos_framework = plat == "darwin" and isinstance(framework_raw, str) and bool(framework_raw.strip())
-        is_explicit_shared = (
-            enable_shared_raw is True
-            or enable_shared_raw == 1
-            or str(enable_shared_raw).strip().lower() in {"1", "true"}
-        )
+        enable_shared_norm = str(enable_shared_raw).strip().lower()
+        is_explicit_shared = enable_shared_raw is True or enable_shared_raw == 1 or enable_shared_norm in {"1", "true"}
         is_explicit_static = (
-            enable_shared_raw is False
-            or enable_shared_raw == 0
-            or str(enable_shared_raw).strip().lower() in {"0", "false"}
+            enable_shared_raw is False or enable_shared_raw == 0 or enable_shared_norm in {"0", "false"}
         )
         has_shared_path = (not is_static_archive) and library_dir is not None and library_name is not None
         if is_macos_framework and has_shared_path:
@@ -137,10 +135,10 @@ class EmbeddedPythonRuntime(msgspec.Struct, frozen=True, gc=False):
             is_shared = False
         elif is_explicit_shared:
             is_shared = True
+        elif library_dir is not None and library_name is not None:
+            is_shared = (library_dir / library_name).exists()
         else:
-            assert library_dir is not None
-            assert library_name is not None
-            is_shared = (Path(library_dir) / library_name).exists()
+            is_shared = False
         return cls(
             python_home=python_home,
             library_dir=library_dir,
@@ -168,12 +166,7 @@ class EmbeddedPythonRuntime(msgspec.Struct, frozen=True, gc=False):
         if self.library_dir is None:
             return env
         lib_entry = str(self.library_dir)
-        if self.platform == "win32":
-            var_name = "PATH"
-        elif self.platform == "darwin":
-            var_name = "DYLD_LIBRARY_PATH"
-        else:
-            var_name = "LD_LIBRARY_PATH"
+        var_name = _LOADER_PATH_VARS.get(self.platform, "LD_LIBRARY_PATH")
         existing = env.get(var_name, "")
         if not existing:
             env[var_name] = lib_entry
@@ -203,8 +196,7 @@ def run_supervisor(
 
     full_env = os.environ | env
     runtime = EmbeddedPythonRuntime.detect()
-    if server_cmd:
-        runtime.require_shared_library(server_cmd[0])
+    runtime.require_shared_library(server_cmd[0])
     runtime.apply(full_env)
     full_env["VERTEBRA_DRAIN_TIMEOUT_MS"] = str(drain_timeout_ms)
     full_env["VERTEBRA_SHUTDOWN_TIMEOUT_MS"] = str(resolved_shutdown_ms)
@@ -275,55 +267,36 @@ def find_server_binary() -> str:
         return env_path
 
     target_dirs: list[Path] = []
-    cargo_target = os.getenv("CARGO_TARGET_DIR")
-    if cargo_target:
+    if cargo_target := os.getenv("CARGO_TARGET_DIR"):
         cargo_dir = Path(cargo_target)
         for profile in ("release", "debug"):
-            explicit_bin = cargo_dir / profile / "vertebra-server"
-            if explicit_bin.exists():
-                return str(explicit_bin)
-            explicit_exe = explicit_bin.with_suffix(".exe")
-            if explicit_exe.exists():
-                return str(explicit_exe)
+            if explicit_bin := _first_existing_binary(cargo_dir / profile):
+                return explicit_bin
         target_dirs.append(cargo_dir)
 
-    pkg_bin = Path(__file__).resolve().parent.parent / "bin" / "vertebra-server"
-    if pkg_bin.exists():
-        return str(pkg_bin)
-
-    pkg_bin_exe = pkg_bin.with_suffix(".exe")
-    if pkg_bin_exe.exists():
-        return str(pkg_bin_exe)
+    if pkg_bin := _first_existing_binary(Path(__file__).resolve().parent.parent / "bin"):
+        return pkg_bin
 
     repo_root = find_repo_root(Path(__file__).resolve())
     if repo_root:
-        target_dirs.extend(
-            [
-                repo_root / "target",
-                repo_root / "src" / "rs" / "target",
-            ]
-        )
+        target_dirs.extend([repo_root / "target", repo_root / "src" / "rs" / "target"])
 
     for profile in ("release", "debug"):
         existing = [
             candidate
             for target_dir in target_dirs
-            for name in ("vertebra-server", "vertebra-server.exe")
+            for name in _SERVER_BINARY_NAMES
             if (candidate := target_dir / profile / name).exists()
         ]
         if existing:
-            newest = max(existing, key=lambda candidate: candidate.stat().st_mtime_ns)
-            return str(newest)
+            return str(max(existing, key=lambda candidate: candidate.stat().st_mtime_ns))
 
-    scripts_dir = sysconfig.get_path("scripts")
-    if scripts_dir:
-        for name in ("vertebra-server", "vertebra-server.exe"):
-            scripts_bin = Path(scripts_dir) / name
-            if scripts_bin.is_file():
-                return str(scripts_bin)
+    if (scripts_dir := sysconfig.get_path("scripts")) and (
+        scripts_bin := _first_existing_binary(Path(scripts_dir), files_only=True)
+    ):
+        return scripts_bin
 
-    which_bin = shutil.which("vertebra-server")
-    if which_bin:
+    if which_bin := shutil.which("vertebra-server"):
         return which_bin
 
     msg = "Unable to locate vertebra-server binary. Please set VERTEBRA_SERVER_BINARY."
@@ -335,3 +308,11 @@ def build_server_command(binary: str | None = None) -> list[str]:
     server_bin = binary or find_server_binary()
     EmbeddedPythonRuntime.detect().require_shared_library(server_bin)
     return [server_bin]
+
+
+def _first_existing_binary(directory: Path, *, files_only: bool = False) -> str | None:
+    for name in _SERVER_BINARY_NAMES:
+        candidate = directory / name
+        if candidate.is_file() if files_only else candidate.exists():
+            return str(candidate)
+    return None

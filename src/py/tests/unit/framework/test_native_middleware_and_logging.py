@@ -5,7 +5,7 @@ import logging
 import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -1175,3 +1175,189 @@ async def test_compression_middleware_rfc9110_negotiation(
     else:
         assert content_encodings == []
         assert bytes(response.body) == body
+
+
+class _SpyHeaders:
+    """Header mapping proxy that counts calls to ``items()``."""
+
+    def __init__(self, pairs: list[tuple[str, str]]) -> None:
+        self._pairs = pairs
+        self.items_calls = 0
+
+    def __len__(self) -> int:
+        return len(self._pairs)
+
+    def __bool__(self) -> bool:
+        return bool(self._pairs)
+
+    def get(self, name: str, default: str | None = None) -> str | None:
+        target = name.lower()
+        for key, value in self._pairs:
+            if key.lower() == target:
+                return value
+        return default
+
+    def items(self) -> list[tuple[str, str]]:
+        self.items_calls += 1
+        return list(self._pairs)
+
+
+class _SpyRequest:
+    """Minimal request double for testing lazy middleware header access."""
+
+    def __init__(
+        self,
+        method: str,
+        path: str,
+        headers: _SpyHeaders,
+        *,
+        client: tuple[str, int] | None = ("198.51.100.10", 54321),
+        scheme: str = "http",
+        request_id: int = 1,
+    ) -> None:
+        self.method = method
+        self.path = path
+        self.headers = headers
+        self.client = client
+        self.scheme = scheme
+        self.request_id = request_id
+        self.state: dict[str, Any] = {}
+
+
+async def test_cors_middleware_skips_items_without_origin_header() -> None:
+    """Verify CORSMiddleware skips headers.items() on same-origin requests while preserving Vary and preflight."""
+    wildcard_mw = CORSMiddleware(CORSConfig(allow_origins=("*",)))
+    restricted_mw = CORSMiddleware(CORSConfig(allow_origins=("https://app.example.com",), allow_credentials=True))
+
+    async def ok_next(request: Any) -> Response:
+        return Response(200, b"ok", [("content-type", "text/plain")], request.request_id)
+
+    same_origin_headers = _SpyHeaders([("host", "api.example.com")])
+    same_origin_req = cast("Request", _SpyRequest("GET", "/items", same_origin_headers))
+    wildcard_resp = await wildcard_mw(same_origin_req, ok_next)
+    assert same_origin_headers.items_calls == 0
+    assert all(k.lower() != b"vary" for k, _ in wildcard_resp.headers)
+
+    restricted_resp = await restricted_mw(same_origin_req, ok_next)
+    assert same_origin_headers.items_calls == 0
+    assert any(k.lower() == b"vary" and b"Origin" in v for k, v in restricted_resp.headers)
+
+    cross_headers = _SpyHeaders([("origin", "https://app.example.com")])
+    cross_req = cast("Request", _SpyRequest("GET", "/items", cross_headers))
+    cross_resp = await restricted_mw(cross_req, ok_next)
+    assert cross_headers.items_calls == 1
+    assert any(
+        k.lower() == b"access-control-allow-origin" and v == b"https://app.example.com" for k, v in cross_resp.headers
+    )
+
+    preflight_headers = _SpyHeaders([("origin", "https://app.example.com"), ("access-control-request-method", "GET")])
+    preflight_req = cast("Request", _SpyRequest("OPTIONS", "/items", preflight_headers))
+    preflight_resp = await restricted_mw(preflight_req, ok_next)
+    assert preflight_headers.items_calls == 1
+    assert preflight_resp.status == 204
+
+
+def test_proxy_headers_middleware_skips_items_when_untrusted_has_no_proxy_headers() -> None:
+    """Verify ProxyHeadersMiddleware skips headers.items() for clean untrusted peers and still strips spoofed headers."""
+    mw = _builtin.ProxyHeadersMiddleware(ProxyHeadersConfig(trusted_hosts=("10.0.0.0/8",), strip_untrusted=True))
+
+    clean_headers = _SpyHeaders([("host", "example.com"), ("user-agent", "test")])
+    clean_req = cast("Request", _SpyRequest("GET", "/", clean_headers, client=("198.51.100.7", 40000)))
+    assert mw.resolve(clean_req) is None
+    assert clean_headers.items_calls == 0
+
+    spoofed_headers = _SpyHeaders(
+        [("host", "example.com"), ("x-forwarded-for", "203.0.113.5"), ("x-forwarded-client-cert", "Hash=abc")]
+    )
+    spoofed_req = cast("Request", _SpyRequest("GET", "/", spoofed_headers, client=("198.51.100.7", 40000)))
+    resolved = mw.resolve(spoofed_req)
+    assert resolved is not None
+    assert spoofed_headers.items_calls == 1
+    assert resolved[0] == [("host", "example.com")]
+
+
+async def test_compression_middleware_skips_body_copy_on_noop_paths() -> None:
+    """Verify CompressionMiddleware skips bytes(response.body) on below-threshold bodies and excluded paths."""
+
+    class _NoCopyBody:
+        def __init__(self, size: int) -> None:
+            self._size = size
+            self.copied = False
+
+        def __len__(self) -> int:
+            return self._size
+
+        def __bytes__(self) -> bytes:
+            self.copied = True
+            return b"x" * self._size
+
+    class _SpyResponse:
+        def __init__(self, body: _NoCopyBody, headers: list[tuple[bytes, bytes]]) -> None:
+            self.status = 200
+            self.body = body
+            self.headers = headers
+            self.request_id = 1
+            self.set_headers: list[tuple[str, str]] = []
+
+        def set_header(self, name: str, value: str) -> None:
+            self.set_headers.append((name, value))
+
+    mw = _builtin.CompressionMiddleware(
+        CompressionConfig(backend="gzip", minimum_size=128, exclude_paths=("/excluded",))
+    )
+
+    small_body = _NoCopyBody(16)
+    small_resp = _SpyResponse(small_body, [(b"content-type", b"text/plain")])
+
+    async def return_small(_request: Request) -> Any:
+        return small_resp
+
+    req = Request.from_parts("GET", "/small", headers=[("accept-encoding", "gzip")])
+    assert await mw(req, return_small) is small_resp
+    assert small_body.copied is False
+
+    excluded_body = _NoCopyBody(1024)
+    excluded_resp = _SpyResponse(excluded_body, [(b"content-type", b"text/plain")])
+
+    async def return_excluded(_request: Request) -> Any:
+        return excluded_resp
+
+    excl_req = Request.from_parts("GET", "/excluded", headers=[("accept-encoding", "gzip")])
+    assert await mw(excl_req, return_excluded) is excluded_resp
+    assert excluded_body.copied is False
+
+    unaccepted_body = _NoCopyBody(1024)
+    unaccepted_resp = _SpyResponse(unaccepted_body, [(b"content-type", b"text/plain")])
+
+    async def return_unaccepted(_request: Request) -> Any:
+        return unaccepted_resp
+
+    no_enc_req = Request.from_parts("GET", "/big", headers=[("accept-encoding", "identity")])
+    assert await mw(no_enc_req, return_unaccepted) is unaccepted_resp
+    assert unaccepted_body.copied is False
+    assert unaccepted_resp.set_headers == [("vary", "Accept-Encoding")]
+
+
+async def test_request_logging_middleware_skips_build_record_when_level_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify RequestLoggingMiddleware bypasses _build_record when sink is None and log level is disabled."""
+    logger_name = "vertebra.test.disabled_level"
+    test_logger = logging.getLogger(logger_name)
+    prev_level = test_logger.level
+    test_logger.setLevel(logging.ERROR)
+    try:
+        mw = _builtin.RequestLoggingMiddleware(RequestLoggingConfig(logger_name=logger_name, log_level=logging.INFO))
+        monkeypatch.setattr(
+            _builtin.RequestLoggingMiddleware,
+            "_build_record",
+            lambda *_args, **_kwargs: pytest.fail("_build_record called"),
+        )
+
+        async def ok_next(request: Request) -> Response:
+            return Response(200, b"ok", None, request.request_id)
+
+        resp = await mw(Request.from_parts("GET", "/quiet"), ok_next)
+        assert resp.status == 200
+    finally:
+        test_logger.setLevel(prev_level)

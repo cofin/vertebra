@@ -37,6 +37,12 @@ from vertebra.utils.module_loader import import_app
 
 __all__ = ("EXIT_STARTUP_FAILURE", "main", "resolve_worker_targets")
 
+_INTERFACE_MODES: dict[str, InterfaceMode] = {
+    "asgi": "asgi",
+    "rsgi": "rsgi",
+    "wsgi": "wsgi",
+}
+
 
 def resolve_worker_targets(
     app: Any,
@@ -45,15 +51,7 @@ def resolve_worker_targets(
     interface: str = "auto",
 ) -> tuple[dict[int, Callable[..., Any]], list[tuple[str, Any, str]]]:
     """Resolve native handler mapping and sub-application mounts without double-mounting Vertebra instances."""
-    normalized_interface: InterfaceMode
-    if interface == "asgi":
-        normalized_interface = "asgi"
-    elif interface == "rsgi":
-        normalized_interface = "rsgi"
-    elif interface == "wsgi":
-        normalized_interface = "wsgi"
-    else:
-        normalized_interface = "auto"
+    normalized_interface: InterfaceMode = _INTERFACE_MODES.get(interface, "auto")
     ensure_vertebra_integration(app, native=native)
     if isinstance(app, Vertebra):
         app.ensure_dev_welcome_route()
@@ -157,20 +155,22 @@ def _stop_on_signals(stop_event: threading.Event) -> Generator[None]:
 
 def _build_app_asgi_adapter(app: Vertebra) -> Callable[..., Any]:
     """Wrap a native Vertebra container in an ASGI 3.0 callable when VERTEBRA_NATIVE=0."""
-    route_map: dict[tuple[str, str], Callable[..., Any]] = {
-        (route.method.upper(), route.path): route.handler for route in app.routes
+    route_map: dict[tuple[str, str], tuple[Callable[..., Any], bool]] = {
+        (route.method.upper(), route.path): (route.handler, "body" in inspect.signature(route.handler).parameters)
+        for route in app.routes
     }
     welcome_id = _make_handler_id("GET", "/")
     if ("GET", "/") not in route_map and welcome_id in app._handlers:
-        route_map[("GET", "/")] = app._handlers[welcome_id]
+        welcome_handler = app._handlers[welcome_id]
+        route_map[("GET", "/")] = (welcome_handler, "body" in inspect.signature(welcome_handler).parameters)
 
     async def _asgi_adapter(scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") != "http":
             return
         method = str(scope.get("method", "GET")).upper()
         path = str(scope.get("path", "/"))
-        handler = route_map.get((method, path))
-        if handler is None:
+        entry = route_map.get((method, path))
+        if entry is None:
             await send(
                 {
                     "type": "http.response.start",
@@ -181,6 +181,7 @@ def _build_app_asgi_adapter(app: Vertebra) -> Callable[..., Any]:
             await send({"type": "http.response.body", "body": b"not found", "more_body": False})
             return
 
+        handler, accepts_body = entry
         chunks: list[bytes] = []
         while True:
             message = await receive()
@@ -191,8 +192,7 @@ def _build_app_asgi_adapter(app: Vertebra) -> Callable[..., Any]:
                 break
         body_bytes = b"".join(chunks)
 
-        sig = inspect.signature(handler)
-        result = handler(body_bytes) if "body" in sig.parameters else handler()
+        result = handler(body_bytes) if accepts_body else handler()
         if inspect.isawaitable(result):
             result = await result
         coerced = _coerce_response(result, 0)

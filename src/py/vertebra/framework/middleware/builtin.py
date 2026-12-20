@@ -195,22 +195,22 @@ class ProxyHeadersMiddleware:
             The headers, client, TLS flag, and Host the application sees, or ``None`` when the
             rules leave the request untouched.
         """
-        raw_headers = request.headers.items()
-        if not raw_headers:
+        if not request.headers:
             return None
         peer_client = request.client
         peer_ip = _parse_ip(peer_client[0]) if peer_client is not None else None
         if peer_ip is None or not _ip_in_networks(peer_ip, self._trusted_networks):
             strip_set = _PROXY_UNTRUSTED_ALL if self._strip_untrusted else _PROXY_IDENTITY_HEADERS
-            filtered = [(k, v) for k, v in raw_headers if k.lower() not in strip_set]
-            if len(filtered) == len(raw_headers):
+            if not any(request.headers.get(header) is not None for header in strip_set):
                 return None
+            filtered = [(k, v) for k, v in request.headers.items() if k.lower() not in strip_set]
             return filtered, peer_client, request.scheme == "https", request.headers.get("host")
         if self._trusted_proxy_hops == 0:
             return None
         client, tls, forwarded_host = _resolve_trusted_forwarding(
             request, self._trusted_networks, self._trusted_proxy_hops
         )
+        raw_headers = request.headers.items()
         if forwarded_host is None:
             return raw_headers, client, tls, request.headers.get("host")
         headers = [(k, v) for k, v in raw_headers if k.lower() != "host"]
@@ -221,14 +221,27 @@ class ProxyHeadersMiddleware:
 class CORSMiddleware:
     """Handle CORS preflight requests and attach CORS response headers in Python fallback mode."""
 
-    __slots__ = ("_spec",)
+    __slots__ = ("_no_origin_headers", "_spec")
 
     def __init__(self, config: CORSConfig) -> None:
         """Precompute the framework-neutral CorsOffloadSpec."""
-        self._spec = config.to_offload_spec()
+        spec = config.to_offload_spec()
+        self._spec = spec
+        invalid_wildcard = spec.allow_credentials and "*" in spec.allow_origins
+        needs_vary_origin = not invalid_wildcard and (
+            spec.allow_credentials or "*" not in spec.allow_origins or spec.allow_origin_regex is not None
+        )
+        self._no_origin_headers: tuple[tuple[str, str], ...] = (("vary", "Origin"),) if needs_vary_origin else ()
 
     async def __call__(self, request: Request, call_next: NextHandler) -> Response:
         """Short-circuit OPTIONS preflight or merge CORS headers onto the downstream response."""
+        origin = request.headers.get("origin")
+        if origin is None:
+            response = await call_next(request)
+            if self._no_origin_headers:
+                return _merge_response_headers(response, self._no_origin_headers)
+            return response
+
         req_headers = request.headers.items()
         if request.method.upper() == "OPTIONS":
             preflight = evaluate_cors_preflight(self._spec, req_headers, method=request.method)
@@ -272,33 +285,32 @@ class CompressionMiddleware:
     async def __call__(self, request: Request, call_next: NextHandler) -> Response:
         """Compress the response body when eligible and attach Content-Encoding and Vary."""
         req_path = request.path.split("?", 1)[0]
-        response = await call_next(request)
         if self._exclude_paths.matches(req_path):
-            return response
+            return await call_next(request)
+        response = await call_next(request)
         if response.status < 200 or response.status in (204, 304):
             return response
-        body = bytes(response.body)
-        if not body or len(body) < self._config.minimum_size:
+        body_len = len(response.body)
+        if body_len == 0 or body_len < self._config.minimum_size:
             return response
 
-        decoded_headers = _decode_response_headers(response.headers)
         content_type: str | None = None
-        for name, value in decoded_headers:
-            lower = name.lower()
-            if lower == "content-encoding":
+        for raw_name, raw_value in response.headers:
+            lower_name = raw_name.lower()
+            if lower_name == b"content-encoding":
                 return response
-            if lower == "content-type":
-                content_type = value
+            if lower_name == b"content-type":
+                content_type = raw_value.decode("latin-1")
         if content_type is None or not self._is_compressible(content_type):
             return response
 
+        decoded_headers = _decode_response_headers(response.headers)
         accept_encoding = request.headers.get("accept-encoding")
         if self._compress is None or not accept_encoding or not accepts_encoding(accept_encoding, self._encoding):
             response.set_header("vary", _vary_value(decoded_headers, ("Accept-Encoding",)))
             return response
-        updated_headers = _append_vary_token(decoded_headers, "Accept-Encoding")
-        final_headers = _finalize_compressed_headers(updated_headers, self._encoding)
-        return Response(response.status, self._compress(body), final_headers, response.request_id)
+        final_headers = _finalize_compressed_headers(decoded_headers, self._encoding)
+        return Response(response.status, self._compress(bytes(response.body)), final_headers, response.request_id)
 
     def _is_compressible(self, content_type: str) -> bool:
         media = content_type.split(";", 1)[0].strip().lower()
@@ -348,6 +360,8 @@ class RequestLoggingMiddleware:
     async def __call__(self, request: Request, call_next: NextHandler) -> Response:
         """Measure request duration and emit a redacted structured record."""
         if not self._config.enabled:
+            return await call_next(request)
+        if self._config.sink is None and not self._logger.isEnabledFor(self._config.log_level):
             return await call_next(request)
         req_path = request.path.split("?", 1)[0]
         if self._exclude_paths.matches(req_path):
@@ -448,12 +462,7 @@ class RequestLoggingMiddleware:
                 if ctx is not None:
                     record["span_id"] = ctx.span_id
             elif field in {"headers", "request_headers"}:
-                record["headers"] = _redact_headers(
-                    request.headers.items(),
-                    obfuscate_headers=self._obfuscate_headers,
-                    obfuscate_cookies=self._obfuscate_cookies,
-                    redacted_value=self._config.redacted_value,
-                )
+                record["headers"] = self._redact_headers_map(request.headers.items())
             elif field in {"cookies", "request_cookies"}:
                 record["cookies"] = _redact_request_cookies(
                     request.headers.get_all("cookie"),
@@ -461,24 +470,11 @@ class RequestLoggingMiddleware:
                     redacted_value=self._config.redacted_value,
                 )
             elif field in {"body", "request_body"}:
-                record["body"] = _redact_request_body(
-                    request.body,
-                    obfuscate_body_fields=self._obfuscate_body_fields,
-                    redacted_value=self._config.redacted_value,
-                )
+                record["body"] = self._redact_body_value(request.body)
             elif field == "response_headers":
-                record["response_headers"] = _redact_headers(
-                    _get_resp_headers(),
-                    obfuscate_headers=self._obfuscate_headers,
-                    obfuscate_cookies=self._obfuscate_cookies,
-                    redacted_value=self._config.redacted_value,
-                )
+                record["response_headers"] = self._redact_headers_map(_get_resp_headers())
             elif field == "response_cookies":
-                record["response_cookies"] = _redact_response_cookies(
-                    _get_resp_headers(),
-                    obfuscate_cookies=self._obfuscate_cookies,
-                    redacted_value=self._config.redacted_value,
-                )
+                record["response_cookies"] = self._redact_response_cookies_map(_get_resp_headers())
 
         for field in self._response_fields:
             if field in {"status", "status_code"}:
@@ -490,26 +486,35 @@ class RequestLoggingMiddleware:
             elif field == "duration_us":
                 record["duration_us"] = duration_ns // 1_000
             elif field in {"headers", "response_headers"}:
-                record["response_headers"] = _redact_headers(
-                    _get_resp_headers(),
-                    obfuscate_headers=self._obfuscate_headers,
-                    obfuscate_cookies=self._obfuscate_cookies,
-                    redacted_value=self._config.redacted_value,
-                )
+                record["response_headers"] = self._redact_headers_map(_get_resp_headers())
             elif field in {"cookies", "response_cookies"}:
-                record["response_cookies"] = _redact_response_cookies(
-                    _get_resp_headers(),
-                    obfuscate_cookies=self._obfuscate_cookies,
-                    redacted_value=self._config.redacted_value,
-                )
+                record["response_cookies"] = self._redact_response_cookies_map(_get_resp_headers())
             elif field in {"body", "response_body"}:
-                record["response_body"] = _redact_request_body(
-                    response.body,
-                    obfuscate_body_fields=self._obfuscate_body_fields,
-                    redacted_value=self._config.redacted_value,
-                )
+                record["response_body"] = self._redact_body_value(response.body)
 
         return record
+
+    def _redact_headers_map(self, headers: Sequence[tuple[str, str]]) -> dict[str, str]:
+        return _redact_headers(
+            headers,
+            obfuscate_headers=self._obfuscate_headers,
+            obfuscate_cookies=self._obfuscate_cookies,
+            redacted_value=self._config.redacted_value,
+        )
+
+    def _redact_response_cookies_map(self, response_headers: Sequence[tuple[str, str]]) -> dict[str, str]:
+        return _redact_response_cookies(
+            response_headers,
+            obfuscate_cookies=self._obfuscate_cookies,
+            redacted_value=self._config.redacted_value,
+        )
+
+    def _redact_body_value(self, body: bytes | None) -> Any:
+        return _redact_request_body(
+            body,
+            obfuscate_body_fields=self._obfuscate_body_fields,
+            redacted_value=self._config.redacted_value,
+        )
 
 
 def build_builtin_middlewares(
@@ -634,14 +639,14 @@ def _strip_www_prefix(host: str) -> str | None:
     return None
 
 
+def _has_valid_host_chars(value: str) -> bool:
+    return all(0x21 <= ord(ch) <= 0x7E and ch not in _INVALID_HOST_CHARS for ch in value)
+
+
 def _split_host_and_port(raw: str) -> tuple[str, str | None] | None:
     trimmed = raw.strip()
-    if not trimmed:
+    if not trimmed or not _has_valid_host_chars(trimmed):
         return None
-    for ch in trimmed:
-        code = ord(ch)
-        if code < 0x21 or code > 0x7E or ch in _INVALID_HOST_CHARS:
-            return None
     if trimmed.startswith("["):
         end = trimmed.find("]")
         if end < 0:
@@ -862,13 +867,19 @@ def _walk_forwarded_ip_chain(
 
 
 def _is_valid_forwarded_host(host: str) -> bool:
-    if not host or len(host) > 1024:
-        return False
-    for ch in host:
-        code = ord(ch)
-        if code < 0x21 or code > 0x7E or ch in _INVALID_HOST_CHARS:
-            return False
-    return True
+    return bool(host) and len(host) <= 1024 and _has_valid_host_chars(host)
+
+
+def _select_forwarded_value(
+    entries: Sequence[str],
+    skipped: int,
+    elements: list[dict[str, str]],
+    target_idx: int | None,
+    key: str,
+) -> str | None:
+    if entries:
+        return entries[max(0, len(entries) - 1 - skipped)]
+    return _resolve_forwarded_param(elements, target_idx, key)
 
 
 def _resolve_trusted_forwarding(
@@ -920,11 +931,7 @@ def _resolve_trusted_forwarding(
         else:
             forwarded_target_idx = len(forwarded_elements) - 1
 
-    resolved_proto: str | None = None
-    if xfp_entries:
-        resolved_proto = xfp_entries[max(0, len(xfp_entries) - 1 - skipped)]
-    else:
-        resolved_proto = _resolve_forwarded_param(forwarded_elements, forwarded_target_idx, "proto")
+    resolved_proto = _select_forwarded_value(xfp_entries, skipped, forwarded_elements, forwarded_target_idx, "proto")
     if resolved_proto is not None:
         proto_lower = resolved_proto.lower()
         if proto_lower in {"https", "wss"}:
@@ -932,11 +939,7 @@ def _resolve_trusted_forwarding(
         elif proto_lower in {"http", "ws"}:
             effective_tls = False
 
-    resolved_host: str | None = None
-    if xfh_entries:
-        resolved_host = xfh_entries[max(0, len(xfh_entries) - 1 - skipped)]
-    else:
-        resolved_host = _resolve_forwarded_param(forwarded_elements, forwarded_target_idx, "host")
+    resolved_host = _select_forwarded_value(xfh_entries, skipped, forwarded_elements, forwarded_target_idx, "host")
     forwarded_host = resolved_host.strip() if resolved_host is not None else None
     if forwarded_host is not None and not _is_valid_forwarded_host(forwarded_host):
         forwarded_host = None
@@ -990,12 +993,6 @@ def _vary_value(headers: Sequence[tuple[str, str]], tokens: Iterable[str]) -> st
     return ", ".join(parts)
 
 
-def _append_vary_token(headers: list[tuple[str, str]], token: str) -> list[tuple[str, str]]:
-    merged = [(name, value) for name, value in headers if name.lower() != "vary"]
-    merged.append(("vary", _vary_value(headers, (token,))))
-    return merged
-
-
 def _merge_response_headers(response: Response, extra_headers: Sequence[tuple[str, str]]) -> Response:
     """Set ``extra_headers`` on ``response`` in place and return the same object.
 
@@ -1029,18 +1026,31 @@ def _finalize_compressed_headers(headers: list[tuple[str, str]], encoding_name: 
     out: list[tuple[str, str]] = []
     for name, value in headers:
         lower = name.lower()
-        if lower in {"content-length", "content-encoding"}:
+        if lower in {"content-length", "content-encoding", "vary"}:
             continue
         if lower == "etag":
             trimmed = value.strip()
-            if trimmed.startswith('"'):
-                out.append((name, f"W/{trimmed}"))
-            else:
-                out.append((name, value))
+            out.append((name, f"W/{trimmed}" if trimmed.startswith('"') else value))
         else:
             out.append((name, value))
+    out.append(("vary", _vary_value(headers, ("Accept-Encoding",))))
     out.append(("content-encoding", encoding_name))
     return out
+
+
+def _parse_cookie_pair(
+    segment: str,
+    obfuscate_cookies: frozenset[str],
+    redacted_value: str,
+) -> tuple[str, str] | None:
+    stripped = segment.strip()
+    if not stripped or "=" not in stripped:
+        return None
+    name, val = stripped.split("=", 1)
+    clean_name = name.strip()
+    if not clean_name:
+        return None
+    return clean_name, redacted_value if clean_name.lower() in obfuscate_cookies else val.strip()
 
 
 def _redact_cookie_header_value(raw_cookie: str, obfuscate_cookies: frozenset[str], redacted_value: str) -> str:
@@ -1048,17 +1058,11 @@ def _redact_cookie_header_value(raw_cookie: str, obfuscate_cookies: frozenset[st
         return raw_cookie
     parts: list[str] = []
     for segment in raw_cookie.split(";"):
-        stripped = segment.strip()
-        if not stripped or "=" not in stripped:
-            if stripped:
-                parts.append(stripped)
-            continue
-        name, val = stripped.split("=", 1)
-        clean_name = name.strip()
-        if clean_name.lower() in obfuscate_cookies:
-            parts.append(f"{clean_name}={redacted_value}")
-        else:
-            parts.append(f"{clean_name}={val.strip()}")
+        parsed = _parse_cookie_pair(segment, obfuscate_cookies, redacted_value)
+        if parsed is not None:
+            parts.append(f"{parsed[0]}={parsed[1]}")
+        elif stripped := segment.strip():
+            parts.append(stripped)
     return "; ".join(parts)
 
 
@@ -1066,11 +1070,9 @@ def _redact_set_cookie_header_value(raw_set_cookie: str, obfuscate_cookies: froz
     if not obfuscate_cookies:
         return raw_set_cookie
     first, sep, rest = raw_set_cookie.partition(";")
-    if "=" not in first:
-        return raw_set_cookie
-    name, _val = first.split("=", 1)
-    if name.strip().lower() in obfuscate_cookies:
-        return f"{name.strip()}={redacted_value}{sep}{rest}"
+    parsed = _parse_cookie_pair(first, obfuscate_cookies, redacted_value)
+    if parsed is not None and parsed[0].lower() in obfuscate_cookies:
+        return f"{parsed[0]}={parsed[1]}{sep}{rest}"
     return raw_set_cookie
 
 
@@ -1104,14 +1106,9 @@ def _redact_request_cookies(
     cookies: dict[str, str] = {}
     for raw in cookie_headers:
         for segment in raw.split(";"):
-            stripped = segment.strip()
-            if not stripped or "=" not in stripped:
-                continue
-            name, val = stripped.split("=", 1)
-            clean_name = name.strip()
-            if not clean_name:
-                continue
-            cookies[clean_name] = redacted_value if clean_name.lower() in obfuscate_cookies else val.strip()
+            parsed = _parse_cookie_pair(segment, obfuscate_cookies, redacted_value)
+            if parsed is not None:
+                cookies[parsed[0]] = parsed[1]
     return cookies
 
 
@@ -1125,14 +1122,9 @@ def _redact_response_cookies(
     for name, value in response_headers:
         if name.lower() != "set-cookie":
             continue
-        first = value.split(";", 1)[0].strip()
-        if "=" not in first:
-            continue
-        cookie_name, cookie_val = first.split("=", 1)
-        clean_name = cookie_name.strip()
-        if not clean_name:
-            continue
-        cookies[clean_name] = redacted_value if clean_name.lower() in obfuscate_cookies else cookie_val.strip()
+        parsed = _parse_cookie_pair(value.split(";", 1)[0], obfuscate_cookies, redacted_value)
+        if parsed is not None:
+            cookies[parsed[0]] = parsed[1]
     return cookies
 
 

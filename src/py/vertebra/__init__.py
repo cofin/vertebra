@@ -293,213 +293,189 @@ __lazy_modules__ = [
     "vertebra.utils",
 ]
 
-_APP_EXPORTS = frozenset({"HandlerInfo", "State", "Vertebra", "_make_handler_id"})
-_CACHE_EXPORTS = frozenset({"CACHE_FOREVER", "ResponseCacheConfig", "default_cache_key_builder"})
-_CONFIG_EXPORTS = frozenset({"AppConfig", "CrossOriginIsolationPolicy"})
-_EXCEPTION_EXPORTS = frozenset(
-    {
-        "BadGatewayException",
-        "BadRequestException",
-        "ClientException",
-        "ConflictException",
-        "GatewayTimeoutException",
-        "GoneException",
-        "HTTPException",
-        "InternalServerException",
-        "LengthRequiredException",
-        "MethodNotAllowedException",
-        "NoRouteMatchFoundException",
-        "NotAcceptableException",
-        "NotAuthorizedException",
-        "NotFoundException",
-        "NotImplementedException",
-        "PayloadTooLargeException",
-        "PermissionDeniedException",
-        "PreconditionFailedException",
-        "RouteNameCollisionError",
-        "ServerException",
-        "ServiceUnavailableException",
-        "TooManyRequestsException",
-        "UnprocessableEntityException",
-        "UnsupportedMediaTypeException",
-        "ValidationException",
-        "WebSocketDisconnect",
-        "WebSocketException",
-    }
+_LAZY_EXPORT_MANIFEST: tuple[tuple[str, bool, tuple[str, ...]], ...] = (
+    ("vertebra._vertebra", False, ("RawJsonResponse", "RawMsgPackResponse")),
+    ("vertebra.framework.app", True, ("HandlerInfo", "State", "Vertebra", "_make_handler_id")),
+    (
+        "vertebra.framework.routing.response_cache",
+        True,
+        ("CACHE_FOREVER", "ResponseCacheConfig", "default_cache_key_builder"),
+    ),
+    ("vertebra.framework.config", True, ("AppConfig", "CrossOriginIsolationPolicy")),
+    (
+        "vertebra.framework.exceptions",
+        True,
+        (
+            "BadGatewayException",
+            "BadRequestException",
+            "ClientException",
+            "ConflictException",
+            "GatewayTimeoutException",
+            "GoneException",
+            "HTTPException",
+            "InternalServerException",
+            "LengthRequiredException",
+            "MethodNotAllowedException",
+            "NoRouteMatchFoundException",
+            "NotAcceptableException",
+            "NotAuthorizedException",
+            "NotFoundException",
+            "NotImplementedException",
+            "PayloadTooLargeException",
+            "PermissionDeniedException",
+            "PreconditionFailedException",
+            "RouteNameCollisionError",
+            "ServerException",
+            "ServiceUnavailableException",
+            "TooManyRequestsException",
+            "UnprocessableEntityException",
+            "UnsupportedMediaTypeException",
+            "ValidationException",
+            "WebSocketDisconnect",
+            "WebSocketException",
+        ),
+    ),
+    (
+        "vertebra.framework.problem_details",
+        True,
+        ("ProblemDetailsConfig", "ProblemDetailsException", "ProblemDetailsPlugin"),
+    ),
+    (
+        "vertebra.framework.plugins",
+        True,
+        (
+            "CLIPlugin",
+            "DIPlugin",
+            "InitPlugin",
+            "OpenAPISchemaPlugin",
+            "PluginRegistry",
+            "ReceiveRoutePlugin",
+            "SerializationPlugin",
+        ),
+    ),
+    (
+        "vertebra.framework.routing.router",
+        True,
+        (
+            "Controller",
+            "ResponseSpec",
+            "Route",
+            "Router",
+            "WebSocketRouteOptions",
+            "delete",
+            "extract_path_params",
+            "get",
+            "handler_id",
+            "head",
+            "http_query",
+            "options",
+            "patch",
+            "post",
+            "put",
+            "route",
+            "websocket",
+        ),
+    ),
+    ("vertebra.framework.routing.websocket", True, ("WebSocket",)),
+    (
+        "vertebra.framework.di",
+        True,
+        (
+            "DIContext",
+            "DIRegistry",
+            "Dependency",
+            "NamedDependency",
+            "PreparedDIContext",
+            "Provider",
+            "ProviderKind",
+            "ProviderPlan",
+            "TypeDependency",
+            "provide",
+        ),
+    ),
+    (
+        "vertebra.framework.params",
+        True,
+        (
+            "Body",
+            "BodyKwarg",
+            "CookieParameter",
+            "FromCookie",
+            "FromHeader",
+            "FromPath",
+            "FromQuery",
+            "HeaderParameter",
+            "JSONBody",
+            "KwargDefinition",
+            "LayerParameters",
+            "MsgPackBody",
+            "ParameterKwarg",
+            "PathParameter",
+            "QueryParameter",
+            "RawBody",
+            "RequestBody",
+            "SkipValidation",
+            "UploadFile",
+        ),
+    ),
+    (
+        "vertebra.framework.routing.procedures",
+        True,
+        ("Procedure", "ProcedureRouter", "mutation", "query", "subscription"),
+    ),
+    (
+        "vertebra.framework.middleware",
+        True,
+        (
+            "AllowedHostsConfig",
+            "CORSConfig",
+            "CompressionConfig",
+            "MiddlewareCallable",
+            "MiddlewareProtocol",
+            "NextHandler",
+            "ProxyHeadersConfig",
+            "compile_middleware_chain",
+        ),
+    ),
+    ("vertebra.framework.sessions", True, ("ServerSideSessionConfig", "Session", "SessionPlugin")),
+    ("vertebra.framework.telemetry", True, ("OpenSpanInfo", "TelemetryConfig", "TelemetryPlugin")),
+    ("vertebra.telemetry.logger", False, ("RequestLoggingConfig",)),
+    ("vertebra.embeddings", False, ("Embedder", "VectorBatchView", "VectorView")),
 )
-_PROBLEM_DETAILS_EXPORTS = frozenset(
-    {
-        "ProblemDetailsConfig",
-        "ProblemDetailsException",
-        "ProblemDetailsPlugin",
-    }
-)
-_PLUGIN_EXPORTS = frozenset(
-    {
-        "CLIPlugin",
-        "DIPlugin",
-        "InitPlugin",
-        "OpenAPISchemaPlugin",
-        "PluginRegistry",
-        "ReceiveRoutePlugin",
-        "SerializationPlugin",
-    }
-)
-_ROUTER_EXPORTS = frozenset(
-    {
-        "Controller",
-        "ResponseSpec",
-        "Route",
-        "Router",
-        "delete",
-        "extract_path_params",
-        "get",
-        "handler_id",
-        "head",
-        "http_query",
-        "options",
-        "patch",
-        "post",
-        "put",
-        "route",
-        "websocket",
-        "WebSocketRouteOptions",
-    }
-)
-_WEBSOCKET_EXPORTS = frozenset({"WebSocket"})
-_DI_EXPORTS = frozenset(
-    {
-        "DIContext",
-        "DIRegistry",
-        "Dependency",
-        "NamedDependency",
-        "PreparedDIContext",
-        "Provider",
-        "ProviderKind",
-        "ProviderPlan",
-        "TypeDependency",
-        "provide",
-    }
-)
-_PARAM_EXPORTS = frozenset(
-    {
-        "Body",
-        "BodyKwarg",
-        "CookieParameter",
-        "FromCookie",
-        "FromHeader",
-        "FromPath",
-        "FromQuery",
-        "HeaderParameter",
-        "JSONBody",
-        "KwargDefinition",
-        "LayerParameters",
-        "MsgPackBody",
-        "ParameterKwarg",
-        "PathParameter",
-        "QueryParameter",
-        "RawBody",
-        "RequestBody",
-        "SkipValidation",
-        "UploadFile",
-    }
-)
-_PROCEDURE_EXPORTS = frozenset(
-    {
-        "Procedure",
-        "ProcedureRouter",
-        "mutation",
-        "query",
-        "subscription",
-    }
-)
-_MIDDLEWARE_EXPORTS = frozenset(
-    {
-        "AllowedHostsConfig",
-        "CORSConfig",
-        "CompressionConfig",
-        "MiddlewareCallable",
-        "MiddlewareProtocol",
-        "NextHandler",
-        "ProxyHeadersConfig",
-        "compile_middleware_chain",
-    }
-)
-_SESSION_EXPORTS = frozenset({"ServerSideSessionConfig", "Session", "SessionPlugin"})
-_FRAMEWORK_TELEMETRY_EXPORTS = frozenset({"OpenSpanInfo", "TelemetryConfig", "TelemetryPlugin"})
-_TELEMETRY_EXPORTS = frozenset({"RequestLoggingConfig"})
-_EMBEDDING_EXPORTS = frozenset({"Embedder", "VectorBatchView", "VectorView"})
+
+_LAZY_EXPORTS: dict[str, tuple[str, bool]] = {
+    symbol: (module_name, is_server_only)
+    for module_name, is_server_only, symbols in _LAZY_EXPORT_MANIFEST
+    for symbol in symbols
+}
 
 
-def _import_framework_export(module_name: str, symbol: str) -> Any:
-    """Import a server-only ``vertebra.framework`` export or raise an actionable install hint."""
+def __getattr__(name: str) -> Any:
+    """Lazy-load package exports on first attribute access."""
+    entry = _LAZY_EXPORTS.get(name)
+    if entry is None:
+        msg = f"module {__name__!r} has no attribute {name!r}"
+        raise AttributeError(msg)
+    module_name, is_server_only = entry
     from vertebra.utils.module_loader import import_module
 
     try:
         module = import_module(module_name)
     except ModuleNotFoundError as exc:
-        if exc.name and (exc.name == "vertebra.framework" or exc.name.startswith("vertebra.framework.")):
+        if (
+            is_server_only
+            and exc.name
+            and (exc.name == "vertebra.framework" or exc.name.startswith("vertebra.framework."))
+        ):
             msg = (
-                f"'{symbol}' requires 'vertebra-server' (not included in slim 'vertebra-core'). "
+                f"'{name}' requires 'vertebra-server' (not included in slim 'vertebra-core'). "
                 "Install it with: uv add vertebra-server"
             )
             raise ModuleNotFoundError(msg, name=exc.name) from exc
         raise
-    value = getattr(module, symbol)
-    globals()[symbol] = value
+    value = getattr(module, name)
+    globals()[name] = value
     return value
-
-
-def __getattr__(name: str) -> Any:
-    """Lazy-load framework exports on first attribute access."""
-    if name in ("RawJsonResponse", "RawMsgPackResponse"):
-        from vertebra import _vertebra
-
-        value = getattr(_vertebra, name)
-        globals()[name] = value
-        return value
-    if name in _APP_EXPORTS:
-        return _import_framework_export("vertebra.framework.app", name)
-    if name in _CACHE_EXPORTS:
-        return _import_framework_export("vertebra.framework.routing.response_cache", name)
-    if name in _CONFIG_EXPORTS:
-        return _import_framework_export("vertebra.framework.config", name)
-    if name in _EXCEPTION_EXPORTS:
-        return _import_framework_export("vertebra.framework.exceptions", name)
-    if name in _PROBLEM_DETAILS_EXPORTS:
-        return _import_framework_export("vertebra.framework.problem_details", name)
-    if name in _PLUGIN_EXPORTS:
-        return _import_framework_export("vertebra.framework.plugins", name)
-    if name in _ROUTER_EXPORTS:
-        return _import_framework_export("vertebra.framework.routing.router", name)
-    if name in _WEBSOCKET_EXPORTS:
-        return _import_framework_export("vertebra.framework.routing.websocket", name)
-    if name in _DI_EXPORTS:
-        return _import_framework_export("vertebra.framework.di", name)
-    if name in _PARAM_EXPORTS:
-        return _import_framework_export("vertebra.framework.params", name)
-    if name in _PROCEDURE_EXPORTS:
-        return _import_framework_export("vertebra.framework.routing.procedures", name)
-    if name in _MIDDLEWARE_EXPORTS:
-        return _import_framework_export("vertebra.framework.middleware", name)
-    if name in _SESSION_EXPORTS:
-        return _import_framework_export("vertebra.framework.sessions", name)
-    if name in _FRAMEWORK_TELEMETRY_EXPORTS:
-        return _import_framework_export("vertebra.framework.telemetry", name)
-    if name in _TELEMETRY_EXPORTS:
-        from vertebra.telemetry import logger as telemetry_logger
-
-        value = getattr(telemetry_logger, name)
-        globals()[name] = value
-        return value
-    if name in _EMBEDDING_EXPORTS:
-        from vertebra import embeddings
-
-        value = getattr(embeddings, name)
-        globals()[name] = value
-        return value
-    msg = f"module {__name__!r} has no attribute {name!r}"
-    raise AttributeError(msg)
 
 
 def main_cli() -> None:
