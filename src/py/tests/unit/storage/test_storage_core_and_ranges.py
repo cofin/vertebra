@@ -1,5 +1,6 @@
 """Unit tests for vertebra.storage core CRUD, ranges, conditional checks, and atomic rename."""
 
+import asyncio
 import hashlib
 import os
 import sys
@@ -180,6 +181,30 @@ async def test_async_store_operations() -> None:
 
     await store.delete("async/item.json")
     assert not await store.exists("async/item.json")
+
+
+async def test_memory_operations_yield_before_commit_and_share_state() -> None:
+    """Cancellation at the first checkpoint prevents an in-memory overwrite."""
+    sync = SyncObjectStore(MemoryConfig())
+    store = sync.to_async()
+    sync.put("key", b"original")
+
+    async def cancelled_overwrite() -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        asyncio.get_running_loop().call_soon(task.cancel)
+        await store.put("key", b"changed")
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.create_task(cancelled_overwrite())
+    assert sync.get("key") == b"original"
+    assert await asyncio.gather(store.get("key"), store.get_range("key", 2, 4)) == [b"original", b"igin"]
+    result = await store.put("key", b"replacement")
+    assert result.size == 11
+    assert sync.get("key") == b"replacement"
+    await store.aclose()
+    with pytest.raises(RuntimeError, match="closed"):
+        await store.get("key")
 
 
 def test_hmac_and_s3_v4_presigning_and_verification() -> None:

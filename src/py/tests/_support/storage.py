@@ -462,6 +462,13 @@ class RecordingNativeStore:
     def __getattr__(self, name: str) -> Any:
         return getattr(self.native, name)
 
+    def to_sync(self) -> "RecordingNativeStore":
+        """Track buffers across both native handles sharing the same memory store."""
+        sync = RecordingNativeStore(self.native.to_sync(), False, events=self.events)
+        sync.payloads = self.payloads
+        sync.parts = self.parts
+        return sync
+
     def put(self, key: str, data: Any, **kwargs: Any) -> Any:
         """Record the raw caller buffer passed to put and delegate to the native store."""
         self.payloads.append(data)

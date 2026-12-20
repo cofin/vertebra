@@ -12,7 +12,7 @@ from vertebra.storage import arrow
 from vertebra.storage._common import _BaseObjectStore
 from vertebra.storage.config import ObjectMeta, PutResult, StorageConfig
 from vertebra.storage.files import AsyncReadableFile, AsyncWritableFile
-from vertebra.utils.concurrency import run_sync, shield_cleanup
+from vertebra.utils.concurrency import checkpoint, run_sync, shield_cleanup
 
 if TYPE_CHECKING:
     from vertebra.storage._native import AsyncObjectStore as NativeAsyncObjectStore
@@ -102,6 +102,9 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
             and expected_md5 is None
             and kms_key_name is None
         ):
+            if self._scheme == "memory" and type(payload) is bytes:
+                await checkpoint()
+                return self._native_to_put_result(native.to_sync().put(key, payload))
             return self._native_to_put_result(await native.put(key, payload))
         return self._native_to_put_result(
             await native.put(
@@ -230,9 +233,12 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
         return self._native_to_put_result(native_meta)
 
     async def get(self, path: str, *, expected_sha256: str | None = None) -> bytes:
-        """Asynchronously read an object from the store via Rust Tokio awaitable."""
+        """Read in-memory objects after a cancellation checkpoint and await I/O through Tokio."""
         key = self._key(path)
         native = self._native or self._require_native()
+        if self._scheme == "memory" and expected_sha256 is None:
+            await checkpoint()
+            return native.to_sync().get(key)
         raw = await (native.get(key) if expected_sha256 is None else native.get(key, expected_sha256=expected_sha256))
         return raw if type(raw) is bytes else bytes(raw)
 
@@ -293,9 +299,12 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
 
     async def get_range(self, path: str, offset: int, length: int, *, expected_sha256: str | None = None) -> bytes:
         """Asynchronously read a byte range from the store via Rust Tokio awaitable."""
-        return bytes(
-            await self._require_native().get_range(self._key(path), offset, length, expected_sha256=expected_sha256)
-        )
+        native = self._require_native()
+        key = self._key(path)
+        if self._scheme == "memory" and expected_sha256 is None:
+            await checkpoint()
+            return native.to_sync().get_range(key, offset, length)
+        return bytes(await native.get_range(key, offset, length, expected_sha256=expected_sha256))
 
     async def head(self, path: str) -> ObjectMeta:
         """Asynchronously read object metadata via Rust Tokio awaitable."""

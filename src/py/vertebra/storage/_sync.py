@@ -277,7 +277,11 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
 
     def get_range(self, path: str, offset: int, length: int, *, expected_sha256: str | None = None) -> bytes:
         """Read a byte slice of length bytes starting at offset, optionally verifying its SHA-256 digest."""
-        return bytes(self._require_native().get_range(self._key(path), offset, length, expected_sha256=expected_sha256))
+        native = self._native or self._require_native()
+        key = self._key(path)
+        if expected_sha256 is None:
+            return native.get_range(key, offset, length)
+        return native.get_range(key, offset, length, expected_sha256=expected_sha256)
 
     def head(self, path: str) -> ObjectMeta:
         """Return object metadata without transferring the full payload."""
