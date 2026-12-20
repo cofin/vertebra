@@ -514,6 +514,11 @@ impl RespConnection {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn buffered_bytes(&self) -> usize {
+        self.read_buf.len()
+    }
+
     /// Apply pushes coalesced with the final reply before publishing its cache entry.
     pub(crate) fn drain_buffered_pushes(&mut self, cache: &TrackingCache) -> Result<(), RespError> {
         while let Some(frame) = try_decode_frame(&mut self.read_buf)? {

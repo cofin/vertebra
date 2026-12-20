@@ -87,39 +87,57 @@ struct CheckedOutConnection {
 
 enum PooledConn {
     Idle(RespConnection),
-    TrackingWatched {
-        reclaim_tx: oneshot::Sender<oneshot::Sender<Option<RespConnection>>>,
-    },
+    TrackingWatched(IdleWatcher),
+}
+
+struct IdleWatcher {
+    slot: std::sync::Weak<SyncMutex<Option<RespConnection>>>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for IdleWatcher {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 impl PooledConn {
-    fn park(mut conn: RespConnection, tracking_cache: Option<Arc<TrackingCache>>) -> Self {
+    fn park(conn: RespConnection, tracking_cache: Option<Arc<TrackingCache>>) -> Self {
         if conn.tracking_negotiated
             && conn.resp3_negotiated
             && let Some(cache) = tracking_cache
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
-            let (reclaim_tx, mut reclaim_rx) =
-                oneshot::channel::<oneshot::Sender<Option<RespConnection>>>();
-            handle.spawn(async move {
-                loop {
-                    tokio::select! {
-                        biased;
-                        req = &mut reclaim_rx => {
-                            if let Ok(reply_tx) = req {
-                                let _ = reply_tx.send(Some(conn));
-                            }
-                            return;
+            // The task owns the socket. If its runtime stops, the connection
+            // and tracking session disappear even if the pool outlives it.
+            let reader = Arc::new(SyncMutex::new(Some(conn)));
+            let slot = Arc::downgrade(&reader);
+            let task = handle.spawn(async move {
+                std::future::poll_fn(|cx| {
+                    use std::task::Poll;
+                    // The read is cancel-safe. Keep all partial frames on the
+                    // connection and never hold the lock over a suspension.
+                    let mut state = reader.lock();
+                    let Some(socket) = state.as_mut() else {
+                        return Poll::Ready(());
+                    };
+                    let result =
+                        std::pin::pin!(socket.read_and_apply_tracking_push(&cache)).poll(cx);
+                    match result {
+                        Poll::Ready(Err(_)) => {
+                            state.take();
+                            Poll::Ready(())
                         }
-                        res = conn.read_and_apply_tracking_push(&cache) => {
-                            if res.is_err() {
-                                return;
-                            }
+                        Poll::Ready(Ok(())) => {
+                            cx.waker().wake_by_ref();
+                            Poll::Pending
                         }
+                        Poll::Pending => Poll::Pending,
                     }
-                }
+                })
+                .await;
             });
-            return Self::TrackingWatched { reclaim_tx };
+            return Self::TrackingWatched(IdleWatcher { slot, task });
         }
         Self::Idle(conn)
     }
@@ -127,18 +145,14 @@ impl PooledConn {
     fn is_alive(&self) -> bool {
         match self {
             Self::Idle(_) => true,
-            Self::TrackingWatched { reclaim_tx } => !reclaim_tx.is_closed(),
+            Self::TrackingWatched(watcher) => !watcher.task.is_finished(),
         }
     }
 
-    async fn reclaim(self) -> Option<RespConnection> {
+    fn reclaim(self) -> Option<RespConnection> {
         match self {
             Self::Idle(conn) => Some(conn),
-            Self::TrackingWatched { reclaim_tx } => {
-                let (reply_tx, reply_rx) = oneshot::channel();
-                reclaim_tx.send(reply_tx).ok()?;
-                reply_rx.await.ok().flatten()
-            }
+            Self::TrackingWatched(watcher) => watcher.slot.upgrade()?.lock().take(),
         }
     }
 }
@@ -2062,7 +2076,7 @@ impl RespEngine {
                 let mut pools = self.pools.lock().await;
                 pools.get_mut(key).and_then(Vec::pop)
             }?;
-            if let Some(conn) = entry.reclaim().await {
+            if let Some(conn) = entry.reclaim() {
                 return Some(conn);
             }
         }
@@ -4698,6 +4712,117 @@ mod tests {
         assert!(engine.cached_keys().is_empty());
         engine.close().await;
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn aborted_idle_reader_releases_its_session_before_pool_checkout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = BytesMut::new();
+            while let Some(parts) = read_next_cmd(&mut socket, &mut buf).await {
+                let reply: &[u8] = match parts[0].as_str() {
+                    "HELLO" => b"%1\r\n$5\r\nproto\r\n:3\r\n",
+                    "GET" => b"$1\r\nx\r\n",
+                    _ => b"+OK\r\n",
+                };
+                socket.write_all(reply).await.unwrap();
+            }
+        });
+        let mut config = test_mux_config(port, 1000);
+        config.shared_pubsub_socket = false;
+        config.client_tracking_enabled = true;
+        let engine = RespEngine::new(Arc::new(config));
+        engine.get_bytes(b"k".to_vec()).await.unwrap();
+        assert_eq!(engine.cached_keys(), vec!["k"]);
+        let entry = engine
+            .pools
+            .lock()
+            .await
+            .get_mut("standalone")
+            .unwrap()
+            .pop()
+            .unwrap();
+        let PooledConn::TrackingWatched(watcher) = &entry else {
+            panic!("expected watcher")
+        };
+        watcher.task.abort();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !watcher.task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(engine.cached_keys().is_empty());
+        assert!(!engine.is_caching_active());
+        assert!(entry.reclaim().is_none());
+        engine.close().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reclaim_preserves_partial_tracking_frame_during_checkout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (start, send_partial) = oneshot::channel();
+        const PARTIAL: &[u8] = b">2\r\n$10\r\ninval";
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = BytesMut::new();
+            while let Some(parts) = read_next_cmd(&mut socket, &mut buf).await {
+                let reply: &[u8] = match parts[0].as_str() {
+                    "HELLO" => b"%1\r\n$5\r\nproto\r\n:3\r\n",
+                    "GET" => break,
+                    _ => b"+OK\r\n",
+                };
+                socket.write_all(reply).await.unwrap();
+            }
+            socket.write_all(b"$1\r\nx\r\n").await.unwrap();
+            send_partial.await.unwrap();
+            socket.write_all(PARTIAL).await.unwrap();
+            let request = read_next_cmd(&mut socket, &mut buf).await.unwrap();
+            assert_eq!(request, ["GET", "other"]);
+            socket
+                .write_all(b"idate\r\n*1\r\n$1\r\nk\r\n$1\r\ny\r\n")
+                .await
+                .unwrap();
+            let _ = read_next_cmd(&mut socket, &mut buf).await;
+        });
+        let mut config = test_mux_config(port, 1000);
+        config.shared_pubsub_socket = false;
+        config.client_tracking_enabled = true;
+        let engine = RespEngine::new(Arc::new(config));
+        engine.get_bytes(b"k".to_vec()).await.unwrap();
+        start.send(()).unwrap();
+        {
+            let pools = engine.pools.lock().await;
+            let PooledConn::TrackingWatched(watcher) = &pools["standalone"][0] else {
+                panic!("expected watcher")
+            };
+            let slot = watcher.slot.upgrade().unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while slot.lock().as_ref().unwrap().buffered_bytes() != PARTIAL.len() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(engine.cached_keys(), vec!["k"]);
+        assert_eq!(
+            engine
+                .get_bytes(b"other".to_vec())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(b"y".as_slice())
+        );
+        assert!(engine.cached_keys().is_empty());
+        assert_eq!(engine.drain_invalidations(), vec!["k"]);
+        engine.close().await;
+        server.await.unwrap();
     }
 
     #[tokio::test]
