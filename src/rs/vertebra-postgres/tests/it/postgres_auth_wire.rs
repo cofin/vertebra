@@ -1,11 +1,9 @@
-mod support;
-
 use _postgres::config::RawPostgresOptions;
 use _postgres::errors::PostgresError;
 use _postgres::session::SessionHandle;
 use tokio::io::AsyncReadExt;
 
-use support::{
+use crate::support::{
     frame_auth_cleartext, frame_auth_gss, frame_auth_kerberos, frame_auth_md5, frame_auth_ok,
     frame_auth_sasl, frame_auth_sasl_continue, frame_auth_sasl_final, frame_auth_sspi,
     frame_error_response, frame_ready_for_query, parse_sasl_initial, read_startup_packet,

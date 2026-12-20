@@ -2,14 +2,21 @@
 //! (`_postgres::protocol::{read_frame, read_replication_message}` and
 //! `_postgres::replication::PostgresReplicationConnection`).
 
-mod common;
-
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use crate::common::{
+    CapturedExtendedQuery, FrontendExchange, INT2_OID, INT4_OID, NAME_OID, OID_OID, TEXT_OID,
+    assert_clean_terminate_to_eof, build_backend_frame, command_complete_frame,
+    complete_startup_ready_version, config_with_mode, copy_both_response_frame, copy_data_frame,
+    copy_done_frame, direct_config, error_response_frame, extended_select_response,
+    identify_system_response, notice_frame, parameter_status_frame, pub_columns_pg14,
+    pub_columns_pg15, read_frontend_exchange, read_startup_params, ready_for_query_frame,
+    slot_columns,
+};
 use _postgres::PoolerMode;
 use _postgres::errors::PostgresError;
 use _postgres::pool::{PostgresPool, PostgresPoolOptions};
@@ -22,15 +29,6 @@ use _postgres::replication::{
     VerifiedReplicationIdentity, format_pg_lsn, parse_pg_lsn, raw_reconnect_delay,
 };
 use bytes::BytesMut;
-use common::{
-    CapturedExtendedQuery, FrontendExchange, INT2_OID, INT4_OID, NAME_OID, OID_OID, TEXT_OID,
-    assert_clean_terminate_to_eof, build_backend_frame, command_complete_frame,
-    complete_startup_ready_version, config_with_mode, copy_both_response_frame, copy_data_frame,
-    copy_done_frame, direct_config, error_response_frame, extended_select_response,
-    identify_system_response, notice_frame, parameter_status_frame, pub_columns_pg14,
-    pub_columns_pg15, read_frontend_exchange, read_startup_params, ready_for_query_frame,
-    slot_columns,
-};
 use postgres_protocol::message::backend::Message;
 use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};

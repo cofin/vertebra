@@ -2,8 +2,6 @@
 //! decoding (`_postgres::replication::pgoutput`), metadata custom-type preloading, and pure-Python
 //! replication value/envelope contracts (`vertebra.db.adapters.postgres.types`).
 
-mod common;
-
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,7 +30,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
 
-use common::{
+use crate::common::{
     BOOL_OID as BOOL_OID_I32, INT2_OID as INT2_OID_I32, INT4_OID as INT4_OID_I32,
     NAME_ARRAY_OID as NAME_ARRAY_OID_I32, NAME_OID as NAME_OID_I32, OID_OID as OID_OID_I32,
     TEXT_OID as TEXT_OID_I32, auth_ok_frame, backend_key_frame, build_backend_frame,

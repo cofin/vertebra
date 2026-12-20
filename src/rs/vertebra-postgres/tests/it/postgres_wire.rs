@@ -1,5 +1,3 @@
-mod support;
-
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -13,7 +11,7 @@ use _postgres::session::{BackendKey, SessionHandle, TransactionStatus};
 use tokio::io::AsyncReadExt;
 use vertebra_db::connection::TlsMode;
 
-use support::{
+use crate::support::{
     frame_auth_ok, frame_backend_key_data, frame_error_response, frame_notice_response,
     frame_parameter_status, frame_ready_for_query, read_startup_packet, read_tagged_frontend_frame,
     spawn_scripted_server, write_frames,

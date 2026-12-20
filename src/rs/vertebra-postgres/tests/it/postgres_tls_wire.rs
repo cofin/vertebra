@@ -1,5 +1,3 @@
-mod support;
-
 use std::io::BufReader;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -7,14 +5,15 @@ use std::sync::atomic::Ordering;
 use _postgres::config::RawPostgresOptions;
 use _postgres::errors::PostgresError;
 use _postgres::session::SessionHandle;
-use rcgen::{BasicConstraints, CertificateParams, CertifiedKey, IsCa, Issuer, KeyPair};
+use rcgen::{CertificateParams, CertifiedKey, KeyPair};
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use tokio::io::AsyncWriteExt;
 use tokio_rustls::TlsAcceptor;
+use vertebra_test_support::tls::{TestTlsBundle, install_rustls_provider};
 
-use support::{
+use crate::support::{
     frame_auth_ok, frame_auth_sasl, frame_auth_sasl_continue, frame_auth_sasl_final,
     frame_ready_for_query, parse_sasl_initial, read_ssl_request, read_startup_packet,
     read_tagged_frontend_frame, scram_verify_and_sign, spawn_scripted_server, write_frames,
@@ -24,36 +23,24 @@ struct CertBundle {
     ca_pem: Vec<u8>,
     server_cert_pem: Vec<u8>,
     server_key_pem: Vec<u8>,
+    client_cert_pem: Vec<u8>,
+    client_key_pem: Vec<u8>,
 }
 
 fn generate_ca_and_leaf(san_names: &[&str]) -> CertBundle {
-    let ca_key = KeyPair::generate().expect("ca key");
-    let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("ca params");
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let ca_cert = ca_params.self_signed(&ca_key).expect("self-signed ca");
-    let ca_issuer = Issuer::new(ca_params, ca_key);
-
-    let leaf_key = KeyPair::generate().expect("leaf key");
-    let leaf_params = CertificateParams::new(
-        san_names
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect::<Vec<_>>(),
-    )
-    .expect("leaf params");
-    let leaf_cert = leaf_params
-        .signed_by(&leaf_key, &ca_issuer)
-        .expect("signed leaf");
-
+    let bundle =
+        TestTlsBundle::generate_for_hosts(san_names.iter().map(|s| (*s).to_string()).collect());
     CertBundle {
-        ca_pem: ca_cert.pem().into_bytes(),
-        server_cert_pem: leaf_cert.pem().into_bytes(),
-        server_key_pem: leaf_key.serialize_pem().into_bytes(),
+        ca_pem: bundle.ca_cert_pem.into_bytes(),
+        server_cert_pem: bundle.server_cert_pem.into_bytes(),
+        server_key_pem: bundle.server_key_pem.into_bytes(),
+        client_cert_pem: bundle.client_cert_pem.into_bytes(),
+        client_key_pem: bundle.client_key_pem.into_bytes(),
     }
 }
 
 fn make_tls_acceptor(server_cert_pem: &[u8], server_key_pem: &[u8]) -> TlsAcceptor {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    install_rustls_provider();
     let certs: Vec<CertificateDer<'static>> =
         rustls_pemfile::certs(&mut BufReader::new(server_cert_pem))
             .collect::<Result<Vec<_>, _>>()
@@ -78,7 +65,7 @@ fn make_mtls_acceptor(
     server_key_pem: &[u8],
     client_ca_pem: &[u8],
 ) -> TlsAcceptor {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    install_rustls_provider();
     let mut roots = rustls::RootCertStore::empty();
     let ca_certs: Vec<CertificateDer<'static>> =
         rustls_pemfile::certs(&mut BufReader::new(client_ca_pem))
@@ -361,8 +348,8 @@ async fn tls_verify_ca_and_verify_full_enforce_chain_and_san_and_mtls() {
         raw.sslmode = "verify-full".to_string();
         raw.ca_pem = Some(bundle_wrong_san.ca_pem.clone());
         raw.server_name = Some("other.internal.example".to_string());
-        raw.client_cert_pem = Some(client_bundle.server_cert_pem);
-        raw.client_key_pem = Some(client_bundle.server_key_pem);
+        raw.client_cert_pem = Some(client_bundle.client_cert_pem);
+        raw.client_key_pem = Some(client_bundle.client_key_pem);
         let mut handle = SessionHandle::new(raw).unwrap();
         let conn = handle
             .connect()
