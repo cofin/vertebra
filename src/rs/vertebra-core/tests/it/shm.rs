@@ -490,12 +490,14 @@ fn tiered_ring_set_active_mask_tracks_non_small_tiers_across_drain_and_recv() {
 
     set.send_response(43, 202, b"", &medium_body)
         .expect("send medium response 3");
-    set.small.active_flags().store(0, Ordering::SeqCst);
+    assert_ne!(set.small.active_flags().load(Ordering::SeqCst), 0);
     let view = set
         .try_recv_view()
         .expect("try_recv_view")
-        .expect("medium slot view must be discovered via has_data_acquire");
+        .expect("medium slot view must be discovered via active_tier_mask");
     assert!(!view.as_slice().is_empty());
+    drop(view);
+    assert_eq!(set.small.active_flags().load(Ordering::SeqCst), 0);
 }
 
 #[test]
