@@ -1,11 +1,10 @@
 """SQL Server (MSSQL) Litestar session store backed by `VARBINARY(MAX)` and `MERGE ... WITH (HOLDLOCK)`."""
 
 from datetime import datetime
-from typing import Any, ClassVar, Final
+from typing import Any, ClassVar
 
-from sqlspec.extensions.litestar.store import MAX_TABLE_NAME_LENGTH, VALID_TABLE_NAME_PATTERN, CompanionIndex
+from sqlspec.extensions.litestar.store import CompanionIndex
 from sqlspec.migrations.schema import SchemaTarget
-from sqlspec.utils.text import split_qualified_identifier
 
 from vertebra.extensions.sqlspec.adapters.mssql.core import (
     escape_sql_literal,
@@ -16,9 +15,36 @@ from vertebra.extensions.sqlspec.adapters.mssql.core import (
     quote_bracket_identifier,
     split_schema_and_table,
 )
-from vertebra.extensions.sqlspec.litestar import AdapterLitestarStore
+from vertebra.extensions.sqlspec.litestar import (
+    AdapterLitestarStore,
+    LitestarSQLTemplates,
+    validate_qualified_table_name,
+)
 
 __all__ = ("MSSQLLitestarStore",)
+
+_MSSQL_TEMPLATES = LitestarSQLTemplates(
+    get_sql=(
+        "SELECT data, expires_at FROM {table} "
+        "WHERE session_id = ? AND (expires_at IS NULL OR expires_at > SYSDATETIMEOFFSET())"
+    ),
+    renew_sql="UPDATE {table} SET expires_at = ?, updated_at = SYSDATETIMEOFFSET() WHERE session_id = ?",
+    set_sql=(
+        "MERGE INTO {table} WITH (HOLDLOCK) AS target "
+        "USING (SELECT ? AS session_id, CONVERT(VARBINARY(MAX), ?) AS data, ? AS expires_at) AS src "
+        "ON target.session_id = src.session_id "
+        "WHEN MATCHED THEN UPDATE SET data = src.data, expires_at = src.expires_at, updated_at = SYSDATETIMEOFFSET() "
+        "WHEN NOT MATCHED THEN INSERT (session_id, data, expires_at) VALUES (src.session_id, src.data, src.expires_at);"
+    ),
+    delete_sql="DELETE FROM {table} WHERE session_id = ?",
+    delete_all_sql="TRUNCATE TABLE {table}",
+    exists_sql=(
+        "SELECT TOP (1) 1 AS present FROM {table} "
+        "WHERE session_id = ? AND (expires_at IS NULL OR expires_at > SYSDATETIMEOFFSET())"
+    ),
+    expires_in_sql="SELECT TOP (1) expires_at FROM {table} WHERE session_id = ?",
+    delete_expired_sql="DELETE FROM {table} WHERE expires_at IS NOT NULL AND expires_at <= SYSDATETIMEOFFSET()",
+)
 
 
 class MSSQLLitestarStore(AdapterLitestarStore):
@@ -29,11 +55,12 @@ class MSSQLLitestarStore(AdapterLitestarStore):
     adapter_name = "vertebra_mssql"
     _dialect: ClassVar[str] = "tsql"
     _reconcile_after_create_table: ClassVar[bool] = True
+    _templates: ClassVar[LitestarSQLTemplates | None] = _MSSQL_TEMPLATES
 
     def get_companion_indexes(self) -> list[CompanionIndex]:
         """Return the filtered SQL Server session expiry index metadata and `IF NOT EXISTS` T-SQL DDL."""
         schema_name, bare_table = split_schema_and_table(self._table_name)
-        table_ref = mssql_table_ref(self._table_name)
+        table_ref = self._table_ref_cached
         raw_index_name = f"IX_{bare_table}_expires_at"
         quoted_index_name = quote_bracket_identifier(raw_index_name)
         ddl = (
@@ -49,35 +76,14 @@ class MSSQLLitestarStore(AdapterLitestarStore):
 
     @staticmethod
     def _ensure_table_name(table_name: str) -> None:
-        if not table_name or not table_name.strip():
-            msg = "Table name must not be empty"
-            raise ValueError(msg)
-        if table_name != table_name.strip():
-            msg = f"Invalid table name: {table_name!r}"
-            raise ValueError(msg)
-        raw_segments = table_name.split(".")
-        if len(raw_segments) > _MAX_TABLE_NAME_PARTS:
-            msg = f"Invalid table name: {table_name!r}"
-            raise ValueError(msg)
-        unwrapped: list[str] = []
-        for raw_segment in raw_segments:
-            segment = MSSQLLitestarStore._unwrap_tsql_segment(raw_segment)
-            if (
-                segment is None
-                or len(segment) > MAX_TABLE_NAME_LENGTH
-                or not VALID_TABLE_NAME_PATTERN.fullmatch(segment)
-            ):
-                msg = f"Invalid table name: {table_name!r}"
-                raise ValueError(msg)
-            unwrapped.append(segment)
-        parts = split_qualified_identifier(table_name, quote_chars='"', allow_bracket_quotes=True)
-        if parts != tuple(unwrapped):
-            msg = f"Invalid table name: {table_name!r}"
-            raise ValueError(msg)
+        validate_qualified_table_name(table_name, allow_bracket_quotes=True, strict_unwrap=True)
+
+    def _resolve_table_ref(self) -> str:
+        return mssql_table_ref(self._table_name)
 
     def _table_ddl(self) -> str:
         schema_name, table_name = split_schema_and_table(self._table_name)
-        table_ref = mssql_table_ref(self._table_name)
+        table_ref = self._table_ref_cached
         index_name = quote_bracket_identifier(f"IX_{table_name}_expires_at")
         return (
             "IF NOT EXISTS ("
@@ -97,7 +103,7 @@ class MSSQLLitestarStore(AdapterLitestarStore):
         )
 
     def _drop_table_sql(self) -> list[str]:
-        table_ref = mssql_table_ref(self._table_name)
+        table_ref = self._table_ref_cached
         return [f"IF OBJECT_ID(N'{escape_sql_literal(table_ref)}', N'U') IS NOT NULL DROP TABLE {table_ref};"]
 
     def _schema_target(self) -> SchemaTarget:
@@ -115,74 +121,3 @@ class MSSQLLitestarStore(AdapterLitestarStore):
 
     def _decode_expires_at(self, raw: Any) -> datetime | None:
         return None if raw is None else mssql_ensure_utc(raw)
-
-    def _get_query(self, key: str) -> tuple[str, tuple[Any, ...]]:
-        table_ref = mssql_table_ref(self._table_name)
-        sql = (
-            f"SELECT data, expires_at FROM {table_ref} "
-            "WHERE session_id = ? AND (expires_at IS NULL OR expires_at > SYSDATETIMEOFFSET())"
-        )
-        return sql, (key,)
-
-    def _renew_query(self, key: str, encoded_expires_at: Any) -> tuple[str, tuple[Any, ...]]:
-        table_ref = mssql_table_ref(self._table_name)
-        return (
-            f"UPDATE {table_ref} SET expires_at = ?, updated_at = SYSDATETIMEOFFSET() WHERE session_id = ?",
-            (encoded_expires_at, key),
-        )
-
-    def _set_query(self, key: str, data: bytes, encoded_expires_at: Any) -> tuple[str, tuple[Any, ...]]:
-        table_ref = mssql_table_ref(self._table_name)
-        sql = (
-            f"MERGE INTO {table_ref} WITH (HOLDLOCK) AS target "
-            "USING (SELECT ? AS session_id, CONVERT(VARBINARY(MAX), ?) AS data, ? AS expires_at) AS src "
-            "ON target.session_id = src.session_id "
-            "WHEN MATCHED THEN UPDATE SET data = src.data, expires_at = src.expires_at, updated_at = SYSDATETIMEOFFSET() "
-            "WHEN NOT MATCHED THEN INSERT (session_id, data, expires_at) VALUES (src.session_id, src.data, src.expires_at);"
-        )
-        return sql, (key, data, encoded_expires_at)
-
-    def _delete_query(self, key: str) -> tuple[str, tuple[Any, ...]]:
-        return f"DELETE FROM {mssql_table_ref(self._table_name)} WHERE session_id = ?", (key,)
-
-    def _delete_all_query(self) -> tuple[str, tuple[Any, ...]]:
-        return f"TRUNCATE TABLE {mssql_table_ref(self._table_name)}", ()
-
-    def _exists_query(self, key: str) -> tuple[str, tuple[Any, ...]]:
-        table_ref = mssql_table_ref(self._table_name)
-        sql = (
-            f"SELECT TOP (1) 1 AS present FROM {table_ref} "
-            "WHERE session_id = ? AND (expires_at IS NULL OR expires_at > SYSDATETIMEOFFSET())"
-        )
-        return sql, (key,)
-
-    def _expires_in_query(self, key: str) -> tuple[str, tuple[Any, ...]]:
-        return f"SELECT TOP (1) expires_at FROM {mssql_table_ref(self._table_name)} WHERE session_id = ?", (key,)
-
-    def _delete_expired_query(self, now: datetime) -> tuple[str, tuple[Any, ...]]:
-        table_ref = mssql_table_ref(self._table_name)
-        return f"DELETE FROM {table_ref} WHERE expires_at IS NOT NULL AND expires_at <= SYSDATETIMEOFFSET()", ()
-
-    @staticmethod
-    def _unwrap_tsql_segment(segment: str) -> str | None:
-        if not segment or segment != segment.strip():
-            return None
-        if segment.startswith("["):
-            if len(segment) < _MIN_QUOTED_SEGMENT_LENGTH or not segment.endswith("]"):
-                return None
-            inner = segment[1:-1]
-            if "[" in inner or "]" in inner.replace("]]", ""):
-                return None
-            return inner.replace("]]", "]")
-        if segment.startswith('"'):
-            if len(segment) < _MIN_QUOTED_SEGMENT_LENGTH or not segment.endswith('"'):
-                return None
-            inner = segment[1:-1]
-            if '"' in inner.replace('""', ""):
-                return None
-            return inner.replace('""', '"')
-        return segment
-
-
-_MAX_TABLE_NAME_PARTS: Final[int] = 2
-_MIN_QUOTED_SEGMENT_LENGTH: Final[int] = 2

@@ -387,3 +387,83 @@ async def test_cache_rate_limit_store_avoids_repeated_remaining_ttl_lookups(monk
         assert remaining_calls == [preseeded]
     finally:
         await store.aclose()
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_sqlspec_rate_limit_store_preformats_sql_and_uses_select_value(
+    is_async: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SQLSpecRateLimitStore caches DDL/upsert/purge SQL in __init__ and uses select_value on hit."""
+    from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteAsyncConfig, SQLiteSyncConfig
+    from vertebra.framework.security.rate_limit import SQLSpecRateLimitStore
+
+    now = [1000.0]
+    cfg: Any = (
+        SQLiteAsyncConfig(connection_config={"database": ":memory:"})
+        if is_async
+        else SQLiteSyncConfig(connection_config={"database": ":memory:"})
+    )
+    store = SQLSpecRateLimitStore(cfg, table_name="rl_buckets", clock=lambda: now[0])
+    assert store.ddl() is store.ddl()
+    assert store._upsert_sql() is store._upsert_sql()
+    assert store._purge_sql() is store._purge_sql()
+    await store.create_table()
+
+    select_value_calls = 0
+    select_one_calls = 0
+    driver_cls = cfg.driver_type
+    real_select_value = driver_cls.select_value
+    real_select_one = driver_cls.select_one
+
+    if is_async:
+
+        async def _counting_select_value_async(self: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal select_value_calls
+            select_value_calls += 1
+            return await real_select_value(self, *args, **kwargs)
+
+        async def _counting_select_one_async(self: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal select_one_calls
+            select_one_calls += 1
+            return await real_select_one(self, *args, **kwargs)
+
+        monkeypatch.setattr(driver_cls, "select_value", _counting_select_value_async)
+        monkeypatch.setattr(driver_cls, "select_one", _counting_select_one_async)
+    else:
+
+        def _counting_select_value_sync(self: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal select_value_calls
+            select_value_calls += 1
+            return real_select_value(self, *args, **kwargs)
+
+        def _counting_select_one_sync(self: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal select_one_calls
+            select_one_calls += 1
+            return real_select_one(self, *args, **kwargs)
+
+        monkeypatch.setattr(driver_cls, "select_value", _counting_select_value_sync)
+        monkeypatch.setattr(driver_cls, "select_one", _counting_select_one_sync)
+
+    try:
+        d1 = await store.hit("client-a", limit=2, window_seconds=10.0)
+        d2 = await store.hit("client-a", limit=2, window_seconds=10.0)
+        d3 = await store.hit("client-a", limit=2, window_seconds=10.0)
+        assert d1.allowed is True
+        assert d2.allowed is True
+        assert d3.allowed is False
+        assert d3.retry_after is not None and d3.retry_after >= 1
+        assert select_value_calls == 3
+        assert select_one_calls == 0
+
+        now[0] += 15.0
+        purged = await store.purge_expired()
+        assert purged == 1
+        d4 = await store.hit("client-a", limit=2, window_seconds=10.0)
+        assert d4.allowed is True
+        assert select_value_calls == 4
+    finally:
+        if is_async:
+            await cfg.close_pool()
+        else:
+            cfg.close_pool()

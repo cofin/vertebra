@@ -9,7 +9,7 @@ import math
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
 from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
@@ -522,7 +522,17 @@ class ValkeyRateLimitStore(_RespRateLimitStore):
 class SQLSpecRateLimitStore:
     """Atomic fixed-window ``RateLimitStore`` backed by a Postgres or SQLite SQLSpec table."""
 
-    __slots__ = ("_clock", "_config", "_dialect", "_is_async", "_key_prefix", "_table_name")
+    __slots__ = (
+        "_clock",
+        "_config",
+        "_ddl_sql",
+        "_dialect",
+        "_is_async",
+        "_key_prefix",
+        "_purge_sql_cached",
+        "_table_name",
+        "_upsert_sql_cached",
+    )
 
     def __init__(
         self,
@@ -543,6 +553,48 @@ class SQLSpecRateLimitStore:
         self._dialect = _resolve_sql_dialect(config)
         self._key_prefix = key_prefix.strip(":")
         self._clock: Callable[[], float] = clock or time.time
+        table = self._table_name
+        idx = f"idx_{table.replace('.', '_')}_expires_at"
+        if self._dialect == "postgres":
+            self._ddl_sql: tuple[str, ...] = (
+                (
+                    f"CREATE TABLE IF NOT EXISTS {table} ("
+                    "bucket_key VARCHAR(255) PRIMARY KEY, "
+                    "count BIGINT NOT NULL, "
+                    "expires_at DOUBLE PRECISION NOT NULL"
+                    ")"
+                ),
+                f"CREATE INDEX IF NOT EXISTS {idx} ON {table} (expires_at)",
+            )
+            self._upsert_sql_cached: str = (
+                f"INSERT INTO {table} (bucket_key, count, expires_at) "
+                "VALUES ($1, $2, $3) "
+                "ON CONFLICT (bucket_key) DO UPDATE SET "
+                f"count = CASE WHEN {table}.expires_at <= $4 THEN EXCLUDED.count ELSE {table}.count + EXCLUDED.count END, "
+                f"expires_at = CASE WHEN {table}.expires_at <= $5 THEN EXCLUDED.expires_at ELSE {table}.expires_at END "
+                "RETURNING count"
+            )
+            self._purge_sql_cached: str = f"DELETE FROM {table} WHERE expires_at <= $1"
+        else:
+            self._ddl_sql = (
+                (
+                    f"CREATE TABLE IF NOT EXISTS {table} ("
+                    "bucket_key TEXT PRIMARY KEY, "
+                    "count INTEGER NOT NULL, "
+                    "expires_at REAL NOT NULL"
+                    ")"
+                ),
+                f"CREATE INDEX IF NOT EXISTS {idx} ON {table} (expires_at)",
+            )
+            self._upsert_sql_cached = (
+                f"INSERT INTO {table} (bucket_key, count, expires_at) "
+                "VALUES (?, ?, ?) "
+                "ON CONFLICT(bucket_key) DO UPDATE SET "
+                f"count = CASE WHEN {table}.expires_at <= ? THEN excluded.count ELSE {table}.count + excluded.count END, "
+                f"expires_at = CASE WHEN {table}.expires_at <= ? THEN excluded.expires_at ELSE {table}.expires_at END "
+                "RETURNING count"
+            )
+            self._purge_sql_cached = f"DELETE FROM {table} WHERE expires_at <= ?"
 
     @property
     def table_name(self) -> str:
@@ -556,29 +608,7 @@ class SQLSpecRateLimitStore:
 
     def ddl(self) -> tuple[str, ...]:
         """Return idempotent CREATE TABLE and expiration index DDL statements."""
-        table = self._table_name
-        idx = f"idx_{table.replace('.', '_')}_expires_at"
-        if self._dialect == "postgres":
-            return (
-                (
-                    f"CREATE TABLE IF NOT EXISTS {table} ("
-                    "bucket_key VARCHAR(255) PRIMARY KEY, "
-                    "count BIGINT NOT NULL, "
-                    "expires_at DOUBLE PRECISION NOT NULL"
-                    ")"
-                ),
-                f"CREATE INDEX IF NOT EXISTS {idx} ON {table} (expires_at)",
-            )
-        return (
-            (
-                f"CREATE TABLE IF NOT EXISTS {table} ("
-                "bucket_key TEXT PRIMARY KEY, "
-                "count INTEGER NOT NULL, "
-                "expires_at REAL NOT NULL"
-                ")"
-            ),
-            f"CREATE INDEX IF NOT EXISTS {idx} ON {table} (expires_at)",
-        )
+        return self._ddl_sql
 
     async def create_table(self) -> None:
         """Create the backing rate-limit counter table and expiry index if absent."""
@@ -586,7 +616,7 @@ class SQLSpecRateLimitStore:
             await run_sync(self._create_table_sync)
             return
         async with self._config.provide_session() as driver:
-            for statement in self.ddl():
+            for statement in self._ddl_sql:
                 await driver.execute(statement)
             await _commit_driver_async(driver)
 
@@ -618,60 +648,38 @@ class SQLSpecRateLimitStore:
         now = float(self._clock())
         if not self._is_async:
             return await run_sync(self._purge_expired_sync, now)
-        sql = self._purge_sql()
         async with self._config.provide_session() as driver:
-            result = await driver.execute(sql, now)
+            result = await driver.execute(self._purge_sql_cached, now)
             await _commit_driver_async(driver)
         return _extract_row_count(result)
 
     def _upsert_sql(self) -> str:
-        table = self._table_name
-        if self._dialect == "postgres":
-            return (
-                f"INSERT INTO {table} (bucket_key, count, expires_at) "
-                "VALUES ($1, $2, $3) "
-                "ON CONFLICT (bucket_key) DO UPDATE SET "
-                f"count = CASE WHEN {table}.expires_at <= $4 THEN EXCLUDED.count ELSE {table}.count + EXCLUDED.count END, "
-                f"expires_at = CASE WHEN {table}.expires_at <= $5 THEN EXCLUDED.expires_at ELSE {table}.expires_at END "
-                "RETURNING count"
-            )
-        return (
-            f"INSERT INTO {table} (bucket_key, count, expires_at) "
-            "VALUES (?, ?, ?) "
-            "ON CONFLICT(bucket_key) DO UPDATE SET "
-            f"count = CASE WHEN {table}.expires_at <= ? THEN excluded.count ELSE {table}.count + excluded.count END, "
-            f"expires_at = CASE WHEN {table}.expires_at <= ? THEN excluded.expires_at ELSE {table}.expires_at END "
-            "RETURNING count"
-        )
+        return self._upsert_sql_cached
 
     def _purge_sql(self) -> str:
-        placeholder = "$1" if self._dialect == "postgres" else "?"
-        return f"DELETE FROM {self._table_name} WHERE expires_at <= {placeholder}"
+        return self._purge_sql_cached
 
     async def _hit_async(self, bucket_key: str, cost: int, expires_at: float, now: float) -> int:
-        sql = self._upsert_sql()
         async with self._config.provide_session() as driver:
-            row = await driver.select_one(sql, bucket_key, cost, expires_at, now, now)
+            count = await driver.select_value(self._upsert_sql_cached, bucket_key, cost, expires_at, now, now)
             await _commit_driver_async(driver)
-        return _extract_count(row)
+        return int(count)
 
     def _hit_sync(self, bucket_key: str, cost: int, expires_at: float, now: float) -> int:
-        sql = self._upsert_sql()
         with self._config.provide_session() as driver:
-            row = driver.select_one(sql, bucket_key, cost, expires_at, now, now)
+            count = driver.select_value(self._upsert_sql_cached, bucket_key, cost, expires_at, now, now)
             _commit_driver_sync(driver)
-        return _extract_count(row)
+        return int(count)
 
     def _create_table_sync(self) -> None:
         with self._config.provide_session() as driver:
-            for statement in self.ddl():
+            for statement in self._ddl_sql:
                 driver.execute(statement)
             _commit_driver_sync(driver)
 
     def _purge_expired_sync(self, now: float) -> int:
-        sql = self._purge_sql()
         with self._config.provide_session() as driver:
-            result = driver.execute(sql, now)
+            result = driver.execute(self._purge_sql_cached, now)
             _commit_driver_sync(driver)
         return _extract_row_count(result)
 
@@ -742,18 +750,6 @@ def _resolve_sql_dialect(config: Any) -> str:
         "only PostgreSQL and SQLite dialects are supported"
     )
     raise ImproperConfigurationError(msg)
-
-
-def _extract_count(row: Any) -> int:
-    if isinstance(row, Mapping):
-        if "count" in row:
-            return int(row["count"])
-        if "COUNT" in row:
-            return int(row["COUNT"])
-        return int(next(iter(row.values())))
-    if isinstance(row, (list, tuple)):
-        return int(row[0])
-    return int(row)
 
 
 def _extract_row_count(result: Any) -> int:

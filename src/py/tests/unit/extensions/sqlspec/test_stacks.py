@@ -1321,3 +1321,101 @@ def test_reconcile_runner_merges_nested_ctx_ext_override() -> None:
     )
     with pytest.raises(MigrationError, match="must be a mapping"):
         _resolve_extension_targets(spec, bad_ctx, cfg, module_name=runner_module)
+
+
+def test_all_twelve_litestar_stores_preformat_sql_without_per_call_table_ref(monkeypatch: pytest.MonkeyPatch) -> None:
+    """All 12 adapter Litestar stores pre-format SQL in __init__ and reuse cached strings per query."""
+    from datetime import UTC, datetime
+
+    from vertebra.extensions.sqlspec.adapters.bigquery.litestar import BigQueryLitestarStore
+    from vertebra.extensions.sqlspec.adapters.databricks.litestar import DatabricksLitestarStore
+    from vertebra.extensions.sqlspec.adapters.datafusion.litestar import DataFusionLitestarStore
+    from vertebra.extensions.sqlspec.adapters.db2.litestar import DB2LitestarStore
+    from vertebra.extensions.sqlspec.adapters.duckdb.litestar import DuckDBLitestarStore
+    from vertebra.extensions.sqlspec.adapters.mssql.litestar import MSSQLLitestarStore
+    from vertebra.extensions.sqlspec.adapters.mysql.litestar import MySQLLitestarStore
+    from vertebra.extensions.sqlspec.adapters.oracle.litestar import OracleLitestarStore
+    from vertebra.extensions.sqlspec.adapters.postgres import litestar as pg_litestar
+    from vertebra.extensions.sqlspec.adapters.postgres.litestar import PostgresLitestarStore
+    from vertebra.extensions.sqlspec.adapters.spanner.litestar import SpannerLitestarStore
+    from vertebra.extensions.sqlspec.adapters.sqlite.litestar import SQLiteLitestarStore
+    from vertebra.extensions.sqlspec.adapters.sybase.litestar import SybaseLitestarStore
+
+    class _Cfg:
+        is_async = False
+
+        def __init__(self, *, dialect: str = "postgres", dataset: str | None = None) -> None:
+            self.dialect = dialect
+            self.spanner_dialect = "googlesql" if dialect == "spanner" else None
+            self.dataset = dataset
+            self.connection_config = {"dataset": dataset} if dataset else {}
+            self.extension_config = {"litestar": {"session_table": "app_sessions"}}
+
+    pg_calls = 0
+    real_pg_table_ref = pg_litestar.pg_table_ref
+
+    def _counting_pg_table_ref(name: str) -> str:
+        nonlocal pg_calls
+        pg_calls += 1
+        return real_pg_table_ref(name)
+
+    monkeypatch.setattr(pg_litestar, "pg_table_ref", _counting_pg_table_ref)
+
+    stores: list[Any] = [
+        PostgresLitestarStore(_Cfg(dialect="postgres")),
+        SQLiteLitestarStore(_Cfg(dialect="sqlite")),
+        MySQLLitestarStore(_Cfg(dialect="mysql")),
+        DuckDBLitestarStore(_Cfg(dialect="duckdb")),
+        BigQueryLitestarStore(_Cfg(dialect="bigquery", dataset="analytics")),
+        DatabricksLitestarStore(_Cfg(dialect="databricks")),
+        DataFusionLitestarStore(_Cfg(dialect="datafusion")),
+        DB2LitestarStore(_Cfg(dialect="db2")),
+        MSSQLLitestarStore(_Cfg(dialect="tsql")),
+        OracleLitestarStore(_Cfg(dialect="oracle")),
+        SpannerLitestarStore(_Cfg(dialect="spanner")),
+        SybaseLitestarStore(_Cfg(dialect="sybase")),
+    ]
+    assert pg_calls == 1
+
+    now = datetime(2026, 12, 20, 0, 0, tzinfo=UTC)
+    for store in stores:
+        get_a, _ = store._get_query("k1")
+        get_b, _ = store._get_query("k2")
+        set_a, _ = store._set_query("k1", b"v", store._encode_expires_at(now))
+        set_b, _ = store._set_query("k2", b"w", store._encode_expires_at(now))
+        del_a, _ = store._delete_query("k1")
+        del_b, _ = store._delete_query("k2")
+        exp_a, _ = store._delete_expired_query(now)
+        exp_b, _ = store._delete_expired_query(now)
+        assert get_a is get_b
+        assert set_a is set_b
+        assert del_a is del_b
+        assert exp_a is exp_b
+    assert pg_calls == 1
+
+
+def test_sqlspec_store_preformats_dialect_sql_and_caches_session_kwarg_probe() -> None:
+    """SQLSpecStore pre-formats DDL and query SQL in __init__ and caches Spanner session kwarg probes."""
+    from datetime import UTC, datetime
+
+    from vertebra.extensions.sqlspec.store import SQLSpecStore, _fn_accepts_session_kwargs
+
+    class _FakeSpannerConfig:
+        is_async = False
+        spanner_dialect = "googlesql"
+
+        def provide_session(self, *, transaction: bool = False, read_only: bool = False) -> Any:
+            return (transaction, read_only)
+
+    _fn_accepts_session_kwargs.cache_clear()
+    store_a = SQLSpecStore(_FakeSpannerConfig(), table_name="kv_cache")
+    store_b = SQLSpecStore(_FakeSpannerConfig(), table_name="kv_cache")
+    assert store_a.ddl() is store_a.ddl()
+    assert store_a.drop_ddl() is store_a.drop_ddl()
+    now = datetime(2026, 12, 20, 0, 0, tzinfo=UTC)
+    assert store_a._get_query("a", now)[0] is store_a._get_query("b", now)[0]
+    assert store_a._set_query("a", b"1", None)[0] is store_a._set_query("b", b"2", None)[0]
+    assert store_a._delete_query("a")[0] is store_a._delete_query("b")[0]
+    assert store_a._supports_spanner_session_kwargs is True
+    assert store_b._supports_spanner_session_kwargs is True
+    assert _fn_accepts_session_kwargs.cache_info().hits >= 1

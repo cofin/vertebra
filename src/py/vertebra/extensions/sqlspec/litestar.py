@@ -1,20 +1,141 @@
 """Shared SQLSpec Litestar session store base for Vertebra adapters."""
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Final, Literal
 
-from sqlspec.extensions.litestar.store import BaseSQLSpecStore
-from sqlspec.migrations.schema import DropStatement, metadata_has_index
+from sqlspec.extensions.litestar.store import (
+    MAX_TABLE_NAME_LENGTH,
+    VALID_TABLE_NAME_PATTERN,
+    BaseSQLSpecStore,
+    CompanionIndex,
+)
+from sqlspec.migrations.schema import DropStatement
 from sqlspec.utils.sync_tools import async_
+from sqlspec.utils.text import split_qualified_identifier
 
-__all__ = ("AdapterLitestarStore",)
+__all__ = ("AdapterLitestarStore", "LitestarSQLTemplates", "validate_qualified_table_name")
+
+_MAX_TABLE_NAME_PARTS: Final[int] = 2
+_MIN_QUOTED_SEGMENT_LENGTH: Final[int] = 2
+
+
+@dataclass(frozen=True, slots=True)
+class LitestarSQLTemplates:
+    """Declarative SQL templates formatted once in ``AdapterLitestarStore.__init__``."""
+
+    get_sql: str
+    renew_sql: str
+    set_sql: str
+    delete_sql: str
+    delete_all_sql: str
+    exists_sql: str
+    expires_in_sql: str
+    delete_expired_sql: str
+    param_style: Literal["positional", "named", "sharded"] = "positional"
+    delete_expired_param: Literal["none", "encoded_now", "iso_now"] = "none"
+    delete_before_set: bool = False
+    pass_now_ts: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _CompiledLitestarSQL:
+    """Pre-formatted Litestar session store SQL strings bound to a validated table reference."""
+
+    templates: LitestarSQLTemplates
+    get: str
+    renew: str
+    set: str
+    delete: str
+    delete_all: str
+    exists: str
+    expires_in: str
+    delete_expired: str
+
+
+def _compile_litestar_sql(templates: LitestarSQLTemplates, table_ref: str) -> _CompiledLitestarSQL:
+    return _CompiledLitestarSQL(
+        templates=templates,
+        get=templates.get_sql.format(table=table_ref),
+        renew=templates.renew_sql.format(table=table_ref),
+        set=templates.set_sql.format(table=table_ref),
+        delete=templates.delete_sql.format(table=table_ref),
+        delete_all=templates.delete_all_sql.format(table=table_ref),
+        exists=templates.exists_sql.format(table=table_ref),
+        expires_in=templates.expires_in_sql.format(table=table_ref),
+        delete_expired=templates.delete_expired_sql.format(table=table_ref),
+    )
+
+
+def _unwrap_quoted_segment(segment: str, *, allow_bracket_quotes: bool) -> str | None:
+    if not segment or segment != segment.strip():
+        return None
+    if allow_bracket_quotes and segment.startswith("["):
+        if len(segment) < _MIN_QUOTED_SEGMENT_LENGTH or not segment.endswith("]"):
+            return None
+        inner = segment[1:-1]
+        if "[" in inner or "]" in inner.replace("]]", ""):
+            return None
+        return inner.replace("]]", "]")
+    if segment.startswith('"'):
+        if len(segment) < _MIN_QUOTED_SEGMENT_LENGTH or not segment.endswith('"'):
+            return None
+        inner = segment[1:-1]
+        if '"' in inner.replace('""', ""):
+            return None
+        return inner.replace('""', '"')
+    return segment
+
+
+def validate_qualified_table_name(
+    table_name: str,
+    *,
+    allow_bracket_quotes: bool = False,
+    strict_unwrap: bool = True,
+) -> None:
+    """Validate an optionally schema-qualified session table identifier."""
+    if not table_name or not table_name.strip():
+        msg = "Table name must not be empty" if strict_unwrap else f"Invalid table name: {table_name!r}"
+        raise ValueError(msg)
+    if table_name != table_name.strip():
+        msg = f"Invalid table name: {table_name!r}"
+        raise ValueError(msg)
+    if not strict_unwrap:
+        parts = split_qualified_identifier(table_name, quote_chars='"', allow_bracket_quotes=allow_bracket_quotes)
+        if not parts or len(parts) > _MAX_TABLE_NAME_PARTS:
+            msg = f"Invalid table name: {table_name!r}"
+            raise ValueError(msg)
+        for segment in parts:
+            if len(segment) > MAX_TABLE_NAME_LENGTH or not VALID_TABLE_NAME_PATTERN.fullmatch(segment):
+                msg = f"Invalid table name: {table_name!r}"
+                raise ValueError(msg)
+        return
+    raw_segments = table_name.split(".")
+    if len(raw_segments) > _MAX_TABLE_NAME_PARTS:
+        msg = f"Invalid table name: {table_name!r}"
+        raise ValueError(msg)
+    unwrapped: list[str] = []
+    for raw_segment in raw_segments:
+        unwrapped_seg = _unwrap_quoted_segment(raw_segment, allow_bracket_quotes=allow_bracket_quotes)
+        if (
+            unwrapped_seg is None
+            or len(unwrapped_seg) > MAX_TABLE_NAME_LENGTH
+            or not VALID_TABLE_NAME_PATTERN.fullmatch(unwrapped_seg)
+        ):
+            msg = f"Invalid table name: {table_name!r}"
+            raise ValueError(msg)
+        unwrapped.append(unwrapped_seg)
+    parts = split_qualified_identifier(table_name, quote_chars='"', allow_bracket_quotes=allow_bracket_quotes)
+    if parts != tuple(unwrapped):
+        msg = f"Invalid table name: {table_name!r}"
+        raise ValueError(msg)
 
 
 class AdapterLitestarStore(BaseSQLSpecStore[Any]):
     """Uniform Litestar session store executing sync and async configs via ``provide_session()``."""
 
-    __slots__ = ()
+    __slots__ = ("_sql", "_table_ref_cached")
 
     _use_threadpool_for_sync: ClassVar[bool] = True
     _commit_after_write: ClassVar[bool] = True
@@ -26,6 +147,23 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
     _delete_expired_uses_select: ClassVar[bool] = False
     _uses_select_value: ClassVar[bool] = False
     _log_writes: ClassVar[bool] = True
+    _has_companion_indexes: ClassVar[bool] = True
+    _templates: ClassVar[LitestarSQLTemplates | None] = None
+
+    def __init__(self, config: Any) -> None:
+        """Initialize the Litestar store and pre-format static SQL templates once."""
+        super().__init__(config)
+        self._table_ref_cached: str = self._resolve_table_ref()
+        templates = self._sql_templates()
+        self._sql: _CompiledLitestarSQL | None = (
+            _compile_litestar_sql(templates, self._table_ref_cached) if templates is not None else None
+        )
+
+    def get_companion_indexes(self) -> list[CompanionIndex]:
+        """Return companion index definitions unless disabled for the dialect."""
+        if not self._has_companion_indexes:
+            return []
+        return super().get_companion_indexes()
 
     def downgrade_drops(self) -> list[DropStatement]:
         """Return ordered downgrade drop statements for the session store."""
@@ -40,12 +178,8 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
             statements = self._create_table_statements()
             async with self._config.provide_session(**self._ddl_session_kwargs()) as driver:
                 await self._prepare_driver_async(driver)
-                if self._create_uses_script:
-                    for stmt in statements:
-                        await driver.execute_script(stmt)
-                else:
-                    for stmt in statements:
-                        await driver.execute(stmt)
+                for stmt in statements:
+                    await (driver.execute_script(stmt) if self._create_uses_script else driver.execute(stmt))
                 if self._commit_after_write:
                     await driver.commit()
             if self._log_writes:
@@ -66,50 +200,11 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
                 async with self._config.provide_session(**self._read_session_kwargs()) as driver:
                     await self._prepare_driver_async(driver)
                     row = await driver.select_one_or_none(select_sql, *select_params)
-                if row is None:
-                    return None
-                expires_raw = self._row_value(row, "expires_at", 1)
-                if self._check_expiry_in_python and expires_raw is not None:
-                    expires_dt = self._decode_expires_at(expires_raw)
-                    if expires_dt is not None and expires_dt <= now:
-                        del_sql, del_params = self._delete_query(key)
-                        async with self._config.provide_session(**self._write_session_kwargs()) as w_driver:
-                            await w_driver.execute(del_sql, *del_params)
-                            if self._commit_after_write:
-                                await w_driver.commit()
-                        return None
-                if renew_for is not None and (self._check_expiry_in_python or expires_raw is not None):
-                    new_exp = self._calculate_expires_at(renew_for)
-                    if new_exp is not None:
-                        upd_sql, upd_params = self._renew_query(key, self._encode_expires_at(new_exp))
-                        async with self._config.provide_session(**self._write_session_kwargs()) as w_driver:
-                            await w_driver.execute(upd_sql, *upd_params)
-                            if self._commit_after_write:
-                                await w_driver.commit()
-                return self._coerce_bytes(self._row_value(row, "data", 0))
-
+                return await self._finalize_get_async(key, row, renew_for, now, active_driver=None)
             async with self._config.provide_session(**self._read_session_kwargs()) as driver:
                 await self._prepare_driver_async(driver)
                 row = await driver.select_one_or_none(select_sql, *select_params)
-                if row is None:
-                    return None
-                expires_raw = self._row_value(row, "expires_at", 1)
-                if self._check_expiry_in_python and expires_raw is not None:
-                    expires_dt = self._decode_expires_at(expires_raw)
-                    if expires_dt is not None and expires_dt <= now:
-                        del_sql, del_params = self._delete_query(key)
-                        await driver.execute(del_sql, *del_params)
-                        if self._commit_after_write:
-                            await driver.commit()
-                        return None
-                if renew_for is not None and (self._check_expiry_in_python or expires_raw is not None):
-                    new_exp = self._calculate_expires_at(renew_for)
-                    if new_exp is not None:
-                        upd_sql, upd_params = self._renew_query(key, self._encode_expires_at(new_exp))
-                        await driver.execute(upd_sql, *upd_params)
-                        if self._commit_after_write:
-                            await driver.commit()
-                return self._coerce_bytes(self._row_value(row, "data", 0))
+                return await self._finalize_get_async(key, row, renew_for, now, active_driver=driver)
         except Exception as exc:
             if self._is_table_missing(exc):
                 return None
@@ -123,8 +218,12 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
         data = self._value_to_bytes(value)
         encoded_exp = self._encode_expires_at(self._calculate_expires_at(expires_in))
         sql, params = self._set_query(key, data, encoded_exp)
+        delete_first = self._sql is not None and self._sql.templates.delete_before_set
         async with self._config.provide_session(**self._write_session_kwargs()) as driver:
             await self._prepare_driver_async(driver)
+            if delete_first:
+                del_sql, del_params = self._delete_query(key)
+                await driver.execute(del_sql, *del_params)
             await driver.execute(sql, *params)
             if self._commit_after_write:
                 await driver.commit()
@@ -181,16 +280,7 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
             if self._is_table_missing(exc):
                 return False
             raise
-        else:
-            if row is None:
-                return False
-            if self._check_expiry_in_python:
-                expires_raw = self._row_value(row, "expires_at", 0)
-                if expires_raw is None:
-                    return True
-                expires_dt = self._decode_expires_at(expires_raw)
-                return expires_dt is None or expires_dt > now
-            return True
+        return self._evaluate_exists_row(row, now)
 
     async def expires_in(self, key: str) -> int | None:
         """Return remaining lifetime in seconds for key, or None when absent or permanent."""
@@ -209,10 +299,7 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
             if self._is_table_missing(exc):
                 return None
             raise
-        expires_dt = self._decode_expires_at(raw)
-        if expires_dt is None:
-            return None
-        return max(0, int((expires_dt - datetime.now(UTC)).total_seconds()))
+        return self._remaining_ttl_seconds(raw)
 
     async def delete_expired(self) -> int:
         """Delete all expired session rows and return the affected row count."""
@@ -223,22 +310,50 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
             async with self._config.provide_session(**self._write_session_kwargs()) as driver:
                 await self._prepare_driver_async(driver)
                 if self._delete_expired_uses_select:
-                    rows = await driver.select(sql, *params)
-                    count = len(rows)
+                    count = len(await driver.select(sql, *params))
                 else:
-                    result = await driver.execute(sql, *params)
-                    raw_count = getattr(result, "rows_affected", 0) or getattr(result, "num_rows", 0) or 0
-                    count = int(raw_count) if raw_count > 0 else 0
+                    count = _extract_affected_count(await driver.execute(sql, *params))
                 if self._commit_after_write:
                     await driver.commit()
         except Exception as exc:
             if self._is_table_missing(exc):
                 return 0
             raise
-        else:
-            if count > 0 and self._log_writes:
-                self._log_delete_expired(count)
-            return count
+        if count > 0 and self._log_writes:
+            self._log_delete_expired(count)
+        return count
+
+    def _resolve_table_ref(self) -> str:
+        return self._table_name
+
+    def _sql_templates(self) -> LitestarSQLTemplates | None:
+        return self._templates
+
+    def _point_params(self, key: str) -> dict[str, Any]:
+        return {"session_id": key}
+
+    def _encode_set_data(self, data: bytes) -> Any:
+        return data
+
+    def _now_ts(self) -> Any:
+        return self._encode_expires_at(datetime.now(UTC))
+
+    def _set_params(self, key: str, data: bytes, encoded_expires_at: Any) -> tuple[Any, ...]:
+        compiled = self._require_compiled_sql()
+        encoded_data = self._encode_set_data(data)
+        style = compiled.templates.param_style
+        if style == "sharded":
+            return ({**self._point_params(key), "data": encoded_data, "expires_at": encoded_expires_at},)
+        if style == "named":
+            return ({"session_id": key, "data": encoded_data, "expires_at": encoded_expires_at},)
+        if compiled.templates.pass_now_ts:
+            return (key, encoded_data, encoded_expires_at, self._now_ts())
+        return (key, encoded_data, encoded_expires_at)
+
+    def _require_compiled_sql(self) -> _CompiledLitestarSQL:
+        if self._sql is None:
+            raise NotImplementedError
+        return self._sql
 
     def _is_async_config(self) -> bool:
         return bool(getattr(self._config, "is_async", False))
@@ -291,57 +406,161 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
     def _create_table_statements(self) -> list[str]:
         return [self._table_ddl()]
 
+    def _key_params(self, key: str, *, include_now: bool = False) -> tuple[Any, ...]:
+        compiled = self._require_compiled_sql()
+        style = compiled.templates.param_style
+        if style == "sharded":
+            return (self._point_params(key),)
+        if style == "named":
+            return ({"session_id": key},)
+        if include_now and compiled.templates.pass_now_ts:
+            return (key, self._now_ts())
+        return (key,)
+
     def _get_query(self, key: str) -> tuple[str, tuple[Any, ...]]:
-        raise NotImplementedError
+        return self._require_compiled_sql().get, self._key_params(key, include_now=True)
 
     def _renew_query(self, key: str, encoded_expires_at: Any) -> tuple[str, tuple[Any, ...]]:
-        raise NotImplementedError
+        compiled = self._require_compiled_sql()
+        style = compiled.templates.param_style
+        if style == "sharded":
+            return compiled.renew, ({**self._point_params(key), "expires_at": encoded_expires_at},)
+        if style == "named":
+            return compiled.renew, ({"expires_at": encoded_expires_at, "session_id": key},)
+        if compiled.templates.pass_now_ts:
+            return compiled.renew, (encoded_expires_at, self._now_ts(), key)
+        return compiled.renew, (encoded_expires_at, key)
 
     def _set_query(self, key: str, data: bytes, encoded_expires_at: Any) -> tuple[str, tuple[Any, ...]]:
-        raise NotImplementedError
+        return self._require_compiled_sql().set, self._set_params(key, data, encoded_expires_at)
 
     def _delete_query(self, key: str) -> tuple[str, tuple[Any, ...]]:
-        raise NotImplementedError
+        return self._require_compiled_sql().delete, self._key_params(key)
 
     def _delete_all_query(self) -> tuple[str, tuple[Any, ...]]:
-        raise NotImplementedError
+        return self._require_compiled_sql().delete_all, ()
 
     def _exists_query(self, key: str) -> tuple[str, tuple[Any, ...]]:
-        raise NotImplementedError
+        return self._require_compiled_sql().exists, self._key_params(key, include_now=True)
 
     def _expires_in_query(self, key: str) -> tuple[str, tuple[Any, ...]]:
-        raise NotImplementedError
+        return self._require_compiled_sql().expires_in, self._key_params(key)
 
     def _delete_expired_query(self, now: datetime) -> tuple[str, tuple[Any, ...]]:
-        raise NotImplementedError
+        compiled = self._require_compiled_sql()
+        mode = compiled.templates.delete_expired_param
+        if mode == "iso_now":
+            return compiled.delete_expired, ({"now": now.isoformat()},)
+        if mode == "encoded_now":
+            return compiled.delete_expired, (self._encode_expires_at(now),)
+        return compiled.delete_expired, ()
 
     def _run_companion_reconcile_sync(self, driver: Any) -> None:
-        for index in self.get_companion_indexes():
-            rows = driver.data_dictionary.get_indexes(driver, table=index.table, schema=index.schema)
-            if not metadata_has_index(rows, index.table, index.name, schema_name=index.schema):
-                driver.execute_script(index.ddl)
+        super().reconcile_companion_objects_sync(driver)
 
     async def _run_companion_reconcile_async(self, driver: Any) -> None:
-        for index in self.get_companion_indexes():
-            rows = await driver.data_dictionary.get_indexes(driver, table=index.table, schema=index.schema)
-            if not metadata_has_index(rows, index.table, index.name, schema_name=index.schema):
-                await driver.execute_script(index.ddl)
+        await super().reconcile_companion_objects_async(driver)
 
     async def _dispatch_sync[T](self, fn: Callable[..., T], *args: Any) -> T:
         if self._use_threadpool_for_sync:
             return await async_(fn)(*args)
         return fn(*args)
 
+    def _evaluate_exists_row(self, row: Any, now: datetime) -> bool:
+        if row is None:
+            return False
+        if self._check_expiry_in_python:
+            expires_raw = self._row_value(row, "expires_at", 0)
+            if expires_raw is None:
+                return True
+            expires_dt = self._decode_expires_at(expires_raw)
+            return expires_dt is None or expires_dt > now
+        return True
+
+    def _remaining_ttl_seconds(self, raw: Any) -> int | None:
+        expires_dt = self._decode_expires_at(raw)
+        if expires_dt is None:
+            return None
+        return max(0, int((expires_dt - datetime.now(UTC)).total_seconds()))
+
+    async def _execute_write_async(self, driver: Any | None, sql: str, params: tuple[Any, ...]) -> None:
+        if driver is not None:
+            await driver.execute(sql, *params)
+            if self._commit_after_write:
+                await driver.commit()
+            return
+        async with self._config.provide_session(**self._write_session_kwargs()) as w_driver:
+            await w_driver.execute(sql, *params)
+            if self._commit_after_write:
+                await w_driver.commit()
+
+    def _execute_write_sync(self, driver: Any | None, sql: str, params: tuple[Any, ...]) -> None:
+        if driver is not None:
+            driver.execute(sql, *params)
+            if self._commit_after_write:
+                driver.commit()
+            return
+        with self._config.provide_session(**self._write_session_kwargs()) as w_driver:
+            w_driver.execute(sql, *params)
+            if self._commit_after_write:
+                w_driver.commit()
+
+    async def _finalize_get_async(
+        self,
+        key: str,
+        row: Any,
+        renew_for: int | timedelta | None,
+        now: datetime,
+        *,
+        active_driver: Any | None,
+    ) -> bytes | None:
+        if row is None:
+            return None
+        expires_raw = self._row_value(row, "expires_at", 1)
+        if self._check_expiry_in_python and expires_raw is not None:
+            expires_dt = self._decode_expires_at(expires_raw)
+            if expires_dt is not None and expires_dt <= now:
+                del_sql, del_params = self._delete_query(key)
+                await self._execute_write_async(active_driver, del_sql, del_params)
+                return None
+        if renew_for is not None and (self._check_expiry_in_python or expires_raw is not None):
+            new_exp = self._calculate_expires_at(renew_for)
+            if new_exp is not None:
+                upd_sql, upd_params = self._renew_query(key, self._encode_expires_at(new_exp))
+                await self._execute_write_async(active_driver, upd_sql, upd_params)
+        return self._coerce_bytes(self._row_value(row, "data", 0))
+
+    def _finalize_get_sync(
+        self,
+        key: str,
+        row: Any,
+        renew_for: int | timedelta | None,
+        now: datetime,
+        *,
+        active_driver: Any | None,
+    ) -> bytes | None:
+        if row is None:
+            return None
+        expires_raw = self._row_value(row, "expires_at", 1)
+        if self._check_expiry_in_python and expires_raw is not None:
+            expires_dt = self._decode_expires_at(expires_raw)
+            if expires_dt is not None and expires_dt <= now:
+                del_sql, del_params = self._delete_query(key)
+                self._execute_write_sync(active_driver, del_sql, del_params)
+                return None
+        if renew_for is not None and (self._check_expiry_in_python or expires_raw is not None):
+            new_exp = self._calculate_expires_at(renew_for)
+            if new_exp is not None:
+                upd_sql, upd_params = self._renew_query(key, self._encode_expires_at(new_exp))
+                self._execute_write_sync(active_driver, upd_sql, upd_params)
+        return self._coerce_bytes(self._row_value(row, "data", 0))
+
     def _create_table_sync(self) -> None:
         statements = self._create_table_statements()
         with self._config.provide_session(**self._ddl_session_kwargs()) as driver:
             self._prepare_driver_sync(driver)
-            if self._create_uses_script:
-                for stmt in statements:
-                    driver.execute_script(stmt)
-            else:
-                for stmt in statements:
-                    driver.execute(stmt)
+            for stmt in statements:
+                driver.execute_script(stmt) if self._create_uses_script else driver.execute(stmt)
             if self._commit_after_write:
                 driver.commit()
         if self._log_writes:
@@ -355,50 +574,11 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
                 with self._config.provide_session(**self._read_session_kwargs()) as driver:
                     self._prepare_driver_sync(driver)
                     row = driver.select_one_or_none(select_sql, *select_params)
-                if row is None:
-                    return None
-                expires_raw = self._row_value(row, "expires_at", 1)
-                if self._check_expiry_in_python and expires_raw is not None:
-                    expires_dt = self._decode_expires_at(expires_raw)
-                    if expires_dt is not None and expires_dt <= now:
-                        del_sql, del_params = self._delete_query(key)
-                        with self._config.provide_session(**self._write_session_kwargs()) as w_driver:
-                            w_driver.execute(del_sql, *del_params)
-                            if self._commit_after_write:
-                                w_driver.commit()
-                        return None
-                if renew_for is not None and (self._check_expiry_in_python or expires_raw is not None):
-                    new_exp = self._calculate_expires_at(renew_for)
-                    if new_exp is not None:
-                        upd_sql, upd_params = self._renew_query(key, self._encode_expires_at(new_exp))
-                        with self._config.provide_session(**self._write_session_kwargs()) as w_driver:
-                            w_driver.execute(upd_sql, *upd_params)
-                            if self._commit_after_write:
-                                w_driver.commit()
-                return self._coerce_bytes(self._row_value(row, "data", 0))
-
+                return self._finalize_get_sync(key, row, renew_for, now, active_driver=None)
             with self._config.provide_session(**self._read_session_kwargs()) as driver:
                 self._prepare_driver_sync(driver)
                 row = driver.select_one_or_none(select_sql, *select_params)
-                if row is None:
-                    return None
-                expires_raw = self._row_value(row, "expires_at", 1)
-                if self._check_expiry_in_python and expires_raw is not None:
-                    expires_dt = self._decode_expires_at(expires_raw)
-                    if expires_dt is not None and expires_dt <= now:
-                        del_sql, del_params = self._delete_query(key)
-                        driver.execute(del_sql, *del_params)
-                        if self._commit_after_write:
-                            driver.commit()
-                        return None
-                if renew_for is not None and (self._check_expiry_in_python or expires_raw is not None):
-                    new_exp = self._calculate_expires_at(renew_for)
-                    if new_exp is not None:
-                        upd_sql, upd_params = self._renew_query(key, self._encode_expires_at(new_exp))
-                        driver.execute(upd_sql, *upd_params)
-                        if self._commit_after_write:
-                            driver.commit()
-                return self._coerce_bytes(self._row_value(row, "data", 0))
+                return self._finalize_get_sync(key, row, renew_for, now, active_driver=driver)
         except Exception as exc:
             if self._is_table_missing(exc):
                 return None
@@ -408,8 +588,12 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
         data = self._value_to_bytes(value)
         encoded_exp = self._encode_expires_at(self._calculate_expires_at(expires_in))
         sql, params = self._set_query(key, data, encoded_exp)
+        delete_first = self._sql is not None and self._sql.templates.delete_before_set
         with self._config.provide_session(**self._write_session_kwargs()) as driver:
             self._prepare_driver_sync(driver)
+            if delete_first:
+                del_sql, del_params = self._delete_query(key)
+                driver.execute(del_sql, *del_params)
             driver.execute(sql, *params)
             if self._commit_after_write:
                 driver.commit()
@@ -455,16 +639,7 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
             if self._is_table_missing(exc):
                 return False
             raise
-        else:
-            if row is None:
-                return False
-            if self._check_expiry_in_python:
-                expires_raw = self._row_value(row, "expires_at", 0)
-                if expires_raw is None:
-                    return True
-                expires_dt = self._decode_expires_at(expires_raw)
-                return expires_dt is None or expires_dt > now
-            return True
+        return self._evaluate_exists_row(row, now)
 
     def _expires_in_sync(self, key: str) -> int | None:
         sql, params = self._expires_in_query(key)
@@ -480,10 +655,7 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
             if self._is_table_missing(exc):
                 return None
             raise
-        expires_dt = self._decode_expires_at(raw)
-        if expires_dt is None:
-            return None
-        return max(0, int((expires_dt - datetime.now(UTC)).total_seconds()))
+        return self._remaining_ttl_seconds(raw)
 
     def _delete_expired_sync(self) -> int:
         sql, params = self._delete_expired_query(datetime.now(UTC))
@@ -491,19 +663,20 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
             with self._config.provide_session(**self._write_session_kwargs()) as driver:
                 self._prepare_driver_sync(driver)
                 if self._delete_expired_uses_select:
-                    rows = driver.select(sql, *params)
-                    count = len(rows)
+                    count = len(driver.select(sql, *params))
                 else:
-                    result = driver.execute(sql, *params)
-                    raw_count = getattr(result, "rows_affected", 0) or getattr(result, "num_rows", 0) or 0
-                    count = int(raw_count) if raw_count > 0 else 0
+                    count = _extract_affected_count(driver.execute(sql, *params))
                 if self._commit_after_write:
                     driver.commit()
         except Exception as exc:
             if self._is_table_missing(exc):
                 return 0
             raise
-        else:
-            if count > 0 and self._log_writes:
-                self._log_delete_expired(count)
-            return count
+        if count > 0 and self._log_writes:
+            self._log_delete_expired(count)
+        return count
+
+
+def _extract_affected_count(result: Any) -> int:
+    raw_count = getattr(result, "rows_affected", 0) or getattr(result, "num_rows", 0) or 0
+    return int(raw_count) if raw_count > 0 else 0
