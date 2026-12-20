@@ -1587,3 +1587,136 @@ def test_token_cookies_standalone_flushes_set_cookies_state_key() -> None:
         assert len(set_cookies) == 2
         assert any(hdr.startswith("vtb_access=test-token-placeholder;") for hdr in set_cookies)
         assert any(hdr.startswith("vtb_refresh=test-token-placeholder;") for hdr in set_cookies)
+
+
+def test_cached_route_and_plan_lookup_runs_once_per_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Auth, CSRF, CSP nonce guards, and before_send share one cached (route, plan) lookup per request."""
+    from vertebra.framework.security.headers import ContentSecurityPolicy, SecurityHeadersConfig
+    from vertebra.framework.security.policy import RUNTIME_PLAN_OPT_KEY, SecurityRuntimePlan
+
+    plugin = SecurityPlugin(
+        SecurityConfig(
+            require_default=True,
+            csrf=CsrfConfig(secret="csrf-cache-secret", secure=False, allow_insecure=True),
+            csrf_exempt_header_credentials=True,
+            headers=SecurityHeadersConfig(
+                static={"X-Frame-Options": "DENY"},
+                csp=ContentSecurityPolicy(
+                    directives={"default-src": ("'self'",), "script-src": ("'self'",)},
+                    nonce_directives=("script-src",),
+                ),
+            ),
+        ),
+        jwt_auth=JWTAuthGuard(JWT_SECRET),
+    )
+
+    @post("/cached-plan")
+    def cached_plan(ctx: TypeDependency[SecurityContext]) -> dict[str, str]:
+        return {"sub": ctx.principal.subject if ctx.principal is not None else ""}
+
+    app = Vertebra(route_handlers=[cached_plan], plugins=[plugin])
+    route = next(r for r in app.routes if r.path == "/cached-plan")
+    plan = route.opt[RUNTIME_PLAN_OPT_KEY]
+    assert isinstance(plan, SecurityRuntimePlan)
+    assert plan.participant_names == ("bearer",)
+
+    calls = 0
+    real_route_for = plugin._route_for
+
+    def counting_route_for(app_arg: Any, handler_id: int) -> Any:
+        nonlocal calls
+        calls += 1
+        return real_route_for(app_arg, handler_id)
+
+    monkeypatch.setattr(plugin, "_route_for", counting_route_for)
+    token = hs256_token({"sub": "alice"})
+
+    with SyncTestClient(app) as client:
+        res = client.post("/cached-plan", headers={"Authorization": f"Bearer {token}"})
+        assert res.status_code == 200
+        assert res.json() == {"sub": "alice"}
+        assert "Content-Security-Policy" in res.headers
+        assert calls == 1
+
+
+def test_precomputed_security_cookies_exempt_header_auth_and_reject_prefix_cookies() -> None:
+    """Precomputed security cookie names and session prefixes enforce csrf_exempt_header_credentials."""
+    plugin = SecurityPlugin(
+        SecurityConfig(
+            require_default=True,
+            csrf=CsrfConfig(secret="csrf-precomp-secret", secure=False, allow_insecure=True),
+            csrf_exempt_header_credentials=True,
+            session_cookie="vtb_sid",
+        ),
+        jwt_auth=JWTAuthGuard(JWT_SECRET),
+    )
+
+    @post("/mutate-precomp")
+    def mutate_precomp(ctx: TypeDependency[SecurityContext]) -> dict[str, str]:
+        return {"sub": ctx.principal.subject if ctx.principal is not None else ""}
+
+    app = Vertebra(route_handlers=[mutate_precomp], plugins=[plugin])
+    token = hs256_token({"sub": "alice"})
+
+    with SyncTestClient(app) as client:
+        ok = client.post("/mutate-precomp", headers={"Authorization": f"Bearer {token}"})
+        assert ok.status_code == 200
+        blocked_exact = client.post(
+            "/mutate-precomp",
+            headers={"Authorization": f"Bearer {token}"},
+            cookies={"vtb_sid": "sid-1"},
+        )
+        assert blocked_exact.status_code == 403
+        blocked_prefix = client.post(
+            "/mutate-precomp",
+            headers={"Authorization": f"Bearer {token}"},
+            cookies={"vtb_sid-chunk0": "part"},
+        )
+        assert blocked_prefix.status_code == 403
+
+
+def test_lazy_header_probes_and_materialized_context_headers_parity() -> None:
+    """read_request_context avoids copying headers upfront while SecurityContext.headers preserves full dicts and duplicates."""
+    import json
+
+    import msgspec
+
+    ec_priv, ec_jwk = _ec_pair("lazy-iap-1")
+    now = int(time.time())
+    iap_tok = pyjwt.encode(
+        {"iss": IAP_ISSUER, "aud": "https://svc.example.com/mcp", "sub": "iap-user", "iat": now, "exp": now + 60},
+        ec_priv,
+        algorithm="ES256",
+        headers={"kid": "lazy-iap-1"},
+    )
+    plugin = SecurityPlugin(
+        SecurityConfig(iap=IapConfig(audience="https://svc.example.com/mcp", jwks={"keys": [ec_jwk]})),
+        jwt_auth=JWTAuthGuard(JWT_SECRET),
+    )
+
+    req = Request.from_parts(
+        "GET",
+        "/probe",
+        b"",
+        headers=[("X-Goog-Iap-Jwt-Assertion", iap_tok), ("X-Trace-Id", "trace-42")],
+    )
+    headers_view, _ip, _excluded, _raw_path = mechanisms.read_request_context(plugin, req)
+    assert not isinstance(headers_view, dict)
+    assert headers_view.get("x-trace-id") == "trace-42"
+
+    ctx = plugin._resolve_context_sync(req)
+    assert isinstance(ctx.headers, dict)
+    assert isinstance(ctx.headers, LoweredHeaders)
+    assert ctx.headers["x-trace-id"] == "trace-42"
+    assert json.loads(json.dumps(ctx.headers))["x-trace-id"] == "trace-42"
+    encoded = msgspec.json.decode(msgspec.json.encode(ctx))
+    assert encoded["headers"]["x-trace-id"] == "trace-42"
+
+    dup_req = Request.from_parts(
+        "GET",
+        "/probe",
+        b"",
+        headers=[("x-goog-iap-jwt-assertion", iap_tok), ("x-goog-iap-jwt-assertion", iap_tok)],
+    )
+    with pytest.raises(NotAuthorizedException):
+        plugin._resolve_context_sync(dup_req)

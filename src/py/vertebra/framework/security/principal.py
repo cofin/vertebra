@@ -1,5 +1,7 @@
 """Principal identities, authorization snapshots, RBAC/ABAC predicates, security contexts, and security error types."""
 
+import threading
+import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -138,29 +140,13 @@ class AuthorizationSnapshot(msgspec.Struct, frozen=True, kw_only=True):
 
     def __post_init__(self) -> None:
         """Normalize grant sets, tenant role mappings, resource permissions, and attributes."""
-        raw_scopes: Any = self.scopes
-        if not isinstance(raw_scopes, frozenset):
-            msgspec.structs.force_setattr(self, "scopes", _coerce_str_frozenset(raw_scopes))
-        raw_roles: Any = self.roles
-        if not isinstance(raw_roles, frozenset):
-            msgspec.structs.force_setattr(self, "roles", _coerce_str_frozenset(raw_roles))
-        raw_caps: Any = self.capabilities
-        if not isinstance(raw_caps, frozenset):
-            msgspec.structs.force_setattr(self, "capabilities", _coerce_str_frozenset(raw_caps))
-        raw_tenants: Any = self.tenant_ids
-        if not isinstance(raw_tenants, frozenset):
-            msgspec.structs.force_setattr(self, "tenant_ids", _coerce_str_frozenset(raw_tenants))
+        _normalize_frozenset_fields(self, ("scopes", "roles", "capabilities", "tenant_ids"))
         raw_tenant_roles: Any = self.tenant_roles
-        if isinstance(raw_tenant_roles, Mapping):
-            normalized_tr = FrozenDict(
-                {
-                    str(tenant): (roles if isinstance(roles, frozenset) else _coerce_str_frozenset(roles))
-                    for tenant, roles in raw_tenant_roles.items()
-                }
-            )
-            msgspec.structs.force_setattr(self, "tenant_roles", normalized_tr)
-        else:
-            msgspec.structs.force_setattr(self, "tenant_roles", FrozenDict())
+        msgspec.structs.force_setattr(
+            self,
+            "tenant_roles",
+            _normalize_tenant_roles(raw_tenant_roles) if isinstance(raw_tenant_roles, Mapping) else FrozenDict(),
+        )
         raw_resources: Any = self.resources
         if not isinstance(raw_resources, tuple):
             msgspec.structs.force_setattr(self, "resources", tuple(_as_iterable(raw_resources)))
@@ -185,27 +171,10 @@ class CredentialRestrictions(msgspec.Struct, frozen=True, gc=False, kw_only=True
 
     def __post_init__(self) -> None:
         """Normalize optional restriction collections to immutable types."""
-        raw_scopes: Any = self.scopes
-        if raw_scopes is not None and not isinstance(raw_scopes, frozenset):
-            msgspec.structs.force_setattr(self, "scopes", _coerce_str_frozenset(raw_scopes))
-        raw_roles: Any = self.roles
-        if raw_roles is not None and not isinstance(raw_roles, frozenset):
-            msgspec.structs.force_setattr(self, "roles", _coerce_str_frozenset(raw_roles))
-        raw_caps: Any = self.capabilities
-        if raw_caps is not None and not isinstance(raw_caps, frozenset):
-            msgspec.structs.force_setattr(self, "capabilities", _coerce_str_frozenset(raw_caps))
-        raw_tenants: Any = self.tenant_ids
-        if raw_tenants is not None and not isinstance(raw_tenants, frozenset):
-            msgspec.structs.force_setattr(self, "tenant_ids", _coerce_str_frozenset(raw_tenants))
+        _normalize_frozenset_fields(self, ("scopes", "roles", "capabilities", "tenant_ids"), allow_none=True)
         raw_tenant_roles: Any = self.tenant_roles
         if raw_tenant_roles is not None:
-            normalized_tr = FrozenDict(
-                {
-                    str(tenant): (roles if isinstance(roles, frozenset) else _coerce_str_frozenset(roles))
-                    for tenant, roles in raw_tenant_roles.items()
-                }
-            )
-            msgspec.structs.force_setattr(self, "tenant_roles", normalized_tr)
+            msgspec.structs.force_setattr(self, "tenant_roles", _normalize_tenant_roles(raw_tenant_roles))
         raw_resources: Any = self.resources
         if raw_resources is not None and not isinstance(raw_resources, tuple):
             msgspec.structs.force_setattr(self, "resources", tuple(_as_iterable(raw_resources)))
@@ -260,6 +229,7 @@ class AuthorizationPredicate:
     """Base class for composable synchronous authorization predicates evaluated against a SecurityContext."""
 
     __slots__ = ()
+    __name__: str = "AuthorizationPredicate"
 
     def decide(
         self,
@@ -279,6 +249,20 @@ class AuthorizationPredicate:
     ) -> bool:
         """Return True when ``decide`` grants access for ``ctx``."""
         return self.decide(ctx, request=request, route=route).granted
+
+    def _grant(self) -> AuthorizationDecision:
+        return AuthorizationDecision(granted=True, code="granted", path=(self.__name__,))
+
+    def _deny(self, code: str) -> AuthorizationDecision:
+        return AuthorizationDecision(granted=False, code=code, path=(self.__name__,))
+
+    def _auth_required(self) -> AuthorizationDecision:
+        return AuthorizationDecision(
+            granted=False,
+            code="authentication_required",
+            path=(self.__name__,),
+            authentication_required=True,
+        )
 
 
 class _PrincipalBase(msgspec.Struct, frozen=True, kw_only=True):
@@ -324,21 +308,12 @@ if TYPE_CHECKING:
         user: "UserT | None" = None
 
         @property
-        def has_user(self) -> bool:
-            """Return True when a domain user object is attached to this principal."""
-            return self.user is not None
+        def has_user(self) -> bool: ...
 
-        def require_user(self) -> "UserT":
-            """Return the attached domain user or raise NotAuthorizedException when absent."""
-            if self.user is None:
-                msg = "Authentication required"
-                raise NotAuthorizedException(msg)
-            return self.user
+        def require_user(self) -> "UserT": ...
 
         @classmethod
-        def anonymous(cls) -> "Principal[Any]":
-            """Construct an unauthenticated anonymous Principal."""
-            return cls(subject="")
+        def anonymous(cls) -> "Principal[Any]": ...
 
         @classmethod
         def from_jwt(
@@ -348,9 +323,7 @@ if TYPE_CHECKING:
             tenant_claim: str = "tenant_id",
             roles_claim: str = "roles",
             capabilities_claim: str = "capabilities",
-        ) -> "Principal[Any]":
-            """Construct a Principal from a verified JWT AuthenticatedPrincipal and its claims."""
-            ...
+        ) -> "Principal[Any]": ...
 else:
 
     class Principal[UserT](_PrincipalBase, frozen=True, kw_only=True):
@@ -452,28 +425,23 @@ class Guard(AuthorizationPredicate):
     ) -> AuthorizationDecision:
         """Evaluate this guard against ``ctx.effective_authorization`` and return a structured decision."""
         if not ctx.is_authenticated:
-            return AuthorizationDecision(
-                granted=False,
-                code="authentication_required",
-                path=(self.__name__,),
-                authentication_required=True,
-            )
+            return self._auth_required()
         snapshot = ctx.effective_authorization
         if self._roles:
             if self._any_role:
                 if not (snapshot.roles & self._roles):
-                    return AuthorizationDecision(granted=False, code="missing_role", path=(self.__name__,))
+                    return self._deny("missing_role")
             elif not self._roles.issubset(snapshot.roles):
-                return AuthorizationDecision(granted=False, code="missing_role", path=(self.__name__,))
+                return self._deny("missing_role")
         if self._scopes and not self._scopes.issubset(snapshot.scopes):
-            return AuthorizationDecision(granted=False, code="missing_scope", path=(self.__name__,))
+            return self._deny("missing_scope")
         if self._capabilities and not self._capabilities.issubset(snapshot.capabilities):
-            return AuthorizationDecision(granted=False, code="missing_capability", path=(self.__name__,))
+            return self._deny("missing_capability")
         if self._tenants:
             effective_tenants = snapshot.tenant_ids | frozenset(snapshot.tenant_roles.keys())
             if not (effective_tenants & self._tenants):
-                return AuthorizationDecision(granted=False, code="tenant_denied", path=(self.__name__,))
-        return AuthorizationDecision(granted=True, code="granted", path=(self.__name__,))
+                return self._deny("tenant_denied")
+        return self._grant()
 
     @classmethod
     def requires(
@@ -495,7 +463,7 @@ class Guard(AuthorizationPredicate):
         )
 
 
-class SecurityContext(msgspec.Struct, frozen=True, kw_only=True):
+class SecurityContext(msgspec.Struct, frozen=True, kw_only=True, weakref=True):
     """Request-scoped security context carrying principal, authorization snapshot, evidence, and restrictions."""
 
     principal: Principal[Any] | None = None
@@ -513,6 +481,11 @@ class SecurityContext(msgspec.Struct, frozen=True, kw_only=True):
     @property
     def effective_authorization(self) -> AuthorizationSnapshot:
         """Effective ``AuthorizationSnapshot`` synthesized from ``principal`` when absent and narrowed by restrictions."""
+        obj_id = id(self)
+        with _AUTHZ_CACHE_LOCK:
+            cached = _AUTHZ_CACHE.get(obj_id)
+        if cached is not None:
+            return cached
         if self.authorization is not None:
             base = self.authorization
         elif self.principal is not None and self.principal.is_authenticated:
@@ -525,9 +498,14 @@ class SecurityContext(msgspec.Struct, frozen=True, kw_only=True):
             )
         else:
             base = AuthorizationSnapshot()
-        if not self.restrictions:
-            return base
-        return resolve_authorization(base, self.restrictions)
+        resolved = resolve_authorization(base, self.restrictions) if self.restrictions else base
+        with _AUTHZ_CACHE_LOCK:
+            existing = _AUTHZ_CACHE.get(obj_id)
+            if existing is not None:
+                return existing
+            _AUTHZ_CACHE[obj_id] = resolved
+            weakref.finalize(self, _evict_authz_cache, obj_id)
+        return resolved
 
     def enforce(self, *guards: "Callable[[SecurityContext], bool] | Guard | AuthorizationPredicate") -> Principal[Any]:
         """Evaluate all guards and return the authenticated Principal or raise PermissionDeniedError."""
@@ -742,14 +720,7 @@ class _AuthenticatedPredicate(AuthorizationPredicate):
         request: Any = None,
         route: Any = None,
     ) -> AuthorizationDecision:
-        if ctx.is_authenticated:
-            return AuthorizationDecision(granted=True, code="granted", path=("requires_authenticated",))
-        return AuthorizationDecision(
-            granted=False,
-            code="authentication_required",
-            path=("requires_authenticated",),
-            authentication_required=True,
-        )
+        return self._grant() if ctx.is_authenticated else self._auth_required()
 
 
 class _TenantPathPredicate(AuthorizationPredicate):
@@ -769,25 +740,16 @@ class _TenantPathPredicate(AuthorizationPredicate):
         route: Any = None,
     ) -> AuthorizationDecision:
         if not ctx.is_authenticated:
-            return AuthorizationDecision(
-                granted=False,
-                code="authentication_required",
-                path=(self.__name__,),
-                authentication_required=True,
-            )
+            return self._auth_required()
         tenant_value = _extract_request_path_param(request, route, self._tenant_parameter)
         if not tenant_value:
-            return AuthorizationDecision(
-                granted=False,
-                code="missing_tenant_parameter",
-                path=(self.__name__,),
-            )
+            return self._deny("missing_tenant_parameter")
         if self._allowed_tenants and tenant_value not in self._allowed_tenants:
-            return AuthorizationDecision(granted=False, code="tenant_denied", path=(self.__name__,))
+            return self._deny("tenant_denied")
         snapshot = ctx.effective_authorization
         if tenant_value in snapshot.tenant_ids or tenant_value in snapshot.tenant_roles:
-            return AuthorizationDecision(granted=True, code="granted", path=(self.__name__,))
-        return AuthorizationDecision(granted=False, code="tenant_denied", path=(self.__name__,))
+            return self._grant()
+        return self._deny("tenant_denied")
 
 
 class _TenantRolePredicate(AuthorizationPredicate):
@@ -814,24 +776,13 @@ class _TenantRolePredicate(AuthorizationPredicate):
         route: Any = None,
     ) -> AuthorizationDecision:
         if not ctx.is_authenticated:
-            return AuthorizationDecision(
-                granted=False,
-                code="authentication_required",
-                path=(self.__name__,),
-                authentication_required=True,
-            )
+            return self._auth_required()
         tenant_value = _extract_request_path_param(request, route, self._tenant_parameter)
         if not tenant_value:
-            return AuthorizationDecision(
-                granted=False,
-                code="missing_tenant_parameter",
-                path=(self.__name__,),
-            )
+            return self._deny("missing_tenant_parameter")
         held_roles = ctx.effective_authorization.tenant_roles.get(tenant_value, frozenset())
         satisfied = bool(held_roles & self._roles) if self._any_role else self._roles.issubset(held_roles)
-        if satisfied:
-            return AuthorizationDecision(granted=True, code="granted", path=(self.__name__,))
-        return AuthorizationDecision(granted=False, code="missing_tenant_role", path=(self.__name__,))
+        return self._grant() if satisfied else self._deny("missing_tenant_role")
 
 
 class _ResourcePermissionPredicate(AuthorizationPredicate):
@@ -851,31 +802,16 @@ class _ResourcePermissionPredicate(AuthorizationPredicate):
         route: Any = None,
     ) -> AuthorizationDecision:
         if not ctx.is_authenticated:
-            return AuthorizationDecision(
-                granted=False,
-                code="authentication_required",
-                path=(self.__name__,),
-                authentication_required=True,
-            )
+            return self._auth_required()
         matched = False
         granted_scopes: set[str] = set()
         for permission in ctx.effective_authorization.resources:
             if permission.resource == self._resource:
                 matched = True
                 granted_scopes.update(permission.scopes)
-        if not matched:
-            return AuthorizationDecision(
-                granted=False,
-                code="missing_resource_permission",
-                path=(self.__name__,),
-            )
-        if self._scopes and not self._scopes.issubset(granted_scopes):
-            return AuthorizationDecision(
-                granted=False,
-                code="missing_resource_permission",
-                path=(self.__name__,),
-            )
-        return AuthorizationDecision(granted=True, code="granted", path=(self.__name__,))
+        if not matched or (self._scopes and not self._scopes.issubset(granted_scopes)):
+            return self._deny("missing_resource_permission")
+        return self._grant()
 
 
 class _AssurancePredicate(AuthorizationPredicate):
@@ -906,14 +842,9 @@ class _AssurancePredicate(AuthorizationPredicate):
         route: Any = None,
     ) -> AuthorizationDecision:
         if not ctx.is_authenticated:
-            return AuthorizationDecision(
-                granted=False,
-                code="authentication_required",
-                path=(self.__name__,),
-                authentication_required=True,
-            )
+            return self._auth_required()
         if not ctx.evidence:
-            return AuthorizationDecision(granted=False, code="insufficient_assurance", path=(self.__name__,))
+            return self._deny("insufficient_assurance")
 
         now_ts = _to_epoch_seconds(self._clock()) if self._clock is not None else datetime.now(UTC).timestamp()
         req = self._requirement
@@ -921,11 +852,10 @@ class _AssurancePredicate(AuthorizationPredicate):
         attr_purpose_match = _attributes_match_purpose(attrs, req.purpose) if req.purpose is not None else False
 
         for evidence in ctx.evidence:
-            if not self._evidence_satisfies(evidence, now_ts=now_ts, attr_purpose_match=attr_purpose_match):
-                continue
-            return AuthorizationDecision(granted=True, code="granted", path=(self.__name__,))
+            if self._evidence_satisfies(evidence, now_ts=now_ts, attr_purpose_match=attr_purpose_match):
+                return self._grant()
 
-        return AuthorizationDecision(granted=False, code="insufficient_assurance", path=(self.__name__,))
+        return self._deny("insufficient_assurance")
 
     def _evidence_satisfies(
         self,
@@ -984,57 +914,79 @@ class _CombinatorPredicate(AuthorizationPredicate):
         decisions = tuple(child.decide(ctx, request=request, route=route) for child in self._children)
         granted_count = sum(1 for item in decisions if item.granted)
         failed = tuple(item for item in decisions if not item.granted)
+        mode = self._mode
+        fail_path = (mode, *(failed[0].path if failed else ()))
 
-        if self._mode == "any_of":
+        if mode == "any_of":
             if granted_count >= 1:
-                return AuthorizationDecision(granted=True, code="granted", path=("any_of",))
+                return AuthorizationDecision(granted=True, code="granted", path=(mode,))
             auth_req = any(item.authentication_required for item in failed)
             return AuthorizationDecision(
                 granted=False,
                 code="authentication_required" if auth_req else "any_of_denied",
-                path=("any_of", *(failed[0].path if failed else ())),
+                path=fail_path,
                 authentication_required=auth_req,
             )
 
-        if self._mode == "all_of":
+        if mode == "all_of":
             if not failed:
-                return AuthorizationDecision(granted=True, code="granted", path=("all_of",))
+                return AuthorizationDecision(granted=True, code="granted", path=(mode,))
             auth_req = any(item.authentication_required for item in failed)
             return AuthorizationDecision(
                 granted=False,
                 code="authentication_required" if auth_req else failed[0].code,
-                path=("all_of", *failed[0].path),
+                path=fail_path,
                 authentication_required=auth_req,
             )
 
-        if self._mode == "one_of":
+        if mode == "one_of":
             if granted_count == 1:
-                return AuthorizationDecision(granted=True, code="granted", path=("one_of",))
+                return AuthorizationDecision(granted=True, code="granted", path=(mode,))
             if granted_count > 1:
-                return AuthorizationDecision(
-                    granted=False,
-                    code="one_of_multiple_matched",
-                    path=("one_of",),
-                    authentication_required=False,
-                )
+                return AuthorizationDecision(granted=False, code="one_of_multiple_matched", path=(mode,))
             auth_req = any(item.authentication_required for item in failed)
             return AuthorizationDecision(
                 granted=False,
                 code="authentication_required" if auth_req else "one_of_none_matched",
-                path=("one_of", *(failed[0].path if failed else ())),
+                path=fail_path,
                 authentication_required=auth_req,
             )
 
         if granted_count >= self._minimum:
-            return AuthorizationDecision(granted=True, code="granted", path=("at_least",))
+            return AuthorizationDecision(granted=True, code="granted", path=(mode,))
         recoverable_auth = sum(1 for item in failed if item.authentication_required)
         auth_req = recoverable_auth > 0 and (granted_count + recoverable_auth) >= self._minimum
         return AuthorizationDecision(
             granted=False,
             code="authentication_required" if auth_req else "at_least_denied",
-            path=("at_least", *(failed[0].path if failed else ())),
+            path=fail_path,
             authentication_required=auth_req,
         )
+
+
+_AUTHZ_CACHE: dict[int, AuthorizationSnapshot] = {}
+_AUTHZ_CACHE_LOCK = threading.Lock()
+
+
+def _evict_authz_cache(obj_id: int) -> None:
+    with _AUTHZ_CACHE_LOCK:
+        _AUTHZ_CACHE.pop(obj_id, None)
+
+
+def _normalize_frozenset_fields(obj: Any, field_names: tuple[str, ...], *, allow_none: bool = False) -> None:
+    for field_name in field_names:
+        raw: Any = getattr(obj, field_name)
+        if (not allow_none or raw is not None) and not isinstance(raw, frozenset):
+            msgspec.structs.force_setattr(obj, field_name, _coerce_str_frozenset(raw))
+
+
+def _normalize_tenant_roles(raw_tenant_roles: Mapping[Any, Any]) -> FrozenDict[str, frozenset[str]]:
+    return FrozenDict(
+        {
+            str(tenant): (roles if isinstance(roles, frozenset) else _coerce_str_frozenset(roles))
+            for tenant, roles in raw_tenant_roles.items()
+        }
+    )
 
 
 def _principal_from_claims(claims: dict[str, Any]) -> AuthenticatedPrincipal:

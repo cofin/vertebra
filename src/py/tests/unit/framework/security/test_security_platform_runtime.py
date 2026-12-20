@@ -1160,3 +1160,30 @@ def test_secret_redaction_in_csrf_config_and_presented_credential_repr() -> None
     cred = PresentedCredential(value="raw-api-key-secret", slot="x-api-key", mechanism="api_key")
     assert "value=<redacted>" in repr(cred)
     assert "raw-api-key-secret" not in repr(cred)
+
+
+def test_precompiled_csp_template_nonce_interpolation_and_validation() -> None:
+    """ContentSecurityPolicy precompiles static/nonce templates with exact output and nonce validation."""
+    csp = ContentSecurityPolicy(
+        directives={
+            "default-src": ("'self'",),
+            "script-src": ("'self'", "https://cdn.example"),
+            "style-src": ("'self'",),
+        },
+        nonce_directives=("script-src", "style-src"),
+    )
+    expected = (
+        "default-src 'self'; "
+        "script-src 'self' https://cdn.example 'nonce-abc123'; "
+        "style-src 'self' 'nonce-abc123'"
+    )
+    assert csp.serialize(nonce="abc123") == expected
+    assert csp.serialize(nonce="xyz789") == expected.replace("abc123", "xyz789")
+
+    for bad_nonce in ("", None, "bad nonce", "bad'nonce", "bad;nonce", "bad\nnonce", "bad\x7fnonce"):
+        with pytest.raises(ImproperConfigurationError):
+            csp.serialize(nonce=bad_nonce)
+
+    static_csp = ContentSecurityPolicy(directives={"default-src": ("'none'",), "img-src": ("'self'",)})
+    assert static_csp.serialize() == "default-src 'none'; img-src 'self'"
+    assert static_csp.serialize(nonce="ignored") == "default-src 'none'; img-src 'self'"

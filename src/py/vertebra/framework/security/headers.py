@@ -2,6 +2,8 @@
 
 import re
 import secrets
+import threading
+import weakref
 from collections.abc import Callable, Mapping, Sequence
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Final
@@ -37,7 +39,7 @@ class CSPMode(StrEnum):
     REPORT_ONLY = "report-only"
 
 
-class ContentSecurityPolicy(msgspec.Struct, frozen=True):
+class ContentSecurityPolicy(msgspec.Struct, frozen=True, weakref=True):
     """Immutable validated Content Security Policy supporting deterministic serialization and per-request nonces."""
 
     directives: Mapping[str, Sequence[str]]
@@ -80,8 +82,14 @@ class ContentSecurityPolicy(msgspec.Struct, frozen=True):
                 msg = f"CSP nonce directive {name!r} must also be configured in directives"
                 raise ImproperConfigurationError(msg)
 
-        msgspec.structs.force_setattr(self, "directives", FrozenDict(sorted(normalized.items())))
+        sorted_directives = FrozenDict(sorted(normalized.items()))
+        msgspec.structs.force_setattr(self, "directives", sorted_directives)
         msgspec.structs.force_setattr(self, "nonce_directives", deduped_nonce)
+        compiled = _compile_csp_template(sorted_directives, deduped_nonce)
+        obj_id = id(self)
+        with _CSP_TEMPLATE_LOCK:
+            _CSP_TEMPLATE_CACHE[obj_id] = compiled
+            weakref.finalize(self, _evict_csp_template, obj_id)
 
     @property
     def header_name(self) -> str:
@@ -92,18 +100,16 @@ class ContentSecurityPolicy(msgspec.Struct, frozen=True):
 
     def serialize(self, *, nonce: str | None = None) -> str:
         """Serialize directives deterministically, appending ``'nonce-<nonce>'`` to configured nonce directives."""
-        if self.nonce_directives:
-            if nonce is None or not nonce:
-                msg = "Nonce-enabled CSP serialization requires a non-empty response nonce"
-                raise ImproperConfigurationError(msg)
-            _validate_nonce(nonce)
-        serialized: list[str] = []
-        for name, sources in self.directives.items():
-            values = list(sources)
-            if name in self.nonce_directives:
-                values.append(f"'nonce-{nonce}'")
-            serialized.append(" ".join((name, *values)))
-        return "; ".join(serialized)
+        compiled = _CSP_TEMPLATE_CACHE.get(id(self))
+        if compiled is None:
+            compiled = _compile_csp_template(self.directives, self.nonce_directives)
+        if isinstance(compiled, str):
+            return compiled
+        if nonce is None or not nonce:
+            msg = "Nonce-enabled CSP serialization requires a non-empty response nonce"
+            raise ImproperConfigurationError(msg)
+        _validate_nonce(nonce)
+        return nonce.join(compiled)
 
 
 class SecurityHeadersConfig(msgspec.Struct, frozen=True, kw_only=True):
@@ -192,32 +198,67 @@ def build_security_headers_hook(
         if override is False:
             return
         if isinstance(override, SecurityHeadersConfig):
-            for name, value in override.static.items():
-                response.set_header_if_absent(name, value)
-            if override.csp is not None:
-                if override.csp.nonce_directives:
-                    nonce = _get_or_create_csp_nonce(request)
-                    response.set_header(override.csp.header_name, override.csp.serialize(nonce=nonce))
-                else:
-                    response.set_header_if_absent(override.csp.header_name, override.csp.serialize())
+            _apply_headers_config(response, request, tuple(override.static.items()), override.csp, None)
             return
-
-        for name, value in default_static:
-            response.set_header_if_absent(name, value)
-        if default_csp is not None:
-            if default_csp.nonce_directives:
-                nonce = _get_or_create_csp_nonce(request)
-                response.set_header(default_csp.header_name, default_csp.serialize(nonce=nonce))
-            elif default_static_csp is not None:
-                response.set_header_if_absent(default_static_csp[0], default_static_csp[1])
+        _apply_headers_config(response, request, default_static, default_csp, default_static_csp)
 
     return apply_security_headers
 
 
 _DIRECTIVE_TOKEN: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9-]*$")
 _HEADER_TOKEN: Final[re.Pattern[str]] = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_INVALID_NONCE_RE: Final[re.Pattern[str]] = re.compile(r"[\s';\x00-\x1f\x7f]")
 _ASCII_CONTROL_LIMIT: Final[int] = 32
 _ASCII_DELETE: Final[int] = 127
+_CSP_TEMPLATE_CACHE: dict[int, str | tuple[str, ...]] = {}
+_CSP_TEMPLATE_LOCK = threading.Lock()
+
+
+def _evict_csp_template(obj_id: int) -> None:
+    with _CSP_TEMPLATE_LOCK:
+        _CSP_TEMPLATE_CACHE.pop(obj_id, None)
+
+
+def _compile_csp_template(
+    directives: Mapping[str, Sequence[str]],
+    nonce_directives: Sequence[str],
+) -> str | tuple[str, ...]:
+    if not nonce_directives:
+        return "; ".join(" ".join((name, *sources)) for name, sources in directives.items())
+    nonce_set = frozenset(nonce_directives)
+    chunks: list[str] = []
+    current: list[str] = []
+    for idx, (name, sources) in enumerate(directives.items()):
+        if idx > 0:
+            current.append("; ")
+        base = " ".join((name, *sources))
+        if name in nonce_set:
+            current.append(base)
+            current.append(" 'nonce-")
+            chunks.append("".join(current))
+            current = ["'"]
+        else:
+            current.append(base)
+    chunks.append("".join(current))
+    return tuple(chunks)
+
+
+def _apply_headers_config(
+    response: Response,
+    request: Request,
+    static_items: tuple[tuple[str, str], ...],
+    csp: ContentSecurityPolicy | None,
+    static_csp: tuple[str, str] | None,
+) -> None:
+    for name, value in static_items:
+        response.set_header_if_absent(name, value)
+    if csp is not None:
+        if csp.nonce_directives:
+            response.set_header(csp.header_name, csp.serialize(nonce=_get_or_create_csp_nonce(request)))
+        elif static_csp is not None:
+            response.set_header_if_absent(static_csp[0], static_csp[1])
+        else:
+            response.set_header_if_absent(csp.header_name, csp.serialize())
 
 
 def _validate_directive(name: object) -> None:
@@ -238,7 +279,7 @@ def _validate_source(source: object) -> None:
 
 
 def _validate_nonce(nonce: str) -> None:
-    if any(ch.isspace() or ch in "';" or ord(ch) < _ASCII_CONTROL_LIMIT or ord(ch) == _ASCII_DELETE for ch in nonce):
+    if _INVALID_NONCE_RE.search(nonce) is not None:
         msg = "Invalid CSP nonce value"
         raise ImproperConfigurationError(msg)
 

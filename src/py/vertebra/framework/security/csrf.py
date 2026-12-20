@@ -24,7 +24,15 @@ class CsrfMiddleware:
     when ``CsrfConfig.ttl_seconds`` is ``None``.
     """
 
-    __slots__ = ("_clock", "_clock_skew_seconds", "_config", "_key")
+    __slots__ = (
+        "_clock",
+        "_clock_skew_seconds",
+        "_config",
+        "_cookie_prefix",
+        "_cookie_suffix",
+        "_header_lower",
+        "_key",
+    )
 
     def __init__(
         self,
@@ -41,6 +49,19 @@ class CsrfMiddleware:
         self._key = config.secret.encode("utf-8")
         self._clock: Callable[[], float] = clock if clock is not None else time.time
         self._clock_skew_seconds = float(clock_skew_seconds)
+        self._header_lower = config.header_name.lower()
+        self._cookie_prefix = f"{config.cookie_name}="
+        suffix_parts: list[str] = [f"Path={config.path}"]
+        if config.ttl_seconds is not None:
+            suffix_parts.append(f"Max-Age={max(1, math.ceil(config.ttl_seconds))}")
+        if config.domain is not None:
+            suffix_parts.append(f"Domain={config.domain}")
+        if config.secure:
+            suffix_parts.append("Secure")
+        if config.httponly:
+            suffix_parts.append("HttpOnly")
+        suffix_parts.append(f"SameSite={_SAMESITE_WIRE[config.samesite]}")
+        self._cookie_suffix = "; " + "; ".join(suffix_parts)
 
     @property
     def config(self) -> "CsrfConfig":
@@ -56,18 +77,7 @@ class CsrfMiddleware:
 
     def build_cookie_header(self, token: str) -> str:
         """Format the ``Set-Cookie`` header value carrying ``token`` according to ``CsrfConfig``."""
-        cfg = self._config
-        parts: list[str] = [f"{cfg.cookie_name}={token}", f"Path={cfg.path}"]
-        if cfg.ttl_seconds is not None:
-            parts.append(f"Max-Age={max(1, math.ceil(cfg.ttl_seconds))}")
-        if cfg.domain is not None:
-            parts.append(f"Domain={cfg.domain}")
-        if cfg.secure:
-            parts.append("Secure")
-        if cfg.httponly:
-            parts.append("HttpOnly")
-        parts.append(f"SameSite={_SAMESITE_WIRE[cfg.samesite]}")
-        return "; ".join(parts)
+        return f"{self._cookie_prefix}{token}{self._cookie_suffix}"
 
     def verify_tokens(
         self,
@@ -119,7 +129,7 @@ class CsrfMiddleware:
         if method.upper() in self._config.safe_methods:
             return True
         header_name = self._config.header_name
-        header_lower = header_name.lower()
+        header_lower = self._header_lower
         header_token = headers.get(header_name)
         if header_token is None:
             header_token = headers.get(header_lower)

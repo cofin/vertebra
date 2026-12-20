@@ -399,3 +399,61 @@ def test_acyclic_security_structs_normalization_replace_and_serialization() -> N
     req_replaced = msgspec.structs.replace(req, max_age=60)
     assert req_replaced.max_age == 60
     assert msgspec.json.decode(msgspec.json.encode(req_replaced), type=AssuranceRequirement) == req_replaced
+
+
+def test_effective_authorization_memoized_and_evicted_on_gc(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SecurityContext.effective_authorization evaluates resolve_authorization once and evicts on GC."""
+    import vertebra.framework.security.principal as principal_mod
+
+    calls = 0
+    real_resolve = principal_mod.resolve_authorization
+
+    def counting_resolve(
+        snapshot: AuthorizationSnapshot,
+        restrictions: CredentialRestrictions | Any = None,
+    ) -> AuthorizationSnapshot:
+        nonlocal calls
+        calls += 1
+        return real_resolve(snapshot, restrictions)
+
+    monkeypatch.setattr(principal_mod, "resolve_authorization", counting_resolve)
+
+    principal = Principal(
+        subject="user-memo",
+        roles=frozenset({"admin", "editor", "viewer"}),
+        scopes=frozenset({"read", "write", "delete"}),
+        capabilities=frozenset({"export", "import"}),
+        tenant_id="tenant-a",
+    )
+    ctx = SecurityContext(
+        principal=principal,
+        headers={"authorization": "Bearer tok", "x-request-id": "req-1"},
+        restrictions=(
+            CredentialRestrictions(roles=frozenset({"admin", "editor"})),
+            CredentialRestrictions(scopes=frozenset({"read", "write"})),
+            CredentialRestrictions(capabilities=frozenset({"export"})),
+        ),
+    )
+    ctx_id = id(ctx)
+    guards = (
+        Guard.requires(roles=("admin",)),
+        Guard.requires(scopes=("read",)),
+        Guard.requires(capabilities=("export",)),
+        Guard.requires(tenants=("tenant-a",)),
+    )
+    for guard in guards:
+        assert guard(ctx) is True
+
+    assert calls == 1
+    assert ctx_id in principal_mod._AUTHZ_CACHE
+    encoded = msgspec.json.decode(msgspec.json.encode(ctx))
+    assert encoded["headers"] == {"authorization": "Bearer tok", "x-request-id": "req-1"}
+    assert ctx == SecurityContext(
+        principal=principal,
+        headers={"authorization": "Bearer tok", "x-request-id": "req-1"},
+        restrictions=ctx.restrictions,
+    )
+
+    del ctx
+    gc.collect()
+    assert ctx_id not in principal_mod._AUTHZ_CACHE

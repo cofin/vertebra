@@ -259,6 +259,7 @@ class SecurityRuntimePlan(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     csrf_exempt_header_credentials: bool = False
     csrf_exempt_cookieless: bool = False
     alternatives: tuple[tuple[MechanismRequirement, ...], ...] = ()
+    participant_names: tuple[str, ...] = ()
     policy_fingerprint: str = ""
     is_public: bool = False
     is_excluded: bool = False

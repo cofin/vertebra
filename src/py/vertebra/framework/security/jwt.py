@@ -1,10 +1,12 @@
 """HMAC JWT authentication guard, asymmetric JWKS verifier, and Bearer token parser."""
 
 import asyncio
+import base64
 import math
 import threading
 import time
 from typing import TYPE_CHECKING, Any, TypeGuard
+from weakref import WeakKeyDictionary
 
 import msgspec
 
@@ -205,17 +207,19 @@ class JWKSVerifier:
     __slots__ = (
         "_algorithms",
         "_async_client",
-        "_async_lock",
+        "_async_locks",
         "_clock",
         "_config",
         "_fetched_at",
         "_jwk_set",
         "_jwt_mod",
+        "_keys_by_kid",
         "_last_refresh_attempt",
         "_owns_async_client",
         "_owns_sync_client",
         "_require_jti",
         "_revocation",
+        "_single_key",
         "_sync_client",
         "_sync_lock",
     )
@@ -262,9 +266,11 @@ class JWKSVerifier:
         self._revocation = revocation
         self._require_jti = bool(require_jti) or revocation is not None
         self._jwk_set: Any = None
+        self._keys_by_kid: dict[str, Any] = {}
+        self._single_key: Any = None
         self._fetched_at: float | None = None
         self._last_refresh_attempt: float | None = None
-        self._async_lock = asyncio.Lock()
+        self._async_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
         self._sync_lock = threading.Lock()
 
     @property
@@ -298,7 +304,7 @@ class JWKSVerifier:
         """
         alg, kid, signing_key = self._prepare_token_lookup(token)
         if signing_key is None:
-            async with self._async_lock:
+            async with self._get_async_lock():
                 now = self._clock()
                 if not self._is_cache_valid(now):
                     await self._fetch_jwks_async(now)
@@ -366,7 +372,7 @@ class JWKSVerifier:
 
     async def refresh(self, force: bool = False) -> None:
         """Refresh the cached JWKS document when expired or when ``force=True``."""
-        async with self._async_lock:
+        async with self._get_async_lock():
             now = self._clock()
             if not force and self._is_cache_valid(now):
                 return
@@ -385,6 +391,17 @@ class JWKSVerifier:
             client, self._sync_client = self._sync_client, None
             if isinstance(client, SyncHttpClient):
                 client.close()
+
+    def _get_async_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        lock = self._async_locks.get(loop)
+        if lock is None:
+            with self._sync_lock:
+                lock = self._async_locks.get(loop)
+                if lock is None:
+                    lock = asyncio.Lock()
+                    self._async_locks[loop] = lock
+        return lock
 
     def _is_cache_valid(self, now: float) -> bool:
         if self._jwk_set is None or self._fetched_at is None:
@@ -407,35 +424,42 @@ class JWKSVerifier:
         return alg, kid, signing_key
 
     def _parse_unverified_header(self, token: str) -> tuple[str, str | None]:
-        if len(token.encode("utf-8")) > self._config.max_token_bytes:
+        raw_bytes = token.encode("utf-8")
+        if len(raw_bytes) > self._config.max_token_bytes:
             msg = f"JWT token exceeds maximum size of {self._config.max_token_bytes} bytes"
             raise ValueError(msg)
+        dot_idx = raw_bytes.find(b".")
+        if dot_idx <= 0 or raw_bytes.count(b".") != 2:
+            msg = "Invalid JWT header: Not enough segments"
+            raise ValueError(msg)
+        header_seg = raw_bytes[:dot_idx]
+        rem = len(header_seg) % 4
+        if rem:
+            header_seg += b"=" * (4 - rem)
         try:
-            header = self._jwt_mod.get_unverified_header(token)
+            header = decode_json(base64.urlsafe_b64decode(header_seg))
         except Exception as exc:
             msg = f"Invalid JWT header: {exc}"
             raise ValueError(msg) from exc
+        if not isinstance(header, dict):
+            msg = "Invalid JWT header: header must be a JSON object"
+            raise ValueError(msg)
         alg = header.get("alg")
         if not isinstance(alg, str) or alg.strip().lower() == "none" or alg not in self._algorithms:
             msg = f"Disallowed JWT algorithm: {alg!r}"
             raise ValueError(msg)
         raw_kid = header.get("kid")
-        kid = str(raw_kid) if raw_kid is not None else None
-        return alg, kid
+        if raw_kid is not None and not isinstance(raw_kid, str):
+            msg = "Invalid JWT header: Key ID header parameter must be a string"
+            raise ValueError(msg)
+        return alg, raw_kid
 
     def _lookup_key(self, kid: str | None) -> Any:
-        jwk_set = self._jwk_set
-        if jwk_set is None:
+        if self._jwk_set is None:
             return None
-        keys = jwk_set.keys
         if kid is not None:
-            for key in keys:
-                if key.key_id == kid:
-                    return key
-            return None
-        if len(keys) == 1:
-            return keys[0]
-        return None
+            return self._keys_by_kid.get(kid)
+        return self._single_key
 
     async def _fetch_jwks_async(self, now: float) -> None:
         self._last_refresh_attempt = now
@@ -490,7 +514,15 @@ class JWKSVerifier:
         except Exception as exc:
             msg = f"Failed to parse JWKS keys from {self._config.jwks_url}: {exc}"
             raise ValueError(msg) from exc
+        keys = jwk_set.keys
+        keys_by_kid: dict[str, Any] = {}
+        for key in keys:
+            key_id = key.key_id
+            if key_id is not None and key_id not in keys_by_kid:
+                keys_by_kid[key_id] = key
         self._jwk_set = jwk_set
+        self._keys_by_kid = keys_by_kid
+        self._single_key = keys[0] if len(keys) == 1 else None
         self._fetched_at = now
 
     def _decode_with_key(
