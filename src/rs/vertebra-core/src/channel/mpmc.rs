@@ -347,7 +347,11 @@ impl MpmcRing {
     #[inline]
     pub fn should_notify_and_clear(&self) -> bool {
         std::sync::atomic::fence(Ordering::SeqCst);
-        self.consumer_sleeping().swap(0, Ordering::SeqCst) != 0
+        let sleeping = self.consumer_sleeping();
+        if sleeping.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        sleeping.swap(0, Ordering::SeqCst) != 0
     }
 
     /// Notify `notifier` only if the consumer has armed `consumer_sleeping == 1`.
@@ -749,6 +753,66 @@ impl MpmcRing {
         }
     }
 
+    fn try_recv_vec_with_flags(&self) -> Result<(Vec<u8>, u32), ChannelError> {
+        let mut head = self.head().load(Ordering::Relaxed);
+        loop {
+            let index = (head & self.mask) as usize;
+            let seq = self.sequence(index).load(Ordering::Acquire);
+            let diff = seq as i64 - (head + 1) as i64;
+
+            if diff == 0 {
+                match self.head().compare_exchange(
+                    head,
+                    head + 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        let release_sequence = head + self.mask + 1;
+                        // SAFETY: `index` is masked by `self.mask` inside the validated ring region.
+                        let slot = unsafe { self.slot_ptr(index) };
+                        // SAFETY: Acquire load of `sequence` synchronized producer writes and CAS
+                        // granted exclusive consumer ownership of `SlotHeader` until release below.
+                        let header = unsafe { &*slot.cast::<SlotHeader>() };
+                        if (header.flags & SLOT_FLAG_ABORTED) != 0 {
+                            self.sequence(index)
+                                .store(release_sequence, Ordering::Release);
+                            head = self.head().load(Ordering::Relaxed);
+                            continue;
+                        }
+                        let len = header.len as usize;
+                        let flags = header.flags;
+                        if len > self.payload_capacity() {
+                            self.sequence(index)
+                                .store(release_sequence, Ordering::Release);
+                            return Err(ChannelError::CorruptedSlot);
+                        }
+                        let mut payload = Vec::with_capacity(len);
+                        // SAFETY: `len <= self.payload_capacity()` was checked above, `payload_ptr`
+                        // points to `len` initialized bytes in the exclusively claimed slot, and
+                        // `payload` has capacity `len`.
+                        unsafe {
+                            let payload_ptr = slot.add(core::mem::size_of::<SlotHeader>());
+                            ptr::copy_nonoverlapping(payload_ptr, payload.as_mut_ptr(), len);
+                            payload.set_len(len);
+                        }
+                        self.sequence(index)
+                            .store(release_sequence, Ordering::Release);
+                        return Ok((payload, flags));
+                    }
+                    Err(actual) => {
+                        head = actual;
+                        continue;
+                    }
+                }
+            } else if diff < 0 {
+                return Err(ChannelError::Empty);
+            } else {
+                head = self.head().load(Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Drain up to `max` messages without blocking.
     ///
     /// For MPMC rings, this uses a loop of CAS operations internally,
@@ -762,14 +826,17 @@ impl MpmcRing {
     ///
     /// Vector of `(payload, flags)` tuples. Returns empty Vec if ring is empty.
     pub fn try_recv_batch(&self, max: usize) -> Vec<(Vec<u8>, u32)> {
-        let mut results = Vec::with_capacity(max.min(self.layout.slots));
-        let capacity = self.payload_capacity();
-        let mut buffer = vec![0u8; capacity];
-
+        if max == 0 || !self.has_data() {
+            return Vec::new();
+        }
+        let mut results = Vec::new();
         for _ in 0..max {
-            match self.try_recv_with_flags(&mut buffer) {
-                Ok((len, flags)) => {
-                    results.push((buffer[..len].to_vec(), flags));
+            match self.try_recv_vec_with_flags() {
+                Ok(item) => {
+                    if results.is_empty() {
+                        results.reserve(max.min(self.layout.slots));
+                    }
+                    results.push(item);
                 }
                 Err(ChannelError::Empty) => break,
                 Err(_) => break, // Stop on any error

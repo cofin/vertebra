@@ -707,3 +707,120 @@ fn concurrent_control_ring_drains_deliver_every_event_once() {
         );
     }
 }
+
+#[test]
+fn tiered_ring_set_small_only_burst_keeps_mask_zero() {
+    let config = TieredRingConfig::compact();
+    let set = TieredRingSet::create(&config).expect("create");
+    assert_eq!(set.active_tier_mask(), 0);
+
+    // try_recv_view small-only burst
+    for id in 1..=8u64 {
+        set.send_response(id, 200, b"", b"ok").expect("send");
+    }
+    assert_eq!(set.active_tier_mask(), 0);
+    for expected in 1..=8u64 {
+        let view = set
+            .try_recv_view()
+            .expect("try_recv_view")
+            .expect("expected view");
+        let frame = ResponseData::parse_frame(view.as_slice()).expect("parse");
+        assert_eq!(frame.correlation_id, expected);
+        assert_eq!(frame.body, b"ok");
+    }
+    assert!(set.try_recv_view().expect("empty").is_none());
+    assert_eq!(set.active_tier_mask(), 0);
+
+    // drain_frames_with small-only burst
+    for id in 10..=17u64 {
+        set.send_response(id, 201, b"", b"drained").expect("send");
+    }
+    assert_eq!(set.active_tier_mask(), 0);
+    let mut drained_ids = Vec::new();
+    let count = set
+        .drain_frames_with(16, |frame| drained_ids.push(frame.correlation_id))
+        .expect("drain");
+    assert_eq!(count, 8);
+    assert_eq!(drained_ids, (10..=17u64).collect::<Vec<_>>());
+    assert_eq!(set.active_tier_mask(), 0);
+
+    // try_recv_response small-only burst
+    for id in 20..=27u64 {
+        set.send_response(id, 202, b"", b"resp").expect("send");
+    }
+    assert_eq!(set.active_tier_mask(), 0);
+    for expected in 20..=27u64 {
+        let resp = set
+            .try_recv_response()
+            .expect("recv")
+            .expect("expected response");
+        assert_eq!(resp.correlation_id, expected);
+        assert_eq!(resp.status, 202);
+        assert_eq!(resp.body.as_ref(), b"resp");
+    }
+    assert!(set.try_recv_response().expect("empty").is_none());
+    assert_eq!(set.active_tier_mask(), 0);
+}
+
+#[test]
+fn tiered_ring_set_concurrent_non_small_send_and_clear_never_strands() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let config = TieredRingConfig::compact();
+    let set = Arc::new(TieredRingSet::create(&config).expect("create"));
+    let small_cap = set.small.payload_capacity();
+    let medium_cap = set.medium.payload_capacity();
+    let large_cap = set.large.payload_capacity();
+
+    let medium_body = vec![b'm'; small_cap + 64];
+    let large_body = vec![b'l'; medium_cap + 64];
+    let xlarge_body = vec![b'x'; large_cap + 64];
+
+    const TOTAL_PER_TIER: u64 = 150;
+    const TOTAL: u64 = TOTAL_PER_TIER * 3;
+    let barrier = Arc::new(Barrier::new(2));
+
+    let tx_set = Arc::clone(&set);
+    let tx_barrier = Arc::clone(&barrier);
+    let producer = thread::spawn(move || {
+        tx_barrier.wait();
+        for i in 0..TOTAL_PER_TIER {
+            let base = i * 3;
+            tx_set
+                .send_response_blocking(base + 1, 200, b"", &medium_body)
+                .expect("send medium");
+            tx_set
+                .send_response_blocking(base + 2, 200, b"", &large_body)
+                .expect("send large");
+            tx_set
+                .send_response_blocking(base + 3, 200, b"", &xlarge_body)
+                .expect("send xlarge");
+        }
+    });
+
+    barrier.wait();
+    let mut seen = Vec::with_capacity(TOTAL as usize);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while seen.len() < TOTAL as usize {
+        let count = set
+            .drain_frames_with(32, |frame| seen.push(frame.correlation_id))
+            .expect("drain");
+        if count == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stranded non-small frame: received {}/{}, mask={:#x}, has_any_data={}",
+                seen.len(),
+                TOTAL,
+                set.active_tier_mask(),
+                set.has_any_data()
+            );
+            thread::yield_now();
+        }
+    }
+
+    producer.join().expect("producer panicked");
+    assert_eq!(seen.len(), TOTAL as usize);
+    assert_eq!(set.active_tier_mask(), 0);
+    assert!(!set.has_any_data());
+}

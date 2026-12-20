@@ -335,16 +335,15 @@ impl TieredRingSet {
         let write = |slot: &mut [u8]| {
             write_response_frame(slot, correlation_id, status, flags, headers_raw, body);
         };
-        self.mark_tier_active(TIER_BIT_XLARGE);
         let result = if blocking {
             self.xlarge.send_with(total, 0, write)
         } else {
             self.xlarge.try_send_with(total, 0, write)
         };
         if let Err(error) = result {
-            self.clear_tier_if_empty(&self.xlarge, TIER_BIT_XLARGE);
             return Err(RingPairError::Channel(error));
         }
+        self.mark_tier_active(TIER_BIT_XLARGE);
         Ok(())
     }
 
@@ -403,7 +402,6 @@ impl TieredRingSet {
             }
         };
 
-        self.mark_tier_active(bit);
         let result = if blocking {
             ring.send_with(total_size, 0, |slot| {
                 write_response_frame(slot, correlation_id, status, flags, headers_raw, body);
@@ -414,9 +412,9 @@ impl TieredRingSet {
             })
         };
         if let Err(e) = result {
-            self.clear_tier_if_empty(ring, bit);
             return Err(RingPairError::Channel(e));
         }
+        self.mark_tier_active(bit);
         Ok(())
     }
 
@@ -471,13 +469,12 @@ impl TieredRingSet {
             }
         };
 
-        self.mark_tier_active(bit);
         if let Err(e) = ring.try_send_with(total_size, 0, |slot| {
             slot[..total_size].copy_from_slice(raw_frame);
         }) {
-            self.clear_tier_if_empty(ring, bit);
             return Err(RingPairError::Channel(e));
         }
+        self.mark_tier_active(bit);
         Ok(())
     }
 
@@ -528,10 +525,7 @@ impl TieredRingSet {
         if bit == 0 {
             return;
         }
-        let flags = self.small.active_flags();
-        if (flags.load(Ordering::SeqCst) & bit) == 0 {
-            flags.fetch_or(bit, Ordering::SeqCst);
-        }
+        self.small.active_flags().fetch_or(bit, Ordering::SeqCst);
     }
 
     #[inline]
@@ -539,6 +533,7 @@ impl TieredRingSet {
         if bit != 0 && !ring.has_data_acquire() {
             let flags = self.small.active_flags();
             flags.fetch_and(!bit, Ordering::SeqCst);
+            std::sync::atomic::fence(Ordering::SeqCst);
             if ring.has_data_acquire() {
                 flags.fetch_or(bit, Ordering::SeqCst);
             }
@@ -598,7 +593,7 @@ impl TieredRingSet {
     /// Try to receive a zero-copy [`SlotView`] from any active tier.
     pub fn try_recv_view(&self) -> Result<Option<SlotView>, RingPairError> {
         let mask = self.active_tier_mask();
-        if mask == 0 && !self.has_non_small_data() {
+        if mask == 0 {
             return match self.small.try_recv_view() {
                 Ok(view) => Ok(Some(view)),
                 Err(ChannelError::Empty) => Ok(None),
@@ -615,7 +610,7 @@ impl TieredRingSet {
         let start = self.next_tier.fetch_add(1, Ordering::Relaxed);
         for offset in 0..tiers.len() {
             let (ring, bit) = tiers[(start.wrapping_add(offset)) % tiers.len()];
-            if bit != 0 && (mask & bit) == 0 && !ring.has_data_acquire() {
+            if bit != 0 && (mask & bit) == 0 {
                 continue;
             }
             match ring.try_recv_view() {
@@ -669,7 +664,7 @@ impl TieredRingSet {
             if total_drained >= max_items {
                 break;
             }
-            if bit != 0 && (mask & bit) == 0 && !ring.has_data_acquire() {
+            if bit != 0 && (mask & bit) == 0 {
                 continue;
             }
             let remaining = max_items - total_drained;
@@ -709,7 +704,7 @@ impl TieredRingSet {
     /// Try to receive a response from any tier using round-robin rotation and zero-copy slot views.
     pub fn try_recv_response(&self) -> Result<Option<ResponseData>, RingPairError> {
         let mask = self.active_tier_mask();
-        if mask == 0 && !self.has_non_small_data() {
+        if mask == 0 {
             return match self.small.try_recv_view() {
                 Ok(view) => {
                     let parsed = ResponseData::deserialize(view.as_slice());
@@ -730,7 +725,7 @@ impl TieredRingSet {
         let start = self.next_tier.fetch_add(1, Ordering::Relaxed);
         for offset in 0..tiers.len() {
             let (ring, bit) = tiers[(start.wrapping_add(offset)) % tiers.len()];
-            if bit != 0 && (mask & bit) == 0 && !ring.has_data_acquire() {
+            if bit != 0 && (mask & bit) == 0 {
                 continue;
             }
             match ring.try_recv_view() {

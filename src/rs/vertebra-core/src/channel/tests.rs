@@ -874,3 +874,111 @@ fn validate_region_rejects_invalid_layout_short_and_misaligned_segments() {
         std::alloc::dealloc(mpmc_ptr, mpmc_alloc);
     }
 }
+
+#[test]
+fn spsc_waiter_gated_blocking_ping_pong_10k() {
+    let layout = RingLayout::new(64, 4, ChannelMode::Spsc);
+    let alloc_layout =
+        std::alloc::Layout::from_size_align(layout.total_size, crate::buffer::CACHELINE_BYTES)
+            .unwrap();
+    // SAFETY: `alloc_layout` has non-zero size (`layout.total_size`).
+    let ptr = unsafe { std::alloc::alloc(alloc_layout) };
+    assert!(!ptr.is_null());
+    // SAFETY: `ptr` was allocated with `alloc_layout` (`layout.total_size` bytes) and outlives `region`.
+    let region = Arc::new(unsafe { ShmRegion::from_raw(ptr, layout.total_size) });
+    // SAFETY: exclusive initialization of freshly allocated `region` matching `layout`.
+    let ring =
+        Arc::new(unsafe { SpscRing::initialize(Arc::clone(&region), layout, 0, 0).unwrap() });
+
+    // Verify should_notify_and_clear fast-path when consumer_sleeping == 0
+    assert!(!ring.should_notify_and_clear());
+    assert!(ring.prepare_sleep());
+    assert!(ring.should_notify_and_clear());
+    assert!(!ring.should_notify_and_clear());
+
+    const ITERATIONS: u64 = 10_000;
+    let ring_tx = Arc::clone(&ring);
+    let ring_rx = Arc::clone(&ring);
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            for i in 0..ITERATIONS {
+                ring_tx.send(&i.to_le_bytes(), 0).expect("blocking send");
+            }
+        });
+        s.spawn(move || {
+            let mut out = [0u8; 16];
+            for expected in 0..ITERATIONS {
+                let len = ring_rx.recv(&mut out).expect("blocking recv");
+                assert_eq!(len, 8);
+                let got = u64::from_le_bytes(out[..8].try_into().unwrap());
+                assert_eq!(got, expected);
+            }
+        });
+    });
+
+    drop(ring);
+    drop(region);
+    // SAFETY: `ptr` was allocated with `alloc_layout` and all ring/region handles are dropped.
+    unsafe {
+        std::alloc::dealloc(ptr, alloc_layout);
+    }
+}
+
+#[test]
+fn mpmc_try_recv_batch_zero_alloc_on_empty_and_exact_payloads() {
+    let layout = RingLayout::new(4096, 8, ChannelMode::Mpmc);
+    let alloc_layout =
+        std::alloc::Layout::from_size_align(layout.total_size, crate::buffer::CACHELINE_BYTES)
+            .unwrap();
+    // SAFETY: `alloc_layout` has non-zero size (`layout.total_size`).
+    let ptr = unsafe { std::alloc::alloc(alloc_layout) };
+    assert!(!ptr.is_null());
+    // SAFETY: `ptr` was allocated with `alloc_layout` (`layout.total_size` bytes) and outlives `region`.
+    let region = Arc::new(unsafe { ShmRegion::from_raw(ptr, layout.total_size) });
+    // SAFETY: exclusive initialization of freshly allocated `region` matching `layout`.
+    let ring = unsafe { MpmcRing::initialize(Arc::clone(&region), layout, 0, 0).unwrap() };
+
+    // Empty ring: zero heap allocation
+    let empty = ring.try_recv_batch(16);
+    assert!(empty.is_empty());
+    assert_eq!(empty.capacity(), 0);
+
+    // Zero max: zero heap allocation
+    let zero_max = ring.try_recv_batch(0);
+    assert!(zero_max.is_empty());
+    assert_eq!(zero_max.capacity(), 0);
+
+    // Verify should_notify_and_clear fast-path when consumer_sleeping == 0
+    assert!(!ring.should_notify_and_clear());
+    assert!(ring.prepare_sleep());
+    assert!(ring.should_notify_and_clear());
+    assert!(!ring.should_notify_and_clear());
+
+    // Partial fill with varied payload sizes including empty payload
+    ring.try_send(b"", 11).unwrap();
+    ring.try_send(b"hello", 22).unwrap();
+    ring.try_send(b"world-payload", 33).unwrap();
+
+    let batch = ring.try_recv_batch(2);
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0], (Vec::new(), 11));
+    assert_eq!(batch[0].0.capacity(), 0);
+    assert_eq!(batch[1], (b"hello".to_vec(), 22));
+    assert_eq!(batch[1].0.capacity(), 5);
+
+    let rest = ring.try_recv_batch(8);
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0], (b"world-payload".to_vec(), 33));
+    assert_eq!(rest[0].0.capacity(), 13);
+
+    let empty_again = ring.try_recv_batch(8);
+    assert!(empty_again.is_empty());
+    assert_eq!(empty_again.capacity(), 0);
+
+    drop(ring);
+    drop(region);
+    // SAFETY: `ptr` was allocated with `alloc_layout` and all ring/region handles are dropped.
+    unsafe {
+        std::alloc::dealloc(ptr, alloc_layout);
+    }
+}
