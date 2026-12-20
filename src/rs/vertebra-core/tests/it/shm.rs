@@ -497,6 +497,7 @@ fn tiered_ring_set_active_mask_tracks_non_small_tiers_across_drain_and_recv() {
         .expect("medium slot view must be discovered via active_tier_mask");
     assert!(!view.as_slice().is_empty());
     drop(view);
+    assert!(set.try_recv_view().expect("empty check").is_none());
     assert_eq!(set.small.active_flags().load(Ordering::SeqCst), 0);
 }
 
