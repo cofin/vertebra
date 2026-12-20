@@ -5,12 +5,13 @@ use std::sync::Arc;
 use pyo3::prelude::*;
 use pyo3::types::PyList;
 
+use crate::arrow_schema::parse_schema_specs;
 use crate::bson_decode::{DecodeOptions, document_to_py_dict, parse_uuid_representation};
 use crate::bson_encode::{py_mapping_to_document, py_seq_to_documents};
 use crate::config::{
     DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_SERVER_SELECTION_TIMEOUT_MS, MongoClientConfig,
 };
-use crate::engine::MongoEngine;
+use crate::engine::{AggregateParams, FindParams, MongoEngine};
 use crate::error::MongoError;
 use crate::tls_ca::resolve_bundled_aws_rds_ca_pem;
 
@@ -180,6 +181,570 @@ pub(crate) fn docs_to_py_list(
     }
     Ok(list.unbind())
 }
+
+/// Validate optional explicit Arrow schema specs before dispatching an Arrow query.
+pub(crate) fn validate_optional_schema(
+    py: Python<'_>,
+    schema: Option<&[(String, String)]>,
+) -> PyResult<()> {
+    if let Some(raw_specs) = schema {
+        parse_schema_specs(raw_specs).map_err(|e| e.to_py_err(py))?;
+    }
+    Ok(())
+}
+
+/// Build [`AggregateParams`] from Python arguments.
+pub(crate) fn build_aggregate_params(
+    collection: Option<String>,
+    stages_obj: &Bound<'_, PyAny>,
+    database: Option<String>,
+    max_time_ms: Option<u64>,
+    allow_disk_use: Option<bool>,
+    batch_size: Option<u32>,
+) -> PyResult<AggregateParams> {
+    Ok(AggregateParams {
+        database,
+        collection,
+        pipeline: pipeline(stages_obj)?,
+        max_time_ms,
+        allow_disk_use,
+        batch_size,
+    })
+}
+
+/// Build [`FindParams`] from Python arguments.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors the public Python find/find_arrow parameter list"
+)]
+pub(crate) fn build_find_params(
+    collection: String,
+    filter: Option<&Bound<'_, PyAny>>,
+    database: Option<String>,
+    projection: Option<&Bound<'_, PyAny>>,
+    sort: Option<&Bound<'_, PyAny>>,
+    limit: Option<i64>,
+    skip: Option<u64>,
+    max_time_ms: Option<u64>,
+    batch_size: Option<u32>,
+) -> PyResult<FindParams> {
+    Ok(FindParams {
+        database,
+        collection,
+        filter: filter_or_empty(filter)?,
+        projection: optional_document(projection)?,
+        sort: optional_document(sort)?,
+        limit,
+        skip,
+        max_time_ms,
+        batch_size,
+    })
+}
+
+macro_rules! mongo_client_dispatch {
+    (sync, $py:expr, $fut:expr, |$_p:ident, $v:ident| $body:expr) => {{
+        let $v = $crate::py_cursor::exec_mongo_sync($py, $fut)?;
+        $body
+    }};
+    (async, $py:expr, $fut:expr, |$p:ident, $v:ident| $body:expr) => {{
+        $crate::py_cursor::spawn_mongo_task($py, $fut, move |$p, $v| {
+            let res: PyResult<_> = { $body };
+            pyo3::IntoPyObjectExt::into_py_any(res?, $p)
+        })
+    }};
+}
+
+macro_rules! impl_mongo_client {
+    (
+        mode = $mode:ident,
+        name = $name:ident ($py_name:literal, $doc:literal),
+        cursor = $cursor_ty:ty,
+        raw_cursor = $raw_cursor_ty:ty,
+        ret_bool = $ret_bool:ty,
+        ret_dict = $ret_dict:ty,
+        ret_bytes = $ret_bytes:ty,
+        ret_any = $ret_any:ty,
+        ret_list = $ret_list:ty,
+        ret_names = $ret_names:ty,
+        extra = { $($extra:tt)* } $(,)?
+    ) => {
+        #[doc = $doc]
+        #[cfg_attr(
+            not(Py_GIL_DISABLED),
+            pyclass(
+                name = $py_name,
+                module = "vertebra.db.adapters.mongodb._native",
+                frozen,
+                immutable_type,
+                weakref,
+                freelist = 128
+            )
+        )]
+        #[cfg_attr(
+            Py_GIL_DISABLED,
+            pyclass(
+                name = $py_name,
+                module = "vertebra.db.adapters.mongodb._native",
+                frozen,
+                immutable_type,
+                weakref
+            )
+        )]
+        pub struct $name {
+            engine: Arc<$crate::engine::MongoEngine>,
+        }
+
+        #[pymethods]
+        impl $name {
+            #[new]
+            #[pyo3(signature = (
+                uri,
+                database = None,
+                app_name = Some($crate::py_client_args::DEFAULT_APP_NAME.to_string()),
+                username = None,
+                password = None,
+                auth_source = None,
+                auth_mechanism = None,
+                oidc_callback = None,
+                server_selection_timeout_ms = $crate::py_client_args::DEFAULT_CLIENT_SERVER_SELECTION_TIMEOUT_MS,
+                connect_timeout_ms = Some($crate::py_client_args::DEFAULT_CLIENT_CONNECT_TIMEOUT_MS),
+                socket_timeout_ms = None,
+                max_pool_size = None,
+                min_pool_size = None,
+                max_idle_time_ms = None,
+                retry_writes = None,
+                retry_reads = None,
+                direct_connection = None,
+                load_balanced = None,
+                tls = None,
+                tls_profile = $crate::py_client_args::DEFAULT_TLS_PROFILE.to_string(),
+                tls_ca_file = None,
+                tls_ca_pem = None,
+                tls_cert_key_file = None,
+                tls_allow_invalid_certificates = false,
+                tls_allow_invalid_hostnames = false,
+                use_aws_rds_ca = false,
+                preserve_int_types = false,
+                preserve_binary = false,
+                uuid_representation = $crate::py_client_args::DEFAULT_UUID_REPRESENTATION.to_string(),
+                gssapi_service_name = None,
+                gssapi_service_realm = None,
+                gssapi_canonicalize_host_name = None
+            ))]
+            #[allow(
+                clippy::too_many_arguments,
+                reason = "PyO3 constructor exposes flat keyword arguments matching MongoDB URI options"
+            )]
+            pub fn new(
+                py: Python<'_>,
+                uri: String,
+                database: Option<String>,
+                app_name: Option<String>,
+                username: Option<String>,
+                password: Option<String>,
+                auth_source: Option<String>,
+                auth_mechanism: Option<String>,
+                oidc_callback: Option<Bound<'_, PyAny>>,
+                server_selection_timeout_ms: u64,
+                connect_timeout_ms: Option<u64>,
+                socket_timeout_ms: Option<u64>,
+                max_pool_size: Option<u32>,
+                min_pool_size: Option<u32>,
+                max_idle_time_ms: Option<u64>,
+                retry_writes: Option<bool>,
+                retry_reads: Option<bool>,
+                direct_connection: Option<bool>,
+                load_balanced: Option<bool>,
+                tls: Option<bool>,
+                tls_profile: String,
+                tls_ca_file: Option<String>,
+                tls_ca_pem: Option<String>,
+                tls_cert_key_file: Option<String>,
+                tls_allow_invalid_certificates: bool,
+                tls_allow_invalid_hostnames: bool,
+                use_aws_rds_ca: bool,
+                preserve_int_types: bool,
+                preserve_binary: bool,
+                uuid_representation: String,
+                gssapi_service_name: Option<String>,
+                gssapi_service_realm: Option<String>,
+                gssapi_canonicalize_host_name: Option<String>,
+            ) -> PyResult<Self> {
+                let engine = $crate::py_client_args::build_engine(
+                    py,
+                    $crate::py_client_args::ClientArgs {
+                        uri,
+                        database,
+                        app_name,
+                        username,
+                        password,
+                        auth_source,
+                        auth_mechanism,
+                        oidc_callback,
+                        server_selection_timeout_ms,
+                        connect_timeout_ms,
+                        socket_timeout_ms,
+                        max_pool_size,
+                        min_pool_size,
+                        max_idle_time_ms,
+                        retry_writes,
+                        retry_reads,
+                        direct_connection,
+                        load_balanced,
+                        tls,
+                        tls_profile,
+                        tls_ca_file,
+                        tls_ca_pem,
+                        tls_cert_key_file,
+                        tls_allow_invalid_certificates,
+                        tls_allow_invalid_hostnames,
+                        use_aws_rds_ca,
+                        preserve_int_types,
+                        preserve_binary,
+                        uuid_representation,
+                        gssapi_service_name,
+                        gssapi_service_realm,
+                        gssapi_canonicalize_host_name,
+                    },
+                )?;
+                Ok(Self { engine })
+            }
+
+            #[getter]
+            pub fn closed(&self) -> bool {
+                self.engine.is_closed()
+            }
+
+            pub fn __repr__(&self) -> String {
+                format!(
+                    "{}(uri={:?}, closed={})",
+                    $py_name,
+                    self.engine.redacted_uri(),
+                    self.engine.is_closed()
+                )
+            }
+
+            #[pyo3(signature = (database = None))]
+            pub fn ping(&self, py: Python<'_>, database: Option<String>) -> PyResult<$ret_bool> {
+                let engine = Arc::clone(&self.engine);
+                $crate::py_client_args::mongo_client_dispatch!(
+                    $mode,
+                    py,
+                    async move { engine.ping(database.as_deref()).await },
+                    |_py, ok| Ok::<bool, PyErr>(ok)
+                )
+            }
+
+            #[pyo3(signature = (command, database = None))]
+            pub fn run_command(
+                &self,
+                py: Python<'_>,
+                command: &Bound<'_, PyAny>,
+                database: Option<String>,
+            ) -> PyResult<$ret_dict> {
+                let doc = $crate::py_client_args::required_document(command)?;
+                let engine = Arc::clone(&self.engine);
+                let opts = self.engine.decode_options();
+                $crate::py_client_args::mongo_client_dispatch!(
+                    $mode,
+                    py,
+                    async move { engine.run_command(database.as_deref(), doc).await },
+                    |py, reply| Ok($crate::bson_decode::document_to_py_dict(py, &reply, opts)?.unbind())
+                )
+            }
+
+            #[pyo3(signature = (command, database = None))]
+            pub fn run_raw_command(
+                &self,
+                py: Python<'_>,
+                command: &[u8],
+                database: Option<String>,
+            ) -> PyResult<$ret_bytes> {
+                let owned = command.to_vec();
+                let engine = Arc::clone(&self.engine);
+                $crate::py_client_args::mongo_client_dispatch!(
+                    $mode,
+                    py,
+                    async move { engine.run_raw_command(database.as_deref(), owned).await },
+                    |py, reply| Ok::<Py<pyo3::types::PyBytes>, PyErr>(
+                        pyo3::types::PyBytes::new(py, &reply).unbind()
+                    )
+                )
+            }
+
+            #[pyo3(signature = (command, database = None, batch_size = None, raw = false))]
+            pub fn run_cursor_command(
+                &self,
+                py: Python<'_>,
+                command: &Bound<'_, PyAny>,
+                database: Option<String>,
+                batch_size: Option<u32>,
+                raw: bool,
+            ) -> PyResult<$ret_any> {
+                let doc = $crate::py_client_args::required_document(command)?;
+                let engine = Arc::clone(&self.engine);
+                let opts = self.engine.decode_options();
+                $crate::py_client_args::mongo_client_dispatch!(
+                    $mode,
+                    py,
+                    async move {
+                        engine
+                            .run_cursor_command(database.as_deref(), doc, batch_size)
+                            .await
+                    },
+                    |py, handle| {
+                        let shared = Arc::new(handle);
+                        if raw {
+                            Ok(Py::new(py, <$raw_cursor_ty>::from_handle(shared))?.into_any())
+                        } else {
+                            Ok(Py::new(py, <$cursor_ty>::from_handle(shared, opts))?.into_any())
+                        }
+                    }
+                )
+            }
+
+            #[pyo3(signature = (collection, pipeline, database = None, max_time_ms = None, allow_disk_use = None, batch_size = None, raw = false))]
+            #[allow(
+                clippy::too_many_arguments,
+                reason = "matches MongoDB aggregate keyword signature"
+            )]
+            pub fn aggregate(
+                &self,
+                py: Python<'_>,
+                collection: Option<String>,
+                pipeline: &Bound<'_, PyAny>,
+                database: Option<String>,
+                max_time_ms: Option<u64>,
+                allow_disk_use: Option<bool>,
+                batch_size: Option<u32>,
+                raw: bool,
+            ) -> PyResult<$ret_any> {
+                let params = $crate::py_client_args::build_aggregate_params(
+                    collection,
+                    pipeline,
+                    database,
+                    max_time_ms,
+                    allow_disk_use,
+                    batch_size,
+                )?;
+                let engine = Arc::clone(&self.engine);
+                let opts = self.engine.decode_options();
+                $crate::py_client_args::mongo_client_dispatch!(
+                    $mode,
+                    py,
+                    async move { engine.aggregate(params).await },
+                    |py, handle| {
+                        let shared = Arc::new(handle);
+                        if raw {
+                            Ok(Py::new(py, <$raw_cursor_ty>::from_handle(shared))?.into_any())
+                        } else {
+                            Ok(Py::new(py, <$cursor_ty>::from_handle(shared, opts))?.into_any())
+                        }
+                    }
+                )
+            }
+
+            #[pyo3(signature = (collection, pipeline, database = None, schema = None, max_time_ms = None, allow_disk_use = None, batch_size = None))]
+            #[allow(
+                clippy::too_many_arguments,
+                reason = "matches MongoDB aggregate_arrow keyword signature"
+            )]
+            pub fn aggregate_arrow(
+                &self,
+                py: Python<'_>,
+                collection: Option<String>,
+                pipeline: &Bound<'_, PyAny>,
+                database: Option<String>,
+                schema: Option<Vec<(String, String)>>,
+                max_time_ms: Option<u64>,
+                allow_disk_use: Option<bool>,
+                batch_size: Option<u32>,
+            ) -> PyResult<$ret_any> {
+                $crate::py_client_args::validate_optional_schema(py, schema.as_deref())?;
+                let params = $crate::py_client_args::build_aggregate_params(
+                    collection,
+                    pipeline,
+                    database,
+                    max_time_ms,
+                    allow_disk_use,
+                    batch_size,
+                )?;
+                let engine = Arc::clone(&self.engine);
+                $crate::py_client_args::mongo_client_dispatch!(
+                    $mode,
+                    py,
+                    async move {
+                        let handle = engine.aggregate(params).await?;
+                        let result = handle.to_shm_arrow(schema.as_deref()).await;
+                        handle.close().await;
+                        result
+                    },
+                    |py, part| $crate::py_cursor::arrow_part_to_py(py, part)
+                )
+            }
+
+            #[pyo3(signature = (collection, filter = None, database = None, projection = None, sort = None, limit = None, skip = None, max_time_ms = None, batch_size = None, raw = false))]
+            #[allow(
+                clippy::too_many_arguments,
+                reason = "matches MongoDB find keyword signature"
+            )]
+            pub fn find(
+                &self,
+                py: Python<'_>,
+                collection: String,
+                filter: Option<&Bound<'_, PyAny>>,
+                database: Option<String>,
+                projection: Option<&Bound<'_, PyAny>>,
+                sort: Option<&Bound<'_, PyAny>>,
+                limit: Option<i64>,
+                skip: Option<u64>,
+                max_time_ms: Option<u64>,
+                batch_size: Option<u32>,
+                raw: bool,
+            ) -> PyResult<$ret_any> {
+                let params = $crate::py_client_args::build_find_params(
+                    collection,
+                    filter,
+                    database,
+                    projection,
+                    sort,
+                    limit,
+                    skip,
+                    max_time_ms,
+                    batch_size,
+                )?;
+                let engine = Arc::clone(&self.engine);
+                let opts = self.engine.decode_options();
+                $crate::py_client_args::mongo_client_dispatch!(
+                    $mode,
+                    py,
+                    async move { engine.find(params).await },
+                    |py, handle| {
+                        let shared = Arc::new(handle);
+                        if raw {
+                            Ok(Py::new(py, <$raw_cursor_ty>::from_handle(shared))?.into_any())
+                        } else {
+                            Ok(Py::new(py, <$cursor_ty>::from_handle(shared, opts))?.into_any())
+                        }
+                    }
+                )
+            }
+
+            #[pyo3(signature = (collection, filter = None, database = None, projection = None, schema = None, sort = None, limit = None, skip = None, max_time_ms = None, batch_size = None))]
+            #[allow(
+                clippy::too_many_arguments,
+                reason = "matches MongoDB find_arrow keyword signature"
+            )]
+            pub fn find_arrow(
+                &self,
+                py: Python<'_>,
+                collection: String,
+                filter: Option<&Bound<'_, PyAny>>,
+                database: Option<String>,
+                projection: Option<&Bound<'_, PyAny>>,
+                schema: Option<Vec<(String, String)>>,
+                sort: Option<&Bound<'_, PyAny>>,
+                limit: Option<i64>,
+                skip: Option<u64>,
+                max_time_ms: Option<u64>,
+                batch_size: Option<u32>,
+            ) -> PyResult<$ret_any> {
+                $crate::py_client_args::validate_optional_schema(py, schema.as_deref())?;
+                let params = $crate::py_client_args::build_find_params(
+                    collection,
+                    filter,
+                    database,
+                    projection,
+                    sort,
+                    limit,
+                    skip,
+                    max_time_ms,
+                    batch_size,
+                )?;
+                let engine = Arc::clone(&self.engine);
+                $crate::py_client_args::mongo_client_dispatch!(
+                    $mode,
+                    py,
+                    async move {
+                        let handle = engine.find(params).await?;
+                        let result = handle.to_shm_arrow(schema.as_deref()).await;
+                        handle.close().await;
+                        result
+                    },
+                    |py, part| $crate::py_cursor::arrow_part_to_py(py, part)
+                )
+            }
+
+            #[pyo3(signature = (filter = None, name_only = None))]
+            pub fn list_databases(
+                &self,
+                py: Python<'_>,
+                filter: Option<&Bound<'_, PyAny>>,
+                name_only: Option<bool>,
+            ) -> PyResult<$ret_list> {
+                let filter_doc = $crate::py_client_args::optional_document(filter)?;
+                let engine = Arc::clone(&self.engine);
+                let opts = self.engine.decode_options();
+                $crate::py_client_args::mongo_client_dispatch!(
+                    $mode,
+                    py,
+                    async move { engine.list_databases(filter_doc, name_only).await },
+                    |py, docs| $crate::py_client_args::docs_to_py_list(py, &docs, opts)
+                )
+            }
+
+            #[pyo3(signature = (database = None, filter = None, name_only = None, batch_size = None))]
+            pub fn list_collections(
+                &self,
+                py: Python<'_>,
+                database: Option<String>,
+                filter: Option<&Bound<'_, PyAny>>,
+                name_only: Option<bool>,
+                batch_size: Option<u32>,
+            ) -> PyResult<$ret_list> {
+                let filter_doc = $crate::py_client_args::optional_document(filter)?;
+                let engine = Arc::clone(&self.engine);
+                let opts = self.engine.decode_options();
+                $crate::py_client_args::mongo_client_dispatch!(
+                    $mode,
+                    py,
+                    async move {
+                        engine
+                            .list_collections(database.as_deref(), filter_doc, name_only, batch_size)
+                            .await
+                    },
+                    |py, docs| $crate::py_client_args::docs_to_py_list(py, &docs, opts)
+                )
+            }
+
+            #[pyo3(signature = (database = None, filter = None))]
+            pub fn list_collection_names(
+                &self,
+                py: Python<'_>,
+                database: Option<String>,
+                filter: Option<&Bound<'_, PyAny>>,
+            ) -> PyResult<$ret_names> {
+                let filter_doc = $crate::py_client_args::optional_document(filter)?;
+                let engine = Arc::clone(&self.engine);
+                $crate::py_client_args::mongo_client_dispatch!(
+                    $mode,
+                    py,
+                    async move {
+                        engine
+                            .list_collection_names(database.as_deref(), filter_doc)
+                            .await
+                    },
+                    |_py, names| Ok::<Vec<String>, PyErr>(names)
+                )
+            }
+
+            $($extra)*
+        }
+    };
+}
+
+pub(crate) use impl_mongo_client;
+pub(crate) use mongo_client_dispatch;
 
 #[cfg(test)]
 mod tests {
