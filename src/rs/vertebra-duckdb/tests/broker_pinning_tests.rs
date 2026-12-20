@@ -1,588 +1,241 @@
 use std::io::Cursor;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use _duckdb::DuckDBBrokerBackend;
 use arrow_array::Int64Array;
 use arrow_ipc::reader::StreamReader;
 use tempfile::TempDir;
-use vertebra_core::dbrpc::DbRpcOp;
+use vertebra_core::dbrpc::DbRpcOp as Op;
 use vertebra_db::BrokerPoolBackend;
 use vertebra_db::arrow_shm::read_shm_arrow_frame;
-use vertebra_db::dbrpc_test_codec::{
-    BrokerContractOptions, assert_broker_concurrent_slot_pinning_and_begin_race,
-    assert_broker_higher_gen_eviction_contract, assert_broker_tx_pinning_contract,
-    assert_broker_v2_wire_contract, decode_response, decode_response_status,
+use vertebra_test_support::broker::{
+    BrokerPinningFixture, DecodedResponse, decode_response, decode_response_status,
     decode_single_int_rows, encode_request_frame,
 };
+use vertebra_test_support::broker_pinning_suite;
 
-fn query_i64(
-    backend: &DuckDBBrokerBackend,
-    pool_id: u64,
-    slot: u32,
-    lease_gen: u64,
-    sql: &str,
-) -> i64 {
-    let resp = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Execute, 900, slot, lease_gen, Some(sql), None),
-        )
-        .expect("query execute");
-    let rows = decode_single_int_rows(&resp);
-    assert_eq!(rows.len(), 1);
-    rows[0]
+struct DuckSession {
+    _dir: Option<TempDir>,
+    be: DuckDBBrokerBackend,
+    pool: u64,
+    next_req: AtomicU64,
 }
 
-fn query_col_i64(
-    backend: &DuckDBBrokerBackend,
-    pool_id: u64,
-    slot: u32,
-    lease_gen: u64,
-    sql: &str,
-) -> Vec<i64> {
-    let resp = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Execute, 901, slot, lease_gen, Some(sql), None),
-        )
-        .expect("query execute");
-    decode_single_int_rows(&resp)
+impl DuckSession {
+    fn open(dsn: &str, size: u32) -> Self {
+        let be = DuckDBBrokerBackend::new();
+        let pool = be.open_pool(dsn, size).expect("open duckdb pool");
+        Self {
+            _dir: None,
+            be,
+            pool,
+            next_req: AtomicU64::new(1),
+        }
+    }
+    fn open_file(size: u32) -> (Self, String) {
+        let dir = TempDir::new().expect("tempdir");
+        let dsn = dir
+            .path()
+            .join("broker.duckdb")
+            .to_string_lossy()
+            .into_owned();
+        let be = DuckDBBrokerBackend::new();
+        let pool = be.open_pool(&dsn, size).expect("open file pool");
+        let s = Self {
+            _dir: Some(dir),
+            be,
+            pool,
+            next_req: AtomicU64::new(1),
+        };
+        (s, dsn)
+    }
+    fn raw(&self, op: Op, slot: u32, lg: u64, sql: Option<&str>, sp: Option<&str>) -> Vec<u8> {
+        let req = self.next_req.fetch_add(1, Ordering::Relaxed);
+        let f = encode_request_frame(op, req, slot, lg, sql, sp);
+        self.be
+            .execute(self.pool, &f)
+            .expect("duckdb broker execute")
+    }
+    fn ok(&self, op: Op, slot: u32, lg: u64) {
+        assert_eq!(
+            decode_response_status(&self.raw(op, slot, lg, None, None)),
+            (0, None)
+        );
+    }
+    fn exec(&self, slot: u32, lg: u64, q: &str) {
+        assert_eq!(
+            decode_response_status(&self.raw(Op::Execute, slot, lg, Some(q), None)),
+            (0, None)
+        );
+    }
+    fn sp(&self, op: Op, slot: u32, lg: u64, name: &str) {
+        assert_eq!(
+            decode_response_status(&self.raw(op, slot, lg, None, Some(name))),
+            (0, None)
+        );
+    }
+    fn dec(
+        &self,
+        op: Op,
+        slot: u32,
+        lg: u64,
+        sql: Option<&str>,
+        sp: Option<&str>,
+    ) -> DecodedResponse {
+        decode_response(&self.raw(op, slot, lg, sql, sp))
+    }
+    fn col(&self, slot: u32, lg: u64, q: &str) -> Vec<i64> {
+        decode_single_int_rows(&self.raw(Op::Execute, slot, lg, Some(q), None))
+    }
+    fn scalar(&self, slot: u32, lg: u64, q: &str) -> i64 {
+        let rows = self.col(slot, lg, q);
+        assert_eq!(rows.len(), 1);
+        rows[0]
+    }
+}
+impl Drop for DuckSession {
+    fn drop(&mut self) {
+        self.be.close_pool(self.pool);
+    }
+}
+
+struct DuckMemFixture(DuckSession);
+impl BrokerPinningFixture for DuckMemFixture {
+    type Backend = DuckDBBrokerBackend;
+    fn open() -> Self {
+        Self(DuckSession::open(":memory:", 4))
+    }
+    fn backend(&self) -> &Self::Backend {
+        &self.0.be
+    }
+    fn pool_id(&self) -> u64 {
+        self.0.pool
+    }
+}
+
+struct DuckFileFixture(DuckSession);
+impl BrokerPinningFixture for DuckFileFixture {
+    type Backend = DuckDBBrokerBackend;
+    fn open() -> Self {
+        Self(DuckSession::open_file(4).0)
+    }
+    fn backend(&self) -> &Self::Backend {
+        &self.0.be
+    }
+    fn pool_id(&self) -> u64 {
+        self.0.pool
+    }
+}
+
+mod memory {
+    use super::*;
+    broker_pinning_suite!(fixture = DuckMemFixture);
+}
+mod file {
+    use super::*;
+    broker_pinning_suite!(fixture = DuckFileFixture);
 }
 
 #[test]
-fn duckdb_broker_v2_wire_tx_pinning_and_journal_savepoints() {
-    let backend = DuckDBBrokerBackend::new();
-    let pool_id = backend.open_pool(":memory:", 4).expect("open pool");
-    let opts = BrokerContractOptions::default();
-
-    assert_broker_v2_wire_contract(&backend, pool_id, &opts);
-    assert_broker_tx_pinning_contract(&backend, pool_id, &opts);
-
-    // Verify canonical PEP 249 error classes for idle transaction ops and stale generation fencing.
-    for (req_id, op, sp) in [
-        (50, DbRpcOp::Commit, None),
-        (51, DbRpcOp::Savepoint, Some("sp_idle")),
-        (52, DbRpcOp::ReleaseSavepoint, Some("sp_idle")),
-        (53, DbRpcOp::RollbackToSavepoint, Some("sp_idle")),
+fn duckdb_broker_idle_errors_stale_fencing_and_journal_savepoints() {
+    let s = DuckSession::open(":memory:", 4);
+    for (op, sp) in [
+        (Op::Commit, None),
+        (Op::Savepoint, Some("sp_idle")),
+        (Op::ReleaseSavepoint, Some("sp_idle")),
+        (Op::RollbackToSavepoint, Some("sp_idle")),
     ] {
-        let resp = decode_response(
-            &backend
-                .execute(pool_id, &encode_request_frame(op, req_id, 4, 1, None, sp))
-                .expect("idle op error frame"),
-        );
-        assert_eq!(resp.status, 1);
+        let r = s.dec(op, 4, 1, None, sp);
         assert_eq!(
-            resp.err_class.as_deref(),
-            Some("ProgrammingError"),
-            "idle {op:?} must emit ProgrammingError"
+            (r.status, r.err_class.as_deref()),
+            (1, Some("ProgrammingError"))
         );
     }
 
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Begin, 54, 4, 3, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    for (req_id, op, sql, sp) in [
-        (55, DbRpcOp::Begin, None, None),
-        (56, DbRpcOp::Execute, Some("SELECT 1"), None),
-        (57, DbRpcOp::Savepoint, None, Some("sp_stale")),
-        (58, DbRpcOp::ReleaseSavepoint, None, Some("sp_stale")),
-        (59, DbRpcOp::RollbackToSavepoint, None, Some("sp_stale")),
-        (60, DbRpcOp::Commit, None, None),
-        (61, DbRpcOp::Rollback, None, None),
-        (62, DbRpcOp::Cancel, None, None),
+    s.ok(Op::Begin, 4, 3);
+    for (op, sql, sp) in [
+        (Op::Begin, None, None),
+        (Op::Execute, Some("SELECT 1"), None),
+        (Op::Savepoint, None, Some("sp_stale")),
+        (Op::ReleaseSavepoint, None, Some("sp_stale")),
+        (Op::RollbackToSavepoint, None, Some("sp_stale")),
+        (Op::Commit, None, None),
+        (Op::Rollback, None, None),
+        (Op::Cancel, None, None),
     ] {
-        let stale = decode_response(
-            &backend
-                .execute(pool_id, &encode_request_frame(op, req_id, 4, 1, sql, sp))
-                .expect("stale op"),
-        );
-        assert_eq!(stale.status, 1);
+        let st = s.dec(op, 4, 1, sql, sp);
         assert_eq!(
-            stale.err_class.as_deref(),
-            Some("OperationalError"),
-            "stale {op:?} must emit OperationalError"
+            (st.status, st.err_class.as_deref()),
+            (1, Some("OperationalError"))
         );
     }
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Rollback, 63, 4, 3, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
+    s.ok(Op::Rollback, 4, 3);
 
-    // Verify journal-replay savepoints actually discard rolled-back writes and keep committed ones.
-    let create = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(
-                DbRpcOp::Execute,
-                100,
-                0,
-                0,
-                Some("CREATE TABLE items (id BIGINT)"),
-                None,
-            ),
-        )
-        .expect("create table");
-    assert_eq!(decode_response_status(&create), (0, None));
-
-    for (req_id, op, sql, sp) in [
-        (101, DbRpcOp::Begin, None, None),
-        (
-            102,
-            DbRpcOp::Execute,
-            Some("INSERT INTO items VALUES (1)"),
-            None,
-        ),
-        (103, DbRpcOp::Savepoint, None, Some("sp1")),
-        (
-            104,
-            DbRpcOp::Execute,
-            Some("INSERT INTO items VALUES (2)"),
-            None,
-        ),
-        (105, DbRpcOp::RollbackToSavepoint, None, Some("sp1")),
-        (106, DbRpcOp::ReleaseSavepoint, None, Some("sp1")),
-        (
-            107,
-            DbRpcOp::Execute,
-            Some("INSERT INTO items VALUES (3)"),
-            None,
-        ),
-        (108, DbRpcOp::Commit, None, None),
-    ] {
-        let resp = backend
-            .execute(pool_id, &encode_request_frame(op, req_id, 1, 1, sql, sp))
-            .expect("pinned op");
-        assert_eq!(decode_response_status(&resp), (0, None), "op {op:?} failed");
-    }
-
-    let sel = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(
-                DbRpcOp::Execute,
-                109,
-                0,
-                0,
-                Some("SELECT id FROM items ORDER BY id"),
-                None,
-            ),
-        )
-        .expect("select");
-    assert_eq!(decode_single_int_rows(&sel), vec![1, 3]);
+    // Journal-replay savepoints discard rolled-back writes and keep committed ones.
+    let q = "SELECT id FROM items ORDER BY id";
+    s.exec(0, 0, "CREATE TABLE items (id BIGINT)");
+    s.ok(Op::Begin, 1, 1);
+    s.exec(1, 1, "INSERT INTO items VALUES (1)");
+    s.sp(Op::Savepoint, 1, 1, "sp1");
+    s.exec(1, 1, "INSERT INTO items VALUES (2)");
+    s.sp(Op::RollbackToSavepoint, 1, 1, "sp1");
+    s.sp(Op::ReleaseSavepoint, 1, 1, "sp1");
+    s.exec(1, 1, "INSERT INTO items VALUES (3)");
+    s.ok(Op::Commit, 1, 1);
+    assert_eq!(s.col(0, 0, q), vec![1, 3]);
 
     // Unleased (0, 0) read does not see uncommitted writes from active pinned slot=2.
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Begin, 110, 2, 1, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        111,
-                        2,
-                        1,
-                        Some("INSERT INTO items VALUES (99)"),
-                        None,
-                    ),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    let outside = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(
-                DbRpcOp::Execute,
-                112,
-                0,
-                0,
-                Some("SELECT id FROM items ORDER BY id"),
-                None,
-            ),
-        )
-        .unwrap();
-    assert_eq!(decode_single_int_rows(&outside), vec![1, 3]);
-
-    backend.close_pool(pool_id);
+    s.ok(Op::Begin, 2, 1);
+    s.exec(2, 1, "INSERT INTO items VALUES (99)");
+    assert_eq!(s.col(0, 0, q), vec![1, 3]);
 }
 
 fn run_lifecycle_isolation_and_fencing_suite(dsn: &str, file_path: Option<&str>) {
-    let backend = DuckDBBrokerBackend::new();
-    let pool_id = backend.open_pool(dsn, 4).expect("open pool");
-    let opts = BrokerContractOptions::default();
+    let s = DuckSession::open(dsn, 4);
+    let q = "SELECT id FROM items ORDER BY id";
+    let cnt = "SELECT COUNT(*) FROM items";
 
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        1,
-                        0,
-                        0,
-                        Some("CREATE TABLE items (id INT)"),
-                        None,
-                    ),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
+    s.exec(0, 0, "CREATE TABLE items (id INT)");
+    s.ok(Op::Begin, 0, 1);
+    s.ok(Op::Begin, 1, 1);
+    s.exec(0, 1, "INSERT INTO items VALUES (1)");
+    assert_eq!((s.scalar(1, 1, cnt), s.scalar(0, 0, cnt)), (0, 0));
 
-    // Interleaved MVCC isolation across slot=0 (gen=1), slot=1 (gen=1), and unleased (0, 0).
-    for (req_id, slot) in [(10, 0u32), (11, 1u32)] {
-        let b = backend
-            .execute(
-                pool_id,
-                &encode_request_frame(DbRpcOp::Begin, req_id, slot, 1, None, None),
-            )
-            .unwrap();
-        assert_eq!(decode_response_status(&b), (0, None));
-    }
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        12,
-                        0,
-                        1,
-                        Some("INSERT INTO items VALUES (1)"),
-                        None,
-                    ),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        query_i64(&backend, pool_id, 1, 1, "SELECT COUNT(*) FROM items"),
-        0
-    );
-    assert_eq!(
-        query_i64(&backend, pool_id, 0, 0, "SELECT COUNT(*) FROM items"),
-        0
-    );
+    s.exec(1, 1, "INSERT INTO items VALUES (2)");
+    assert_eq!((s.col(0, 1, q), s.col(1, 1, q)), (vec![1], vec![2]));
 
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        13,
-                        1,
-                        1,
-                        Some("INSERT INTO items VALUES (2)"),
-                        None,
-                    ),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        query_col_i64(&backend, pool_id, 0, 1, "SELECT id FROM items ORDER BY id"),
-        vec![1]
-    );
-    assert_eq!(
-        query_col_i64(&backend, pool_id, 1, 1, "SELECT id FROM items ORDER BY id"),
-        vec![2]
-    );
+    s.sp(Op::Savepoint, 0, 1, "sp1");
+    s.exec(0, 1, "INSERT INTO items VALUES (99)");
+    s.sp(Op::RollbackToSavepoint, 0, 1, "sp1");
+    assert_eq!((s.col(0, 1, q), s.col(1, 1, q)), (vec![1], vec![2]));
 
-    // Savepoint + RollbackToSavepoint on slot=0 discards post-savepoint write without affecting slot=1.
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Savepoint, 14, 0, 1, None, Some("sp1")),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        15,
-                        0,
-                        1,
-                        Some("INSERT INTO items VALUES (99)"),
-                        None,
-                    ),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::RollbackToSavepoint,
-                        16,
-                        0,
-                        1,
-                        None,
-                        Some("sp1"),
-                    ),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        query_col_i64(&backend, pool_id, 0, 1, "SELECT id FROM items ORDER BY id"),
-        vec![1]
-    );
-    assert_eq!(
-        query_col_i64(&backend, pool_id, 1, 1, "SELECT id FROM items ORDER BY id"),
-        vec![2]
-    );
-
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Commit, 17, 0, 1, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        query_col_i64(&backend, pool_id, 0, 0, "SELECT id FROM items ORDER BY id"),
-        vec![1]
-    );
-    assert_eq!(
-        query_col_i64(&backend, pool_id, 1, 1, "SELECT id FROM items ORDER BY id"),
-        vec![2]
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Commit, 18, 1, 1, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        query_col_i64(&backend, pool_id, 0, 0, "SELECT id FROM items ORDER BY id"),
-        vec![1, 2]
-    );
+    s.ok(Op::Commit, 0, 1);
+    assert_eq!((s.col(0, 0, q), s.col(1, 1, q)), (vec![1], vec![2]));
+    s.ok(Op::Commit, 1, 1);
+    assert_eq!(s.col(0, 0, q), vec![1, 2]);
 
     // Double Begin rolls back prior uncommitted write; bumped-gen Rollback reclaims pin.
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Begin, 20, 0, 2, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        21,
-                        0,
-                        2,
-                        Some("INSERT INTO items VALUES (100)"),
-                        None,
-                    ),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Begin, 22, 0, 2, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        query_col_i64(&backend, pool_id, 0, 2, "SELECT id FROM items ORDER BY id"),
-        vec![1, 2]
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        23,
-                        0,
-                        2,
-                        Some("INSERT INTO items VALUES (200)"),
-                        None,
-                    ),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Rollback, 24, 0, 3, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        query_col_i64(&backend, pool_id, 0, 0, "SELECT id FROM items ORDER BY id"),
-        vec![1, 2]
-    );
+    s.ok(Op::Begin, 0, 2);
+    s.exec(0, 2, "INSERT INTO items VALUES (100)");
+    s.ok(Op::Begin, 0, 2);
+    assert_eq!(s.col(0, 2, q), vec![1, 2]);
+    s.exec(0, 2, "INSERT INTO items VALUES (200)");
+    s.ok(Op::Rollback, 0, 3);
+    assert_eq!(s.col(0, 0, q), vec![1, 2]);
 
-    // Higher-gen eviction contract (Commit / Savepoint / RollbackToSavepoint) + Execute eviction.
-    assert_broker_higher_gen_eviction_contract(&backend, pool_id, 0, 4, &opts);
+    // Higher-gen Execute evicts prior uncommitted pin; close_pool drains active tx.
+    s.ok(Op::Begin, 0, 10);
+    s.exec(0, 10, "INSERT INTO items VALUES (301)");
+    assert_eq!(s.scalar(0, 11, cnt), 2);
 
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Begin, 70, 0, 10, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        71,
-                        0,
-                        10,
-                        Some("INSERT INTO items VALUES (301)"),
-                        None,
-                    ),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    let evicted_exec = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(
-                DbRpcOp::Execute,
-                72,
-                0,
-                11,
-                Some("SELECT COUNT(*) FROM items"),
-                None,
-            ),
-        )
-        .unwrap();
-    assert_eq!(decode_single_int_rows(&evicted_exec), vec![2]);
-
-    // close_pool drains and rolls back active pinned transactions.
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Begin, 80, 0, 12, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        81,
-                        0,
-                        12,
-                        Some("INSERT INTO items VALUES (400)"),
-                        None,
-                    ),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    backend.close_pool(pool_id);
+    s.ok(Op::Begin, 0, 12);
+    s.exec(0, 12, "INSERT INTO items VALUES (400)");
+    drop(s);
 
     if let Some(path) = file_path {
-        let reopened_pool = backend.open_pool(path, 2).expect("reopen file pool");
-        assert_eq!(
-            query_col_i64(
-                &backend,
-                reopened_pool,
-                0,
-                0,
-                "SELECT id FROM items ORDER BY id"
-            ),
-            vec![1, 2]
-        );
-        backend.close_pool(reopened_pool);
+        let sr = DuckSession::open(path, 2);
+        assert_eq!(sr.col(0, 0, q), vec![1, 2]);
     }
 }
 
@@ -594,159 +247,40 @@ fn duckdb_broker_memory_isolation_savepoint_and_fencing() {
 #[test]
 fn duckdb_broker_file_isolation_savepoint_and_fencing() {
     let dir = TempDir::new().expect("tempdir");
-    let db_path = dir.path().join("pinned_broker.duckdb");
-    let dsn = db_path.to_string_lossy().to_string();
+    let dsn = dir
+        .path()
+        .join("pinned.duckdb")
+        .to_string_lossy()
+        .into_owned();
     run_lifecycle_isolation_and_fencing_suite(&dsn, Some(&dsn));
 }
 
 #[test]
-fn duckdb_broker_concurrent_slots_race_and_single_writer_fallback() {
-    let backend = DuckDBBrokerBackend::new();
-    let opts = BrokerContractOptions::default();
-
-    // max_size = 1 exercises clone_pinned_connection fallback when clone_seed is None.
-    let single_pool = backend
-        .open_pool(":memory:", 1)
-        .expect("open max_size=1 pool");
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    single_pool,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        100,
-                        0,
-                        0,
-                        Some("CREATE TABLE t1 (v INT)"),
-                        None,
-                    ),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    single_pool,
-                    &encode_request_frame(DbRpcOp::Begin, 101, 0, 1, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    single_pool,
-                    &encode_request_frame(DbRpcOp::Begin, 102, 1, 1, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    single_pool,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        103,
-                        0,
-                        1,
-                        Some("INSERT INTO t1 VALUES (10)"),
-                        None,
-                    ),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        query_i64(&backend, single_pool, 1, 1, "SELECT COUNT(*) FROM t1"),
-        0
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    single_pool,
-                    &encode_request_frame(DbRpcOp::Commit, 104, 0, 1, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    single_pool,
-                    &encode_request_frame(DbRpcOp::Rollback, 105, 1, 1, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        query_col_i64(&backend, single_pool, 0, 0, "SELECT v FROM t1 ORDER BY v"),
-        vec![10]
-    );
-    backend.close_pool(single_pool);
-
-    // Concurrent multi-slot transactions and same-slot Begin generation race on max_size = 4.
-    let pool_id = backend.open_pool(":memory:", 4).expect("open pool");
-    assert_broker_concurrent_slot_pinning_and_begin_race(&backend, pool_id, 1, 2, 3, &opts);
-    backend.close_pool(pool_id);
+fn duckdb_broker_single_writer_fallback() {
+    let s = DuckSession::open(":memory:", 1);
+    s.exec(0, 0, "CREATE TABLE t1 (v INT)");
+    s.ok(Op::Begin, 0, 1);
+    s.ok(Op::Begin, 1, 1);
+    s.exec(0, 1, "INSERT INTO t1 VALUES (10)");
+    assert_eq!(s.scalar(1, 1, "SELECT COUNT(*) FROM t1"), 0);
+    s.ok(Op::Commit, 0, 1);
+    s.ok(Op::Rollback, 1, 1);
+    assert_eq!(s.col(0, 0, "SELECT v FROM t1 ORDER BY v"), vec![10]);
 }
 
 #[test]
 fn duckdb_per_lease_cancel_isolates_pinned_slot_and_fences_stale_generation() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
+    let s = DuckSession::open(":memory:", 4);
+    s.ok(Op::Begin, 0, 2);
+    s.ok(Op::Begin, 1, 1);
 
-    let backend = DuckDBBrokerBackend::new();
-    let pool_id = backend.open_pool(":memory:", 4).expect("open pool");
-
+    let stale = s.dec(Op::Cancel, 0, 1, None, None);
     assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Begin, 1, 0, 2, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
+        (stale.status, stale.err_class.as_deref()),
+        (1, Some("OperationalError"))
     );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Begin, 2, 1, 1, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-
-    let stale_cancel = decode_response(
-        &backend
-            .execute(
-                pool_id,
-                &encode_request_frame(DbRpcOp::Cancel, 3, 0, 1, None, None),
-            )
-            .unwrap(),
-    );
-    assert_eq!(stale_cancel.status, 1);
-    assert_eq!(stale_cancel.err_class.as_deref(), Some("OperationalError"));
     assert!(
-        stale_cancel
+        stale
             .err_msg
             .as_deref()
             .unwrap_or("")
@@ -754,241 +288,87 @@ fn duckdb_per_lease_cancel_isolates_pinned_slot_and_fences_stale_generation() {
     );
 
     let done = AtomicBool::new(false);
-    let query_result = std::thread::scope(|scope| {
-        let be_q = &backend;
-        let done_q = &done;
-        let handle = scope.spawn(move || {
-            let resp = be_q
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        4,
-                        0,
-                        2,
-                        Some("SELECT COUNT(*) FROM range(10000000) a, range(200) b"),
-                        None,
-                    ),
-                )
-                .unwrap();
+    let q_res = std::thread::scope(|scope| {
+        let (s_ref, done_q) = (&s, &done);
+        let h = scope.spawn(move || {
+            let slow = Some("SELECT COUNT(*) FROM range(10000000) a, range(200) b");
+            let resp = s_ref.raw(Op::Execute, 0, 2, slow, None);
             done_q.store(true, Ordering::Release);
             decode_response_status(&resp)
         });
-
-        for attempt in 0u64..100 {
+        for _ in 0..100 {
             if done.load(Ordering::Acquire) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
-            let c_resp = backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Cancel, 100 + attempt, 0, 2, None, None),
-                )
-                .unwrap();
-            assert_eq!(decode_response_status(&c_resp), (0, None));
+            s.ok(Op::Cancel, 0, 2);
         }
-
-        handle.join().unwrap()
+        h.join().unwrap()
     });
     assert_ne!(
-        query_result.0, 0,
-        "per-lease Cancel must interrupt the target pinned DuckDB connection"
+        q_res.0, 0,
+        "per-lease Cancel must interrupt target pinned DuckDB connection"
     );
-
-    assert_eq!(query_i64(&backend, pool_id, 1, 1, "SELECT 42"), 42);
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Commit, 5, 1, 1, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Rollback, 6, 0, 2, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-
-    backend.close_pool(pool_id);
+    assert_eq!(s.scalar(1, 1, "SELECT 42"), 42);
+    s.ok(Op::Commit, 1, 1);
+    s.ok(Op::Rollback, 0, 2);
 }
 
 #[test]
 fn duckdb_unpinned_cancel_does_not_cancel_active_pinned_transaction() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
-
-    let backend = DuckDBBrokerBackend::new();
-    let pool_id = backend.open_pool(":memory:", 4).expect("open pool");
-
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Begin, 1, 0, 1, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
+    let s = DuckSession::open(":memory:", 4);
+    s.ok(Op::Begin, 0, 1);
 
     let unpinned_done = AtomicBool::new(false);
     let (unpinned_res, pinned_res) = std::thread::scope(|scope| {
-        let be_unpinned = &backend;
-        let done_flag = &unpinned_done;
-        let unpinned_handle = scope.spawn(move || {
-            let resp = be_unpinned
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        2,
-                        0,
-                        0,
-                        Some("SELECT COUNT(*) FROM range(10000000) a, range(200) b"),
-                        None,
-                    ),
-                )
-                .unwrap();
+        let (s_ref, done_flag) = (&s, &unpinned_done);
+        let h_unpinned = scope.spawn(move || {
+            let slow = Some("SELECT COUNT(*) FROM range(10000000) a, range(200) b");
+            let resp = s_ref.raw(Op::Execute, 0, 0, slow, None);
             done_flag.store(true, Ordering::Release);
             decode_response_status(&resp)
         });
-
-        let be_pinned = &backend;
-        let pinned_handle = scope.spawn(move || {
-            let resp = be_pinned
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        3,
-                        0,
-                        1,
-                        Some("SELECT SUM(i) FROM range(500000) t(i)"),
-                        None,
-                    ),
-                )
-                .unwrap();
-            decode_single_int_rows(&resp)
-        });
-
-        for attempt in 0u64..100 {
+        let h_pinned =
+            scope.spawn(move || s_ref.col(0, 1, "SELECT SUM(i) FROM range(500000) t(i)"));
+        for _ in 0..100 {
             if unpinned_done.load(Ordering::Acquire) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
-            let c_resp = backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Cancel, 100 + attempt, 0, 0, None, None),
-                )
-                .unwrap();
-            assert_eq!(decode_response_status(&c_resp), (0, None));
+            s.ok(Op::Cancel, 0, 0);
         }
-
-        (
-            unpinned_handle.join().unwrap(),
-            pinned_handle.join().unwrap(),
-        )
+        (h_unpinned.join().unwrap(), h_pinned.join().unwrap())
     });
-
     assert_ne!(
         unpinned_res.0, 0,
-        "gen=0 Cancel must interrupt the unpinned query"
+        "gen=0 Cancel must interrupt unpinned query"
     );
-    assert_eq!(
-        pinned_res,
-        vec![124_999_750_000],
-        "gen=0 Cancel must not interrupt an unrelated pinned transaction"
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Commit, 4, 0, 1, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-
-    backend.close_pool(pool_id);
+    assert_eq!(pinned_res, vec![124_999_750_000]);
+    s.ok(Op::Commit, 0, 1);
 }
 
 #[test]
 fn duckdb_large_result_arrow_spill_executes_statement_only_once() {
-    let backend = DuckDBBrokerBackend::new();
-    let pool_id = backend.open_pool(":memory:", 2).expect("open pool");
-
-    let create_seq = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(
-                DbRpcOp::Execute,
-                1,
-                0,
-                0,
-                Some("CREATE SEQUENCE exec_once_seq START 1"),
-                None,
-            ),
-        )
-        .unwrap();
-    assert_eq!(decode_response_status(&create_seq), (0, None));
-
-    let resp_frame = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(
-                DbRpcOp::Execute,
-                2,
-                0,
-                0,
-                Some("SELECT nextval('exec_once_seq') AS v FROM range(300)"),
-                None,
-            ),
-        )
-        .unwrap();
-    let resp = decode_response(&resp_frame);
+    let s = DuckSession::open(":memory:", 2);
+    s.exec(0, 0, "CREATE SEQUENCE exec_once_seq START 1");
+    let q = Some("SELECT nextval('exec_once_seq') AS v FROM range(300)");
+    let resp = s.dec(Op::Execute, 0, 0, q, None);
     assert_eq!((resp.status, resp.err_msg.as_deref()), (0, None));
-    let shm_name = resp
+    let shm = resp
         .arrow_shm
-        .expect("results exceeding 256 rows must spill to Arrow SHM");
-    let ipc_bytes = read_shm_arrow_frame(&shm_name).expect("read spilled Arrow SHM frame");
-    let reader = StreamReader::try_new(Cursor::new(ipc_bytes), None).expect("arrow stream reader");
+        .expect("results > 256 rows must spill to Arrow SHM");
+    let reader =
+        StreamReader::try_new(Cursor::new(read_shm_arrow_frame(&shm).unwrap()), None).unwrap();
     let mut values = Vec::new();
     for batch in reader {
-        let batch = batch.expect("record batch");
-        let col = batch
+        let b = batch.expect("batch");
+        let col = b
             .column(0)
             .as_any()
             .downcast_ref::<Int64Array>()
-            .expect("i64 sequence column");
-        for idx in 0..batch.num_rows() {
-            values.push(col.value(idx));
-        }
+            .expect("i64 col");
+        values.extend((0..b.num_rows()).map(|idx| col.value(idx)));
     }
-    let expected: Vec<i64> = (1..=300).collect();
-    assert_eq!(
-        values, expected,
-        "Arrow spill must convert materialized rows directly without re-executing SQL"
-    );
-
-    assert_eq!(
-        query_i64(&backend, pool_id, 0, 0, "SELECT nextval('exec_once_seq')"),
-        301
-    );
-
-    backend.close_pool(pool_id);
+    assert_eq!(values, (1..=300).collect::<Vec<i64>>());
+    assert_eq!(s.scalar(0, 0, "SELECT nextval('exec_once_seq')"), 301);
 }
