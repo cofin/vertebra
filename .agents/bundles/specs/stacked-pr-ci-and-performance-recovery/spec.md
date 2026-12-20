@@ -43,7 +43,7 @@ The existing 3% throughput and 5% latency thresholds remain automated regression
 
 
 
-- [x] [#623 documentation and packaging accuracy](chapters/ch01-packaging/spec.md)
+- [x] [859f30c] [#623 documentation and packaging accuracy](chapters/ch01-packaging/spec.md)
 
 - [~] [#626 failing CI and test infrastructure](chapters/ch02-ci/spec.md)
 

@@ -8,6 +8,7 @@ chapter_id: ch01-packaging
 state: completed
 planning_status: complete
 depends_on_chapters: []
+last_reviewed_commit: 859f30ca3cbb8846e03a83db2260501735182e35
 current_task: null
 ---
 
