@@ -5,7 +5,7 @@ chapter_id: ch03-rust-db-resp-storage-bundler
 title: "Accelerate vertebra-mongodb cursor, BSON encoding, and deduplicate wrappers"
 description: "Remove per-document tokio::time::timeout in cursor.rs, add direct BSON buffer encoding with PyO3 0.30.1 PyDateTime types, and deduplicate sync/async client, cursor, and BSON decode wrappers (-850 to -1,200 prod LOC)."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -36,7 +36,7 @@ tests:
 estimated_loc: 1100
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: f002fe9d
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:55:00Z"

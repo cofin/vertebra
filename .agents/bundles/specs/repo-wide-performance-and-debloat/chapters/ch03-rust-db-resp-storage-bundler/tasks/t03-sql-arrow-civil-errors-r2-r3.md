@@ -5,7 +5,7 @@ chapter_id: ch03-rust-db-resp-storage-bundler
 title: "Consolidate SQL Arrow/civil/errors (R2/R3) and fix Oracle dialer"
 description: "Adopt shared vertebra-db arrow_shm, civil, and py_errors helpers across 11 SQL crates (saving 550-1,100 prod LOC) and replace vertebra-oracle dialer's per-call Tokio runtime and uncached GcpTokenCache."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -56,7 +56,7 @@ tests:
 estimated_loc: 1100
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 9d331c89
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:55:00Z"

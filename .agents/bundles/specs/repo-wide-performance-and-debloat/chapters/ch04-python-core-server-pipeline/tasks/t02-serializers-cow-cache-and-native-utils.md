@@ -5,7 +5,7 @@ chapter_id: ch04-python-core-server-pipeline
 title: "Optimize Serializers, Share CoW Bounded Cache, and Re-Export Native Utils"
 description: "Add a shared CopyOnWriteBoundedCache helper, bind the default msgspec JSON Encoder directly on thread-local storage, skip get_pydantic_serializer for dict/list/Struct, remove dead JSONSerializer._encoder, and directly re-export native text/humanize functions."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -39,7 +39,7 @@ tests:
 estimated_loc: 460
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: c1b23b00
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:56:00Z"

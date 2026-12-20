@@ -5,7 +5,7 @@ chapter_id: ch03-rust-db-resp-storage-bundler
 title: "Optimize vertebra-bundler Oxc single-pass, UTF-8/CSS safety, and SSR pool"
 description: "Fix O(N^2) bundle newline scan, adopt single-pass Oxc parsing with oxc_ast_visit (-900-1,050 LOC), cache tsconfig/package reads, fix declarations UTF-8 panic and css UTF-8/calc() corruption, and upgrade SSRPool cache to RwLock."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 worksheet_format: compact
@@ -44,7 +44,7 @@ tests:
 estimated_loc: 1750
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 8562c156
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:55:00Z"

@@ -5,7 +5,7 @@ chapter_id: ch02-rust-ipc-http-pyo3
 title: "Optimize native finalize, WSGI batch pool, and execute vertebra-py runner cleanup"
 description: "Optimize asgi/finalize.rs and wsgi/pool.rs hot paths and consolidate duplicated ASGI/RSGI/WSGI/WebTransport runner boilerplate for -2,400 to -3,500 cumulative vertebra-py prod LOC."
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -44,7 +44,7 @@ tests:
 estimated_loc: 1100
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 9b83e284
 generated:
   by: "flow/0.30.1"
   at: "2026-12-19T20:50:00Z"

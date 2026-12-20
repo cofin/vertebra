@@ -5,7 +5,7 @@ chapter_id: ch02-rust-ipc-http-pyo3
 title: "Optimize vertebra-core outbound client/lines and execute non-breaking crate cleanup"
 description: "Remove unconditional yield_now() calls in outbound/client.rs, switch outbound/lines.rs to memchr2/memchr, and deduplicate outbound/provider, gcp_auth, and broker/lease internals for -1,800 to -2,600 cumulative vertebra-core prod LOC."
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -43,7 +43,7 @@ tests:
 estimated_loc: 900
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: b32eecd0
 generated:
   by: "flow/0.30.1"
   at: "2026-12-19T20:50:00Z"

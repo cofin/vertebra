@@ -5,7 +5,7 @@ chapter_id: ch04-python-core-server-pipeline
 title: "Harden Concurrency Primitives, EventLoopPool, ChannelBus, and Shared Lifespans"
 description: "Fix AsyncLoopShardedResource cold-start leak, remove per-call os.getpid()/locks in SyncPool and CapacityLimiter, fix EventLoopPool eager-start naming and triple wrapper, fix ChannelBus shutdown QueueFull and cross-thread fan-in, and fix _enter_shared_lifespan startup/shutdown race."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 worksheet_format: compact
@@ -32,7 +32,7 @@ tests:
 estimated_loc: 520
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: f306a2c6
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:56:00Z"

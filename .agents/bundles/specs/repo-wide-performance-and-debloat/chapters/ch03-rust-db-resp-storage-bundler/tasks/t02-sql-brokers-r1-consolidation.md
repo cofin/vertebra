@@ -5,7 +5,7 @@ chapter_id: ch03-rust-db-resp-storage-bundler
 title: "Migrate 8 SQL crate broker engines to GenericBrokerEngine (R1)"
 description: "Replace 8 copy-pasted pinned-slot broker state machines across sqlite, duckdb, mssql, db2, sybase, postgres, mysql, and oracle with vertebra_db::broker_state::GenericBrokerEngine<D: BrokerDialect>, saving 5.2k-6.4k prod LOC."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -41,7 +41,7 @@ tests:
 estimated_loc: 5800
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 9c98c036
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:55:00Z"

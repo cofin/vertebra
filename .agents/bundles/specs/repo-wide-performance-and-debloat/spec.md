@@ -26,7 +26,7 @@ depends_on_chapters: []
 replan_trigger: null
 plan_revision: 3
 plan_commit: f9db7db3
-last_verified_checkpoint: 07444dad
+last_verified_checkpoint: e9935926
 last_reviewed_chapter: ch01-baseline-and-p0-safety
 last_reviewed_commit: 07444dad
 research:
@@ -261,11 +261,11 @@ Tracking `[0/31 files documented]` (every chapter-listed OKF knowledge file is o
 ## 5. Implementation Plan
 
 - [x] [07444dad] `ch01-baseline-and-p0-safety` — Capture release & 3.14t baselines and fix all P0 Rust UB/leaks/deadlocks, Python 3.14t/RLS/deadlocks, and security flaws (`chapters/ch01-baseline-and-p0-safety/spec.md`)
-- [ ] `ch02-rust-ipc-http-pyo3` — Optimize and trim `vertebra-core`, `vertebra-http`, and `vertebra-py` hot paths (`chapters/ch02-rust-ipc-http-pyo3/spec.md`)
-- [ ] `ch03-rust-db-resp-storage-bundler` — Optimize and consolidate `vertebra-db` R1–R4, `vertebra-resp`/`redis`/`valkey`, `vertebra-storage`, `vertebra-bundler`, `vertebra-mongodb`, and `vertebra-oracle` (`chapters/ch03-rust-db-resp-storage-bundler/spec.md`)
-- [ ] `ch04-python-core-server-pipeline` — Optimize and trim Python core server, params, coercion, serializers, DI, telemetry, concurrency, and procedures (`chapters/ch04-python-core-server-pipeline/spec.md`)
+- [~] `ch02-rust-ipc-http-pyo3` — Optimize and trim `vertebra-core`, `vertebra-http`, and `vertebra-py` hot paths (`chapters/ch02-rust-ipc-http-pyo3/spec.md`)
+- [~] `ch03-rust-db-resp-storage-bundler` — Optimize and consolidate `vertebra-db` R1–R4, `vertebra-resp`/`redis`/`valkey`, `vertebra-storage`, `vertebra-bundler`, `vertebra-mongodb`, and `vertebra-oracle` (`chapters/ch03-rust-db-resp-storage-bundler/spec.md`)
+- [~] `ch04-python-core-server-pipeline` — Optimize and trim Python core server, params, coercion, serializers, DI, telemetry, concurrency, and procedures (`chapters/ch04-python-core-server-pipeline/spec.md`)
 - [ ] `ch05-sqlspec-and-python-db` — Execute SQLSpec hot-path optimizations + 8-stream debloat and Python `db/` layer optimizations + cleanup (`chapters/ch05-sqlspec-and-python-db/spec.md`)
-- [ ] `ch06-python-extensions-cli-build` — Optimize and consolidate non-SQLSpec extensions, lazy `vtb` CLI startup, and `build/` packaging (`chapters/ch06-python-extensions-cli-build/spec.md`)
+- [~] `ch06-python-extensions-cli-build` — Optimize and consolidate non-SQLSpec extensions, lazy `vtb` CLI startup, and `build/` packaging (`chapters/ch06-python-extensions-cli-build/spec.md`)
 - [ ] `ch07-subdomains-storage-cache-embeddings` — Optimize and trim queues, security, auth, frontend, email, cache, storage, embeddings, and testing (`chapters/ch07-subdomains-storage-cache-embeddings/spec.md`)
 - [ ] `ch08-agent-mcp-wasm-typescript` — Optimize and harden agent, MCP, WASM, and `@vertebra/client` + run final release/3.14t benchmark verification (`chapters/ch08-agent-mcp-wasm-typescript/spec.md`)
 
@@ -278,9 +278,9 @@ Each chapter validates with scoped commands under 60 seconds:
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `active` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`, `last_reviewed_chapter: ch01-baseline-and-p0-safety`, `last_reviewed_commit: 07444dad`).
-- **Completed chapters**: `1/8` (`ch01-baseline-and-p0-safety`).
-- **Next step**: Execute `ch02-rust-ipc-http-pyo3`, rebase onto completed `feat/polyglot-test-suite-overhaul`, and proceed through `ch03`–`ch08`.
+- **State**: `active` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`, `last_verified_checkpoint: e9935926`, `last_reviewed_chapter: ch01-baseline-and-p0-safety`, `last_reviewed_commit: 07444dad`).
+- **Completed chapters & tasks**: `1/8` chapters closed (`ch01-baseline-and-p0-safety` 8/8); `27/79` tasks completed (`ch01` 8/8, `ch02` 8/10, `ch03` 6/9, `ch04` 5/7); `4` tasks in progress (`ch02:t05`, `ch03:t04`, `ch03:t06`, `ch06:t09`); rebased cleanly onto archived `feat/polyglot-test-suite-overhaul` (`d5489785`).
+- **Next step**: Finish `ch02` (`t05`, `t06`) and `ch03` (`t04`, `t05`, `t06`), rebuild extensions and close both chapters, finish `ch04` (`t01`, `t06`), and proceed through `ch05`–`ch08`.
 
 [^repo-audit]: `research/repo-wide-performance-and-debloat_20261219.md`
 [^sqlspec-audit]: `research/sqlspec-perf-debloat-and-polyglot-surfaces_20261219.md`

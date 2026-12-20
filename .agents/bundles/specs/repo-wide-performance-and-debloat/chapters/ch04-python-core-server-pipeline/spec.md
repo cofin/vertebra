@@ -5,7 +5,7 @@ chapter_id: ch04-python-core-server-pipeline
 title: "Python Core Server and Request Pipeline"
 description: "Optimize Python request parameter decoding, response coercion, JSON serialization, telemetry/zPages fast-path preservation, single-request DI scopes, worker batch dispatch, concurrency primitives, and non-breaking core runtime debloat (-5,670 to -6,730 LOC)."
 status: stable
-state: planned
+state: active
 planning_status: complete
 depends_on_chapters:
   - ch02-rust-ipc-http-pyo3
@@ -15,7 +15,7 @@ planning_degraded_reason: null
 plan_revision: 3
 plan_commit: f9db7db3
 current_task: null
-last_verified_checkpoint: null
+last_verified_checkpoint: e9935926
 last_reviewed_commit: null
 generated:
   by: flow/0.30.1
@@ -219,12 +219,12 @@ Tracking `[0/6 files documented]` — every OKF knowledge chapter below is owned
 ## 5. Implementation Plan
 
 - [ ] `ch04:t01` — Precompute `RequestParams` body/multipart plans, specialize scalar extraction, and deduplicate `_multipart.py` (`tasks/t01-params-precompile-and-multipart-dedup.md`)
-- [ ] `ch04:t02` — Add `CopyOnWriteBoundedCache`, optimize thread-local JSON serialization, skip builtin Pydantic checks, and re-export native text/humanize helpers (`tasks/t02-serializers-cow-cache-and-native-utils.md`)
-- [ ] `ch04:t03` — Split `before_send` observation hooks, shard `ZPagesRegistry` RPC counters, use native trace IDs, bound `DbPoolRecorder`, fix `TelemetryPlugin` span leak, lock `RouteLabels`, and deduplicate telemetry logging (`tasks/t03-telemetry-zpages-and-before-send-split.md`)
-- [ ] `ch04:t04` — Optimize single-request `DIContext` dict scopes, specialize sync fast args, cache/lock `ProcedureRouter`, and deduplicate HTTP verb decorators and dispatch invokers (`tasks/t04-di-scopes-procedures-and-verb-decorators.md`)
-- [ ] `ch04:t05` — Harden `AsyncLoopShardedResource`, `SyncPool`, `CapacityLimiter`, `EventLoopPool`, `ChannelBus`, and `_enter_shared_lifespan` (`tasks/t05-concurrency-loops-and-channels-hardening.md`)
+- [x] [c1b23b00] `ch04:t02` — Add `CopyOnWriteBoundedCache`, optimize thread-local JSON serialization, skip builtin Pydantic checks, and re-export native text/humanize helpers (`tasks/t02-serializers-cow-cache-and-native-utils.md`)
+- [x] [194bdc6e] `ch04:t03` — Split `before_send` observation hooks, shard `ZPagesRegistry` RPC counters, use native trace IDs, bound `DbPoolRecorder`, fix `TelemetryPlugin` span leak, lock `RouteLabels`, and deduplicate telemetry logging (`tasks/t03-telemetry-zpages-and-before-send-split.md`)
+- [x] [84021335] `ch04:t04` — Optimize single-request `DIContext` dict scopes, specialize sync fast args, cache/lock `ProcedureRouter`, and deduplicate HTTP verb decorators and dispatch invokers (`tasks/t04-di-scopes-procedures-and-verb-decorators.md`)
+- [x] [f306a2c6] `ch04:t05` — Harden `AsyncLoopShardedResource`, `SyncPool`, `CapacityLimiter`, `EventLoopPool`, `ChannelBus`, and `_enter_shared_lifespan` (`tasks/t05-concurrency-loops-and-channels-hardening.md`)
 - [ ] `ch04:t06` — Fix `coercion.py` `StructMeta` cache bypass, wire observation `before_send` and `batch.has_reserved()` into worker/batch dispatch, fix `_notify_direct_submit_from_box` and `MiddlewareMountRunner.spawn_batch`, and make WS headers lazy (`tasks/t06-coercion-worker-batch-mounts-and-direct-submit.md`)
-- [ ] `ch04:t07` — Add lazy checks to builtin fallback middleware, collapse `vertebra/__init__.py` lazy export table, and trim `supervisor/` duplication (`tasks/t07-builtin-middleware-supervisor-and-root-exports-debloat.md`)
+- [x] [e9935926] `ch04:t07` — Add lazy checks to builtin fallback middleware, collapse `vertebra/__init__.py` lazy export table, and trim `supervisor/` duplication (`tasks/t07-builtin-middleware-supervisor-and-root-exports-debloat.md`)
 
 ### Fast Chapter Gate (`< 60s`)
 
@@ -236,8 +236,8 @@ uv run --no-sync pytest src/py/tests/unit/framework/test_params.py src/py/tests/
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `planned` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`).
-- **Parallel frontier**: Tasks `ch04:t01`, `ch04:t02`, `ch04:t03`, `ch04:t04`, `ch04:t05`, and `ch04:t07` are ready once `ch02-rust-ipc-http-pyo3` completes; `ch04:t06` unlocks after `ch04:t02`, `ch04:t03`, and `ch04:t05`.
+- **State**: `active` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`, `last_verified_checkpoint: e9935926`).
+- **Progress**: `5/7` tasks completed (`t02`–`t05`, `t07`); `ch04:t01` and `ch04:t06` ready immediately after `ch02` rebuilds `EXT=core` (`Headers.get_last` and `RequestBatch.has_reserved`).
 - **Next step**: Execute `ch04` tasks in parallel batches and run the Fast Chapter Gate plus `make bench-micro` against the `ch01` baseline; all 6 listed OKF knowledge chapters sync in `ch08:t09`.
 
 [^root-spec]: `../../spec.md`

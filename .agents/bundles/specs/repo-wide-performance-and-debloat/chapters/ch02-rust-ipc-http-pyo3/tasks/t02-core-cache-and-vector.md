@@ -5,7 +5,7 @@ chapter_id: ch02-rust-ipc-http-pyo3
 title: "Optimize vertebra-core SharedCache, StatementCache, and Vector hot paths"
 description: "Gate CLOCK_REF_BIT fetch_or behind a read check, eliminate 856B stack zero-init via MaybeUninit, add zero-copy SharedCache::get_with, hoist l2_norm_f32(query), and remove per-token String allocations in StaticTextEmbedder."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -28,7 +28,7 @@ tests:
 estimated_loc: 320
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 3dc47472
 generated:
   by: "flow/0.30.1"
   at: "2026-12-19T20:50:00Z"

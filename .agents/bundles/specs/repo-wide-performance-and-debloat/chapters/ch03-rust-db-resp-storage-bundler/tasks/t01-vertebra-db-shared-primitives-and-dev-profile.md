@@ -5,7 +5,7 @@ chapter_id: ch03-rust-db-resp-storage-bundler
 title: "Build vertebra-db shared primitives and dev DuckDB opt-level"
 description: "Add ABA-safe StructHydrationPlan cache, PyList column helper, monomorphized wire_encode + hoisted WireQuery, PyOnceLock ArrowCursor handoff, GenericBrokerEngine, shared Arrow/civil/error/cursor helpers, and dev libduckdb-sys optimization."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -38,7 +38,7 @@ tests:
 estimated_loc: 950
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 883072b4
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:55:00Z"

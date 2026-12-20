@@ -5,7 +5,7 @@ chapter_id: ch02-rust-ipc-http-pyo3
 title: "Collapse py_async.rs allocations, fix off-thread Drop, and close CompletionRing FDs"
 description: "Unify TaskAwaitable and TaskCanceller onto a single CancelState allocation, make TaskAwaitable::drop thread-safe across Tokio and 3.14t threads, and unregister CompletionRing FDs on asyncio loop close."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 worksheet_format: compact
@@ -24,7 +24,7 @@ tests:
 estimated_loc: 260
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 92aab77e
 generated:
   by: "flow/0.30.1"
   at: "2026-12-19T20:50:00Z"

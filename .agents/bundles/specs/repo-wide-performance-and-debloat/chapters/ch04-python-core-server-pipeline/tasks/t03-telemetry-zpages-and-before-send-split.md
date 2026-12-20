@@ -5,7 +5,7 @@ chapter_id: ch04-python-core-server-pipeline
 title: "Split Observation before_send and Harden Telemetry and ZPages"
 description: "Split ExceptionDispatchContext.before_send into mutating vs observation-only hooks, use native _vertebra trace ID generators, shard ZPagesRegistry RPC counters, bound DbPoolRecorder, fix TelemetryPlugin unindexed-route span leak, lock RouteLabels, and deduplicate telemetry logging."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 worksheet_format: compact
@@ -43,7 +43,7 @@ tests:
 estimated_loc: 680
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 194bdc6e
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:56:00Z"

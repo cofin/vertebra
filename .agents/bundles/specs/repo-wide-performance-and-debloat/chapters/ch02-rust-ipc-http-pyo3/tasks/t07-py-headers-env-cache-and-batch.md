@@ -5,7 +5,7 @@ chapter_id: ch02-rust-ipc-http-pyo3
 title: "Remove PATH_PARAM_NAMES Mutex, env lookups, SharedCache copy, and add ch04/ch07 PyO3 seams"
 description: "Replace process-global PATH_PARAM_NAMES Mutex with a finalize-safe thread-local cache, add Headers::get_last and VectorBatchView zero-copy float32 buffer ingestion, cache VERTEBRA_TRANSPORT_MODE via AtomicU8, avoid Vec copy and GIL bounce on SharedCache inline hits, and expose RequestBatch::has_reserved()."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -40,7 +40,7 @@ tests:
 estimated_loc: 240
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 19a555c7
 generated:
   by: "flow/0.30.1"
   at: "2026-12-19T20:50:00Z"

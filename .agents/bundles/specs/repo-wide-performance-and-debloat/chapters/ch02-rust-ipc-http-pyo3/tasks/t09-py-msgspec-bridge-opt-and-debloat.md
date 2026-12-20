@@ -5,7 +5,7 @@ chapter_id: ch02-rust-ipc-http-pyo3
 title: "Optimize msgspec_bridge.rs with Identity permutation skip, SmallPyArgs, and hydration dedup"
 description: "Skip Vec allocation on identity column order in build_column_permutation_plan, unify duplicated <= 32 stack-vs-heap vectorcall buffers into SmallPyArgs, and consolidate row-hydration boilerplate in msgspec_bridge.rs."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -20,7 +20,7 @@ tests:
 estimated_loc: 1400
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 5619a72d
 generated:
   by: "flow/0.30.1"
   at: "2026-12-19T20:50:00Z"

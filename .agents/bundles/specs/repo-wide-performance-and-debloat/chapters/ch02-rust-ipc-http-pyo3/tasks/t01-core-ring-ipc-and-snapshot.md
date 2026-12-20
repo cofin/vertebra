@@ -5,7 +5,7 @@ chapter_id: ch02-rust-ipc-http-pyo3
 title: "Optimize vertebra-core SHM rings, futex gating, snapshot check, and multipart validation"
 description: "Fix active_tier_mask fast path, waiter-gate SPSC/MPMC SeqCst counters, eliminate empty MpmcRing::try_recv_batch scratch buffer, add BatchSnapshot::has_reserved(), and add zero-allocation validate_multipart_body."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -32,7 +32,7 @@ tests:
 estimated_loc: 280
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 1fbbd34c
 generated:
   by: "flow/0.30.1"
   at: "2026-12-19T20:50:00Z"

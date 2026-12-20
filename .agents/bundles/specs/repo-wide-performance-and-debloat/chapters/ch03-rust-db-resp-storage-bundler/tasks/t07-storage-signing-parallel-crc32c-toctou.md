@@ -5,7 +5,7 @@ chapter_id: ch03-rust-db-resp-storage-bundler
 title: "Accelerate vertebra-storage signing, parallel I/O, CRC32C and fix TOCTOU"
 description: "Cache parsed RSA SigningKey for OCI and GCS V4, parallelize get_ranges and write_chunk, add hardware-accelerated CRC32C, close conditional multipart TOCTOU, and deduplicate 550-850 prod LOC in vertebra-storage."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 worksheet_format: compact
@@ -43,7 +43,7 @@ tests:
 estimated_loc: 900
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 4869118f
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:55:00Z"

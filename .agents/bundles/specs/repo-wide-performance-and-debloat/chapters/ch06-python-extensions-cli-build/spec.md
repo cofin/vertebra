@@ -5,7 +5,7 @@ chapter_id: ch06-python-extensions-cli-build
 title: "Chapter 06: Non-SQLSpec Extensions, Lazy CLI & Build Pipeline"
 description: "Optimize and consolidate Litestar, FastAPI, Starlette, Flask, Django, Alchemy, Broker, SQLAlchemy, gRPC, and APEX extensions (-8.1k to -10.6k net LOC), make vtb CLI startup lazy (3-10x), and harden build packaging (-2.6k to -3.4k LOC)."
 status: stable
-state: planned
+state: active
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -205,7 +205,7 @@ Tracking `[0/5 files documented]` — every OKF knowledge chapter below is owned
 - [ ] `ch06:t06` — Migrate AlchemyPlugin to ADR-011 teardown, fix async blocking, fast-path codecs, and unify Sync/Async (`tasks/t06-alchemy-route-scoped-teardown-and-unification.md`)
 - [ ] `ch06:t07` — Pre-compile SQLAlchemyStore ASTs, hoist Vector processors, fix pool/adapter/Spanner/Sybase, and dedup dialects (`tasks/t07-sqlalchemy-store-types-pool-and-dialect-dedup.md`)
 - [ ] `ch06:t08` — Optimize gRPC unary fastpath and health watch queue, and fix APEX copy/race and client locks (`tasks/t08-grpc-unary-fastpath-and-apex-concurrency.md`)
-- [ ] `ch06:t09` — Switch vtb CLI to lazy subcommand loading, defer user-app load, and fix CLI concurrency/atomicity (`tasks/t09-lazy-cli-startup-and-cli-safety.md`)
+- [~] `ch06:t09` — Switch vtb CLI to lazy subcommand loading, defer user-app load, and fix CLI concurrency/atomicity (`tasks/t09-lazy-cli-startup-and-cli-safety.md`)
 - [ ] `ch06:t10` — Harden OnefileBuilder seek/single-pass zstd/atomic writes, batch SPA Bun runs, and fix HMR router (`tasks/t10-build-packaging-spa-batching-and-hmr-hardening.md`)
 
 ### Fast Chapter Gate (`< 60s`)
@@ -218,8 +218,8 @@ uv run --no-sync pytest src/py/tests/unit/extensions/web src/py/tests/unit/exten
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `planned` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`).
-- **Next step**: Execute Wave 1 (`ch06:t01`, `ch06:t02`, `ch06:t05`, `ch06:t07`, `ch06:t08`, `ch06:t09`, `ch06:t10`) in parallel once `ch04` and `ch05` complete, then run Wave 2 (`ch06:t03`, `ch06:t04`, `ch06:t06`) and verify the Fast Chapter Gate plus CLI import latency probes (`make bench-micro`); all 5 listed OKF knowledge chapters sync in `ch08:t09`.
+- **State**: `active` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`).
+- **Progress**: `0/10` tasks completed; `ch06:t09` (lazy `vtb` CLI startup and safety) in progress.
 
 [^repo-audit]: `../../research/repo-wide-performance-and-debloat_20261219.md`
 [^web-threadpool]: `src/py/vertebra/extensions/web/threadpool.py`

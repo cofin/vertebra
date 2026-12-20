@@ -5,7 +5,7 @@ chapter_id: ch02-rust-ipc-http-pyo3
 title: "Rust Core IPC, HTTP Ingress, and PyO3 Bridge Optimization"
 description: "Optimize hot paths, eliminate free-threaded 3.14t lock contention and torn reads, and deliver -5,400 to -7,750 non-breaking prod LOC reduction across vertebra-core, vertebra-http, and vertebra-py."
 status: stable
-state: planned
+state: active
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -15,7 +15,7 @@ replan_trigger: null
 plan_revision: 3
 plan_commit: f9db7db3
 current_task: null
-last_verified_checkpoint: null
+last_verified_checkpoint: 9b83e284
 last_reviewed_commit: null
 generated:
   by: "flow/0.30.1"
@@ -214,16 +214,16 @@ Tracking `[0/5 files documented]` (applied by `ch08:t09` once `ch02` converges):
 
 ## 5. Implementation Plan
 
-- [ ] `ch02:t01` — Fix `active_tier_mask`, waiter-gate SPSC/MPMC futex counters, eliminate empty `MpmcRing::try_recv_batch` alloc, add `BatchSnapshot::has_reserved()` and `validate_multipart_body` (`tasks/t01-core-ring-ipc-and-snapshot.md`)
-- [ ] `ch02:t02` — Gate `CLOCK_REF_BIT` writes, drop 856 B stack zero-init, add `SharedCache::get_with`, hoist `l2_norm_f32`, and remove per-token `String` allocs (`tasks/t02-core-cache-and-vector.md`)
-- [ ] `ch02:t03` — Collapse 7 per-op allocations, make `TaskAwaitable::drop` thread-safe, and add `CompletionRing` FD close hook in `py_async.rs` (`tasks/t03-core-py-async-bridge.md`)
-- [ ] `ch02:t04` — Remove unconditional `yield_now()`, switch `outbound/lines.rs` to `memchr2`, and trim `vertebra-core` duplication (`tasks/t04-core-outbound-and-cleanup.md`)
-- [ ] `ch02:t05` — Eliminate double proxy-header strip, double multipart parse, unary gRPC task+mpsc, and JWT re-encode, plus pool `shm_reader.rs` buffers (`tasks/t05-http-ingress-jwks-grpc-shm.md`)
+- [x] [1fbbd34c] `ch02:t01` — Fix `active_tier_mask`, waiter-gate SPSC/MPMC futex counters, eliminate empty `MpmcRing::try_recv_batch` alloc, add `BatchSnapshot::has_reserved()` and `validate_multipart_body` (`tasks/t01-core-ring-ipc-and-snapshot.md`)
+- [x] [3dc47472] `ch02:t02` — Gate `CLOCK_REF_BIT` writes, drop 856 B stack zero-init, add `SharedCache::get_with`, hoist `l2_norm_f32`, and remove per-token `String` allocs (`tasks/t02-core-cache-and-vector.md`)
+- [x] [92aab77e] `ch02:t03` — Collapse 7 per-op allocations, make `TaskAwaitable::drop` thread-safe, and add `CompletionRing` FD close hook in `py_async.rs` (`tasks/t03-core-py-async-bridge.md`)
+- [x] [b32eecd0] `ch02:t04` — Remove unconditional `yield_now()`, switch `outbound/lines.rs` to `memchr2`, and trim `vertebra-core` duplication (`tasks/t04-core-outbound-and-cleanup.md`)
+- [~] `ch02:t05` — Eliminate double proxy-header strip, double multipart parse, unary gRPC task+mpsc, and JWT re-encode, plus pool `shm_reader.rs` buffers (`tasks/t05-http-ingress-jwks-grpc-shm.md`)
 - [ ] `ch02:t06` — Fix `ShmBroadcastRing::read_since` torn read, optimize compression/CORS/HTTP3/WebTransport, and trim `vertebra-http` duplication (`tasks/t06-http-offloads-pubsub-and-cleanup.md`)
-- [ ] `ch02:t07` — Replace global `PATH_PARAM_NAMES` `Mutex`, add `Headers::get_last` and `VectorBatchView` zero-copy float32 buffer ingestion, cache transport mode env, eliminate `SharedCache` copy+GIL bounce, and add `RequestBatch::has_reserved()` (`tasks/t07-py-headers-env-cache-and-batch.md`)
-- [ ] `ch02:t08` — Implement column-dispatched CPython `PyDateTime` C-API Arrow hydration and monomorphized `arrow_wire.rs` against `ch03:t01` (`tasks/t08-py-arrow-py-and-wire.md`)
-- [ ] `ch02:t09` — Add `Identity` permutation skip, unify `SmallPyArgs`, and consolidate row hydration in `msgspec_bridge.rs` (`tasks/t09-py-msgspec-bridge-opt-and-debloat.md`)
-- [ ] `ch02:t10` — Optimize native finalize and WSGI batch pool, and trim `vertebra-py` protocol runner duplication (`tasks/t10-py-finalize-wsgi-pool-and-cleanup.md`)
+- [x] [19a555c7] `ch02:t07` — Replace global `PATH_PARAM_NAMES` `Mutex`, add `Headers::get_last` and `VectorBatchView` zero-copy float32 buffer ingestion, cache transport mode env, eliminate `SharedCache` copy+GIL bounce, and add `RequestBatch::has_reserved()` (`tasks/t07-py-headers-env-cache-and-batch.md`)
+- [x] [d7edeaad] `ch02:t08` — Implement column-dispatched CPython `PyDateTime` C-API Arrow hydration and monomorphized `arrow_wire.rs` against `ch03:t01` (`tasks/t08-py-arrow-py-and-wire.md`)
+- [x] [5619a72d] `ch02:t09` — Add `Identity` permutation skip, unify `SmallPyArgs`, and consolidate row hydration in `msgspec_bridge.rs` (`tasks/t09-py-msgspec-bridge-opt-and-debloat.md`)
+- [x] [9b83e284] `ch02:t10` — Optimize native finalize and WSGI batch pool, and trim `vertebra-py` protocol runner duplication (`tasks/t10-py-finalize-wsgi-pool-and-cleanup.md`)
 
 ### Fast Chapter Gate (`< 60s`)
 
@@ -240,9 +240,8 @@ uv run --no-sync pytest src/py/tests/unit/db/test_arrow.py src/py/tests/unit/ser
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `planned` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`).
-- **Critical path**: `ch02:t01` -> `ch02:t05`, `{ch02:t01, ch02:t02}` -> `ch02:t07`, `ch02:t03` -> `ch02:t04`, and `ch03:t01` -> `ch02:t08`; remaining tasks (`t06`, `t09`, `t10`) have zero intra-chapter dependencies and run in parallel.
-- **Next step**: Begin execution after `ch01-baseline-and-p0-safety` completes and sibling branch `refactor/relocate-native-extensions-and-pyprojects` is rebased.
+- **State**: `active` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`, `last_verified_checkpoint: 9b83e284`).
+- **Progress**: `8/10` tasks completed (`t01`–`t04`, `t07`–`t10`); `ch02:t05` in progress; `ch02:t06` remaining before `EXT=core` + `vertebra-server` rebuild, Fast Chapter Gate, and review.
 
 [^root-spec]: `../../spec.md`
 [^repo-audit]: `../../research/repo-wide-performance-and-debloat_20261219.md`

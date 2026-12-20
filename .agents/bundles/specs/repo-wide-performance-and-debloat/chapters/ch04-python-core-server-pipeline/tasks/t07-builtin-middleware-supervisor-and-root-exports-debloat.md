@@ -5,7 +5,7 @@ chapter_id: ch04-python-core-server-pipeline
 title: "Add Lazy Builtin Middleware Checks and Debloat Root Exports and Supervisor"
 description: "Add lazy header/body/log-level short-circuit checks in framework/middleware/builtin.py, collapse vertebra/__init__.py lazy exports into a flat table, and deduplicate supervisor helpers."
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -32,7 +32,7 @@ tests:
 estimated_loc: 480
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: e9935926
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:56:00Z"

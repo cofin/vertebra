@@ -5,7 +5,7 @@ chapter_id: ch04-python-core-server-pipeline
 title: "Optimize Request DI Scopes, ProcedureRouter, and Routing/Dispatch Debloat"
 description: "Use a plain dict cache for single-request DIContext scopes, skip eager missing_seeds comprehensions under allow_lazy_seeds, generalize _route_captures_response_status for multi-plugin session teardown, specialize 0-dep/1-arg sync fast args, cache/lock ProcedureRouter plans, and share HTTP verb decorator and guard/invoker factories."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -38,7 +38,7 @@ tests:
 estimated_loc: 850
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 84021335
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:56:00Z"

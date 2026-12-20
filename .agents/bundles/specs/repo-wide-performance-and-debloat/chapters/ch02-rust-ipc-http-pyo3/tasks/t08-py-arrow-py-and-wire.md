@@ -5,7 +5,7 @@ chapter_id: ch02-rust-ipc-http-pyo3
 title: "Accelerate Arrow Python hydration (PyDateTime C-API) and monomorphize arrow_wire.rs"
 description: "Replace 35-branch per-cell Arrow downcasts and Python datetime calls in arrow_py.rs and cursor.rs with column-dispatched CPython PyDateTime C-API hydration (3-8x faster), and monomorphize arrow_wire.rs."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -26,7 +26,7 @@ tests:
 estimated_loc: 520
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: d7edeaad
 generated:
   by: "flow/0.30.1"
   at: "2026-12-19T20:50:00Z"

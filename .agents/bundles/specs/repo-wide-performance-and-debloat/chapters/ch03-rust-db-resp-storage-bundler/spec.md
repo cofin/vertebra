@@ -5,7 +5,7 @@ chapter_id: ch03-rust-db-resp-storage-bundler
 title: "Rust DB, RESP3, Storage, Bundler & MongoDB Acceleration and Consolidation"
 description: "Optimize and consolidate vertebra-db and 11 SQL crates (R1-R4, cached StructHydrationPlan, monomorphized wire_encode, hoisted WireQuery, Oracle dialer cache, dev DuckDB opt-level), vertebra-resp/redis/valkey, vertebra-storage, vertebra-bundler, and vertebra-mongodb without breaking public APIs."
 status: stable
-state: planned
+state: active
 planning_status: complete
 depends_on_chapters:
   - ch01-baseline-and-p0-safety
@@ -15,7 +15,7 @@ planning_degraded_reason: null
 plan_revision: 3
 plan_commit: f9db7db3
 current_task: null
-last_verified_checkpoint: null
+last_verified_checkpoint: 9d331c89
 last_reviewed_commit: null
 generated:
   by: flow/0.30.1
@@ -192,15 +192,15 @@ Tracking `[0/3 files documented]` (applied by `ch08:t09` once `ch03` converges):
 
 ## 5. Implementation Plan
 
-- [ ] `ch03:t01` — Build `vertebra-db` shared primitives (`StructHydrationPlan` cache, monomorphized `wire_encode` + `WireQuery`, `PyOnceLock` Arrow capsule, `GenericBrokerEngine`, `arrow_shm`/`civil`/`py_errors`, R4 cursor macros) and dev DuckDB opt-level (`tasks/t01-vertebra-db-shared-primitives-and-dev-profile.md`)
-- [ ] `ch03:t02` — Migrate 8 SQL crate broker engines onto `GenericBrokerEngine<D: BrokerDialect>` (`tasks/t02-sql-brokers-r1-consolidation.md`)
-- [ ] `ch03:t03` — Migrate 11 SQL crates onto shared `arrow_shm`/`civil`/`py_errors` (R2/R3) and fix `vertebra-oracle` dialer token cache (`tasks/t03-sql-arrow-civil-errors-r2-r3.md`)
-- [ ] `ch03:t04` — Adopt R4 cursor macros across SQL cursors, zero-clone `StructHydrationPlan` hydration in Postgres, and opt-in `PyList` column names preserving `tuple[str, ...]` defaults (`tasks/t04-sql-cursors-r4-and-pylist-hydration.md`)
+- [x] [883072b4] `ch03:t01` — Build `vertebra-db` shared primitives (`StructHydrationPlan` cache, monomorphized `wire_encode` + `WireQuery`, `PyOnceLock` Arrow capsule, `GenericBrokerEngine`, `arrow_shm`/`civil`/`py_errors`, R4 cursor macros) and dev DuckDB opt-level (`tasks/t01-vertebra-db-shared-primitives-and-dev-profile.md`)
+- [x] [9c98c036] `ch03:t02` — Migrate 8 SQL crate broker engines onto `GenericBrokerEngine<D: BrokerDialect>` (`tasks/t02-sql-brokers-r1-consolidation.md`)
+- [x] [9d331c89] `ch03:t03` — Migrate 11 SQL crates onto shared `arrow_shm`/`civil`/`py_errors` (R2/R3) and fix `vertebra-oracle` dialer token cache (`tasks/t03-sql-arrow-civil-errors-r2-r3.md`)
+- [~] `ch03:t04` — Adopt R4 cursor macros across SQL cursors, zero-clone `StructHydrationPlan` hydration in Postgres, and opt-in `PyList` column names preserving `tuple[str, ...]` defaults (`tasks/t04-sql-cursors-r4-and-pylist-hydration.md`)
 - [ ] `ch03:t05` — Adopt monomorphized `RowWireEncoder` and hoisted `WireQuery` across 11 SQL crates (preserving default `tuple[str, ...]` column names, exposing opt-in `list_names` / `fetch_rows_list_names` excluding `databricks`, migrating Oracle `client/py.rs` Arrow SHM, and updating companion `.pyi` stubs in place) (`tasks/t05-sql-wire-query-and-monomorphic-encode.md`)
-- [ ] `ch03:t06` — Optimize `vertebra-resp` (`Arc<ClusterTopology>`, L1 pool-drain fix, zero-alloc codec) and share PyO3 wrappers across `_redis`/`_valkey` (`tasks/t06-resp-redis-valkey-perf-and-dedup.md`)
-- [ ] `ch03:t07` — Cache RSA signing keys, parallelize `get_ranges`/`write_chunk`, add hardware CRC32C, fix multipart TOCTOU, map `StorageError::NotSupported`, and trim `vertebra-storage` (`tasks/t07-storage-signing-parallel-crc32c-toctou.md`)
-- [ ] `ch03:t08` — Fix bundler O(N^2) newlines, single-pass Oxc + `oxc_ast_visit`, config caches, UTF-8/`calc()` bugs, and `RwLock` SSR cache (`tasks/t08-bundler-oxc-single-pass-utf8-ssr.md`)
-- [ ] `ch03:t09` — Remove MongoDB per-doc timeouts, add direct BSON + PyO3 `PyDateTime` wrappers, and deduplicate client/cursor/BSON layers (`tasks/t09-mongodb-cursor-bson-capi-dedup.md`)
+- [~] `ch03:t06` — Optimize `vertebra-resp` (`Arc<ClusterTopology>`, L1 pool-drain fix, zero-alloc codec) and share PyO3 wrappers across `_redis`/`_valkey` (`tasks/t06-resp-redis-valkey-perf-and-dedup.md`)
+- [x] [4869118f] `ch03:t07` — Cache RSA signing keys, parallelize `get_ranges`/`write_chunk`, add hardware CRC32C, fix multipart TOCTOU, map `StorageError::NotSupported`, and trim `vertebra-storage` (`tasks/t07-storage-signing-parallel-crc32c-toctou.md`)
+- [x] [8562c156] `ch03:t08` — Fix bundler O(N^2) newlines, single-pass Oxc + `oxc_ast_visit`, config caches, UTF-8/`calc()` bugs, and `RwLock` SSR cache (`tasks/t08-bundler-oxc-single-pass-utf8-ssr.md`)
+- [x] [f002fe9d] `ch03:t09` — Remove MongoDB per-doc timeouts, add direct BSON + PyO3 `PyDateTime` wrappers, and deduplicate client/cursor/BSON layers (`tasks/t09-mongodb-cursor-bson-capi-dedup.md`)
 
 ### Fast Chapter Gate (`< 60s`)
 
@@ -215,9 +215,8 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-sqlite -p vertebra-duck
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `planned` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`).
-- **Remaining tasks**: `ch03:t01` through `ch03:t09` (all `pending`).
-- **Next step**: Execute `ch01-baseline-and-p0-safety`, then launch `ch03:t01`, `ch03:t06`, `ch03:t07`, `ch03:t08`, and `ch03:t09` concurrently.
+- **State**: `active` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`, `last_verified_checkpoint: 9d331c89`).
+- **Progress**: `6/9` tasks completed (`t01`–`t03`, `t07`–`t09`); `ch03:t04` and `ch03:t06` in progress; `ch03:t05` remaining before extension rebuilds, `stubtest`, Fast Chapter Gate, and review.
 
 [^repo-audit]: `../../research/repo-wide-performance-and-debloat_20261219.md`
 [^sqlspec-audit]: `../../research/sqlspec-perf-debloat-and-polyglot-surfaces_20261219.md`
