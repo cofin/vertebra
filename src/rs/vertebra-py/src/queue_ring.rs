@@ -224,7 +224,9 @@ impl SharedQueue {
             let ptr = SpillPointer::decode(&ring.record_payload(idx)[..len])?;
             return Ok(DecodedPayload::Spilled(ptr));
         }
-        Ok(DecodedPayload::Inline(ring.record_payload(idx)[..len].to_vec()))
+        Ok(DecodedPayload::Inline(
+            ring.record_payload(idx)[..len].to_vec(),
+        ))
     }
 
     fn wait_inner(&self, ring: &RingReadGuard<'_>, timeout_ms: u64) -> PyResult<bool> {

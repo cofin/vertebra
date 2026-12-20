@@ -440,7 +440,9 @@ fn spilled_pop_get_and_cas_succeed_under_concurrency() {
                 cw.fetch_add(1, Ordering::Relaxed);
             }
             let rec = q.get_record_inner("cas-key").expect("get");
-            assert!(rec.as_deref() == Some(v0_c.as_slice()) || rec.as_deref() == Some(v1_c.as_slice()));
+            assert!(
+                rec.as_deref() == Some(v0_c.as_slice()) || rec.as_deref() == Some(v1_c.as_slice())
+            );
             while let Some(item) = q.pop_inner().expect("pop") {
                 assert_eq!(item.len(), 1024);
                 pc.fetch_add(1, Ordering::Relaxed);
