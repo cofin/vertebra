@@ -85,6 +85,65 @@ struct CheckedOutConnection {
     permit: OwnedSemaphorePermit,
 }
 
+enum PooledConn {
+    Idle(RespConnection),
+    TrackingWatched {
+        reclaim_tx: oneshot::Sender<oneshot::Sender<Option<RespConnection>>>,
+    },
+}
+
+impl PooledConn {
+    fn park(mut conn: RespConnection, tracking_cache: Option<Arc<TrackingCache>>) -> Self {
+        if conn.tracking_negotiated
+            && conn.resp3_negotiated
+            && let Some(cache) = tracking_cache
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let (reclaim_tx, mut reclaim_rx) =
+                oneshot::channel::<oneshot::Sender<Option<RespConnection>>>();
+            handle.spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        req = &mut reclaim_rx => {
+                            if let Ok(reply_tx) = req {
+                                let _ = reply_tx.send(Some(conn));
+                            }
+                            return;
+                        }
+                        res = conn.read_and_apply_tracking_push(&cache) => {
+                            if res.is_err() {
+                                cache.invalidate_key(None);
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+            return Self::TrackingWatched { reclaim_tx };
+        }
+        Self::Idle(conn)
+    }
+
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Idle(_) => true,
+            Self::TrackingWatched { reclaim_tx } => !reclaim_tx.is_closed(),
+        }
+    }
+
+    async fn reclaim(self) -> Option<RespConnection> {
+        match self {
+            Self::Idle(conn) => Some(conn),
+            Self::TrackingWatched { reclaim_tx } => {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                reclaim_tx.send(reply_tx).ok()?;
+                reply_rx.await.ok().flatten()
+            }
+        }
+    }
+}
+
 impl std::ops::Deref for CheckedOutConnection {
     type Target = RespConnection;
 
@@ -329,15 +388,17 @@ pub struct SharedResp3PubSubMux {
     sub_control_lock: Mutex<()>,
     has_active: Arc<AtomicBool>,
     state: Arc<SyncMutex<MuxSharedState>>,
+    tracking_cache: Option<Arc<TrackingCache>>,
 }
 
 impl SharedResp3PubSubMux {
-    fn new() -> Arc<Self> {
+    fn new(tracking_cache: Option<Arc<TrackingCache>>) -> Arc<Self> {
         Arc::new(Self {
             write_lock: Arc::new(Mutex::new(None)),
             sub_control_lock: Mutex::new(()),
             has_active: Arc::new(AtomicBool::new(false)),
             state: Arc::new(SyncMutex::new(MuxSharedState::new())),
+            tracking_cache,
         })
     }
 
@@ -458,18 +519,12 @@ impl SharedResp3PubSubMux {
         self.has_active.store(false, Ordering::Release);
 
         let effective_cfg = engine.effective_config();
-        let popped = {
-            let mut pools = engine.pools.lock().await;
-            pools.get_mut("standalone").and_then(Vec::pop)
-        };
+        let popped = engine.pop_pooled_connection("standalone").await;
         let conn = if let Some(c) = popped {
             c
         } else {
             let target = engine.resolve_standalone_target().await?;
-            let after_resolve = {
-                let mut pools = engine.pools.lock().await;
-                pools.get_mut("standalone").and_then(Vec::pop)
-            };
+            let after_resolve = engine.pop_pooled_connection("standalone").await;
             if let Some(c) = after_resolve {
                 c
             } else {
@@ -546,6 +601,9 @@ impl SharedResp3PubSubMux {
         fail_pending_ops(ops, reason);
         for sink in sinks_to_close {
             sink.mark_closed();
+        }
+        if let Some(ref cache) = self.tracking_cache {
+            cache.invalidate_key(None);
         }
     }
 
@@ -1318,6 +1376,9 @@ async fn run_mux_reader(
                 }
                 Ok(None) => break,
                 Err(_) => {
+                    if let Some(ref cache) = tracking_cache {
+                        cache.invalidate_key(None);
+                    }
                     fail_mux_session(
                         generation,
                         &state,
@@ -1330,6 +1391,9 @@ async fn run_mux_reader(
         }
         match reader.read(&mut scratch).await {
             Ok(0) | Err(_) => {
+                if let Some(ref cache) = tracking_cache {
+                    cache.invalidate_key(None);
+                }
                 fail_mux_session(
                     generation,
                     &state,
@@ -1628,10 +1692,10 @@ pub struct RespEngine {
     resp2_redirects: Arc<SyncMutex<HashMap<String, Resp2RedirectHandle>>>,
     resp2_redirect_lock: Mutex<()>,
     resp2_redirect_gen: AtomicU64,
-    pools: Arc<Mutex<HashMap<String, Vec<RespConnection>>>>,
+    pools: Arc<Mutex<HashMap<String, Vec<PooledConn>>>>,
     pool_permits: Arc<Semaphore>,
     pubsub_mux: Arc<SharedResp3PubSubMux>,
-    topology: SyncRwLock<ClusterTopology>,
+    topology: SyncRwLock<Arc<ClusterTopology>>,
     sentinel_primary: RwLock<Option<(String, u16)>>,
     closed: AtomicBool,
 }
@@ -1656,6 +1720,7 @@ impl RespEngine {
             None
         };
         let pool_permits = Arc::new(Semaphore::new(config.pool_max_size.max(1)));
+        let pubsub_mux = SharedResp3PubSubMux::new(tracking_cache.clone());
         Arc::new(Self {
             config,
             password_override: SyncRwLock::new(None),
@@ -1666,8 +1731,8 @@ impl RespEngine {
             resp2_redirect_gen: AtomicU64::new(0),
             pools: Arc::new(Mutex::new(HashMap::new())),
             pool_permits,
-            pubsub_mux: SharedResp3PubSubMux::new(),
-            topology: SyncRwLock::new(ClusterTopology::empty()),
+            pubsub_mux,
+            topology: SyncRwLock::new(Arc::new(ClusterTopology::empty())),
             sentinel_primary: RwLock::new(None),
             closed: AtomicBool::new(false),
         })
@@ -1704,7 +1769,7 @@ impl RespEngine {
             || self
                 .pools
                 .try_lock()
-                .is_ok_and(|g| g.values().any(|v| !v.is_empty()))
+                .is_ok_and(|g| g.values().any(|v| v.iter().any(PooledConn::is_alive)))
     }
 
     /// Return whether RESP3 `CLIENT TRACKING` was enabled and negotiated on an active connection.
@@ -1779,6 +1844,9 @@ impl RespEngine {
         self.tracking_active.store(false, Ordering::Release);
         self.abort_resp2_redirects();
         self.pubsub_mux.reset_connection().await;
+        if let Some(ref cache) = self.tracking_cache {
+            cache.invalidate_key(None);
+        }
         {
             let mut guard = self.pools.lock().await;
             guard.clear();
@@ -1983,6 +2051,18 @@ impl RespEngine {
         cfg
     }
 
+    async fn pop_pooled_connection(&self, key: &str) -> Option<RespConnection> {
+        loop {
+            let entry = {
+                let mut pools = self.pools.lock().await;
+                pools.get_mut(key).and_then(Vec::pop)
+            }?;
+            if let Some(conn) = entry.reclaim().await {
+                return Some(conn);
+            }
+        }
+    }
+
     async fn checkout_connection(
         &self,
         route: &PoolRoute,
@@ -2009,11 +2089,7 @@ impl RespEngine {
         };
         self.ensure_open()?;
         let key = route.pool_key();
-        let popped = {
-            let mut pools = self.pools.lock().await;
-            pools.get_mut(&key).and_then(Vec::pop)
-        };
-        if let Some(mut conn) = popped
+        if let Some(mut conn) = self.pop_pooled_connection(&key).await
             && conn
                 .resp2_redirect_alive
                 .as_ref()
@@ -2027,13 +2103,11 @@ impl RespEngine {
         let conn = match route {
             PoolRoute::Standalone => {
                 let target = self.resolve_standalone_target().await?;
-                if let Some(mut prewarmed) = {
-                    let mut pools = self.pools.lock().await;
-                    pools.get_mut(&key).and_then(Vec::pop)
-                } && prewarmed
-                    .resp2_redirect_alive
-                    .as_ref()
-                    .is_none_or(|a| a.load(Ordering::Acquire))
+                if let Some(mut prewarmed) = self.pop_pooled_connection(&key).await
+                    && prewarmed
+                        .resp2_redirect_alive
+                        .as_ref()
+                        .is_none_or(|a| a.load(Ordering::Acquire))
                     && prewarmed.try_drain_pushes_nonblocking().await.is_ok()
                 {
                     return Ok(CheckedOutConnection {
@@ -2095,8 +2169,9 @@ impl RespEngine {
         let key = route.pool_key();
         let mut pools = self.pools.lock().await;
         let bucket = pools.entry(key).or_default();
+        bucket.retain(PooledConn::is_alive);
         if bucket.len() < max_size {
-            bucket.push(conn);
+            bucket.push(PooledConn::park(conn, self.tracking_cache.clone()));
         }
     }
 
@@ -2252,30 +2327,8 @@ impl RespEngine {
         Ok(Some((client_id, alive)))
     }
 
-    async fn drain_pooled_tracking_pushes(&self) {
-        let mut taken: Vec<(String, RespConnection)> = Vec::new();
-        {
-            let mut pools = self.pools.lock().await;
-            for (k, list) in pools.iter_mut() {
-                while let Some(conn) = list.pop() {
-                    taken.push((k.clone(), conn));
-                }
-            }
-        }
-        for (k, mut conn) in taken {
-            if conn.try_drain_pushes_nonblocking().await.is_ok() && !self.is_closed() {
-                let mut pools = self.pools.lock().await;
-                let max_size = self.config.pool_max_size.max(1);
-                let bucket = pools.entry(k).or_default();
-                if bucket.len() < max_size {
-                    bucket.push(conn);
-                }
-            }
-        }
-    }
-
     /// Refresh and store cluster topology (`CLUSTER SHARDS` with `CLUSTER SLOTS` fallback).
-    pub async fn refresh_cluster_topology(&self) -> Result<ClusterTopology, RespError> {
+    pub async fn refresh_cluster_topology(&self) -> Result<Arc<ClusterTopology>, RespError> {
         let mut candidates: Vec<ClusterNodeEndpoint> = Vec::new();
         {
             let existing = self.topology.read();
@@ -2317,9 +2370,10 @@ impl RespEngine {
                 && let Ok(topo) = ClusterTopology::from_cluster_shards(&resp, self.config.tls)
             {
                 self.return_connection(route, conn).await;
+                let shared = Arc::new(topo);
                 let mut guard = self.topology.write();
-                *guard = topo.clone();
-                return Ok(topo);
+                *guard = Arc::clone(&shared);
+                return Ok(shared);
             }
 
             let slots_cmd = vec![b"CLUSTER".to_vec(), b"SLOTS".to_vec()];
@@ -2330,9 +2384,10 @@ impl RespEngine {
                 ) {
                     Ok(topo) => {
                         self.return_connection(route, conn).await;
+                        let shared = Arc::new(topo);
                         let mut guard = self.topology.write();
-                        *guard = topo.clone();
-                        return Ok(topo);
+                        *guard = Arc::clone(&shared);
+                        return Ok(shared);
                     }
                     Err(e) => {
                         last_err = e;
@@ -2346,11 +2401,11 @@ impl RespEngine {
         Err(last_err)
     }
 
-    async fn ensure_cluster_topology(&self) -> Result<ClusterTopology, RespError> {
+    async fn ensure_cluster_topology(&self) -> Result<Arc<ClusterTopology>, RespError> {
         {
-            let topo = self.topology.read();
+            let topo = Arc::clone(&self.topology.read());
             if topo.shard_count() > 0 {
-                return Ok(topo.clone());
+                return Ok(topo);
             }
         }
         match self.refresh_cluster_topology().await {
@@ -2366,9 +2421,9 @@ impl RespEngine {
                 if let Some(seed) = seed_opt
                     && let Ok((host, port)) = parse_sentinel_addr(&seed, 6379)
                 {
-                    let fallback = ClusterTopology::initial_seed_fallback(host, port);
+                    let fallback = Arc::new(ClusterTopology::initial_seed_fallback(host, port));
                     let mut guard = self.topology.write();
-                    *guard = fallback.clone();
+                    *guard = Arc::clone(&fallback);
                     return Ok(fallback);
                 }
                 Err(e)
@@ -2445,6 +2500,10 @@ impl RespEngine {
             Err(err) => {
                 if !is_connection_broken(&err) {
                     self.return_connection(PoolRoute::Standalone, conn).await;
+                } else if conn.tracking_negotiated
+                    && let Some(ref cache) = self.tracking_cache
+                {
+                    cache.invalidate_key(None);
                 }
                 Err(err)
             }
@@ -2543,6 +2602,11 @@ impl RespEngine {
                     if !is_connection_broken(&err) {
                         self.return_connection(route, conn).await;
                     } else {
+                        if conn.tracking_negotiated
+                            && let Some(ref cache) = self.tracking_cache
+                        {
+                            cache.invalidate_key(None);
+                        }
                         drop(conn);
                     }
                     if let Some((kind, redir_slot, redir_host, redir_port)) =
@@ -2559,8 +2623,12 @@ impl RespEngine {
                         }
                         if kind == "MOVED" {
                             {
-                                let mut topo = self.topology.write();
-                                topo.update_moved_slot(redir_slot, &redir_host, redir_port);
+                                let mut guard = self.topology.write();
+                                Arc::make_mut(&mut *guard).update_moved_slot(
+                                    redir_slot,
+                                    &redir_host,
+                                    redir_port,
+                                );
                             }
                             override_route = Some((
                                 ClusterNodeEndpoint {
@@ -2633,11 +2701,10 @@ impl RespEngine {
     /// Fetch key honoring L1 client tracking cache if enabled.
     pub async fn get_bytes(&self, key: Vec<u8>) -> Result<Option<Bytes>, RespError> {
         self.ensure_open()?;
-        if let Some(ref cache) = self.tracking_cache {
-            self.drain_pooled_tracking_pushes().await;
-            if let Some(hit) = cache.get(&key) {
-                return Ok(Some(hit));
-            }
+        if let Some(ref cache) = self.tracking_cache
+            && let Some(hit) = cache.get(&key)
+        {
+            return Ok(Some(hit));
         }
 
         let cmd = vec![b"GET".to_vec(), key.clone()];
@@ -4870,6 +4937,153 @@ mod tests {
         release_unsub.notify_one();
         assert!(engine.ping().await.unwrap());
         assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+
+        engine.close().await;
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn cluster_topology_arc_pointer_stability_and_moved_swap() {
+        let mut cfg = test_mux_config(6379, 2000);
+        cfg.shared_pubsub_socket = false;
+        cfg.cluster_enabled = true;
+        let engine = RespEngine::new(Arc::new(cfg));
+
+        let mut initial = ClusterTopology::initial_seed_fallback("127.0.0.1".to_string(), 7000);
+        initial.update_moved_slot(10, "127.0.0.1", 7000);
+        *engine.topology.write() = Arc::new(initial);
+
+        let t1 = engine.ensure_cluster_topology().await.unwrap();
+        let t2 = engine.ensure_cluster_topology().await.unwrap();
+        assert!(
+            Arc::ptr_eq(&t1, &t2),
+            "repeated ensure_cluster_topology must share the same Arc handle"
+        );
+        assert_eq!(
+            t1.route_for_slot(10, false, false).map(|(ep, _)| ep.port),
+            Some(7000)
+        );
+
+        {
+            let mut guard = engine.topology.write();
+            Arc::make_mut(&mut *guard).update_moved_slot(10, "127.0.0.1", 7001);
+        }
+
+        let t3 = engine.ensure_cluster_topology().await.unwrap();
+        assert!(
+            !Arc::ptr_eq(&t1, &t3),
+            "MOVED update while readers hold old Arc must swap to a new Arc"
+        );
+        assert_eq!(
+            t1.route_for_slot(10, false, false).map(|(ep, _)| ep.port),
+            Some(7000)
+        );
+        assert_eq!(
+            t3.route_for_slot(10, false, false).map(|(ep, _)| ep.port),
+            Some(7001)
+        );
+    }
+
+    #[tokio::test]
+    async fn l1_cache_hit_skips_pool_lock_and_push_or_disconnect_invalidates() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let send_null_inv = Arc::new(Notify::new());
+        let drop_conn = Arc::new(Notify::new());
+        let send_null_srv = Arc::clone(&send_null_inv);
+        let drop_srv = Arc::clone(&drop_conn);
+
+        let srv = tokio::spawn(async move {
+            let mut conn_num = 0usize;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let _ = sock.set_nodelay(true);
+                let idx = conn_num;
+                conn_num += 1;
+                let send_null = Arc::clone(&send_null_srv);
+                let drop_notify = Arc::clone(&drop_srv);
+                tokio::spawn(async move {
+                    let mut buf = BytesMut::new();
+                    let mut k1_served = 0usize;
+                    while let Some(parts) = read_next_cmd(&mut sock, &mut buf).await {
+                        let op = parts[0].to_ascii_uppercase();
+                        if op == "HELLO" {
+                            let _ = sock.write_all(b"%1\r\n$5\r\nproto\r\n:3\r\n").await;
+                        } else if op == "CLIENT" {
+                            let _ = sock.write_all(b"+OK\r\n").await;
+                        } else if op == "GET" {
+                            let key = parts.get(1).map(String::as_str).unwrap_or("");
+                            let reply = if idx == 0 {
+                                format!("${}\r\nv1_{key}\r\n", key.len() + 3)
+                            } else {
+                                format!("${}\r\nv2_{key}\r\n", key.len() + 3)
+                            };
+                            let _ = sock.write_all(reply.as_bytes()).await;
+                            let _ = sock.flush().await;
+                            if idx == 0 && key == "k2" {
+                                send_null.notified().await;
+                                let _ = sock.write_all(b">2\r\n$10\r\ninvalidate\r\n_\r\n").await;
+                                let _ = sock.flush().await;
+                            } else if idx == 0 && key == "k1" {
+                                k1_served += 1;
+                                if k1_served == 2 {
+                                    drop_notify.notified().await;
+                                    return;
+                                }
+                            }
+                            continue;
+                        }
+                        let _ = sock.flush().await;
+                    }
+                });
+            }
+        });
+
+        let mut cfg = test_mux_config(addr.port(), 2000);
+        cfg.shared_pubsub_socket = false;
+        cfg.client_tracking_enabled = true;
+        cfg.pool_max_size = 1;
+        let engine = RespEngine::new(Arc::new(cfg));
+
+        assert_eq!(
+            engine.get_bytes(b"k1".to_vec()).await.unwrap().as_deref(),
+            Some(b"v1_k1".as_slice())
+        );
+
+        {
+            let _hold_pools = engine.pools.lock().await;
+            let hit =
+                tokio::time::timeout(Duration::from_millis(200), engine.get_bytes(b"k1".to_vec()))
+                    .await
+                    .expect("L1 cache hit must not acquire pools lock")
+                    .unwrap();
+            assert_eq!(hit.as_deref(), Some(b"v1_k1".as_slice()));
+        }
+
+        assert_eq!(
+            engine.get_bytes(b"k2".to_vec()).await.unwrap().as_deref(),
+            Some(b"v1_k2".as_slice())
+        );
+        send_null_inv.notify_one();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            engine.cached_keys().is_empty(),
+            "null invalidate push must flush all L1 entries"
+        );
+
+        assert_eq!(
+            engine.get_bytes(b"k1".to_vec()).await.unwrap().as_deref(),
+            Some(b"v1_k1".as_slice())
+        );
+        drop_conn.notify_one();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            engine.cached_keys().is_empty(),
+            "tracked connection disconnect must clear stale L1 entries"
+        );
+        assert_eq!(
+            engine.get_bytes(b"k1".to_vec()).await.unwrap().as_deref(),
+            Some(b"v2_k1".as_slice())
+        );
 
         engine.close().await;
         srv.abort();

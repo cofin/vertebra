@@ -18,7 +18,9 @@ test-support = []
 
 [dependencies]
 bytes = { workspace = true }
+itoa = "1"
 lru = "0.16"
+memchr = "2"
 parking_lot = "0.12"
 pyo3 = { workspace = true, optional = true }
 rustls = { workspace = true }
@@ -31,7 +33,11 @@ vertebra-core = { path = "../vertebra-core", default-features = false, features 
 vertebra-db = { path = "../vertebra-db", default-features = false, features = ["rustls-provider"] }
 webpki-root-certs = { workspace = true }
 
+[build-dependencies]
+pyo3-build-config = { workspace = true }
+
 [dev-dependencies]
+pyo3 = { workspace = true, features = ["auto-initialize"] }
 rcgen = { workspace = true }
 
 [lints]

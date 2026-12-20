@@ -476,32 +476,33 @@ pub fn validate_cluster_keys_same_slot(keys: &[&[u8]]) -> Result<Option<u16>, Re
 /// Determine whether a RESP command can safely be dispatched to a `READONLY` replica.
 #[must_use]
 pub fn is_read_only_command(cmd: &[u8]) -> bool {
-    let upper = String::from_utf8_lossy(cmd).to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "GET"
-            | "MGET"
-            | "EXISTS"
-            | "TTL"
-            | "PTTL"
-            | "STRLEN"
-            | "HGET"
-            | "HGETALL"
-            | "HMGET"
-            | "HTTL"
-            | "HPTTL"
-            | "HEXISTS"
-            | "HLEN"
-            | "ZRANGE"
-            | "ZRANGEBYSCORE"
-            | "ZSCORE"
-            | "XRANGE"
-            | "XREVRANGE"
-            | "XLEN"
-            | "LRANGE"
-            | "LLEN"
-            | "SMEMBERS"
-            | "SISMEMBER"
-            | "SCARD"
-    )
+    const READ_ONLY_CMDS: &[&[u8]] = &[
+        b"GET",
+        b"MGET",
+        b"EXISTS",
+        b"TTL",
+        b"PTTL",
+        b"STRLEN",
+        b"HGET",
+        b"HGETALL",
+        b"HMGET",
+        b"HTTL",
+        b"HPTTL",
+        b"HEXISTS",
+        b"HLEN",
+        b"ZRANGE",
+        b"ZRANGEBYSCORE",
+        b"ZSCORE",
+        b"XRANGE",
+        b"XREVRANGE",
+        b"XLEN",
+        b"LRANGE",
+        b"LLEN",
+        b"SMEMBERS",
+        b"SISMEMBER",
+        b"SCARD",
+    ];
+    READ_ONLY_CMDS
+        .iter()
+        .any(|candidate| cmd.eq_ignore_ascii_case(candidate))
 }

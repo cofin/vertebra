@@ -4,10 +4,15 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyList, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyTuple};
+use vertebra_db::py_async::block_on_db;
 
-use crate::client::py_helpers::{decode_hgetall_py, decode_pipeline_py};
+use crate::client::py_helpers::{
+    decode_hgetall_py, decode_pipeline_py, extract_bytes_arg, extract_bytes_list,
+    extract_command_arg, py_seq_to_redis_args,
+};
 use crate::client::{
     PipelineDecoder, QueuedCommand, RespEngine, build_hset_cmd, build_scan_cmd, build_set_cmd,
 };
@@ -15,6 +20,9 @@ use crate::codec::{
     RespValue, build_hash_expire_cmd, build_hash_field_query_cmd, decode_int_list, resp_to_py,
 };
 use crate::error::RespError;
+use crate::pubsub::{
+    CommandDrivenListener, PubSubMessageTuple, RespListenerCore, SUBSCRIBE_CONFIRM_TIMEOUT,
+};
 use crate::streams::{
     build_xack, build_xadd, build_xautoclaim, build_xdel, build_xgroup_create, build_xrange,
     build_xreadgroup, build_zadd, build_zrangebyscore, build_zrem, decode_xautoclaim_py,
@@ -963,6 +971,899 @@ pub fn reply_pipeline(
     items: Vec<(PipelineDecoder, RespValue)>,
 ) -> PyResult<Py<PyAny>> {
     decode_pipeline_py(py, items)
+}
+
+// --- Shared PyO3 argument & listener helpers ---
+
+/// Reject `SET` option combinations Redis cannot honor before any command is queued.
+pub fn validate_set_options(ex: Option<i64>, px: Option<i64>, nx: bool, xx: bool) -> PyResult<()> {
+    if ex.is_some() && px.is_some() {
+        return Err(PyValueError::new_err("set() accepts ex or px, not both"));
+    }
+    if nx && xx {
+        return Err(PyValueError::new_err("set() accepts nx or xx, not both"));
+    }
+    Ok(())
+}
+
+/// Extract a Python sequence of Redis stream IDs into owned UTF-8 strings.
+pub fn extract_id_strings(ids: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
+    let raw = py_seq_to_redis_args(ids)?;
+    Ok(raw
+        .into_iter()
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .collect())
+}
+
+/// Format `RespEngine::tracking_stats()` into a Python `{hits, misses, invalidations, entries}` dict.
+pub fn tracking_stats_dict(py: Python<'_>, engine: &RespEngine) -> PyResult<Py<PyAny>> {
+    let (hits, misses, invalidations, entries) = engine.tracking_stats();
+    let dict = PyDict::new(py);
+    dict.set_item("hits", hits)?;
+    dict.set_item("misses", misses)?;
+    dict.set_item("invalidations", invalidations)?;
+    dict.set_item("entries", entries)?;
+    Ok(dict.into_any().unbind())
+}
+
+/// Extract an optional Python sequence of byte-like arguments into `Vec<Vec<u8>>`.
+pub fn extract_optional_bytes_list(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Vec<u8>>> {
+    match obj {
+        Some(v) if !v.is_none() => extract_bytes_list(v),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Extract an optional Python byte-like argument into `Option<Vec<u8>>`.
+pub fn extract_optional_bytes_arg(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Vec<u8>>> {
+    match obj {
+        Some(v) if !v.is_none() => extract_bytes_arg(v).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// Extract varargs for `execute_command`, failing if empty.
+pub fn extract_command_args(py: Python<'_>, args: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<u8>>> {
+    let items = args.extract::<Vec<Bound<'_, PyAny>>>()?;
+    if items.is_empty() {
+        return Err(
+            RespError::programming("execute_command requires a command name").to_py_err(py),
+        );
+    }
+    let mut cmd = Vec::with_capacity(items.len());
+    for item in items {
+        cmd.push(extract_command_arg(&item)?);
+    }
+    Ok(cmd)
+}
+
+/// Convert a [`PubSubMessageTuple`] into a Python 4-tuple `(kind, channel, payload, pattern)`.
+pub fn pubsub_tuple_to_py<'py>(
+    py: Python<'py>,
+    msg: PubSubMessageTuple,
+) -> PyResult<Bound<'py, PyTuple>> {
+    let (kind, channel, payload, pattern) = msg;
+    let payload_py = PyBytes::new(py, &payload);
+    match pattern {
+        Some(pat) => (kind, channel, payload_py, pat).into_pyobject(py),
+        None => (kind, channel, payload_py, py.None()).into_pyobject(py),
+    }
+}
+
+/// Drain buffered messages from a [`CommandDrivenListener`] into Python 4-tuples.
+pub fn pubsub_drain_to_py<'py>(
+    py: Python<'py>,
+    inner: &CommandDrivenListener,
+) -> PyResult<Vec<Bound<'py, PyTuple>>> {
+    let mut out = Vec::new();
+    for msg in inner.drain_messages() {
+        out.push(pubsub_tuple_to_py(py, msg)?);
+    }
+    Ok(out)
+}
+
+/// Block until a [`CommandDrivenListener`] subscription operation completes, releasing the GIL.
+pub fn pubsub_wait_op(inner: &CommandDrivenListener, py: Python<'_>, op_id: usize) -> PyResult<()> {
+    py.detach(|| inner.wait_completion(op_id, SUBSCRIBE_CONFIRM_TIMEOUT))
+        .map_err(|e| e.to_py_err(py))
+}
+
+/// Block until the next message arrives on a [`CommandDrivenListener`], releasing the GIL.
+pub fn pubsub_next_msg<'py>(
+    py: Python<'py>,
+    inner: &CommandDrivenListener,
+    timeout_ms: Option<u64>,
+) -> PyResult<Option<Bound<'py, PyTuple>>> {
+    let msg = py.detach(|| inner.next_message_blocking(timeout_ms));
+    msg.map(|m| pubsub_tuple_to_py(py, m)).transpose()
+}
+
+/// Drain buffered messages from a [`RespListenerCore`] into a Python `list[dict]`.
+pub fn drain_listener_messages_py(
+    core: &Arc<RespListenerCore>,
+    py: Python<'_>,
+    max_messages: usize,
+) -> PyResult<Py<PyAny>> {
+    let core = Arc::clone(core);
+    let items = py.detach(|| block_on_db(async move { core.drain_messages(max_messages).await }));
+    let list = PyList::empty(py);
+    for item in items {
+        list.append(item.to_py_dict(py)?)?;
+    }
+    Ok(list.into_any().unbind())
+}
+
+// --- Shared declarative PyO3 macros for vertebra-redis and vertebra-valkey ---
+
+/// Define a frozen, weakref-enabled PyO3 class with freelist on GIL-enabled builds.
+#[macro_export]
+macro_rules! define_resp_pyclass {
+    ($(#[$meta:meta])* module = $module:literal, pub struct $name:ident { $($fv:vis $f:ident : $t:ty),* $(,)? }) => {
+        $(#[$meta])*
+        #[cfg_attr(not(Py_GIL_DISABLED), ::pyo3::prelude::pyclass(frozen, immutable_type, weakref, freelist = 128, module = $module))]
+        #[cfg_attr(Py_GIL_DISABLED, ::pyo3::prelude::pyclass(frozen, immutable_type, weakref, module = $module))]
+        pub struct $name { $($fv $f: $t),* }
+    };
+}
+
+/// Internal dispatch helper for Redis sync/async client methods.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __resp_redis_dispatch {
+    (sync, $r:path, $py:expr, $eng:expr, $ex:ident($($a:expr),* $(,)?), direct, $am:ident) => {
+        $r($py, $crate::py_commands::$ex(::std::sync::Arc::clone($eng) $(, $a)*))
+    };
+    (sync, $r:path, $py:expr, $eng:expr, $ex:ident($($a:expr),* $(,)?), discard, $am:ident) => {{
+        let _ = $r($py, $crate::py_commands::$ex(::std::sync::Arc::clone($eng) $(, $a)*))?;
+        Ok(())
+    }};
+    (sync, $r:path, $py:expr, $eng:expr, $ex:ident($($a:expr),* $(,)?), map_py($sm:ident), $am:ident) => {{
+        let res = $r($py, $crate::py_commands::$ex(::std::sync::Arc::clone($eng) $(, $a)*))?;
+        $crate::py_commands::$sm($py, res)
+    }};
+    (sync, $r:path, $py:expr, $eng:expr, $ex:ident($($a:expr),* $(,)?), map_ok_py($sm:ident), $am:ident) => {{
+        let res = $r($py, $crate::py_commands::$ex(::std::sync::Arc::clone($eng) $(, $a)*))?;
+        Ok($crate::py_commands::$sm($py, res))
+    }};
+    (sync, $r:path, $py:expr, $eng:expr, $ex:ident($($a:expr),* $(,)?), map_ok($sm:ident), $am:ident) => {{
+        let res = $r($py, $crate::py_commands::$ex(::std::sync::Arc::clone($eng) $(, $a)*))?;
+        Ok($crate::py_commands::$sm(res))
+    }};
+    (async, $r:path, $py:expr, $eng:expr, $ex:ident($($a:expr),* $(,)?), $sk:tt $(($sm:ident))?, $am:ident) => {
+        $r($py, $crate::py_commands::$ex(::std::sync::Arc::clone($eng) $(, $a)*), $crate::py_commands::$am)
+    };
+}
+
+/// Define a Redis raw pipeline PyO3 class (`SyncRedisPipeline` or `AsyncRedisPipeline`).
+#[macro_export]
+macro_rules! define_redis_pipeline {
+    ($name:ident, module = $module:literal, { $($tail:tt)* }) => {
+        $crate::define_resp_pyclass! {
+            module = $module,
+            pub struct $name {
+                pub(crate) engine: ::std::sync::Arc<$crate::client::RespEngine>,
+                pub(crate) commands: ::parking_lot::Mutex<Vec<Vec<Vec<u8>>>>,
+                pub(crate) atomic: bool,
+            }
+        }
+        #[::pyo3::prelude::pymethods]
+        impl $name {
+            pub fn execute_command(slf: ::pyo3::PyRef<'_, Self>, args: ::pyo3::Bound<'_, ::pyo3::PyAny>) -> ::pyo3::PyResult<::pyo3::Py<Self>> {
+                slf.commands.lock().push($crate::client::py_helpers::py_seq_to_redis_args(&args)?);
+                Ok(slf.into())
+            }
+            $($tail)*
+        }
+    };
+}
+
+/// Define a command-driven Redis Pub/Sub listener (`SyncRedisListener` or `AsyncRedisListener`).
+#[macro_export]
+macro_rules! define_redis_listener {
+    ($(#[$meta:meta])* $name:ident, module = $module:literal, async_mode = $async_mode:expr, { $($tail:tt)* }) => {
+        $crate::define_resp_pyclass! {
+            $(#[$meta])*
+            module = $module,
+            pub struct $name { inner: $crate::pubsub::CommandDrivenListener }
+        }
+        impl $name {
+            #[must_use]
+            pub fn from_config(config: ::std::sync::Arc<$crate::config::RespConfig>) -> Self {
+                Self { inner: $crate::pubsub::CommandDrivenListener::new(config, $async_mode, ::vertebra_db::py_async::db_runtime_handle()) }
+            }
+            #[must_use]
+            pub fn from_engine(engine: ::std::sync::Arc<$crate::client::RespEngine>) -> Self {
+                Self { inner: $crate::pubsub::CommandDrivenListener::from_engine(engine, $async_mode, ::vertebra_db::py_async::db_runtime_handle()) }
+            }
+        }
+        #[::pyo3::prelude::pymethods]
+        impl $name {
+            #[getter]
+            pub fn closed(&self) -> bool { self.inner.is_closed() }
+            pub fn subscribe(&self, py: ::pyo3::Python<'_>, channels: Vec<String>) -> ::pyo3::PyResult<()> {
+                let op_id = self.inner.submit_subscribe(channels);
+                $crate::py_commands::pubsub_wait_op(&self.inner, py, op_id)
+            }
+            pub fn psubscribe(&self, py: ::pyo3::Python<'_>, patterns: Vec<String>) -> ::pyo3::PyResult<()> {
+                let op_id = self.inner.submit_psubscribe(patterns);
+                $crate::py_commands::pubsub_wait_op(&self.inner, py, op_id)
+            }
+            pub fn ssubscribe(&self, py: ::pyo3::Python<'_>, shard_channels: Vec<String>) -> ::pyo3::PyResult<()> {
+                let op_id = self.inner.submit_ssubscribe(shard_channels);
+                $crate::py_commands::pubsub_wait_op(&self.inner, py, op_id)
+            }
+            #[pyo3(signature = (channels = Vec::new()))]
+            pub fn unsubscribe(&self, py: ::pyo3::Python<'_>, channels: Vec<String>) -> ::pyo3::PyResult<()> {
+                let op_id = self.inner.submit_unsubscribe(channels);
+                $crate::py_commands::pubsub_wait_op(&self.inner, py, op_id)
+            }
+            #[pyo3(signature = (patterns = Vec::new()))]
+            pub fn punsubscribe(&self, py: ::pyo3::Python<'_>, patterns: Vec<String>) -> ::pyo3::PyResult<()> {
+                let op_id = self.inner.submit_punsubscribe(patterns);
+                $crate::py_commands::pubsub_wait_op(&self.inner, py, op_id)
+            }
+            #[pyo3(signature = (shard_channels = Vec::new()))]
+            pub fn sunsubscribe(&self, py: ::pyo3::Python<'_>, shard_channels: Vec<String>) -> ::pyo3::PyResult<()> {
+                let op_id = self.inner.submit_sunsubscribe(shard_channels);
+                $crate::py_commands::pubsub_wait_op(&self.inner, py, op_id)
+            }
+            #[pyo3(signature = (timeout_ms = None))]
+            pub fn next_message<'py>(&self, py: ::pyo3::Python<'py>, timeout_ms: Option<u64>) -> ::pyo3::PyResult<Option<::pyo3::Bound<'py, ::pyo3::types::PyTuple>>> {
+                $crate::py_commands::pubsub_next_msg(py, &self.inner, timeout_ms)
+            }
+            pub fn drain_messages<'py>(&self, py: ::pyo3::Python<'py>) -> ::pyo3::PyResult<Vec<::pyo3::Bound<'py, ::pyo3::types::PyTuple>>> {
+                $crate::py_commands::pubsub_drain_to_py(py, &self.inner)
+            }
+            pub fn close(&self) { self.inner.close(); }
+            $($tail)*
+        }
+    };
+}
+
+/// Internal generator for `SyncRedisClient` and `AsyncRedisClient`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __define_redis_client_impl {
+    (
+        mode = $mode:ident, struct_name = $name:ident, module = $module:literal,
+        pipeline = $pipeline:ident, listener = $listener:ident, build_engine = $build_engine:path,
+        runner = $r:path, ret_unit = $ru:ty, ret_bool = $rb:ty, ret_i64 = $ri:ty,
+        ret_opt_py = $rop:ty, ret_py = $rp:ty,
+    ) => {
+        $crate::define_resp_pyclass! {
+            module = $module,
+            pub struct $name { engine: ::std::sync::Arc<$crate::client::RespEngine> }
+        }
+        #[::pyo3::prelude::pymethods]
+        impl $name {
+            #[new]
+            #[pyo3(signature = (
+                url, username = None, password = None, client_name = "vertebra".to_string(),
+                protocol = 3, topology = "standalone", sentinel_master_name = None,
+                sentinel_nodes = Vec::new(), cluster_nodes = Vec::new(), max_redirections = 5,
+                enable_client_side_caching = false, client_tracking_prefixes = Vec::new(),
+                client_cache_capacity = 4096, client_cache_ttl_seconds = None,
+                enable_gcp_iam_auth = false, token_cache_capsule = None, max_connections = 32,
+                tls_profile = "compatible", sentinel_username = None, sentinel_password = None,
+                shared_pubsub_socket = false, read_from_replicas = false, enable_capa_redirect = false
+            ))]
+            #[allow(clippy::too_many_arguments, reason = "Python constructor matches existing Redis client signature")]
+            pub fn new(
+                py: ::pyo3::Python<'_>, url: &str, username: Option<String>, password: Option<String>,
+                client_name: String, protocol: u8, topology: &str, sentinel_master_name: Option<String>,
+                sentinel_nodes: Vec<(String, u16)>, cluster_nodes: Vec<(String, u16)>, max_redirections: usize,
+                enable_client_side_caching: bool, client_tracking_prefixes: Vec<String>,
+                client_cache_capacity: usize, client_cache_ttl_seconds: Option<f64>,
+                enable_gcp_iam_auth: bool, token_cache_capsule: Option<&::pyo3::Bound<'_, ::pyo3::PyAny>>,
+                max_connections: usize, tls_profile: &str, sentinel_username: Option<String>,
+                sentinel_password: Option<String>, shared_pubsub_socket: bool, read_from_replicas: bool,
+                enable_capa_redirect: bool,
+            ) -> ::pyo3::PyResult<Self> {
+                Ok(Self {
+                    engine: $build_engine(
+                        py, url, username, password, client_name, protocol, topology, sentinel_master_name,
+                        sentinel_nodes, cluster_nodes, max_redirections, enable_client_side_caching,
+                        client_tracking_prefixes, client_cache_capacity, client_cache_ttl_seconds,
+                        enable_gcp_iam_auth, token_cache_capsule, max_connections, tls_profile,
+                        sentinel_username, sentinel_password, shared_pubsub_socket, read_from_replicas,
+                        enable_capa_redirect,
+                    )?,
+                })
+            }
+            #[getter]
+            pub fn closed(&self) -> bool { self.engine.is_closed() }
+            pub fn connect(&self, py: ::pyo3::Python<'_>) -> $ru {
+                $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_connect(), direct, reply_none)
+            }
+            pub fn close(&self) { self.engine.close_sync(); }
+            #[pyo3(signature = (password = None))]
+            pub fn reconnect(&self, py: ::pyo3::Python<'_>, password: Option<&str>) -> $ru {
+                $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_reconnect(password.map(str::to_string)), direct, reply_none)
+            }
+            pub fn get(&self, py: ::pyo3::Python<'_>, key: ::pyo3::Bound<'_, ::pyo3::PyAny>) -> $rop {
+                let k = $crate::client::py_helpers::py_to_redis_arg(&key)?;
+                $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_get(k), map_ok_py(reply_opt_bytes_option), reply_opt_bytes)
+            }
+            #[pyo3(signature = (key, value, ex = None, px = None, nx = false, xx = false))]
+            #[allow(clippy::too_many_arguments, reason = "Python SET signature matches Redis API")]
+            pub fn set(&self, py: ::pyo3::Python<'_>, key: ::pyo3::Bound<'_, ::pyo3::PyAny>, value: ::pyo3::Bound<'_, ::pyo3::PyAny>, ex: Option<i64>, px: Option<i64>, nx: bool, xx: bool) -> $rb {
+                $crate::py_commands::validate_set_options(ex, px, nx, xx)?;
+                let (k, v) = ($crate::client::py_helpers::py_to_redis_arg(&key)?, $crate::client::py_helpers::py_to_redis_arg(&value)?);
+                $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_set(k, v, $crate::py_commands::SetOptions { px, ex, nx, xx }), direct, reply_bool)
+            }
+            pub fn delete(&self, py: ::pyo3::Python<'_>, keys: ::pyo3::Bound<'_, ::pyo3::PyAny>) -> $ri {
+                let ks = $crate::client::py_helpers::py_seq_to_redis_args(&keys)?;
+                $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_del(ks, false), direct, reply_int)
+            }
+            pub fn unlink(&self, py: ::pyo3::Python<'_>, keys: ::pyo3::Bound<'_, ::pyo3::PyAny>) -> $ri {
+                let ks = $crate::client::py_helpers::py_seq_to_redis_args(&keys)?;
+                $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_unlink(ks, false), direct, reply_int)
+            }
+            pub fn pttl(&self, py: ::pyo3::Python<'_>, key: ::pyo3::Bound<'_, ::pyo3::PyAny>) -> $ri {
+                let k = $crate::client::py_helpers::py_to_redis_arg(&key)?;
+                $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_pttl(k), map_ok(reply_pttl_or_missing), reply_pttl_or_missing_py)
+            }
+            #[pyo3(signature = (cursor = 0, match_pattern = None, count = None))]
+            pub fn scan(&self, py: ::pyo3::Python<'_>, cursor: u64, match_pattern: Option<String>, count: Option<u64>) -> $rp {
+                $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_scan(cursor, match_pattern, count), map_py(reply_scan), reply_scan)
+            }
+            pub fn flushdb(&self, py: ::pyo3::Python<'_>) -> $ru {
+                $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_flushdb(false), discard, reply_bool_as_none)
+            }
+            pub fn publish(&self, py: ::pyo3::Python<'_>, channel: &str, message: ::pyo3::Bound<'_, ::pyo3::PyAny>) -> $ri {
+                let m = $crate::client::py_helpers::py_to_redis_arg(&message)?;
+                $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_publish(channel.to_string(), m), direct, reply_int)
+            }
+            pub fn spublish(&self, py: ::pyo3::Python<'_>, shard_channel: &str, message: ::pyo3::Bound<'_, ::pyo3::PyAny>) -> $ri {
+                let m = $crate::client::py_helpers::py_to_redis_arg(&message)?;
+                $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_spublish(shard_channel.to_string(), m), direct, reply_int)
+            }
+            pub fn execute_command(&self, py: ::pyo3::Python<'_>, args: ::pyo3::Bound<'_, ::pyo3::PyAny>) -> $rp {
+                let cmd = $crate::client::py_helpers::py_seq_to_redis_args(&args)?;
+                $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_command(cmd), map_py(reply_resp), reply_resp)
+            }
+            #[pyo3(signature = (atomic = false))]
+            pub fn pipeline(&self, atomic: bool) -> $pipeline {
+                $pipeline { engine: ::std::sync::Arc::clone(&self.engine), commands: ::parking_lot::Mutex::new(Vec::new()), atomic }
+            }
+            pub fn eval_script(&self, py: ::pyo3::Python<'_>, script: &str, keys: ::pyo3::Bound<'_, ::pyo3::PyAny>, args: ::pyo3::Bound<'_, ::pyo3::PyAny>) -> $rp {
+                let (ks, av) = ($crate::client::py_helpers::py_seq_to_redis_args(&keys)?, $crate::client::py_helpers::py_seq_to_redis_args(&args)?);
+                $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_eval(script.as_bytes().to_vec(), ks, av), map_py(reply_resp), reply_resp)
+            }
+            pub fn create_listener(&self) -> $listener { $listener::from_engine(::std::sync::Arc::clone(&self.engine)) }
+            pub fn listener(&self) -> $listener { self.create_listener() }
+            pub fn cached_keys(&self) -> Vec<String> { self.engine.cached_keys() }
+            pub fn drain_invalidations(&self) -> Vec<String> { self.engine.drain_invalidations() }
+            pub fn slot_map(&self, py: ::pyo3::Python<'_>) -> ::pyo3::PyResult<::pyo3::Py<::pyo3::PyAny>> {
+                $crate::client::py_helpers::slot_map_to_py_dict(py, self.engine.slot_map())
+            }
+            #[pyo3(signature = (stream, group, id = "$", mkstream = false))]
+            pub fn xgroup_create(&self, py: ::pyo3::Python<'_>, stream: &str, group: &str, id: &str, mkstream: bool) -> $rb {
+                $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_xgroup_create(stream.as_bytes().to_vec(), group.to_string(), id.to_string(), mkstream, true), direct, reply_bool)
+            }
+            #[pyo3(signature = (stream, fields, id = "*", maxlen = None, approximate = true))]
+            #[allow(clippy::too_many_arguments, reason = "Python XADD signature matches Redis API")]
+            pub fn xadd(&self, py: ::pyo3::Python<'_>, stream: &str, fields: ::pyo3::Bound<'_, ::pyo3::PyAny>, id: &str, maxlen: Option<u64>, approximate: bool) -> $rp {
+                let fs = $crate::client::py_helpers::parse_redis_fields(&fields)?;
+                let opts = $crate::py_commands::XAddOptions { id: id.to_string(), maxlen, approximate, nomkstream: false };
+                $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_xadd(stream.as_bytes().to_vec(), fs, opts), map_py(reply_bytes), reply_bytes)
+            }
+            #[pyo3(signature = (group, consumer, streams_obj, count = None, block_ms = None))]
+            #[allow(clippy::too_many_arguments, reason = "Python XREADGROUP signature matches Redis API")]
+            pub fn xreadgroup(&self, py: ::pyo3::Python<'_>, group: &str, consumer: &str, streams_obj: ::pyo3::Bound<'_, ::pyo3::PyAny>, count: Option<u64>, block_ms: Option<u64>) -> $rp {
+                let st = $crate::client::py_helpers::parse_redis_streams_arg(&streams_obj)?;
+                let opts = $crate::py_commands::XReadGroupOptions { count, block_ms, noack: false };
+                $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_xreadgroup(group.to_string(), consumer.to_string(), st, opts), map_py(reply_resp), reply_resp)
+            }
+            pub fn xack(&self, py: ::pyo3::Python<'_>, stream: &str, group: &str, ids: ::pyo3::Bound<'_, ::pyo3::PyAny>) -> $ri {
+                let id_list = $crate::py_commands::extract_id_strings(&ids)?;
+                $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_xack(stream.as_bytes().to_vec(), group.to_string(), id_list, true), direct, reply_int)
+            }
+            #[pyo3(signature = (stream, group, consumer, min_idle_ms, start_id = "0-0", count = None))]
+            #[allow(clippy::too_many_arguments, reason = "Python XAUTOCLAIM signature matches Redis API")]
+            pub fn xautoclaim(&self, py: ::pyo3::Python<'_>, stream: &str, group: &str, consumer: &str, min_idle_ms: u64, start_id: &str, count: Option<u64>) -> $rp {
+                let opts = $crate::py_commands::XAutoClaimOptions { min_idle_ms, start_id: start_id.to_string(), count, justid: false };
+                $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_xautoclaim(stream.as_bytes().to_vec(), group.to_string(), consumer.to_string(), opts), map_py(reply_resp), reply_resp)
+            }
+            #[pyo3(signature = (stream, start = "-", end = "+", count = None))]
+            pub fn xrange(&self, py: ::pyo3::Python<'_>, stream: &str, start: &str, end: &str, count: Option<u64>) -> $rp {
+                $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_xrange(stream.as_bytes().to_vec(), start.to_string(), end.to_string(), count), map_py(reply_resp), reply_resp)
+            }
+            pub fn xdel(&self, py: ::pyo3::Python<'_>, stream: &str, ids: ::pyo3::Bound<'_, ::pyo3::PyAny>) -> $ri {
+                let id_list = $crate::py_commands::extract_id_strings(&ids)?;
+                $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_xdel(stream.as_bytes().to_vec(), id_list, true), direct, reply_int)
+            }
+            pub fn zadd(&self, py: ::pyo3::Python<'_>, key: &str, mapping: ::pyo3::Bound<'_, ::pyo3::PyAny>) -> $ri {
+                let parsed = $crate::client::py_helpers::parse_redis_zadd_mapping(&mapping)?;
+                let opts = $crate::py_commands::ZAddOptions { allow_empty: true, ..Default::default() };
+                $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_zadd(key.as_bytes().to_vec(), parsed, opts), direct, reply_int)
+            }
+            #[pyo3(signature = (key, min, max, withscores = false, offset = None, count = None))]
+            #[allow(clippy::too_many_arguments, reason = "Python ZRANGEBYSCORE signature matches Redis API")]
+            pub fn zrangebyscore(&self, py: ::pyo3::Python<'_>, key: &str, min: &str, max: &str, withscores: bool, offset: Option<u64>, count: Option<u64>) -> $rp {
+                let opts = $crate::py_commands::ZRangeByScoreOptions { withscores, offset, count };
+                $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_zrangebyscore(key.as_bytes().to_vec(), min.to_string(), max.to_string(), opts), map_py(reply_resp), reply_resp)
+            }
+            pub fn zrem(&self, py: ::pyo3::Python<'_>, key: &str, members: ::pyo3::Bound<'_, ::pyo3::PyAny>) -> $ri {
+                let ms = $crate::client::py_helpers::py_seq_to_redis_args(&members)?;
+                $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_zrem(key.as_bytes().to_vec(), ms), direct, reply_int)
+            }
+        }
+    };
+}
+
+/// Define `SyncRedisClient` or `AsyncRedisClient` PyO3 bindings sharing one command table.
+#[macro_export]
+macro_rules! define_redis_client {
+    (sync, struct_name = $n:ident, module = $m:literal, pipeline = $p:ident, listener = $l:ident, build_engine = $b:path, exec_sync = $r:path $(,)?) => {
+        $crate::__define_redis_client_impl!(
+            mode = sync, struct_name = $n, module = $m, pipeline = $p, listener = $l, build_engine = $b, runner = $r,
+            ret_unit = ::pyo3::PyResult<()>, ret_bool = ::pyo3::PyResult<bool>, ret_i64 = ::pyo3::PyResult<i64>,
+            ret_opt_py = ::pyo3::PyResult<Option<::pyo3::Py<::pyo3::PyAny>>>, ret_py = ::pyo3::PyResult<::pyo3::Py<::pyo3::PyAny>>,
+        );
+    };
+    (async, struct_name = $n:ident, module = $m:literal, pipeline = $p:ident, listener = $l:ident, build_engine = $b:path, spawn_task = $r:path $(,)?) => {
+        $crate::__define_redis_client_impl!(
+            mode = async, struct_name = $n, module = $m, pipeline = $p, listener = $l, build_engine = $b, runner = $r,
+            ret_unit = ::pyo3::PyResult<::vertebra_db::py_async::TaskAwaitable>,
+            ret_bool = ::pyo3::PyResult<::vertebra_db::py_async::TaskAwaitable>,
+            ret_i64 = ::pyo3::PyResult<::vertebra_db::py_async::TaskAwaitable>,
+            ret_opt_py = ::pyo3::PyResult<::vertebra_db::py_async::TaskAwaitable>,
+            ret_py = ::pyo3::PyResult<::vertebra_db::py_async::TaskAwaitable>,
+        );
+    };
+}
+
+/// Internal dispatch helper for Valkey sync/async client methods.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __resp_valkey_dispatch {
+    (sync, $slf:expr, $py:expr, $ex:ident($($a:expr),* $(,)?), direct, $am:ident) => {
+        $slf.exec($py, $crate::py_commands::$ex(::std::sync::Arc::clone(&$slf.engine) $(, $a)*))
+    };
+    (sync, $slf:expr, $py:expr, $ex:ident($($a:expr),* $(,)?), gt_zero, $am:ident) => {
+        $slf.exec($py, $crate::py_commands::$ex(::std::sync::Arc::clone(&$slf.engine) $(, $a)*)).map(|n| n > 0)
+    };
+    (sync, $slf:expr, $py:expr, $ex:ident($($a:expr),* $(,)?), bytes_to_str, $am:ident) => {
+        $slf.exec($py, $crate::py_commands::$ex(::std::sync::Arc::clone(&$slf.engine) $(, $a)*)).map(|b| String::from_utf8_lossy(&b).into_owned())
+    };
+    (sync, $slf:expr, $py:expr, $ex:ident($($a:expr),* $(,)?), map_py($sm:ident), $am:ident) => {{
+        let res = $slf.exec($py, $crate::py_commands::$ex(::std::sync::Arc::clone(&$slf.engine) $(, $a)*))?;
+        $crate::py_commands::$sm($py, res)
+    }};
+    (sync, $slf:expr, $py:expr, $ex:ident($($a:expr),* $(,)?), map_err($sm:ident), $am:ident) => {{
+        let res = $slf.exec($py, $crate::py_commands::$ex(::std::sync::Arc::clone(&$slf.engine) $(, $a)*))?;
+        $crate::py_commands::$sm(res).map_err(|e| e.to_py_err($py))
+    }};
+    (async, $slf:expr, $py:expr, $ex:ident($($a:expr),* $(,)?), $sk:tt $(($sm:ident))?, $am:ident) => {
+        $slf.spawn_cmd($py, $crate::py_commands::$ex(::std::sync::Arc::clone(&$slf.engine) $(, $a)*), $crate::py_commands::$am)
+    };
+}
+
+/// Define a Valkey Pub/Sub listener (`SyncValkeyListener` or `AsyncValkeyListener`).
+#[macro_export]
+macro_rules! define_valkey_listener {
+    ($(#[$meta:meta])* $name:ident, module = $module:literal, sub_fn = $sub:ident, sub_ret = $sret:ty, { $($tail:tt)* }) => {
+        $crate::define_resp_pyclass! {
+            $(#[$meta])*
+            module = $module,
+            pub struct $name { core: ::std::sync::Arc<$crate::pubsub::RespListenerCore> }
+        }
+        impl $name {
+            #[must_use]
+            pub fn from_config(config: ::std::sync::Arc<$crate::config::RespConfig>) -> Self {
+                Self { core: $crate::pubsub::RespListenerCore::new(config) }
+            }
+            #[must_use]
+            pub fn from_engine(engine: ::std::sync::Arc<$crate::client::RespEngine>) -> Self {
+                Self { core: $crate::pubsub::RespListenerCore::from_engine(engine) }
+            }
+        }
+        #[::pyo3::prelude::pymethods]
+        impl $name {
+            #[getter]
+            pub fn closed(&self) -> bool { self.core.is_closed() }
+            #[pyo3(signature = (*channels))]
+            pub fn subscribe<'py>(&self, py: ::pyo3::Python<'py>, channels: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> $sret { self.$sub(py, channels, true, 0) }
+            #[pyo3(signature = (*patterns))]
+            pub fn psubscribe<'py>(&self, py: ::pyo3::Python<'py>, patterns: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> $sret { self.$sub(py, patterns, true, 1) }
+            #[pyo3(signature = (*channels))]
+            pub fn ssubscribe<'py>(&self, py: ::pyo3::Python<'py>, channels: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> $sret { self.$sub(py, channels, true, 2) }
+            #[pyo3(signature = (*channels))]
+            pub fn unsubscribe<'py>(&self, py: ::pyo3::Python<'py>, channels: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> $sret { self.$sub(py, channels, false, 3) }
+            #[pyo3(signature = (*patterns))]
+            pub fn punsubscribe<'py>(&self, py: ::pyo3::Python<'py>, patterns: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> $sret { self.$sub(py, patterns, false, 4) }
+            #[pyo3(signature = (*channels))]
+            pub fn sunsubscribe<'py>(&self, py: ::pyo3::Python<'py>, channels: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> $sret { self.$sub(py, channels, false, 5) }
+            #[pyo3(signature = (max_messages = 1024))]
+            pub fn drain_messages(&self, py: ::pyo3::Python<'_>, max_messages: usize) -> ::pyo3::PyResult<::pyo3::Py<::pyo3::PyAny>> {
+                $crate::py_commands::drain_listener_messages_py(&self.core, py, max_messages)
+            }
+            $($tail)*
+        }
+        impl Drop for $name {
+            fn drop(&mut self) { self.core.abort_sync(); }
+        }
+    };
+}
+
+/// Internal generator for `SyncValkeyClient` and `AsyncValkeyClient`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __define_valkey_client_impl {
+    (
+        $(#[$meta:meta])*
+        mode = $mode:ident, struct_name = $name:ident, module = $module:literal,
+        config_ty = $cfg_ty:ident, pipeline = $pipeline:ident, listener = $listener:ident,
+        resolve_config = $resolve:path, ret_bool = $rb:ty, ret_i64 = $ri:ty,
+        ret_str = $rs:ty, ret_vec_i64 = $rv:ty, ret_py = $rp:ty, { $($tail:tt)* }
+    ) => {
+        $crate::define_resp_pyclass! {
+            $(#[$meta])*
+            module = $module,
+            pub struct $name { engine: ::std::sync::Arc<$crate::client::RespEngine> }
+        }
+        #[::pyo3::prelude::pymethods]
+        impl $name {
+            #[new]
+            #[pyo3(signature = (config = None))]
+            pub fn new(py: ::pyo3::Python<'_>, config: Option<&::pyo3::Bound<'_, ::pyo3::PyAny>>) -> ::pyo3::PyResult<Self> {
+                Ok(Self { engine: $crate::client::RespEngine::new($resolve(py, config)?) })
+            }
+            #[staticmethod]
+            pub fn from_url(py: ::pyo3::Python<'_>, url: String) -> ::pyo3::PyResult<Self> {
+                let cfg = $crate::config::RespConfig::from_url_str(&url).map(::std::sync::Arc::new).map_err(|e| e.to_py_err(py))?;
+                Ok(Self { engine: $crate::client::RespEngine::new(cfg) })
+            }
+            #[getter]
+            pub fn config(&self) -> $cfg_ty { $cfg_ty { inner: ::std::sync::Arc::clone(&self.engine.config) } }
+            #[getter]
+            pub fn closed(&self) -> bool { self.engine.is_closed() }
+            #[getter]
+            pub fn resp3_enabled(&self) -> bool { self.engine.effective_config().protocol_resp3 }
+            #[getter]
+            pub fn tracking_enabled(&self) -> bool { self.engine.effective_config().client_tracking_enabled }
+            #[getter]
+            pub fn cluster_enabled(&self) -> bool { self.engine.effective_config().cluster_enabled }
+            pub fn tracking_stats(&self, py: ::pyo3::Python<'_>) -> ::pyo3::PyResult<::pyo3::Py<::pyo3::PyAny>> {
+                $crate::py_commands::tracking_stats_dict(py, &self.engine)
+            }
+            pub fn cached_keys(&self) -> Vec<String> { self.engine.cached_keys() }
+            pub fn drain_invalidations(&self) -> Vec<String> { self.engine.drain_invalidations() }
+            #[pyo3(signature = (keys = None))]
+            pub fn invalidate_keys(&self, _py: ::pyo3::Python<'_>, keys: Option<::pyo3::Bound<'_, ::pyo3::PyAny>>) -> ::pyo3::PyResult<usize> {
+                Ok(self.engine.invalidate_keys($crate::client::py_helpers::parse_optional_keys(keys)?.as_deref()))
+            }
+            pub fn slot_map(&self, py: ::pyo3::Python<'_>) -> ::pyo3::PyResult<::pyo3::Py<::pyo3::PyAny>> {
+                $crate::client::py_helpers::slot_map_to_py_dict(py, self.engine.slot_map())
+            }
+            pub fn ping<'py>(&self, py: ::pyo3::Python<'py>) -> $rb {
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_ping(), direct, reply_bool)
+            }
+            pub fn get<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> $rp {
+                let k = $crate::client::py_helpers::extract_bytes_arg(key)?;
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_get(k), map_py(reply_opt_bytes), reply_opt_bytes)
+            }
+            pub fn mget<'py>(&self, py: ::pyo3::Python<'py>, keys: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> $rp {
+                let ks = $crate::client::py_helpers::extract_bytes_list(keys)?;
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_mget(ks), map_py(reply_opt_bytes_list), reply_opt_bytes_list)
+            }
+            #[pyo3(signature = (key, value, *, px = None, ex = None, nx = false, xx = false))]
+            #[allow(clippy::too_many_arguments, reason = "Python SET signature matches Valkey API")]
+            pub fn set<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, value: &::pyo3::Bound<'_, ::pyo3::PyAny>, px: Option<i64>, ex: Option<i64>, nx: bool, xx: bool) -> $rb {
+                let (k, v) = ($crate::client::py_helpers::extract_bytes_arg(key)?, $crate::client::py_helpers::extract_bytes_arg(value)?);
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_set(k, v, $crate::py_commands::SetOptions { px, ex, nx, xx }), direct, reply_bool)
+            }
+            #[pyo3(signature = (*keys))]
+            pub fn delete<'py>(&self, py: ::pyo3::Python<'py>, keys: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> $ri {
+                let ks = $crate::client::py_helpers::extract_varargs_bytes(keys)?;
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_del(ks, true), direct, reply_int)
+            }
+            #[pyo3(signature = (*keys))]
+            pub fn unlink<'py>(&self, py: ::pyo3::Python<'py>, keys: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> $ri {
+                let ks = $crate::client::py_helpers::extract_varargs_bytes(keys)?;
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_unlink(ks, true), direct, reply_int)
+            }
+            #[pyo3(signature = (*keys))]
+            pub fn exists<'py>(&self, py: ::pyo3::Python<'py>, keys: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> $ri {
+                let ks = $crate::client::py_helpers::extract_varargs_bytes(keys)?;
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_exists(ks), direct, reply_int)
+            }
+            pub fn expire<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, seconds: i64) -> $rb {
+                let k = $crate::client::py_helpers::extract_bytes_arg(key)?;
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_expire(k, seconds), gt_zero, reply_int_as_bool)
+            }
+            pub fn pexpire<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, ms: i64) -> $rb {
+                let k = $crate::client::py_helpers::extract_bytes_arg(key)?;
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_pexpire(k, ms), gt_zero, reply_int_as_bool)
+            }
+            pub fn ttl<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> $ri {
+                let k = $crate::client::py_helpers::extract_bytes_arg(key)?;
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_ttl(k), direct, reply_int)
+            }
+            pub fn pttl<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> $ri {
+                let k = $crate::client::py_helpers::extract_bytes_arg(key)?;
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_pttl(k), map_err(reply_pttl_strict), reply_pttl_strict_py)
+            }
+            #[pyo3(signature = (key, amount = 1))]
+            pub fn incr<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, amount: i64) -> $ri {
+                let k = $crate::client::py_helpers::extract_bytes_arg(key)?;
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_incrby(k, amount), direct, reply_int)
+            }
+            #[pyo3(signature = (key, amount = 1))]
+            pub fn decr<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, amount: i64) -> $ri {
+                let k = $crate::client::py_helpers::extract_bytes_arg(key)?;
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_decrby(k, amount), direct, reply_int)
+            }
+            #[pyo3(signature = (cursor = 0, *, match_pattern = None, count = None))]
+            pub fn scan<'py>(&self, py: ::pyo3::Python<'py>, cursor: u64, match_pattern: Option<String>, count: Option<u64>) -> $rp {
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_scan(cursor, match_pattern, count), map_py(reply_scan), reply_scan)
+            }
+            #[pyo3(signature = (prefix, *, count = 200))]
+            pub fn scan_unlink_prefix<'py>(&self, py: ::pyo3::Python<'py>, prefix: &::pyo3::Bound<'_, ::pyo3::PyAny>, count: u64) -> $ri {
+                let p = $crate::client::py_helpers::extract_bytes_arg(prefix)?;
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_scan_unlink_prefix(p, count), direct, reply_int)
+            }
+            #[pyo3(signature = (*, asynchronous = false))]
+            pub fn flushdb<'py>(&self, py: ::pyo3::Python<'py>, asynchronous: bool) -> $rb {
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_flushdb(asynchronous), direct, reply_bool)
+            }
+            pub fn publish<'py>(&self, py: ::pyo3::Python<'py>, channel: String, message: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> $ri {
+                let m = $crate::client::py_helpers::extract_bytes_arg(message)?;
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_publish(channel, m), direct, reply_int)
+            }
+            #[pyo3(signature = (key, mapping, value = None))]
+            pub fn hset<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, mapping: &::pyo3::Bound<'_, ::pyo3::PyAny>, value: Option<&::pyo3::Bound<'_, ::pyo3::PyAny>>) -> $ri {
+                let (k, ps) = ($crate::client::py_helpers::extract_bytes_arg(key)?, $crate::client::py_helpers::extract_hset_pairs(py, mapping, value)?);
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_hset(k, ps), direct, reply_int)
+            }
+            pub fn hget<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, field: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> $rp {
+                let (k, f) = ($crate::client::py_helpers::extract_bytes_arg(key)?, $crate::client::py_helpers::extract_bytes_arg(field)?);
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_hget(k, f), map_py(reply_opt_bytes), reply_opt_bytes)
+            }
+            pub fn hgetall<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> $rp {
+                let k = $crate::client::py_helpers::extract_bytes_arg(key)?;
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_hgetall(k), map_py(reply_hgetall), reply_hgetall)
+            }
+            #[pyo3(signature = (key, *fields))]
+            pub fn hdel<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, fields: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> $ri {
+                let (k, fs) = ($crate::client::py_helpers::extract_bytes_arg(key)?, $crate::client::py_helpers::extract_varargs_bytes(fields)?);
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_hdel(k, fs), direct, reply_int)
+            }
+            #[pyo3(signature = (key, ttl_seconds, *fields, condition = None))]
+            pub fn hexpire<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, ttl_seconds: i64, fields: &::pyo3::Bound<'_, ::pyo3::PyAny>, condition: Option<String>) -> $rv {
+                self.dispatch_hash_expire(py, "HEXPIRE", key, ttl_seconds, fields, condition)
+            }
+            #[pyo3(signature = (key, ttl_ms, *fields, condition = None))]
+            pub fn hpexpire<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, ttl_ms: i64, fields: &::pyo3::Bound<'_, ::pyo3::PyAny>, condition: Option<String>) -> $rv {
+                self.dispatch_hash_expire(py, "HPEXPIRE", key, ttl_ms, fields, condition)
+            }
+            #[pyo3(signature = (key, unix_time_seconds, *fields, condition = None))]
+            pub fn hexpireat<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, unix_time_seconds: i64, fields: &::pyo3::Bound<'_, ::pyo3::PyAny>, condition: Option<String>) -> $rv {
+                self.dispatch_hash_expire(py, "HEXPIREAT", key, unix_time_seconds, fields, condition)
+            }
+            #[pyo3(signature = (key, unix_time_ms, *fields, condition = None))]
+            pub fn hpexpireat<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, unix_time_ms: i64, fields: &::pyo3::Bound<'_, ::pyo3::PyAny>, condition: Option<String>) -> $rv {
+                self.dispatch_hash_expire(py, "HPEXPIREAT", key, unix_time_ms, fields, condition)
+            }
+            #[pyo3(signature = (key, *fields))]
+            pub fn httl<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, fields: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> $rv {
+                self.dispatch_hash_query(py, "HTTL", key, fields, true)
+            }
+            #[pyo3(signature = (key, *fields))]
+            pub fn hpttl<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, fields: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> $rv {
+                self.dispatch_hash_query(py, "HPTTL", key, fields, true)
+            }
+            #[pyo3(signature = (key, *fields))]
+            pub fn hpersist<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, fields: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> $rv {
+                self.dispatch_hash_query(py, "HPERSIST", key, fields, false)
+            }
+            pub fn script_load<'py>(&self, py: ::pyo3::Python<'py>, script: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> $rs {
+                let s = $crate::client::py_helpers::extract_bytes_arg(script)?;
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_script_load(s), direct, reply_str)
+            }
+            #[pyo3(signature = (script, keys = None, args = None))]
+            pub fn eval<'py>(&self, py: ::pyo3::Python<'py>, script: &::pyo3::Bound<'_, ::pyo3::PyAny>, keys: Option<&::pyo3::Bound<'_, ::pyo3::PyAny>>, args: Option<&::pyo3::Bound<'_, ::pyo3::PyAny>>) -> $rp {
+                let (s, ks, av) = ($crate::client::py_helpers::extract_bytes_arg(script)?, $crate::py_commands::extract_optional_bytes_list(keys)?, $crate::py_commands::extract_optional_bytes_list(args)?);
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_eval(s, ks, av), map_py(reply_resp), reply_resp)
+            }
+            #[pyo3(signature = (sha1, keys = None, args = None, *, script = None))]
+            pub fn evalsha<'py>(&self, py: ::pyo3::Python<'py>, sha1: String, keys: Option<&::pyo3::Bound<'_, ::pyo3::PyAny>>, args: Option<&::pyo3::Bound<'_, ::pyo3::PyAny>>, script: Option<&::pyo3::Bound<'_, ::pyo3::PyAny>>) -> $rp {
+                let (ks, av, sc) = ($crate::py_commands::extract_optional_bytes_list(keys)?, $crate::py_commands::extract_optional_bytes_list(args)?, $crate::py_commands::extract_optional_bytes_arg(script)?);
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_evalsha(sha1, ks, av, sc), map_py(reply_resp), reply_resp)
+            }
+            #[pyo3(signature = (*args))]
+            pub fn execute_command<'py>(&self, py: ::pyo3::Python<'py>, args: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> $rp {
+                let cmd = $crate::py_commands::extract_command_args(py, args)?;
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_command(cmd), map_py(reply_resp), reply_resp)
+            }
+            #[pyo3(signature = (key, group, id = "0", *, mkstream = false))]
+            pub fn xgroup_create<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, group: String, id: &str, mkstream: bool) -> $rb {
+                let k = $crate::client::py_helpers::extract_bytes_arg(key)?;
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_xgroup_create(k, group, id.to_string(), mkstream, false), direct, reply_bool)
+            }
+            #[pyo3(signature = (key, fields, *, id = "*", maxlen = None, approximate = true, nomkstream = false))]
+            #[allow(clippy::too_many_arguments, reason = "Python XADD signature matches Valkey API")]
+            pub fn xadd<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, fields: &::pyo3::Bound<'_, ::pyo3::PyAny>, id: &str, maxlen: Option<u64>, approximate: bool, nomkstream: bool) -> $rs {
+                let (k, fs) = ($crate::client::py_helpers::extract_bytes_arg(key)?, $crate::client::py_helpers::extract_pairs_bytes(py, fields)?);
+                let opts = $crate::py_commands::XAddOptions { id: id.to_string(), maxlen, approximate, nomkstream };
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_xadd(k, fs, opts), bytes_to_str, reply_bytes_as_str)
+            }
+            #[pyo3(signature = (group, consumer, streams, *, count = None, block_ms = None, noack = false))]
+            #[allow(clippy::too_many_arguments, reason = "Python XREADGROUP signature matches Valkey API")]
+            pub fn xreadgroup<'py>(&self, py: ::pyo3::Python<'py>, group: String, consumer: String, streams: &::pyo3::Bound<'_, ::pyo3::PyAny>, count: Option<u64>, block_ms: Option<u64>, noack: bool) -> $rp {
+                let st = $crate::client::py_helpers::extract_streams_arg(streams)?;
+                let opts = $crate::py_commands::XReadGroupOptions { count, block_ms, noack };
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_xreadgroup(group, consumer, st, opts), map_py(reply_xreadgroup_decoded), reply_xreadgroup_decoded)
+            }
+            #[pyo3(signature = (key, group, *ids))]
+            pub fn xack<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, group: String, ids: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> $ri {
+                let (k, id_list) = ($crate::client::py_helpers::extract_bytes_arg(key)?, $crate::pubsub::extract_string_args(ids)?);
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_xack(k, group, id_list, false), direct, reply_int)
+            }
+            #[pyo3(signature = (key, group, consumer, min_idle_ms, start_id = "0-0", *, count = None, justid = false))]
+            #[allow(clippy::too_many_arguments, reason = "Python XAUTOCLAIM signature matches Valkey API")]
+            pub fn xautoclaim<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, group: String, consumer: String, min_idle_ms: u64, start_id: &str, count: Option<u64>, justid: bool) -> $rp {
+                let k = $crate::client::py_helpers::extract_bytes_arg(key)?;
+                let opts = $crate::py_commands::XAutoClaimOptions { min_idle_ms, start_id: start_id.to_string(), count, justid };
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_xautoclaim(k, group, consumer, opts), map_py(reply_xautoclaim_decoded), reply_xautoclaim_decoded)
+            }
+            #[pyo3(signature = (key, min = "-", max = "+", *, count = None))]
+            pub fn xrange<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, min: &str, max: &str, count: Option<u64>) -> $rp {
+                let k = $crate::client::py_helpers::extract_bytes_arg(key)?;
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_xrange(k, min.to_string(), max.to_string(), count), map_py(reply_xrange_decoded), reply_xrange_decoded)
+            }
+            #[pyo3(signature = (key, *ids))]
+            pub fn xdel<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, ids: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> $ri {
+                let (k, id_list) = ($crate::client::py_helpers::extract_bytes_arg(key)?, $crate::pubsub::extract_string_args(ids)?);
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_xdel(k, id_list, false), direct, reply_int)
+            }
+            #[pyo3(signature = (key, members, *, nx = false, xx = false, gt = false, lt = false, ch = false))]
+            #[allow(clippy::too_many_arguments, reason = "Python ZADD signature matches Valkey API")]
+            pub fn zadd<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, members: &::pyo3::Bound<'_, ::pyo3::PyAny>, nx: bool, xx: bool, gt: bool, lt: bool, ch: bool) -> $ri {
+                let (k, ms) = ($crate::client::py_helpers::extract_bytes_arg(key)?, $crate::client::py_helpers::extract_zadd_members(py, members)?);
+                let opts = $crate::py_commands::ZAddOptions { nx, xx, gt, lt, ch, allow_empty: false };
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_zadd(k, ms, opts), direct, reply_int)
+            }
+            #[pyo3(signature = (*, transaction = false))]
+            pub fn pipeline(&self, transaction: bool) -> $pipeline {
+                $pipeline::from_engine(::std::sync::Arc::clone(&self.engine), transaction)
+            }
+            pub fn listener(&self) -> $listener { $listener::from_engine(::std::sync::Arc::clone(&self.engine)) }
+            $($tail)*
+        }
+        impl $name {
+            fn dispatch_hash_expire<'py>(&self, py: ::pyo3::Python<'py>, cmd_name: &'static str, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, ttl_val: i64, fields: &::pyo3::Bound<'_, ::pyo3::PyAny>, condition: Option<String>) -> $rv {
+                let (k, fs) = ($crate::client::py_helpers::extract_bytes_arg(key)?, $crate::client::py_helpers::extract_varargs_bytes(fields)?);
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_hash_expire(cmd_name, k, ttl_val, fs, condition), direct, reply_int_list)
+            }
+            fn dispatch_hash_query<'py>(&self, py: ::pyo3::Python<'py>, cmd_name: &'static str, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, fields: &::pyo3::Bound<'_, ::pyo3::PyAny>, read_only: bool) -> $rv {
+                let (k, fs) = ($crate::client::py_helpers::extract_bytes_arg(key)?, $crate::client::py_helpers::extract_varargs_bytes(fields)?);
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_hash_field_query(cmd_name, k, fs, read_only), direct, reply_int_list)
+            }
+        }
+    };
+}
+
+/// Define `SyncValkeyClient` or `AsyncValkeyClient` PyO3 bindings sharing one command table.
+#[macro_export]
+macro_rules! define_valkey_client {
+    ($(#[$meta:meta])* sync, struct_name = $n:ident, module = $m:literal, config_ty = $c:ident, pipeline = $p:ident, listener = $l:ident, resolve_config = $r:path, { $($tail:tt)* }) => {
+        $crate::__define_valkey_client_impl!(
+            $(#[$meta])* mode = sync, struct_name = $n, module = $m, config_ty = $c, pipeline = $p, listener = $l, resolve_config = $r,
+            ret_bool = ::pyo3::PyResult<bool>, ret_i64 = ::pyo3::PyResult<i64>, ret_str = ::pyo3::PyResult<String>,
+            ret_vec_i64 = ::pyo3::PyResult<Vec<i64>>, ret_py = ::pyo3::PyResult<::pyo3::Py<::pyo3::PyAny>>, { $($tail)* }
+        );
+    };
+    ($(#[$meta:meta])* async, struct_name = $n:ident, module = $m:literal, config_ty = $c:ident, pipeline = $p:ident, listener = $l:ident, resolve_config = $r:path, { $($tail:tt)* }) => {
+        $crate::__define_valkey_client_impl!(
+            $(#[$meta])* mode = async, struct_name = $n, module = $m, config_ty = $c, pipeline = $p, listener = $l, resolve_config = $r,
+            ret_bool = ::pyo3::PyResult<::pyo3::Bound<'py, ::vertebra_db::py_async::TaskAwaitable>>,
+            ret_i64 = ::pyo3::PyResult<::pyo3::Bound<'py, ::vertebra_db::py_async::TaskAwaitable>>,
+            ret_str = ::pyo3::PyResult<::pyo3::Bound<'py, ::vertebra_db::py_async::TaskAwaitable>>,
+            ret_vec_i64 = ::pyo3::PyResult<::pyo3::Bound<'py, ::vertebra_db::py_async::TaskAwaitable>>,
+            ret_py = ::pyo3::PyResult<::pyo3::Bound<'py, ::vertebra_db::py_async::TaskAwaitable>>, { $($tail)* }
+        );
+    };
+}
+
+/// Define a typed Valkey pipeline (`SyncValkeyPipeline` or `AsyncValkeyPipeline`).
+#[macro_export]
+macro_rules! define_valkey_pipeline {
+    ($name:ident, module = $module:literal, { $($tail:tt)* }) => {
+        $crate::define_resp_pyclass! {
+            module = $module,
+            pub struct $name { inner: $crate::client::py_helpers::PipelineBuilder }
+        }
+        impl $name {
+            fn from_engine(engine: ::std::sync::Arc<$crate::client::RespEngine>, transaction: bool) -> Self {
+                Self { inner: $crate::client::py_helpers::PipelineBuilder::new(engine, transaction) }
+            }
+        }
+        #[::pyo3::prelude::pymethods]
+        impl $name {
+            #[getter]
+            pub fn transaction(&self) -> bool { self.inner.transaction }
+            pub fn __len__(&self) -> usize { self.inner.len() }
+            pub fn clear(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>) -> ::pyo3::Py<Self> { slf.borrow(py).inner.clear(); slf }
+            pub fn get(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> ::pyo3::PyResult<::pyo3::Py<Self>> { slf.borrow(py).inner.queue_get(key)?; Ok(slf) }
+            #[pyo3(signature = (key, value, *, px = None, ex = None, nx = false, xx = false))]
+            #[allow(clippy::too_many_arguments, reason = "Python SET signature matches Valkey pipeline API")]
+            pub fn set(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, value: &::pyo3::Bound<'_, ::pyo3::PyAny>, px: Option<i64>, ex: Option<i64>, nx: bool, xx: bool) -> ::pyo3::PyResult<::pyo3::Py<Self>> {
+                slf.borrow(py).inner.queue_set(py, key, value, px, ex, nx, xx)?; Ok(slf)
+            }
+            #[pyo3(signature = (*keys))]
+            pub fn delete(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, keys: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> ::pyo3::PyResult<::pyo3::Py<Self>> { slf.borrow(py).inner.queue_multi_key_int("DEL", keys, false)?; Ok(slf) }
+            #[pyo3(signature = (*keys))]
+            pub fn unlink(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, keys: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> ::pyo3::PyResult<::pyo3::Py<Self>> { slf.borrow(py).inner.queue_multi_key_int("UNLINK", keys, false)?; Ok(slf) }
+            #[pyo3(signature = (*keys))]
+            pub fn exists(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, keys: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> ::pyo3::PyResult<::pyo3::Py<Self>> { slf.borrow(py).inner.queue_multi_key_int("EXISTS", keys, true)?; Ok(slf) }
+            pub fn expire(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, seconds: i64) -> ::pyo3::PyResult<::pyo3::Py<Self>> { slf.borrow(py).inner.queue_expire_like("EXPIRE", key, seconds)?; Ok(slf) }
+            pub fn pexpire(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, ms: i64) -> ::pyo3::PyResult<::pyo3::Py<Self>> { slf.borrow(py).inner.queue_expire_like("PEXPIRE", key, ms)?; Ok(slf) }
+            pub fn ttl(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> ::pyo3::PyResult<::pyo3::Py<Self>> { slf.borrow(py).inner.queue_ttl_like("TTL", key)?; Ok(slf) }
+            pub fn pttl(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> ::pyo3::PyResult<::pyo3::Py<Self>> { slf.borrow(py).inner.queue_ttl_like("PTTL", key)?; Ok(slf) }
+            #[pyo3(signature = (key, amount = 1))]
+            pub fn incr(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, amount: i64) -> ::pyo3::PyResult<::pyo3::Py<Self>> { slf.borrow(py).inner.queue_incr_like("INCRBY", key, amount)?; Ok(slf) }
+            #[pyo3(signature = (key, amount = 1))]
+            pub fn decr(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, amount: i64) -> ::pyo3::PyResult<::pyo3::Py<Self>> { slf.borrow(py).inner.queue_incr_like("DECRBY", key, amount)?; Ok(slf) }
+            #[pyo3(signature = (key, mapping, value = None))]
+            pub fn hset(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, mapping: &::pyo3::Bound<'_, ::pyo3::PyAny>, value: Option<&::pyo3::Bound<'_, ::pyo3::PyAny>>) -> ::pyo3::PyResult<::pyo3::Py<Self>> {
+                slf.borrow(py).inner.queue_hset(py, key, mapping, value)?; Ok(slf)
+            }
+            pub fn hget(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, field: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> ::pyo3::PyResult<::pyo3::Py<Self>> { slf.borrow(py).inner.queue_hget(key, field)?; Ok(slf) }
+            pub fn hgetall(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> ::pyo3::PyResult<::pyo3::Py<Self>> { slf.borrow(py).inner.queue_hgetall(key)?; Ok(slf) }
+            #[pyo3(signature = (key, *fields))]
+            pub fn hdel(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, fields: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> ::pyo3::PyResult<::pyo3::Py<Self>> { slf.borrow(py).inner.queue_hdel(py, key, fields)?; Ok(slf) }
+            #[pyo3(signature = (key, ttl_seconds, *fields, condition = None))]
+            pub fn hexpire(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, ttl_seconds: i64, fields: &::pyo3::Bound<'_, ::pyo3::PyAny>, condition: Option<String>) -> ::pyo3::PyResult<::pyo3::Py<Self>> {
+                slf.borrow(py).inner.queue_hash_expire(py, "HEXPIRE", key, ttl_seconds, fields, condition)?; Ok(slf)
+            }
+            #[pyo3(signature = (key, ttl_ms, *fields, condition = None))]
+            pub fn hpexpire(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, ttl_ms: i64, fields: &::pyo3::Bound<'_, ::pyo3::PyAny>, condition: Option<String>) -> ::pyo3::PyResult<::pyo3::Py<Self>> {
+                slf.borrow(py).inner.queue_hash_expire(py, "HPEXPIRE", key, ttl_ms, fields, condition)?; Ok(slf)
+            }
+            #[pyo3(signature = (key, unix_time_seconds, *fields, condition = None))]
+            pub fn hexpireat(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, unix_time_seconds: i64, fields: &::pyo3::Bound<'_, ::pyo3::PyAny>, condition: Option<String>) -> ::pyo3::PyResult<::pyo3::Py<Self>> {
+                slf.borrow(py).inner.queue_hash_expire(py, "HEXPIREAT", key, unix_time_seconds, fields, condition)?; Ok(slf)
+            }
+            #[pyo3(signature = (key, unix_time_ms, *fields, condition = None))]
+            pub fn hpexpireat(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, unix_time_ms: i64, fields: &::pyo3::Bound<'_, ::pyo3::PyAny>, condition: Option<String>) -> ::pyo3::PyResult<::pyo3::Py<Self>> {
+                slf.borrow(py).inner.queue_hash_expire(py, "HPEXPIREAT", key, unix_time_ms, fields, condition)?; Ok(slf)
+            }
+            #[pyo3(signature = (key, *fields))]
+            pub fn httl(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, fields: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> ::pyo3::PyResult<::pyo3::Py<Self>> { slf.borrow(py).inner.queue_hash_query(py, "HTTL", key, fields, true)?; Ok(slf) }
+            #[pyo3(signature = (key, *fields))]
+            pub fn hpttl(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, fields: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> ::pyo3::PyResult<::pyo3::Py<Self>> { slf.borrow(py).inner.queue_hash_query(py, "HPTTL", key, fields, true)?; Ok(slf) }
+            #[pyo3(signature = (key, *fields))]
+            pub fn hpersist(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, fields: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> ::pyo3::PyResult<::pyo3::Py<Self>> { slf.borrow(py).inner.queue_hash_query(py, "HPERSIST", key, fields, false)?; Ok(slf) }
+            pub fn publish(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, channel: String, message: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> ::pyo3::PyResult<::pyo3::Py<Self>> { slf.borrow(py).inner.queue_publish(channel, message)?; Ok(slf) }
+            #[pyo3(signature = (key, fields, *, id = "*", maxlen = None, approximate = true, nomkstream = false))]
+            #[allow(clippy::too_many_arguments, reason = "Python XADD signature matches Valkey pipeline API")]
+            pub fn xadd(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, fields: &::pyo3::Bound<'_, ::pyo3::PyAny>, id: &str, maxlen: Option<u64>, approximate: bool, nomkstream: bool) -> ::pyo3::PyResult<::pyo3::Py<Self>> {
+                slf.borrow(py).inner.queue_xadd(py, key, fields, id, maxlen, approximate, nomkstream)?; Ok(slf)
+            }
+            #[pyo3(signature = (key, group, *ids))]
+            pub fn xack(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, group: String, ids: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> ::pyo3::PyResult<::pyo3::Py<Self>> { slf.borrow(py).inner.queue_xack(py, key, group, ids)?; Ok(slf) }
+            #[pyo3(signature = (key, *ids))]
+            pub fn xdel(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, ids: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> ::pyo3::PyResult<::pyo3::Py<Self>> { slf.borrow(py).inner.queue_xdel(py, key, ids)?; Ok(slf) }
+            #[pyo3(signature = (key, members, *, nx = false, xx = false, gt = false, lt = false, ch = false))]
+            #[allow(clippy::too_many_arguments, reason = "Python ZADD signature matches Valkey pipeline API")]
+            pub fn zadd(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, members: &::pyo3::Bound<'_, ::pyo3::PyAny>, nx: bool, xx: bool, gt: bool, lt: bool, ch: bool) -> ::pyo3::PyResult<::pyo3::Py<Self>> {
+                slf.borrow(py).inner.queue_zadd(py, key, members, nx, xx, gt, lt, ch)?; Ok(slf)
+            }
+            #[pyo3(signature = (script, keys = None, args = None))]
+            pub fn eval(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, script: &::pyo3::Bound<'_, ::pyo3::PyAny>, keys: Option<&::pyo3::Bound<'_, ::pyo3::PyAny>>, args: Option<&::pyo3::Bound<'_, ::pyo3::PyAny>>) -> ::pyo3::PyResult<::pyo3::Py<Self>> {
+                slf.borrow(py).inner.queue_eval(script, keys, args)?; Ok(slf)
+            }
+            #[pyo3(signature = (sha1, keys = None, args = None))]
+            pub fn evalsha(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, sha1: String, keys: Option<&::pyo3::Bound<'_, ::pyo3::PyAny>>, args: Option<&::pyo3::Bound<'_, ::pyo3::PyAny>>) -> ::pyo3::PyResult<::pyo3::Py<Self>> {
+                slf.borrow(py).inner.queue_evalsha(sha1, keys, args)?; Ok(slf)
+            }
+            #[pyo3(signature = (*args))]
+            pub fn execute_command(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, args: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> ::pyo3::PyResult<::pyo3::Py<Self>> { slf.borrow(py).inner.queue_execute_command(py, args)?; Ok(slf) }
+            $($tail)*
+        }
+    };
 }
 
 #[cfg(test)]

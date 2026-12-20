@@ -160,6 +160,8 @@ pub struct RespConnection {
     pub(crate) resp2_redirect_alive: Option<Arc<AtomicBool>>,
 }
 
+const MAX_RETAINED_WRITE_BUF_CAPACITY: usize = 64 * 1024;
+
 impl RespConnection {
     /// Wrap a freshly connected stream and perform `HELLO 3` / `CLIENT CAPA redirect` handshake.
     pub async fn establish(
@@ -338,24 +340,36 @@ impl RespConnection {
         Ok(())
     }
 
+    fn reset_write_buf(&mut self) {
+        self.write_buf.clear();
+        if self.write_buf.capacity() > MAX_RETAINED_WRITE_BUF_CAPACITY {
+            self.write_buf = BytesMut::with_capacity(4096);
+        }
+    }
+
+    async fn flush_write_buf(&mut self, timeout_label: &str) -> Result<(), RespError> {
+        let write_timeout = self.command_timeout;
+        let write_res = tokio::time::timeout(write_timeout, async {
+            self.stream.write_all(&self.write_buf).await?;
+            self.stream.flush().await
+        })
+        .await;
+        self.reset_write_buf();
+        match write_res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(RespError::from(e)),
+            Err(_) => Err(RespError::connection(format!(
+                "{timeout_label} timed out after {} ms",
+                write_timeout.as_millis()
+            ))),
+        }
+    }
+
     /// Execute one command and return the validated [`RespValue`] reply.
     pub async fn execute_single(&mut self, args: &[Vec<u8>]) -> Result<RespValue, RespError> {
         self.write_buf.clear();
         encode_owned_command(&mut self.write_buf, args);
-        let write_timeout = self.command_timeout;
-        let bytes_to_send = self.write_buf.split().freeze();
-        tokio::time::timeout(write_timeout, async {
-            self.stream.write_all(&bytes_to_send).await?;
-            self.stream.flush().await
-        })
-        .await
-        .map_err(|_| {
-            RespError::connection(format!(
-                "RESP write timed out after {} ms",
-                write_timeout.as_millis()
-            ))
-        })?
-        .map_err(RespError::from)?;
+        self.flush_write_buf("RESP write").await?;
 
         let read_timeout = self.effective_read_timeout(args);
         let reply = self.read_reply_with_timeout(read_timeout).await?;
@@ -374,20 +388,7 @@ impl RespConnection {
         for cmd in cmds {
             encode_owned_command(&mut self.write_buf, cmd);
         }
-        let payload = self.write_buf.split().freeze();
-        let timeout = self.command_timeout;
-        tokio::time::timeout(timeout, async {
-            self.stream.write_all(&payload).await?;
-            self.stream.flush().await
-        })
-        .await
-        .map_err(|_| {
-            RespError::connection(format!(
-                "RESP batch write timed out after {} ms",
-                timeout.as_millis()
-            ))
-        })?
-        .map_err(RespError::from)?;
+        self.flush_write_buf("RESP batch write").await?;
 
         let mut replies = Vec::with_capacity(cmds.len());
         for cmd in cmds {
@@ -508,6 +509,28 @@ impl RespConnection {
                 Some(Err(e)) => return Err(RespError::from(e)),
                 None => break,
             }
+        }
+        Ok(())
+    }
+
+    /// Await incoming bytes on an idle RESP3 tracking connection and apply `>invalidate` pushes.
+    pub(crate) async fn read_and_apply_tracking_push(
+        &mut self,
+        cache: &TrackingCache,
+    ) -> Result<(), RespError> {
+        while let Some(frame) = try_decode_frame(&mut self.read_buf)? {
+            let _ = cache.handle_push_frame(&frame);
+        }
+        let mut scratch = [0u8; 4096];
+        let n = self.stream.read(&mut scratch).await?;
+        if n == 0 {
+            return Err(RespError::connection(
+                "RESP tracked connection closed by peer",
+            ));
+        }
+        self.read_buf.put_slice(&scratch[..n]);
+        while let Some(frame) = try_decode_frame(&mut self.read_buf)? {
+            let _ = cache.handle_push_frame(&frame);
         }
         Ok(())
     }
