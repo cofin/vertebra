@@ -2361,3 +2361,338 @@ def test_custom_path_converter_rejects_invalid_regex_eagerly() -> None:
     app = Vertebra()
     with pytest.raises(re.error):
         app.register_param_type("broken", str, regex="[unclosed")
+
+
+def test_precompiled_body_decoders_avoid_per_request_get_type_hints(monkeypatch: pytest.MonkeyPatch) -> None:
+    """JSON Struct and multipart model body decoders invoke zero get_type_hints calls after compile_request_params."""
+    import typing
+
+    from vertebra import UploadFile
+    from vertebra.framework.params import _multipart as multipart_mod
+
+    class UploadModel(msgspec.Struct, frozen=True):
+        title: str
+        count: int
+        doc: UploadFile
+
+    json_decl = extract_param_declaration("payload", JSONBody[ItemPayload])
+    mp_decl = extract_param_declaration("payload", MultipartBody[UploadModel])
+    assert json_decl is not None
+    assert mp_decl is not None
+
+    json_compiled = compile_request_params([json_decl])
+    mp_compiled = compile_request_params([mp_decl])
+
+    assert json_compiled._is_multipart_target is False
+    assert json_compiled._is_static_multipart_media is False
+    assert json_compiled._allows_none_body is False
+    assert json_compiled._body_decoder is not None
+
+    assert mp_compiled._is_multipart_target is True
+    assert mp_compiled._is_static_multipart_media is True
+    assert mp_compiled._allows_none_body is False
+    assert mp_compiled._body_decoder is not None
+
+    calls = 0
+    real_get_type_hints = typing.get_type_hints
+
+    def _spy_get_type_hints(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return real_get_type_hints(*args, **kwargs)
+
+    monkeypatch.setattr(typing, "get_type_hints", _spy_get_type_hints)
+    monkeypatch.setattr(multipart_mod, "get_type_hints", _spy_get_type_hints)
+
+    json_body = msgspec.json.encode({"name": "gear", "quantity": 5})
+    boundary = "----ZeroHintsBoundary"
+    mp_body = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="title"\r\n\r\n'
+        "spec\r\n"
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="count"\r\n\r\n'
+        "3\r\n"
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="doc"; filename="a.txt"\r\n'
+        "Content-Type: text/plain\r\n\r\n"
+        "ok\r\n"
+        f"--{boundary}--\r\n"
+    ).encode()
+
+    for _ in range(100):
+        json_req = _make_request(body=json_body)
+        assert json_compiled.extract_and_validate(json_req)[("body", "body")] == ItemPayload(name="gear", quantity=5)
+
+        mp_req = _make_request(
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            body=mp_body,
+        )
+        decoded = mp_compiled.extract_and_validate(mp_req)[("body", "body")]
+        assert decoded.title == "spec"
+        assert decoded.count == 3
+        assert decoded.doc.filename == "a.txt"
+
+    assert calls == 0
+
+
+@pytest.mark.parametrize(
+    ("annotation", "headers", "body", "max_ct_lookups"),
+    [
+        (RawBody, {"Content-Type": "application/octet-stream"}, b"abc", 0),
+        (RequestBody[bytes], {"Content-Type": "application/octet-stream"}, b"abc", 0),
+        (RequestBody[bytearray], {"Content-Type": "application/octet-stream"}, b"abc", 0),
+        (RequestBody[memoryview], {"Content-Type": "application/octet-stream"}, b"abc", 0),
+        (JSONBody[ItemPayload], {"Content-Type": "application/json"}, b'{"name":"a","quantity":1}', 0),
+        (
+            MsgPackBody[ItemPayload],
+            {"Content-Type": "application/x-msgpack"},
+            msgspec.msgpack.encode({"name": "a", "quantity": 1}),
+            0,
+        ),
+        (RequestBody[ItemPayload], {"Content-Type": "application/json"}, b'{"name":"a","quantity":1}', 1),
+        (
+            Annotated[ItemPayload, Body(media_type="application/json", multipart_form_part_limit=4)],
+            {"Content-Type": "application/json"},
+            b'{"name":"a","quantity":1}',
+            1,
+        ),
+    ],
+    ids=[
+        "raw_body",
+        "bytes",
+        "bytearray",
+        "memoryview",
+        "static_json",
+        "static_msgpack",
+        "dynamic_request_body",
+        "dynamic_part_limit",
+    ],
+)
+def test_decode_body_content_type_lookup_budget(
+    annotation: Any,
+    headers: dict[str, str],
+    body: bytes,
+    max_ct_lookups: int,
+) -> None:
+    """_decode_body skips Content-Type lookups on raw/static bodies and looks up at most once on dynamic media."""
+
+    class _BodyRequestDouble:
+        def __init__(self, raw_body: bytes, header_double: _CountingHeaders) -> None:
+            self.body_view = memoryview(raw_body)
+            self.body = raw_body
+            self.headers = header_double
+            self.path_params: dict[str, str] = {}
+            self.query = ""
+
+    decl = extract_param_declaration("payload", annotation)
+    assert decl is not None
+    compiled = compile_request_params([decl])
+
+    counting_headers = _CountingHeaders(headers)
+    req = cast("Request", _BodyRequestDouble(body, counting_headers))
+    result = compiled.extract_and_validate(req)[("body", "body")]
+    assert result is not None
+    assert counting_headers.get_calls <= max_ct_lookups
+
+
+@pytest.mark.parametrize(
+    ("location_marker", "param_name", "scalar_type", "valid_raw", "expected_val", "invalid_raw"),
+    [
+        (FromPath, "item_id", str, "alpha", "alpha", 123),
+        (FromPath, "item_id", int, "42", 42, "not-int"),
+        (FromPath, "item_id", int, "-7", -7, "007"),
+        (FromPath, "item_id", float, "3.5", 3.5, "bad-float"),
+        (FromPath, "item_id", bool, "true", True, "yes"),
+        (FromQuery, "q", str, "hello", "hello", None),
+        (FromQuery, "q", int, "10", 10, " 10 "),
+        (FromQuery, "q", float, "1e2", 100.0, "+1.5"),
+        (FromQuery, "q", bool, "False", False, "nope"),
+        (FromQuery, "q", bool, "1", True, "2"),
+        (FromHeader, "x_val", str, "tok", "tok", None),
+        (FromHeader, "x_val", int, "0", 0, "1_000"),
+        (FromHeader, "x_val", float, "-0.25", -0.25, "abc"),
+        (FromHeader, "x_val", bool, "0", False, "maybe"),
+    ],
+)
+def test_scalar_positional_extractor_parity_with_extract_and_validate(
+    location_marker: Any,
+    param_name: str,
+    scalar_type: type[Any],
+    valid_raw: str,
+    expected_val: Any,
+    invalid_raw: Any,
+) -> None:
+    """Specialized scalar positional extractor matches extract_and_validate for valid, missing, default, and invalid inputs."""
+    path_names = {param_name} if location_marker is FromPath else frozenset()
+    decl = extract_param_declaration(param_name, cast("Any", location_marker)[scalar_type], path_param_names=path_names)
+    assert decl is not None
+    compiled = compile_request_params([decl])
+    pos = compiled.compile_positional_extractor((decl.param_key,))
+    assert pos is not None
+
+    if location_marker is FromPath:
+        valid_req = _make_request(path_params={param_name: valid_raw})
+        assert compiled.extract_and_validate(valid_req)[decl.param_key] == expected_val
+        assert pos(valid_req, {}) == (expected_val,)
+        assert pos(_make_request(), {param_name: expected_val}) == (expected_val,)
+    elif location_marker is FromQuery:
+        valid_req = _make_request(query=f"{param_name}={valid_raw}")
+        assert compiled.extract_and_validate(valid_req)[decl.param_key] == expected_val
+        assert pos(valid_req, {}) == (expected_val,)
+    else:
+        wire_header = param_name.replace("_", "-")
+        valid_req = _make_request(headers={wire_header: valid_raw})
+        assert compiled.extract_and_validate(valid_req)[decl.param_key] == expected_val
+        assert pos(valid_req, {}) == (expected_val,)
+
+    empty_req = _make_request()
+    with pytest.raises(ParamValidationError) as exc_dict_missing:
+        compiled.extract_and_validate(empty_req)
+    with pytest.raises(ParamValidationError) as exc_pos_missing:
+        pos(empty_req, {})
+    assert exc_pos_missing.value.status_code == exc_dict_missing.value.status_code == 400
+    assert exc_pos_missing.value.errors == exc_dict_missing.value.errors
+
+    if invalid_raw is not None:
+        if location_marker is FromPath:
+            bad_req = _make_request()
+            bad_path: dict[str, Any] = {param_name: invalid_raw}
+            with pytest.raises(ParamValidationError) as exc_dict_bad:
+                compiled.extract_and_validate(bad_req, path_map=bad_path)
+            with pytest.raises(ParamValidationError) as exc_pos_bad:
+                pos(bad_req, bad_path)
+        elif location_marker is FromQuery:
+            bad_req = _make_request(query=f"{param_name}={invalid_raw}")
+            with pytest.raises(ParamValidationError) as exc_dict_bad:
+                compiled.extract_and_validate(bad_req)
+            with pytest.raises(ParamValidationError) as exc_pos_bad:
+                pos(bad_req, {})
+        else:
+            wire_header = param_name.replace("_", "-")
+            bad_req = _make_request(headers={wire_header: str(invalid_raw)})
+            with pytest.raises(ParamValidationError) as exc_dict_bad:
+                compiled.extract_and_validate(bad_req)
+            with pytest.raises(ParamValidationError) as exc_pos_bad:
+                pos(bad_req, {})
+        assert exc_pos_bad.value.status_code == exc_dict_bad.value.status_code == 400
+        assert exc_pos_bad.value.errors == exc_dict_bad.value.errors
+
+    default_decl = extract_param_declaration(
+        param_name,
+        cast("Any", location_marker)[scalar_type],
+        has_default=True,
+        default=expected_val,
+        path_param_names=path_names,
+    )
+    assert default_decl is not None
+    default_compiled = compile_request_params([default_decl])
+    default_pos = default_compiled.compile_positional_extractor((default_decl.param_key,))
+    assert default_pos is not None
+    assert default_compiled.extract_and_validate(empty_req)[default_decl.param_key] == expected_val
+    assert default_pos(empty_req, {}) == (expected_val,)
+
+
+def test_header_get_last_vs_get_all_fallback_and_sequence_headers() -> None:
+    """Scalar FromHeader prefers get_last(), falls back to get_all()[-1], and sequence headers keep get_all()."""
+
+    class _GetLastHeaders(_CountingHeaders):
+        def __init__(self, pairs: Sequence[tuple[str, str]]) -> None:
+            super().__init__(pairs)
+            self.get_last_calls = 0
+
+        def get_last(self, key: str) -> str | None:
+            self.get_last_calls += 1
+            target = key.lower()
+            found: str | None = None
+            for k, v in self._pairs:
+                if k == target:
+                    found = v
+            return found
+
+    scalar_decl = extract_param_declaration("x_token", FromHeader[str])
+    assert scalar_decl is not None
+    scalar_compiled = compile_request_params([scalar_decl])
+    scalar_pos = scalar_compiled.compile_positional_extractor((scalar_decl.param_key,))
+    assert scalar_pos is not None
+
+    pairs = [("X-Token", "first"), ("x-token", "last")]
+
+    gl_dict = _GetLastHeaders(pairs)
+    assert scalar_compiled.extract_and_validate(cast("Request", _HeaderOnlyRequest(gl_dict))) == {
+        ("header", "x-token"): "last",
+    }
+    assert gl_dict.get_last_calls == 1
+    assert gl_dict.get_all_calls == 0
+
+    gl_pos = _GetLastHeaders(pairs)
+    assert scalar_pos(cast("Request", _HeaderOnlyRequest(gl_pos)), {}) == ("last",)
+    assert gl_pos.get_last_calls == 1
+    assert gl_pos.get_all_calls == 0
+
+    fallback_dict = _CountingHeaders(pairs)
+    assert scalar_compiled.extract_and_validate(cast("Request", _HeaderOnlyRequest(fallback_dict))) == {
+        ("header", "x-token"): "last",
+    }
+    assert fallback_dict.get_all_calls == 1
+
+    fallback_pos = _CountingHeaders(pairs)
+    assert scalar_pos(cast("Request", _HeaderOnlyRequest(fallback_pos)), {}) == ("last",)
+    assert fallback_pos.get_all_calls == 1
+
+    seq_decl = extract_param_declaration("x_tag", FromHeader[list[str]])
+    assert seq_decl is not None
+    seq_compiled = compile_request_params([seq_decl])
+    seq_pos = seq_compiled.compile_positional_extractor((seq_decl.param_key,))
+    assert seq_pos is not None
+
+    seq_pairs = [("X-Tag", "a"), ("x-tag", "b")]
+    seq_gl_dict = _GetLastHeaders(seq_pairs)
+    assert seq_compiled.extract_and_validate(cast("Request", _HeaderOnlyRequest(seq_gl_dict))) == {
+        ("header", "x-tag"): ["a", "b"],
+    }
+    assert seq_gl_dict.get_all_calls == 1
+    assert seq_gl_dict.get_last_calls == 0
+
+    seq_gl_pos = _GetLastHeaders(seq_pairs)
+    assert seq_pos(cast("Request", _HeaderOnlyRequest(seq_gl_pos)), {}) == (["a", "b"],)
+    assert seq_gl_pos.get_all_calls == 1
+    assert seq_gl_pos.get_last_calls == 0
+
+    native_req = _make_request(headers=seq_pairs)
+    assert seq_compiled.extract_and_validate(native_req) == {("header", "x-tag"): ["a", "b"]}
+    assert seq_pos(native_req, {}) == (["a", "b"],)
+
+
+def test_empty_body_missing_boundary_multipart_still_fails_with_400() -> None:
+    """Empty body with multipart/form-data missing boundary raises 400 even when target allows None or has default."""
+    from vertebra import UploadFile
+
+    opt_decl = extract_param_declaration("file", cast("Any", MultipartBody)[UploadFile | None])
+    factory_decl = extract_param_declaration(
+        "files",
+        MultipartBody[list[UploadFile]],
+        has_default=True,
+        default_factory=list,
+    )
+    assert opt_decl is not None
+    assert factory_decl is not None
+
+    opt_compiled = compile_request_params([opt_decl])
+    factory_compiled = compile_request_params([factory_decl])
+
+    bad_req = _make_request(headers={"Content-Type": "multipart/form-data"}, body=b"")
+    with pytest.raises(ParamValidationError) as opt_exc:
+        opt_compiled.extract_and_validate(bad_req)
+    assert opt_exc.value.status_code == 400
+
+    with pytest.raises(ParamValidationError) as factory_exc:
+        factory_compiled.extract_and_validate(bad_req)
+    assert factory_exc.value.status_code == 400
+
+    empty_no_ct = _make_request(body=b"")
+    assert opt_compiled.extract_and_validate(empty_no_ct)[("body", "body")] is None
+    first_default = factory_compiled.extract_and_validate(empty_no_ct)[("body", "body")]
+    second_default = factory_compiled.extract_and_validate(empty_no_ct)[("body", "body")]
+    assert first_default == []
+    assert first_default is not second_default

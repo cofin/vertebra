@@ -2,8 +2,9 @@
 
 import functools
 import re
+import types
 from collections.abc import Sequence
-from typing import Annotated, Any, Final, Literal, NewType, TypeVar
+from typing import Annotated, Any, Final, Literal, NewType, TypeAliasType, TypeVar, Union, get_args, get_origin
 
 import msgspec
 
@@ -11,6 +12,7 @@ from vertebra.typing import Empty, VertebraError
 from vertebra.utils.serializers.pydantic import get_pydantic_type_adapter, get_pydantic_validator
 
 __all__ = (
+    "_SEQUENCE_ORIGINS",
     "Body",
     "BodyKwarg",
     "CookieParameter",
@@ -34,11 +36,15 @@ __all__ = (
     "RequestBody",
     "SkipValidation",
     "URLEncodedBody",
+    "_allows_none",
+    "_build_body_validation_error",
     "_constraint_signature",
     "_extract_pydantic_validation_entries",
     "_format_pydantic_loc",
+    "_is_sequence_type",
     "_parse_msgspec_error",
     "_pydantic_dec_hook",
+    "_strip_wrappers",
 )
 
 type ParameterLocation = Literal["path", "query", "header", "cookie", "body"]
@@ -314,6 +320,7 @@ SkipValidation = Annotated[_T, _SkipValidation()]
 
 _DEFAULT_BODY_MEDIA_TYPE: Final[str] = "application/json"
 _PARAM_LOCATIONS: Final[frozenset[str]] = frozenset({"path", "query", "header", "cookie"})
+_SEQUENCE_ORIGINS: Final[frozenset[Any]] = frozenset({list, tuple, set, frozenset, Sequence})
 _CONSTRAINT_FIELDS: Final[tuple[str, ...]] = (
     "ge",
     "gt",
@@ -421,3 +428,71 @@ def _pydantic_dec_hook(target_type: type[Any], obj: Any) -> Any:
         return get_pydantic_type_adapter(target_type).validate_python(obj, strict=False)
     msg = f"Objects of type {target_type!r} are not supported"
     raise NotImplementedError(msg)
+
+
+def _strip_wrappers(annotation: Any) -> Any:
+    """Unwrap outer ``Annotated``, ``NewType``, and ``TypeAliasType`` layers."""
+    cursor = annotation
+    seen: set[int] = set()
+    while True:
+        obj_id = id(cursor)
+        if obj_id in seen:
+            return cursor
+        seen.add(obj_id)
+        if isinstance(cursor, NewType):
+            cursor = cursor.__supertype__
+            continue
+        if isinstance(cursor, TypeAliasType):
+            cursor = cursor.__value__
+            continue
+        if get_origin(cursor) is Annotated:
+            args = get_args(cursor)
+            if not args:
+                return cursor
+            cursor = args[0]
+            continue
+        return cursor
+
+
+def _allows_none(annotation: Any) -> bool:
+    """Return True when annotation is NoneType, Any, or a union including NoneType."""
+    stripped = _strip_wrappers(annotation)
+    if stripped is Any or stripped is type(None):
+        return True
+    origin = get_origin(stripped)
+    if origin in (Union, types.UnionType):
+        return any(_allows_none(arg) for arg in get_args(stripped))
+    return False
+
+
+def _is_sequence_type(annotation: Any) -> bool:
+    """Return True when annotation (or its non-None union arm) is a sequence collection type."""
+    stripped = _strip_wrappers(annotation)
+    origin = get_origin(stripped)
+    if origin in (Union, types.UnionType):
+        return any(_is_sequence_type(arg) for arg in get_args(stripped) if _strip_wrappers(arg) is not type(None))
+    return origin in _SEQUENCE_ORIGINS
+
+
+def _build_body_validation_error(exc: BaseException) -> ParamValidationError:
+    """Convert a msgspec, Pydantic, or decoding exception into a body ``ParamValidationError``."""
+    pydantic_entries = _extract_pydantic_validation_entries(exc, source="body")
+    if pydantic_entries:
+        return ParamValidationError(
+            pydantic_entries[0]["message"],
+            errors=pydantic_entries,
+            status_code=400,
+        )
+    raw_message = str(exc)
+    if isinstance(exc, msgspec.ValidationError):
+        clean_message, key = _parse_msgspec_error(raw_message)
+    else:
+        clean_message, key = raw_message, None
+    entry: dict[str, Any] = {"message": clean_message, "source": "body"}
+    if key is not None:
+        entry["key"] = key
+    return ParamValidationError(
+        clean_message,
+        errors=(entry,),
+        status_code=400,
+    )
