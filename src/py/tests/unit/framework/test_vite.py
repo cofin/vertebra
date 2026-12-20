@@ -442,9 +442,10 @@ def test_vite_dev_server_drains_large_stdout_and_stderr_without_deadlock(
     finally:
         server.stop()
 
-    assert not server.is_running
-    assert server._stdout_thread is None
-    assert server._stderr_thread is None
+    stopped: DevServerProcess = server
+    assert not stopped.is_running
+    assert stopped._stdout_thread is None
+    assert stopped._stderr_thread is None
     assert len(server.stdout_lines) <= 100
     assert len(server.stderr_lines) <= 100
     assert any(line.startswith("stdout-line-159:") for line in server.stdout_lines)

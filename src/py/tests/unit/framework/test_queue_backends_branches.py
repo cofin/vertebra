@@ -35,7 +35,6 @@ from vertebra.framework.queues.backends.sql import (
 )
 from vertebra.framework.queues.backends.sqlite import (
     SQLiteQueueBackend,
-    _deserialize_result,
     _resolve_sqlite_config,
     _serialize_result,
 )
@@ -81,14 +80,16 @@ def _make_envelope(
     )
 
 
-class _DummySqlBackend(_SqlQueueBackendBase):
+class _DummySqlBackend(_SqlQueueBackendBase[Any, Any]):
     """Concrete _SqlQueueBackendBase subclass for exercising fallback store seams."""
 
     def __init__(self, *, store: Any = None, sync_store: Any = None, config: QueueConfig | None = None) -> None:
-        self._config = config or QueueConfig(poll_interval_seconds=0.001, visibility_timeout_seconds=10.0)
+        self._init_base(config or QueueConfig(poll_interval_seconds=0.001, visibility_timeout_seconds=10.0))
         self._claim_id = "worker-test"
         self._store = store
         self._sync_store = sync_store
+        self._owns_store = store is not None
+        self._owns_sync_store = sync_store is not None
 
 
 class _MinimalFallbackSqlStore:
@@ -569,8 +570,8 @@ async def test_sqlite_and_duckdb_queue_backend_branches(tmp_path: Path) -> None:
     assert _serialize_result(b"raw") == b"raw"
     assert _serialize_result(bytearray(b"ba")) == b"ba"
     assert _serialize_result(memoryview(b"mv")) == b"mv"
-    assert _deserialize_result(b'{"k": 1}') == {"k": 1}
-    assert _deserialize_result(b"\xff\x00") == b"\xff\x00"
+    assert decode_queue_result(b'{"k": 1}') == {"k": 1}
+    assert decode_queue_result(b"\xff\x00") == b"\xff\x00"
 
     sq_backend = SQLiteQueueBackend.from_settings(
         QueueConfig(backend_url="sqlite:///:memory:", visibility_timeout_seconds=1.0),

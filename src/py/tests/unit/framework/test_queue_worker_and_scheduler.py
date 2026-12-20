@@ -1271,7 +1271,7 @@ async def test_worker_runner_cancels_running_task_on_store_request_cancel(tmp_pa
             await runner_task
 
         task_row = await backend.get_task(env.task_id)
-        assert task_row is not None
+        assert isinstance(task_row, dict)
         assert task_row["status"] == "cancelled"
     finally:
         await runner.stop()

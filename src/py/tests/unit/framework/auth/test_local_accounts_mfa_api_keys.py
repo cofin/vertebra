@@ -1508,7 +1508,7 @@ async def test_buffered_api_key_usage_flush_concurrency_failure_and_observe_race
     await entered.wait()
     gate.set()
     results = await asyncio.gather(first_flush, second_flush)
-    assert results == [0, 1]
+    assert list(results) == [0, 1]
     assert recorded == [("k-race", t0)]
     assert usage.pending_count == 0
 

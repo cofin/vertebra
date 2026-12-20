@@ -1313,7 +1313,7 @@ async def test_compression_middleware_skips_body_copy_on_noop_paths() -> None:
         return small_resp
 
     req = Request.from_parts("GET", "/small", headers=[("accept-encoding", "gzip")])
-    assert await mw(req, return_small) is small_resp
+    assert cast("object", await mw(req, return_small)) is small_resp
     assert small_body.copied is False
 
     excluded_body = _NoCopyBody(1024)
@@ -1323,7 +1323,7 @@ async def test_compression_middleware_skips_body_copy_on_noop_paths() -> None:
         return excluded_resp
 
     excl_req = Request.from_parts("GET", "/excluded", headers=[("accept-encoding", "gzip")])
-    assert await mw(excl_req, return_excluded) is excluded_resp
+    assert cast("object", await mw(excl_req, return_excluded)) is excluded_resp
     assert excluded_body.copied is False
 
     unaccepted_body = _NoCopyBody(1024)
@@ -1333,7 +1333,7 @@ async def test_compression_middleware_skips_body_copy_on_noop_paths() -> None:
         return unaccepted_resp
 
     no_enc_req = Request.from_parts("GET", "/big", headers=[("accept-encoding", "identity")])
-    assert await mw(no_enc_req, return_unaccepted) is unaccepted_resp
+    assert cast("object", await mw(no_enc_req, return_unaccepted)) is unaccepted_resp
     assert unaccepted_body.copied is False
     assert unaccepted_resp.set_headers == [("vary", "Accept-Encoding")]
 

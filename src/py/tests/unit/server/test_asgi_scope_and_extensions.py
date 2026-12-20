@@ -577,7 +577,7 @@ async def test_asgi_scope_wsgi_environ_and_protocol_cyclic_gc_over_freelist() ->
     for idx in range(140):
         node_s = _CycleNode()
         scope = AsgiScope.from_parts(method="GET", path=f"/s/{idx}")
-        scope["state"]["node"] = node_s
+        cast("dict[str, Any]", scope["state"])["node"] = node_s
         scope["extra_node"] = node_s
         node_s.owner = scope
         scope_refs.append(weakref.ref(node_s))
@@ -593,7 +593,7 @@ async def test_asgi_scope_wsgi_environ_and_protocol_cyclic_gc_over_freelist() ->
         node_p = _CycleNode()
         proto = AsgiProtocol(b"", request_id=9000 + idx)
         await proto.receive()
-        disconnect_fut = proto.receive()
+        disconnect_fut = cast("Any", proto.receive())
         disconnect_fut.add_done_callback(lambda _fut, p=proto, n=node_p: (p, n))
         node_p.owner = proto
         protocol_refs.append(weakref.ref(node_p))

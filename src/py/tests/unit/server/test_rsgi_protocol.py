@@ -756,7 +756,7 @@ async def test_rsgi_http_protocol_cyclic_gc_over_freelist() -> None:
     for idx in range(140):
         node = _CycleNode()
         proto = RsgiHttpProtocol(body=b"", request_id=12_000 + idx)
-        disconnect_fut = proto.client_disconnect()
+        disconnect_fut = cast("Any", proto.client_disconnect())
         disconnect_fut.add_done_callback(lambda _fut, p=proto, n=node: (p, n))
         node.owner = proto
         refs.append(weakref.ref(node))

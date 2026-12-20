@@ -623,15 +623,17 @@ async def test_sidecar_ssr_clients_reuse_pooled_http_client_and_close_on_stop() 
         sync_client = _make_sidecar_client(port=port)
         sync_client._sync_http = None
         r1 = sync_client.render({"component": "Home"})
-        pool_ref = sync_client._sync_http
+        rendered_sync: SyncSidecarSSRClient = sync_client
+        pool_ref = rendered_sync._sync_http
         assert pool_ref is not None
-        r2 = sync_client.render({"component": "About"})
-        assert sync_client._sync_http is pool_ref
+        r2 = rendered_sync.render({"component": "About"})
+        assert rendered_sync._sync_http is pool_ref
         assert r1.body == "<p>ok-1</p>"
         assert r2.body == "<p>ok-2</p>"
-        sync_client.stop()
+        rendered_sync.stop()
+        stopped_sync: SyncSidecarSSRClient = rendered_sync
         assert pool_ref.closed is True
-        assert sync_client._sync_http is None
+        assert stopped_sync._sync_http is None
 
         async_client = AsyncSidecarSSRClient.__new__(AsyncSidecarSSRClient)
         async_client._port = port
@@ -640,15 +642,17 @@ async def test_sidecar_ssr_clients_reuse_pooled_http_client_and_close_on_stop() 
         async_client._sync_http = None
         async_client._async_http = None
         ar1 = await async_client.render({"component": "Async1"})
-        async_pool_ref = async_client._async_http
+        rendered_async: AsyncSidecarSSRClient = async_client
+        async_pool_ref = rendered_async._async_http
         assert async_pool_ref is not None
-        ar2 = await async_client.render({"component": "Async2"})
-        assert async_client._async_http is async_pool_ref
+        ar2 = await rendered_async.render({"component": "Async2"})
+        assert rendered_async._async_http is async_pool_ref
         assert ar1.body == "<p>ok-3</p>"
         assert ar2.body == "<p>ok-4</p>"
-        await async_client.aclose()
+        await rendered_async.aclose()
+        closed_async: AsyncSidecarSSRClient = rendered_async
         assert async_pool_ref.closed is True
-        assert async_client._async_http is None
+        assert closed_async._async_http is None
     finally:
         server.shutdown()
         server.server_close()
@@ -657,6 +661,7 @@ async def test_sidecar_ssr_clients_reuse_pooled_http_client_and_close_on_stop() 
 
 async def test_stdio_ipc_transport_resets_worker_on_drain_timeout_and_preserves_on_lock_cancel(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """StdioIPCTransport keeps the worker alive on pre-write cancel, and restarts cleanly on mid-drain timeout."""
     worker_script = tmp_path / "echo_worker.py"
@@ -695,11 +700,12 @@ async def test_stdio_ipc_transport_resets_worker_on_drain_timeout_and_preserves_
         async def _stalled_drain() -> None:
             await asyncio.sleep(5.0)
 
-        proc.stdin.drain = _stalled_drain
+        monkeypatch.setattr(proc.stdin, "drain", _stalled_drain)
         with pytest.raises(IPCTimeoutError):
             await transport.send_request({"tag": "stall"}, timeout=0.05)
 
-        assert transport.is_running is False
+        after_timeout: StdioIPCTransport = transport
+        assert after_timeout.is_running is False
         recovered = await transport.send_request({"tag": "recovered"})
         assert recovered["tag"] == "recovered"
         assert recovered["pid"] != first_pid

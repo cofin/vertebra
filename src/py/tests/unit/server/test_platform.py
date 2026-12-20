@@ -1192,7 +1192,7 @@ def test_zpages_sharded_rpc_counters_and_observation_tracker_under_concurrency()
     def ping() -> dict[str, bool]:
         return {"ok": True}
 
-    tracker = plugin._make_rpc_tracker()
+    tracker: Any = plugin._make_rpc_tracker()
     ping_id = next(info.handler_id for info in app.handler_index.values() if info.path == "/ping")
     req = Request.from_parts("GET", "/ping", b"", handler_id=ping_id)
     tracker.on_direct_submit(req, 200)

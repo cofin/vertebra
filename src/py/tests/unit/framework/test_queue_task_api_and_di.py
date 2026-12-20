@@ -19,6 +19,7 @@ from tests._support.broker import StatefulAsyncQueueStore
 from vertebra import Vertebra
 from vertebra.framework.di import (
     Dependency,
+    DIContext,
     DIRegistry,
     NamedDependency,
     Provider,
@@ -1102,9 +1103,8 @@ async def test_queue_service_zero_di_fast_path_cached_metadata_and_bind_di_inval
     service.register(di_task)
 
     di_ctx_creations = 0
-    real_di_context = execution.DIContext
 
-    class _CountingDIContext(real_di_context):
+    class _CountingDIContext(DIContext):
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             nonlocal di_ctx_creations
             di_ctx_creations += 1

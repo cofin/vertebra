@@ -51,9 +51,10 @@ def test_ssr_sidecar_drains_large_stdout_and_stderr_without_deadlock(
     finally:
         client.stop()
 
-    assert client._process is None
-    assert client._stdout_thread is None
-    assert client._stderr_thread is None
+    stopped: SyncSidecarSSRClient = client
+    assert stopped._process is None
+    assert stopped._stdout_thread is None
+    assert stopped._stderr_thread is None
     assert len(client.stdout_lines) <= 100
     assert len(client.stderr_lines) <= 100
     assert any(line.startswith("ssr-stdout-159:") for line in client.stdout_lines)

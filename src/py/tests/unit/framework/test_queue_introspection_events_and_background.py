@@ -1009,11 +1009,11 @@ class _NoCancelQueueStore:
         await self._delegate.aclose()
 
 
-class _SqlHarnessBackend(_SqlQueueBackendBase):
+class _SqlHarnessBackend(_SqlQueueBackendBase[Any, Any]):
     """Concrete _SqlQueueBackendBase subclass for unit-testing shared SQL backend behavior."""
 
     def __init__(self, store: Any, *, config: QueueConfig | None = None) -> None:
-        self._config = config or QueueConfig(consumer_name="sql-harness-worker")
+        self._init_base(config or QueueConfig(consumer_name="sql-harness-worker"))
         self._claim_id = self._config.consumer_name
         self._store = store
         self._sync_store = None
