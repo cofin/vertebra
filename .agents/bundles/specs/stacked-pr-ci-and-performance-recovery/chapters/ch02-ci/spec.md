@@ -1,0 +1,28 @@
+---
+title: "#626 failing CI and test infrastructure"
+description: "Implement and verify #626 failing CI and test infrastructure"
+status: stable
+type: Spec
+parent_flow: stacked-pr-ci-and-performance-recovery
+chapter_id: ch02-ci
+state: planned
+planning_status: complete
+depends_on_chapters: []
+---
+
+# #626 failing CI and test infrastructure
+
+- Fix the PostgreSQL embedded Python `SystemExit` behavior and diagnose the LLVM coverage SIGSEGV.
+- Correct Oracle AQ physical queue naming and cleanup.
+- Eliminate missed shutdown notifications and unbounded broker cancellation waits.
+- Restore exact PostgreSQL cancellation error assertions.
+- Enforce zero-skip conformance from every supported pytest invocation.
+- Isolate MySQL and MSSQL shared-memory leak assertions by process.
+- Ensure SQLSpec benchmarks import checkout sources with matching native binaries.
+- Apply coverage requirements to combined measurements.
+- Validate benchmark arguments and synchronize testing documentation.
+
+
+## Tasks
+
+- [ ] [ch02:t01](tasks/t01-verify.md) #626 failing CI and test infrastructure

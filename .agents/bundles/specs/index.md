@@ -1,3 +1,3 @@
 # Specifications
 
-No active specifications. Completed work is archived in [`../knowledge/`](../knowledge/index.md).
+- [Stacked PR remediation and performance recovery](stacked-pr-ci-and-performance-recovery/spec.md)
