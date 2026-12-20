@@ -2,6 +2,7 @@
 
 import base64
 import dataclasses
+import functools
 import hashlib
 import hmac
 import inspect
@@ -10,7 +11,6 @@ import secrets
 import time
 import types
 from collections.abc import Callable, Mapping
-from copy import deepcopy
 from datetime import date, datetime
 from threading import Lock
 from typing import (
@@ -36,6 +36,7 @@ from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext, current_agent_context
 from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.cache.keys import resolve_relative_key_prefix
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.serializers import decode_json, encode_json_bytes, schema_components
 
 if TYPE_CHECKING:
@@ -210,6 +211,18 @@ class RedisMRTRStore:
         inserted = await maybe_await(self._client.set(key, payload, ex=ttl, nx=True))
         return bool(inserted)
 
+    async def peek(self, identifier: str) -> MCPContinuationRecord | None:
+        """Inspect an unexpired continuation record without consuming it."""
+        get_fn = getattr(self._client, "get", None)
+        if not callable(get_fn):
+            raise NotImplementedError
+        key = f"{self._key_prefix}{identifier}"
+        raw: Any = await maybe_await(get_fn(key))
+        if raw is None:
+            return None
+        record = decode_json(raw if isinstance(raw, (bytes, str)) else bytes(raw), type=MCPContinuationRecord)
+        return record if record.expires_at > self._clock() else None
+
     async def consume(self, identifier: str) -> MCPContinuationRecord | None:
         """Atomically fetch and delete a continuation record via ``GETDEL`` or Lua fallback."""
         key = f"{self._key_prefix}{identifier}"
@@ -250,16 +263,31 @@ class CacheMRTRStore:
         self._relative_prefix = resolve_relative_key_prefix(self._store, key_prefix, owns_store=False)
         self._clock = clock
 
+    async def _call_store(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
+        fn = getattr(self._store, method_name)
+        if not inspect.iscoroutinefunction(fn) and getattr(self._store, "scheme", None) not in ("memory", "shm", None):
+            return await run_sync(functools.partial(fn, *args, **kwargs))
+        return await maybe_await(fn(*args, **kwargs))
+
     async def issue(self, identifier: str, record: MCPContinuationRecord, ttl_seconds: float) -> bool:
         """Insert a continuation record only if absent with the requested TTL."""
         record_key = f"{self._relative_prefix}{identifier}"
         payload = encode_json_bytes(record)
-        return bool(await maybe_await(self._store.add(record_key, payload, ttl=ttl_seconds)))
+        return bool(await self._call_store("add", record_key, payload, ttl=ttl_seconds))
+
+    async def peek(self, identifier: str) -> MCPContinuationRecord | None:
+        """Inspect an unexpired continuation record without consuming it."""
+        record_key = f"{self._relative_prefix}{identifier}"
+        raw = await self._call_store("get", record_key)
+        if raw is None:
+            return None
+        record = decode_json(raw, type=MCPContinuationRecord)
+        return record if record.expires_at > self._clock() else None
 
     async def consume(self, identifier: str) -> MCPContinuationRecord | None:
         """Atomically remove and return an unexpired continuation record, or None."""
         record_key = f"{self._relative_prefix}{identifier}"
-        raw = await maybe_await(self._store.get(record_key))
+        raw = await self._call_store("get", record_key)
         if raw is None:
             return None
         record = decode_json(raw, type=MCPContinuationRecord)
@@ -267,17 +295,16 @@ class CacheMRTRStore:
         if remaining <= 0:
             return None
         claimed = bool(
-            await maybe_await(
-                self._store.add(
-                    f"{record_key}:consumed",
-                    b"1",
-                    ttl=max(1.0, remaining),
-                )
+            await self._call_store(
+                "add",
+                f"{record_key}:consumed",
+                b"1",
+                ttl=max(1.0, remaining),
             )
         )
         if not claimed:
             return None
-        await maybe_await(self._store.delete(record_key))
+        await self._call_store("delete", record_key)
         return record
 
 
@@ -728,35 +755,51 @@ class MRTRManager:
         context: AgentContext,
         capabilities: Mapping[str, Any],
     ) -> MCPStepContinuation | MCPInputRequired | None:
-        """Atomically redeem a retry asynchronously before validating input responses."""
+        """Validate digest and input responses before atomically redeeming a retry asynchronously."""
         identifier = self._parse_consume_identifier(method, params)
         if identifier is None:
             return None
         invalid_state = "MCP requestState is invalid, expired, or already used"
         storage_key = self._storage_key(identifier)
+        expected_digest = _request_digest(method, params, context)
         now = self._clock()
         if self._async_store is not None:
+            peek_fn: Any = getattr(self._async_store, "peek", None)
+            if callable(peek_fn):
+                try:
+                    peeked = await maybe_await(peek_fn(storage_key))
+                except NotImplementedError:
+                    peek_fn = None
+                else:
+                    if (
+                        not isinstance(peeked, MCPContinuationRecord)
+                        or peeked.expires_at <= now
+                        or not hmac.compare_digest(peeked.digest, expected_digest)
+                    ):
+                        raise _invalid(invalid_state)
+                    outcome = self._validate_record_responses(peeked, params, capabilities)
+                    consumed = await self._async_store.consume(storage_key)
+                    if (
+                        consumed is None
+                        or consumed.expires_at <= self._clock()
+                        or not hmac.compare_digest(consumed.digest, expected_digest)
+                    ):
+                        raise _invalid(invalid_state)
+                    return outcome
             record = await self._async_store.consume(storage_key)
-            if (
-                record is None
-                or record.expires_at <= now
-                or not hmac.compare_digest(record.digest, _request_digest(method, params, context))
-            ):
+            if record is None or record.expires_at <= now or not hmac.compare_digest(record.digest, expected_digest):
                 raise _invalid(invalid_state)
-        elif self._sync_store is not None:
+            return self._validate_record_responses(record, params, capabilities)
+        if self._sync_store is not None:
             record = self._sync_store.get(storage_key)
-            if (
-                record is None
-                or record.expires_at <= now
-                or not hmac.compare_digest(record.digest, _request_digest(method, params, context))
-            ):
+            if record is None or record.expires_at <= now or not hmac.compare_digest(record.digest, expected_digest):
                 raise _invalid(invalid_state)
-            if not self._sync_store.take(storage_key, now):
+            outcome = self._validate_record_responses(record, params, capabilities)
+            if not self._sync_store.take(storage_key, self._clock()):
                 raise _invalid(invalid_state)
-        else:
-            msg = "MRTRManager has neither an async nor sync continuation store configured"
-            raise RuntimeError(msg)
-        return self._validate_record_responses(record, params, capabilities)
+            return outcome
+        msg = "MRTRManager has neither an async nor sync continuation store configured"
+        raise RuntimeError(msg)
 
     def _prepare_issue(
         self,
@@ -779,7 +822,7 @@ class MRTRManager:
         record = MCPContinuationRecord(
             digest=_request_digest(method, params, context),
             expires_at=now + self._ttl_seconds,
-            input_required=deepcopy(requested),
+            input_required=requested,
         )
         return identifier, record, now
 

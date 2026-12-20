@@ -1659,15 +1659,15 @@ async def test_mcp_tool_is_error_and_output_schema_mismatch_rollback_sqlspec_ses
     assert agent_plugin.mcp_service is not None
 
     try:
-        err_res = await _rpc_payload(agent_plugin.mcp_service, "tools/call", {"name": "insert_error", "arguments": {}})
+        err_res = await rpc_payload(agent_plugin.mcp_service, "tools/call", {"name": "insert_error", "arguments": {}})
         assert err_res["result"]["isError"] is True
 
-        schema_res = await _rpc_payload(
+        schema_res = await rpc_payload(
             agent_plugin.mcp_service, "tools/call", {"name": "insert_bad_schema", "arguments": {}}
         )
         assert schema_res["result"]["isError"] is True
 
-        ok_res = await _rpc_payload(agent_plugin.mcp_service, "tools/call", {"name": "insert_ok", "arguments": {}})
+        ok_res = await rpc_payload(agent_plugin.mcp_service, "tools/call", {"name": "insert_ok", "arguments": {}})
         assert ok_res["result"]["isError"] is False
         assert ok_res["result"]["structuredContent"] == {"ok": True}
 

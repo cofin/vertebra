@@ -1,6 +1,5 @@
 """OpenID Connect discovery and OAuth proxy configuration."""
 
-import asyncio
 import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -15,6 +14,7 @@ from vertebra.agent.mcp.oauth_proxy.models import (
     RegisteredOAuthClient,
     _assert_safe_remote_url,
     _DnsResolver,
+    _get_loop_lock,
     _optional_discovered_url,
     _require_discovered_url,
 )
@@ -23,6 +23,8 @@ from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
+    import asyncio
+
     from vertebra.utils.http_client import AsyncHttpRequester
 
 __all__ = ("OIDCProxy",)
@@ -122,7 +124,7 @@ class OIDCProxy(OAuthProxy):
         """
         if self._discovered is not None and not force:
             return self._discovered
-        async with self._discovery_lock():
+        async with _get_loop_lock(self._discovery_locks):
             if self._discovered is not None and not force:
                 return self._discovered
             discovery_url = self._oidc_config.resolved_discovery_url()
@@ -131,6 +133,7 @@ class OIDCProxy(OAuthProxy):
                 allow_insecure_localhost=self._oidc_config.allow_insecure_localhost,
                 dns_resolver=self._dns_resolver,
                 enforce_os_dns=self._uses_native_client,
+                native_public_client=self._native_public_client,
                 label="OIDC discovery URL",
             )
             try:
@@ -174,6 +177,7 @@ class OIDCProxy(OAuthProxy):
                     allow_insecure_localhost=self._oidc_config.allow_insecure_localhost,
                     dns_resolver=self._dns_resolver,
                     enforce_os_dns=self._uses_native_client,
+                    native_public_client=self._native_public_client,
                     label=f"OIDC {label}",
                 )
 
@@ -205,12 +209,3 @@ class OIDCProxy(OAuthProxy):
     async def _ensure_upstream_ready(self) -> None:
         if self._discovered is None:
             await self.discover()
-
-    def _discovery_lock(self) -> asyncio.Lock:
-        loop = asyncio.get_running_loop()
-        lock = self._discovery_locks.get(loop)
-        if lock is None:
-            for stale in [known for known in list(self._discovery_locks) if known.is_closed()]:
-                self._discovery_locks.pop(stale, None)
-            lock = self._discovery_locks.setdefault(loop, asyncio.Lock())
-        return lock

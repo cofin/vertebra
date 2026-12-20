@@ -11,6 +11,7 @@ import mimetypes
 import os
 import re
 import stat
+import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import ExitStack
 from functools import lru_cache
@@ -236,7 +237,11 @@ class Skill(msgspec.Struct, frozen=True, kw_only=True):
         built_files: dict[str, SkillFile] = {}
         if files:
             for rel_path, raw in files.items():
+                SkillFile._validate_relative_path(rel_path)
                 if isinstance(raw, SkillFile):
+                    if raw.path != rel_path:
+                        msg = f"SkillFile path {raw.path!r} does not match mapping key {rel_path!r}"
+                        raise ValueError(msg)
                     built_files[rel_path] = raw
                 else:
                     content = raw.encode("utf-8") if isinstance(raw, str) else raw
@@ -438,7 +443,7 @@ class FilesystemSkillSource:
         if skill_md.is_symlink():
             return None
         try:
-            raw = _read_local_file(skill_md, self.max_bytes_per_skill)
+            raw = _read_local_file(skill_md, self.max_bytes_per_skill, root=root)
             if len(raw) > self.max_bytes_per_skill:
                 return None
             frontmatter, body = parse_skill_frontmatter(raw.decode("utf-8"))
@@ -448,28 +453,36 @@ class FilesystemSkillSource:
         directories: list[str] = []
         total_bytes = len(raw)
         complete = True
-        for path in sorted(skill_dir.rglob("*")):
-            if path == skill_md or _has_symlink_ancestor(path, root):
-                continue
-            rel = path.relative_to(skill_dir).as_posix()
-            if path.is_dir():
-                directories.append(rel)
-                continue
-            if not path.is_file():
-                continue
-            if len(files) >= self.max_files_per_skill:
-                complete = False
+        for dirpath, subdirs, filenames in os.walk(skill_dir):
+            subdirs[:] = sorted(name for name in subdirs if not name.startswith("."))
+            current_dir = Path(dirpath)
+            if current_dir != skill_dir:
+                if _has_symlink_ancestor(current_dir, root):
+                    subdirs.clear()
+                    continue
+                directories.append(current_dir.relative_to(skill_dir).as_posix())
+            for filename in sorted(filenames):
+                path = current_dir / filename
+                if path == skill_md or _has_symlink_ancestor(path, root):
+                    continue
+                if not path.is_file():
+                    continue
+                rel = path.relative_to(skill_dir).as_posix()
+                if len(files) >= self.max_files_per_skill:
+                    complete = False
+                    break
+                try:
+                    content = _read_local_file(path, self.max_bytes_per_skill - total_bytes, root=root)
+                except (OSError, SkillAccessError):
+                    complete = False
+                    continue
+                total_bytes += len(content)
+                if total_bytes > self.max_bytes_per_skill:
+                    complete = False
+                    break
+                files[rel] = describe_skill_file(rel, content, real_path=str(path))
+            if not complete and (len(files) >= self.max_files_per_skill or total_bytes > self.max_bytes_per_skill):
                 break
-            try:
-                content = _read_local_file(path, self.max_bytes_per_skill - total_bytes)
-            except (OSError, SkillAccessError):
-                complete = False
-                continue
-            total_bytes += len(content)
-            if total_bytes > self.max_bytes_per_skill:
-                complete = False
-                break
-            files[rel] = describe_skill_file(rel, content, real_path=str(path))
         raw_fm_title = frontmatter.get("title")
         return Skill(
             name=str(frontmatter.get("name") or skill_dir.name),
@@ -545,30 +558,38 @@ class SkillCatalog:
         self.list_changed: bool = (
             list_changed if list_changed is not None else (config.list_changed if config is not None else True)
         )
+        self._lock = threading.Lock()
         self._listeners: list[tuple[Callable[..., Any], CallableShape]] = []
         self._generation = 0
         self._manual_skills: dict[str, Skill] = {s.name: s for s in skills}
         self._manual_wire_skills: dict[str, Skill] = {s.resource_path or s.name: s for s in skills}
         self._wire_source_skills: dict[str, Skill] = {}
         self._per_source_static: dict[int, list[Skill]] = {}
-        self._wire_source_changed = False
-        source_skills = self._load_from_sources() if self._sources else {}
+        if self._sources:
+            source_skills, wire_skills, per_source = self._load_from_sources(tuple(self._sources))
+            self._wire_source_skills = wire_skills
+            self._per_source_static = per_source
+        else:
+            source_skills = {}
         self._skills: dict[str, Skill] = {**source_skills, **self._manual_skills}
 
     @property
     def generation(self) -> int:
         """Return the change counter, increased once per catalog change before listeners run."""
-        return self._generation
+        with self._lock:
+            return self._generation
 
     @property
     def sources(self) -> tuple[SyncSkillSource | AsyncSkillSource, ...]:
         """Return configured skill sources in priority order."""
-        return tuple(self._sources)
+        with self._lock:
+            return tuple(self._sources)
 
     @property
     def has_dynamic_sources(self) -> bool:
         """Return True when the catalog includes at least one request-aware async skill source."""
-        return any(_is_dynamic_async_source(src) for src in self._sources)
+        with self._lock:
+            return any(_is_dynamic_async_source(src) for src in self._sources)
 
     @classmethod
     def coerce(
@@ -613,7 +634,9 @@ class SkillCatalog:
         A listener that accepts a positional argument receives ``"skills"``; others are called
         with no arguments. The call shape is read once here.
         """
-        self._listeners.append((listener, callable_shape(listener)))
+        entry = (listener, callable_shape(listener))
+        with self._lock:
+            self._listeners.append(entry)
 
     def notify_list_changed(self) -> None:
         """Advance catalog generation and notify registered listeners of a skill list change."""
@@ -621,40 +644,64 @@ class SkillCatalog:
 
     def register_skill(self, skill: Skill) -> None:
         """Register or replace a skill in the catalog and notify listeners if changed."""
-        previous = self._skills.get(skill.name)
-        self._manual_skills[skill.name] = skill
-        self._manual_wire_skills[skill.resource_path or skill.name] = skill
-        self._skills[skill.name] = skill
-        if previous != skill:
-            self._notify()
+        listeners: list[tuple[Callable[..., Any], CallableShape]] = []
+        with self._lock:
+            previous = self._skills.get(skill.name)
+            self._manual_skills[skill.name] = skill
+            self._manual_wire_skills[skill.resource_path or skill.name] = skill
+            self._skills[skill.name] = skill
+            if previous != skill:
+                self._generation += 1
+                listeners = list(self._listeners)
+        if listeners:
+            self._dispatch_listeners(listeners)
 
     def unregister_skill(self, name: str) -> Skill | None:
         """Remove a skill by name from the catalog, notifying listeners if present."""
-        self._manual_skills.pop(name, None)
-        wire_count = len(self._manual_wire_skills)
-        self._manual_wire_skills = {key: skill for key, skill in self._manual_wire_skills.items() if skill.name != name}
-        removed = self._skills.pop(name, None)
-        if removed is not None:
-            self._notify()
-        elif len(self._manual_wire_skills) != wire_count:
-            self._generation += 1
+        listeners: list[tuple[Callable[..., Any], CallableShape]] = []
+        with self._lock:
+            self._manual_skills.pop(name, None)
+            wire_count = len(self._manual_wire_skills)
+            self._manual_wire_skills = {
+                key: skill for key, skill in self._manual_wire_skills.items() if skill.name != name
+            }
+            removed = self._skills.pop(name, None)
+            if removed is not None:
+                self._generation += 1
+                listeners = list(self._listeners)
+            elif len(self._manual_wire_skills) != wire_count:
+                self._generation += 1
+        if listeners:
+            self._dispatch_listeners(listeners)
         return removed
 
     def refresh(self) -> bool:
         """Reload all configured skill sources and fire listeners strictly when contents changed."""
-        if not self._sources:
+        with self._lock:
+            sources = tuple(self._sources)
+        if not sources:
             return False
-        next_skills = {**self._load_from_sources(), **self._manual_skills}
-        changed = next_skills != self._skills or self._wire_source_changed
-        if not changed:
-            return False
-        self._skills = next_skills
-        self._notify()
+        loaded, wire, per_source = self._load_from_sources(sources)
+        listeners: list[tuple[Callable[..., Any], CallableShape]] = []
+        with self._lock:
+            next_skills = {**loaded, **self._manual_skills}
+            wire_changed = wire != self._wire_source_skills
+            changed = next_skills != self._skills or wire_changed
+            self._per_source_static = per_source
+            self._wire_source_skills = wire
+            if not changed:
+                return False
+            self._skills = next_skills
+            self._generation += 1
+            listeners = list(self._listeners)
+        if listeners:
+            self._dispatch_listeners(listeners)
         return True
 
     def list_wire_skills(self) -> list[Skill]:
         """Return complete skill identities, including distinct skills sharing a name."""
-        return list({**self._wire_source_skills, **self._manual_wire_skills}.values())
+        with self._lock:
+            return list({**self._wire_source_skills, **self._manual_wire_skills}.values())
 
     def list_skills(
         self,
@@ -663,11 +710,9 @@ class SkillCatalog:
         query: str | None = None,
     ) -> list[Skill]:
         """Return static skills sorted by name, optionally filtered by tag intersection and query substring."""
-        return _filter_skills(
-            [self._skills[key] for key in sorted(self._skills.keys())],
-            tags=tags,
-            query=query,
-        )
+        with self._lock:
+            ordered = [self._skills[key] for key in sorted(self._skills.keys())]
+        return _filter_skills(ordered, tags=tags, query=query)
 
     async def alist_skills(
         self,
@@ -685,10 +730,11 @@ class SkillCatalog:
 
     def get_skill(self, name_or_uri: str) -> Skill | None:
         """Retrieve a static skill by slug name, ``skill://<name>``, or ``skill://<name>/SKILL.md``."""
-        skill_name = _extract_skill_name(name_or_uri, direct_keys=self._skills)
-        if skill_name is None:
-            return None
-        return self._skills.get(skill_name)
+        with self._lock:
+            skill_name = _extract_skill_name(name_or_uri, direct_keys=self._skills)
+            if skill_name is None:
+                return None
+            return self._skills.get(skill_name)
 
     async def aget_skill(self, context: AgentContext | None, name_or_uri: str) -> Skill | None:
         """Retrieve a skill visible to ``context`` by slug name or canonical ``skill://`` URI."""
@@ -706,7 +752,8 @@ class SkillCatalog:
         if parsed is None:
             return None
         skill_name, subpath = parsed
-        skill = self._skills.get(skill_name)
+        with self._lock:
+            skill = self._skills.get(skill_name)
         if skill is None:
             return None
         return skill, skill.files.get(subpath), subpath
@@ -744,7 +791,8 @@ class SkillCatalog:
         if parsed is None:
             return []
         skill_name, subpath = parsed
-        skill = self._skills.get(skill_name)
+        with self._lock:
+            skill = self._skills.get(skill_name)
         if skill is None:
             return []
         return _list_skill_directory_files(skill, subpath)
@@ -765,7 +813,8 @@ class SkillCatalog:
     async def read_file(self, uri: str) -> bytes:
         """Read and verify the SHA-256 digest of a static skill file."""
         skill_name, subpath = self._parse_read_uri(uri)
-        skill = self._skills.get(skill_name)
+        with self._lock:
+            skill = self._skills.get(skill_name)
         if skill is None:
             raise KeyError(f"Skill '{skill_name}' not found")
 
@@ -896,9 +945,14 @@ class SkillCatalog:
         self,
         context: AgentContext | None,
     ) -> tuple[dict[str, tuple[Skill, AsyncSkillSource | None]], dict[str, tuple[Skill, AsyncSkillSource | None]]]:
+        with self._lock:
+            sources = tuple(self._sources)
+            per_source_static = dict(self._per_source_static)
+            manual_skills = dict(self._manual_skills)
+            manual_wire_skills = dict(self._manual_wire_skills)
         by_name: dict[str, tuple[Skill, AsyncSkillSource | None]] = {}
         wire: dict[str, tuple[Skill, AsyncSkillSource | None]] = {}
-        for src in self._sources:
+        for src in sources:
             if _is_dynamic_async_source(src):
                 async_src = cast("AsyncSkillSource", src)
                 source_skills = await async_src.list_skills(context)
@@ -918,7 +972,7 @@ class SkillCatalog:
                     by_name[skill.name] = (skill, async_src)
                     wire.setdefault(skill.resource_path or skill.name, (skill, async_src))
             else:
-                static_skills = self._per_source_static.get(id(src), ())
+                static_skills = per_source_static.get(id(src), ())
                 for skill in static_skills:
                     wire_key = skill.resource_path or skill.name
                     if skill.name in by_name:
@@ -932,9 +986,9 @@ class SkillCatalog:
                     else:
                         by_name[skill.name] = (skill, None)
                     wire.setdefault(wire_key, (skill, None))
-        for name, skill in self._manual_skills.items():
+        for name, skill in manual_skills.items():
             by_name[name] = (skill, None)
-        for wire_key, skill in self._manual_wire_skills.items():
+        for wire_key, skill in manual_wire_skills.items():
             wire[wire_key] = (skill, None)
         return by_name, wire
 
@@ -952,9 +1006,13 @@ class SkillCatalog:
         context: AgentContext | None,
         skill_name: str,
     ) -> tuple[Skill, AsyncSkillSource | None] | None:
-        if skill_name in self._manual_skills:
-            return self._manual_skills[skill_name], None
-        for src in self._sources:
+        with self._lock:
+            manual = self._manual_skills.get(skill_name)
+            if manual is not None:
+                return manual, None
+            sources = tuple(self._sources)
+            per_source_static = dict(self._per_source_static)
+        for src in sources:
             if _is_dynamic_async_source(src):
                 async_src = cast("AsyncSkillSource", src)
                 skill = await async_src.get_skill(context, skill_name)
@@ -964,16 +1022,19 @@ class SkillCatalog:
                     msg = f"AsyncSkillSource {src!r} returned skill {skill.name!r} for requested name {skill_name!r}"
                     raise ImproperConfigurationError(msg)
                 return skill, async_src
-            for skill in self._per_source_static.get(id(src), ()):
+            for skill in per_source_static.get(id(src), ()):
                 if skill.name == skill_name:
                     return skill, None
         return None
 
-    def _load_from_sources(self) -> dict[str, Skill]:
+    @staticmethod
+    def _load_from_sources(
+        sources: Sequence[SyncSkillSource | AsyncSkillSource],
+    ) -> tuple[dict[str, Skill], dict[str, Skill], dict[int, list[Skill]]]:
         loaded: dict[str, Skill] = {}
         wire: dict[str, Skill] = {}
         per_source: dict[int, list[Skill]] = {}
-        for src in self._sources:
+        for src in sources:
             if _is_dynamic_async_source(src):
                 continue
             sync_src = cast("SyncSkillSource", src)
@@ -997,14 +1058,18 @@ class SkillCatalog:
                         src,
                     )
                 wire.setdefault(skill.resource_path or skill.name, skill)
-        self._per_source_static = per_source
-        self._wire_source_changed = wire != self._wire_source_skills
-        self._wire_source_skills = wire
-        return loaded
+        return loaded, wire, per_source
 
     def _notify(self) -> None:
-        self._generation += 1
-        for listener, shape in list(self._listeners):
+        with self._lock:
+            self._generation += 1
+            listeners = list(self._listeners)
+        if listeners:
+            self._dispatch_listeners(listeners)
+
+    @staticmethod
+    def _dispatch_listeners(listeners: list[tuple[Callable[..., Any], CallableShape]]) -> None:
+        for listener, shape in listeners:
             if shape.has_varargs or shape.positional:
                 listener("skills")
             else:
@@ -1200,7 +1265,7 @@ def _is_json_value(value: Any, budget: list[int], depth: int = 0) -> bool:
     return False
 
 
-def _read_local_file(raw_path: Path | str, limit: int) -> bytes:
+def _read_local_file(raw_path: Path | str, limit: int, *, root: Path | None = None) -> bytes:
     """Open a regular file below its lexical path without following symlinks."""
     path = raw_path if isinstance(raw_path, Path) and raw_path.is_absolute() else Path(raw_path).absolute()
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -1212,11 +1277,25 @@ def _read_local_file(raw_path: Path | str, limit: int) -> bytes:
         with path.open("rb") as stream:
             return stream.read(limit + 1)
     directory_flags = flags | os.O_DIRECTORY
+    if root is not None and path.is_relative_to(root):
+        start_dir: Path | str = root
+        walk_parts = path.relative_to(root).parts[:-1]
+    else:
+        start_dir = path.anchor
+        walk_parts = path.parts[1:-1]
     with ExitStack() as stack:
-        directory_fd = os.open(path.anchor, directory_flags)
-        stack.callback(os.close, directory_fd)
-        for part in path.parts[1:-1]:
-            directory_fd = os.open(part, directory_flags, dir_fd=directory_fd)
+        try:
+            directory_fd = os.open(start_dir, directory_flags)
+            stack.callback(os.close, directory_fd)
+            for part in walk_parts:
+                directory_fd = os.open(part, directory_flags, dir_fd=directory_fd)
+                stack.callback(os.close, directory_fd)
+        except PermissionError:
+            if root is not None:
+                raise
+            if path.is_symlink() or path.resolve(strict=True) != path:
+                raise SkillAccessError("Skill file path has changed") from None
+            directory_fd = os.open(path.parent, directory_flags)
             stack.callback(os.close, directory_fd)
         file_fd = os.open(path.name, flags, dir_fd=directory_fd)
         with os.fdopen(file_fd, "rb") as stream:

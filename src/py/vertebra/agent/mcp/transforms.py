@@ -254,6 +254,7 @@ class ToolTransform:
             wrapped_fn,
             spec=new_spec,
             confirmation_predicate=tool_obj.confirmation_predicate,
+            sync_to_thread=tool_obj._sync_to_thread,
         )
         return new_spec, wrapped_tool, new_tags
 
@@ -690,10 +691,21 @@ def _make_transformed_tool_callable(
     result_transform: Callable[[Any], Any] | None,
     expects_mcp_context: bool,
 ) -> Callable[..., Any]:
-    """Build an async wrapper enforcing hidden args, injecting defaults, and transforming results."""
+    """Build an async wrapper enforcing hidden args, injecting defaults, preserving DI, and transforming results."""
     frozen_defaults = dict(default_args)
+    di_params = tuple(
+        param.replace(kind=inspect.Parameter.KEYWORD_ONLY)
+        for param_name, param in orig_tool.signature.parameters.items()
+        if param_name in orig_tool._injected_params and param_name != "context"
+    )
+    di_param_names = frozenset(param.name for param in di_params)
 
     async def _call_inner(context: Any, kwargs: dict[str, Any]) -> Any:
+        resolved_deps: dict[str, Any] = {}
+        if di_param_names:
+            for dep_name in di_param_names:
+                if dep_name in kwargs:
+                    resolved_deps[dep_name] = kwargs.pop(dep_name)
         for arg_name in kwargs:
             if arg_name in hide_args:
                 raise ToolArgumentError(
@@ -705,32 +717,54 @@ def _make_transformed_tool_callable(
         for hidden_name in hide_args:
             if hidden_name in frozen_defaults:
                 effective_args[hidden_name] = frozen_defaults[hidden_name]
-        result = await orig_tool.call(effective_args, context=context)
+        result = await orig_tool.call(
+            effective_args,
+            context=context,
+            resolved_dependencies=resolved_deps or None,
+        )
         if result_transform is not None:
             result = result_transform(result)
             if inspect.isawaitable(result):
                 result = await result
         return result
 
-    if expects_mcp_context:
+    ctx_annotation: Any = MCPContext | None if expects_mcp_context else AgentContext | None
 
-        async def _mcp_ctx_wrapper(context: MCPContext | None = None, **kwargs: Any) -> Any:
-            return await _call_inner(context, kwargs)
-
-        _mcp_ctx_wrapper.__name__ = tool_name
-        return _mcp_ctx_wrapper
-
-    async def _agent_ctx_wrapper(context: AgentContext | None = None, **kwargs: Any) -> Any:
+    async def _wrapper(context: Any = None, **kwargs: Any) -> Any:
         return await _call_inner(context, kwargs)
 
-    _agent_ctx_wrapper.__name__ = tool_name
-    return _agent_ctx_wrapper
+    sig_params: list[inspect.Parameter] = [
+        inspect.Parameter(
+            "context",
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            default=None,
+            annotation=ctx_annotation,
+        ),
+        *di_params,
+        inspect.Parameter("kwargs", inspect.Parameter.VAR_KEYWORD, annotation=Any),
+    ]
+    annotations: dict[str, Any] = {"context": ctx_annotation, "kwargs": Any, "return": Any}
+    for param in di_params:
+        annotations[param.name] = orig_tool.resolved_hints.get(param.name, param.annotation)
+    _wrapper.__name__ = tool_name
+    _wrapper.__annotations__ = annotations
+    wrapper_obj: Any = _wrapper
+    wrapper_obj.__signature__ = inspect.Signature(sig_params, return_annotation=Any)
+    return _wrapper
 
 
 def _compile_templates(templates: Mapping[str, ResourceTemplateEntry]) -> tuple[_CompiledTemplate, ...]:
     compiled: list[_CompiledTemplate] = []
     for uri_t, entry in templates.items():
-        pattern = re.compile("^" + _TEMPLATE_VARIABLE.sub(r"([^/]+)", uri_t) + "$")
+        parts: list[str] = ["^"]
+        last_end = 0
+        for match in _TEMPLATE_VARIABLE.finditer(uri_t):
+            parts.append(re.escape(uri_t[last_end : match.start()]))
+            parts.append(r"([^/]+)")
+            last_end = match.end()
+        parts.append(re.escape(uri_t[last_end:]))
+        parts.append("$")
+        pattern = re.compile("".join(parts))
         param_names = tuple(_TEMPLATE_VARIABLE.findall(uri_t))
         compiled.append((pattern, param_names, entry))
     return tuple(compiled)

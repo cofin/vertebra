@@ -543,3 +543,104 @@ async def test_mcp_config_continuation_signing_key_validation_and_warning_fallba
     finally:
         await core.aclose()
         assert core._owned_continuation_cache is None
+
+
+async def test_mrtr_cache_store_offloads_remote_sync_and_aconsume_preserves_grant_on_invalid_retry() -> None:
+    """CacheMRTRStore offloads remote SyncCacheStore calls and aconsume validates before burning grants."""
+    import threading
+
+    loop_thread_id = threading.get_ident()
+    seen_threads: list[int] = []
+
+    class _RemoteSyncCacheStub:
+        scheme = "redis"
+        key_prefix = ""
+
+        def __init__(self) -> None:
+            self._data: dict[str, bytes] = {}
+
+        def add(self, key: str, value: bytes, *, ttl: float | None = None) -> bool:
+            del ttl
+            seen_threads.append(threading.get_ident())
+            if key in self._data:
+                return False
+            self._data[key] = value
+            return True
+
+        def get(self, key: str) -> bytes | None:
+            seen_threads.append(threading.get_ident())
+            return self._data.get(key)
+
+        def delete(self, key: str) -> bool:
+            seen_threads.append(threading.get_ident())
+            return self._data.pop(key, None) is not None
+
+    remote_stub: Any = _RemoteSyncCacheStub()
+    store = CacheMRTRStore(remote_stub)
+    manager = MRTRManager(signing_key=b"k" * 32, store=store)
+    caller = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t1"))
+    params = {"name": "delete_item", "arguments": {"id": 1}}
+    required = MCPInputRequired(
+        input_requests={
+            "confirm": MCPInputRequest(
+                method="elicitation/create",
+                params={
+                    "mode": "form",
+                    "message": "Confirm delete?",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {"confirm": {"type": "boolean"}},
+                        "required": ["confirm"],
+                    },
+                },
+            )
+        }
+    )
+    issued = await manager.aissue(_METHOD, params, caller, _CAPABILITIES, required)
+    state_token = issued["requestState"]
+    assert any(tid != loop_thread_id for tid in seen_threads)
+
+    with pytest.raises(JSONRPCException, match="invalid, expired, or already used"):
+        await manager.aconsume(
+            _METHOD,
+            {"name": "delete_item", "arguments": {"id": 999}, "requestState": state_token},
+            caller,
+            _CAPABILITIES,
+        )
+
+    with pytest.raises(JSONRPCException, match="invalid elicitation response"):
+        await manager.aconsume(
+            _METHOD,
+            {
+                **params,
+                "requestState": state_token,
+                "inputResponses": {"confirm": {"action": "accept", "content": {"confirm": "not-a-bool"}}},
+            },
+            caller,
+            _CAPABILITIES,
+        )
+
+    valid = await manager.aconsume(
+        _METHOD,
+        {
+            **params,
+            "requestState": state_token,
+            "inputResponses": {"confirm": {"action": "accept", "content": {"confirm": True}}},
+        },
+        caller,
+        _CAPABILITIES,
+    )
+    assert isinstance(valid, MCPStepContinuation)
+    assert valid.input_responses["confirm"] == {"action": "accept", "content": {"confirm": True}}
+
+    with pytest.raises(JSONRPCException, match="invalid, expired, or already used"):
+        await manager.aconsume(
+            _METHOD,
+            {
+                **params,
+                "requestState": state_token,
+                "inputResponses": {"confirm": {"action": "accept", "content": {"confirm": True}}},
+            },
+            caller,
+            _CAPABILITIES,
+        )

@@ -2341,3 +2341,88 @@ async def test_oauth_proxy_refresh_token_preserved_until_validation_and_upstream
         await proxy.aclose()
         if store is not None:
             await store.aclose()
+
+
+async def test_oauth_proxy_lazy_head_eviction_and_native_public_dns_bypass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OAuthProxy avoids per-insert O(N) _prune_expired scans and skips OS DNS for owned public AsyncHttpClient."""
+    import vertebra.agent.mcp.oauth_proxy.models as oauth_models
+
+    prune_calls = 0
+    original_prune = OAuthProxy._prune_expired
+
+    def _counting_prune(store: dict[bytes, Any], now: float) -> None:
+        nonlocal prune_calls
+        prune_calls += 1
+        original_prune(store, now)
+
+    monkeypatch.setattr(OAuthProxy, "_prune_expired", staticmethod(_counting_prune))
+
+    clock = _Clock()
+    proxy = OAuthProxy(
+        _proxy_config(max_pending_transactions=4, code_ttl_seconds=10.0),
+        client=_MockTransport(_upstream_token_handler()),
+        clock=clock,
+    )
+    reg_resp = await proxy.handle_request(
+        "POST",
+        "/oauth/register",
+        body=encode_json_bytes({"redirect_uris": [CLIENT_REDIRECT]}),
+    )
+    client_id = decode_json(reg_resp.body)["client_id"]
+    verifier = generate_pkce_verifier()
+    challenge = derive_pkce_challenge(verifier)
+    auth_query = (
+        f"response_type=code&client_id={client_id}&redirect_uri={CLIENT_REDIRECT}"
+        f"&code_challenge={challenge}&code_challenge_method=S256"
+    )
+    for _ in range(3):
+        resp = await proxy.handle_request("GET", "/oauth/authorize", query_string=auth_query)
+        assert resp.status == 302
+    assert prune_calls == 0
+
+    clock.now += 15.0
+    resp = await proxy.handle_request("GET", "/oauth/authorize", query_string=auth_query)
+    assert resp.status == 302
+    assert prune_calls == 0
+    assert len(proxy._transactions) == 1
+
+    os_dns_calls: list[str] = []
+
+    def _spy_os_dns(host: str) -> tuple[str, ...]:
+        os_dns_calls.append(host)
+        return ("93.184.216.34",)
+
+    monkeypatch.setattr(oauth_models, "resolve_os_host_ips", _spy_os_dns)
+
+    owned_proxy = OAuthProxy(_proxy_config(), clock=clock)
+    try:
+        assert owned_proxy._native_public_client is True
+        await oauth_models._assert_safe_remote_url(
+            "https://idp.example.com/token",
+            allow_insecure_localhost=False,
+            dns_resolver=None,
+            enforce_os_dns=owned_proxy._uses_native_client,
+            native_public_client=owned_proxy._native_public_client,
+            label="upstream_token_endpoint",
+        )
+        assert os_dns_calls == []
+    finally:
+        await owned_proxy.aclose()
+
+    injected = AsyncHttpClient(follow_redirects=False, trust_env=False)
+    try:
+        borrowed_proxy = OAuthProxy(_proxy_config(), client=injected, clock=clock)
+        assert borrowed_proxy._native_public_client is False
+        await oauth_models._assert_safe_remote_url(
+            "https://idp.example.com/token",
+            allow_insecure_localhost=False,
+            dns_resolver=None,
+            enforce_os_dns=borrowed_proxy._uses_native_client,
+            native_public_client=borrowed_proxy._native_public_client,
+            label="upstream_token_endpoint",
+        )
+        assert os_dns_calls == ["idp.example.com"]
+    finally:
+        injected.close()

@@ -13,7 +13,6 @@ import secrets
 import threading
 import time
 from collections.abc import Callable, Mapping
-from copy import deepcopy
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
@@ -30,6 +29,7 @@ from vertebra.agent.mcp._cache_index import (
     SlotPosition,
     claim_revision,
 )
+from vertebra.agent.mcp.middleware import _clone_json
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.cache import AsyncCacheStore
 from vertebra.cache.keys import resolve_relative_key_prefix
@@ -307,7 +307,7 @@ class MCPTaskStore:
                 if task.is_terminal:
                     raise TaskStateError(f"Task {task_id} ended before input was available")
                 if task.status == "working" and task.inputs_received:
-                    return deepcopy(task.inputs_received)
+                    return cast("dict[str, Any]", _clone_json(task.inputs_received))
                 await self._wait_for_change(task, delay)
                 delay = min(delay * 2, max(_FIRST_POLL_S, task.poll_interval_ms / 1000))
 
@@ -329,7 +329,7 @@ class MCPTaskStore:
             return {
                 "status": "input_required",
                 "status_message": status_message or "Additional input required",
-                "input_requests": deepcopy(input_requests),
+                "input_requests": _clone_json(input_requests),
             }
 
         return await self._transition(task_id, _UNSCOPED_OWNER, rule)
@@ -349,7 +349,7 @@ class MCPTaskStore:
                 "status": "working",
                 "status_message": "Input received; resuming execution",
                 "input_requests": None,
-                "inputs_received": {**(current.inputs_received or {}), **deepcopy(inputs)},
+                "inputs_received": {**(current.inputs_received or {}), **_clone_json(inputs)},
             }
 
         return await self._transition(task_id, owner_id, rule)
@@ -375,7 +375,7 @@ class MCPTaskStore:
                 "status": "input_required" if remaining else "working",
                 "status_message": "Additional input required" if remaining else "Input received; resuming execution",
                 "input_requests": remaining or None,
-                "inputs_received": {**(current.inputs_received or {}), **deepcopy(accepted)},
+                "inputs_received": {**(current.inputs_received or {}), **_clone_json(accepted)},
             }
 
         return await self._transition(task_id, owner_id, rule)
@@ -426,7 +426,7 @@ class MCPTaskStore:
                     "status": "completed",
                     "status_message": "Completed successfully",
                     "input_requests": None,
-                    "result": deepcopy(result),
+                    "result": _clone_json(result),
                     "error": None,
                 }
             ),
@@ -445,7 +445,7 @@ class MCPTaskStore:
                     "status_message": str(error.get("message") or "Task execution failed"),
                     "input_requests": None,
                     "result": None,
-                    "error": deepcopy(error),
+                    "error": _clone_json(error),
                 }
             ),
         )

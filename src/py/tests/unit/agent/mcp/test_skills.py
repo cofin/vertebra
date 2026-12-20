@@ -1702,3 +1702,49 @@ async def test_hybrid_skill_catalog_loads_static_sources_alongside_manual_and_as
     assert fetched_async.body == "Async body"
     assert await catalog.aread_file(ctx, "skill://static-only/note.txt") == b"static"
     assert await catalog.aread_file(ctx, "skill://async-only/dyn.txt") == b"dynamic"
+
+
+def test_skill_build_validates_relative_paths_and_filesystem_skips_dot_dirs(tmp_path: Path) -> None:
+    """Skill.build rejects traversal paths and FilesystemSkillSource._load_directory skips dot-directories."""
+    for bad_path in ("../secret.txt", "/abs/path.txt", "sub/../escape.txt", "a//b.txt"):
+        with pytest.raises(ValueError, match="Path traversal|Invalid skill file relative path"):
+            Skill.build("safe-skill", "desc", files={bad_path: b"nope"})
+
+    mismatched = SkillFile.from_content("actual.txt", b"data")
+    with pytest.raises(ValueError, match="does not match mapping key"):
+        Skill.build("safe-skill", "desc", files={"other.txt": mismatched})
+
+    skill_dir = tmp_path / "repo-skill"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text("---\nname: repo-skill\ndescription: Clean skill\n---\n\n# Body\n")
+    (skill_dir / "notes.txt").write_text("visible")
+    git_dir = skill_dir / ".git"
+    git_dir.mkdir()
+    (git_dir / "config").write_text("[core]\n")
+    hidden_sub = skill_dir / ".hidden" / "nested"
+    hidden_sub.mkdir(parents=True)
+    (hidden_sub / "secret.txt").write_text("hidden")
+
+    loaded = FilesystemSkillSource([tmp_path]).load_skills()
+    assert len(loaded) == 1
+    skill = loaded[0]
+    assert set(skill.files.keys()) == {"SKILL.md", "notes.txt"}
+    assert all(not d.startswith(".") for d in skill.directories)
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    catalog = SkillCatalog()
+
+    def _worker(idx: int) -> None:
+        for step in range(20):
+            s = Skill.build(f"s-{idx}-{step}", "desc", body="b")
+            catalog.register_skill(s)
+            _ = catalog.list_skills()
+            _ = catalog.get_skill(s.name)
+            catalog.unregister_skill(s.name)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(_worker, i) for i in range(4)]
+        for fut in futures:
+            fut.result()
+    assert catalog.list_skills() == []

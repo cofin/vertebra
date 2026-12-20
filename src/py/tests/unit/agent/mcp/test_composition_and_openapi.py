@@ -1103,10 +1103,96 @@ async def test_openapi_rejects_path_traversal_segments_before_dispatch(bad_id: s
         dns_resolver=lambda _h, _p: ["93.184.216.34"],
         transport=_spy_transport,
     )
-    resp = await _rpc_payload(
+    resp = await rpc_payload(
         server.core,
         "tools/call",
         {"name": "deletePet", "arguments": {"pet_id": bad_id}},
     )
     assert resp["error"]["code"] == INVALID_PARAMS
     assert called == []
+
+
+async def test_openapi_owned_public_client_skips_os_dns_and_transforms_and_validator_hardening(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenAPI skips redundant OS DNS for owned public client, transforms escape templates and keep DI/sync_to_thread, and validator rejects non-finite bounds."""
+    import math
+    from typing import Annotated
+
+    import vertebra.agent.mcp.openapi as openapi_mod
+    from vertebra.agent.core.schema import Tool, tool
+    from vertebra.agent.mcp.models import ResourceTemplateEntry
+    from vertebra.agent.mcp.service import MCPCore
+    from vertebra.agent.mcp.transforms import _compile_templates
+    from vertebra.agent.mcp.validator import validate_mcp_readiness
+    from vertebra.framework.di import Dependency, DIRegistry
+
+    dns_calls: list[tuple[str, int]] = []
+
+    def _spy_os_dns(host: str, port: int) -> tuple[str, ...]:
+        dns_calls.append((host, port))
+        return ("93.184.216.34",)
+
+    monkeypatch.setattr(openapi_mod, "resolve_os_host_ips", _spy_os_dns)
+
+    await validate_outbound_url("https://api.example.com/v1/pets", skip_os_dns=True)
+    assert dns_calls == []
+
+    await validate_outbound_url("https://api.example.com/v1/pets", skip_os_dns=False)
+    assert dns_calls == [("api.example.com", 443)]
+
+    compiled = _compile_templates(
+        {
+            "file://app.v1/[cfg]/{id}": ResourceTemplateEntry(
+                uriTemplate="file://app.v1/[cfg]/{id}",
+                name="cfg",
+            )
+        }
+    )
+    pattern = compiled[0][0]
+    assert pattern.match("file://app.v1/[cfg]/abc") is not None
+    assert pattern.match("file://appXv1/c/abc") is None
+
+    registry = DIRegistry()
+    registry.register("prefix", lambda: "hi", scope="app")
+
+    @tool(name="greet_di", sync_to_thread=True)
+    def greet_di(name: str, secret: str, prefix: Annotated[str, Dependency("prefix")]) -> str:
+        return f"{prefix}:{name}:{secret}"
+
+    transform = ToolTransform(
+        "greet_di",
+        hide_args=("secret",),
+        default_args={"secret": "hidden-default"},
+        result_transform=lambda val: f"{val}!",
+    )
+    server = MCPServer("di-transform-srv")
+    server.registry.register_tool(greet_di)
+    server.add_transform(transform)
+
+    core = MCPCore(registry=server.registry, di_registry=registry)
+    transformed_tool = server.registry.effective_catalog().tools["greet_di"][1]
+    assert transformed_tool._sync_to_thread is True
+    res = await rpc_payload(core, "tools/call", {"name": "greet_di", "arguments": {"name": "world"}})
+    assert res["result"]["isError"] is False
+    assert res["result"]["content"][0]["text"] == "hi:world:hidden-default!"
+
+    bad_server = MCPServer("bad-bounds-srv")
+    bad_tool = Tool(
+        lambda x: x,
+        name="bad_bounds",
+        description="Tool with non-finite schema bounds",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "a": {"type": "number", "minimum": math.nan},
+                "b": {"type": "number", "maximum": math.inf},
+                "c": {"type": "number", "multipleOf": -math.inf},
+                "d": {"type": "number", "exclusiveMinimum": math.nan},
+            },
+        },
+    )
+    bad_server.registry.register_tool(bad_tool)
+    report = validate_mcp_readiness(bad_server)
+    bound_errors = [f for f in report.findings if f.code == "schema.invalid_numeric_bound"]
+    assert len(bound_errors) == 4

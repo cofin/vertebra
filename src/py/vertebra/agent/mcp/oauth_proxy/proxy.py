@@ -99,6 +99,7 @@ class OAuthProxy:
         "_dynamic_clients",
         "_lock",
         "_metadata_path",
+        "_native_public_client",
         "_owns_cache_store",
         "_owns_client",
         "_preregistered_clients",
@@ -124,6 +125,9 @@ class OAuthProxy:
         self._client, self._uses_native_client = _build_requester(
             client,
             allow_insecure_localhost=config.allow_insecure_localhost,
+        )
+        self._native_public_client = (
+            self._owns_client and self._uses_native_client and not config.allow_insecure_localhost
         )
         self._dns_resolver = dns_resolver
         self._clock = clock
@@ -314,6 +318,7 @@ class OAuthProxy:
             allow_insecure_localhost=self._config.allow_insecure_localhost,
             dns_resolver=self._dns_resolver,
             enforce_os_dns=self._uses_native_client,
+            native_public_client=self._native_public_client,
             label="CIMD client_id",
         )
         parts = urlsplit(client_id)
@@ -770,6 +775,7 @@ class OAuthProxy:
                 allow_insecure_localhost=self._config.allow_insecure_localhost,
                 dns_resolver=self._dns_resolver,
                 enforce_os_dns=self._uses_native_client,
+                native_public_client=self._native_public_client,
                 label="upstream_authorization_endpoint",
             )
         except MCPAuthError as exc:
@@ -796,10 +802,13 @@ class OAuthProxy:
             )
         else:
             with self._lock:
-                self._prune_expired(self._transactions, now)
-                if len(self._transactions) >= self._config.max_pending_transactions:
-                    del self._transactions[next(iter(self._transactions))]
-                self._transactions[_sha256_digest(upstream_state)] = tx
+                self._store_bounded(
+                    self._transactions,
+                    _sha256_digest(upstream_state),
+                    tx,
+                    now=now,
+                    capacity=self._config.max_pending_transactions,
+                )
 
         upstream_params: dict[str, str] = {
             "response_type": "code",
@@ -904,10 +913,13 @@ class OAuthProxy:
             )
         else:
             with self._lock:
-                self._prune_expired(self._auth_codes, now)
-                if len(self._auth_codes) >= self._config.max_pending_transactions:
-                    del self._auth_codes[next(iter(self._auth_codes))]
-                self._auth_codes[_sha256_digest(proxy_code)] = code_record
+                self._store_bounded(
+                    self._auth_codes,
+                    _sha256_digest(proxy_code),
+                    code_record,
+                    now=now,
+                    capacity=self._config.max_pending_transactions,
+                )
 
         redirect_params: dict[str, str] = {"code": proxy_code}
         if tx.client_state is not None:
@@ -1211,10 +1223,13 @@ class OAuthProxy:
                 )
             else:
                 with self._lock:
-                    self._prune_expired(self._access_tokens, now)
-                    if len(self._access_tokens) >= self._config.max_active_tokens:
-                        del self._access_tokens[next(iter(self._access_tokens))]
-                    self._access_tokens[_sha256_digest(access_token)] = access_record
+                    self._store_bounded(
+                        self._access_tokens,
+                        _sha256_digest(access_token),
+                        access_record,
+                        now=now,
+                        capacity=self._config.max_active_tokens,
+                    )
 
         payload: dict[str, Any] = {
             "access_token": access_token,
@@ -1241,10 +1256,13 @@ class OAuthProxy:
                 )
             else:
                 with self._lock:
-                    self._prune_expired(self._refresh_tokens, now)
-                    if len(self._refresh_tokens) >= self._config.max_active_tokens:
-                        del self._refresh_tokens[next(iter(self._refresh_tokens))]
-                    self._refresh_tokens[_sha256_digest(refresh_token)] = refresh_record
+                    self._store_bounded(
+                        self._refresh_tokens,
+                        _sha256_digest(refresh_token),
+                        refresh_record,
+                        now=now,
+                        capacity=self._config.max_active_tokens,
+                    )
             payload["refresh_token"] = refresh_token
         if scopes:
             payload["scope"] = " ".join(scopes)
@@ -1332,6 +1350,7 @@ class OAuthProxy:
             allow_insecure_localhost=self._config.allow_insecure_localhost,
             dns_resolver=self._dns_resolver,
             enforce_os_dns=self._uses_native_client,
+            native_public_client=self._native_public_client,
             label="upstream_token_endpoint",
         )
         headers: dict[str, str] = {
@@ -1472,6 +1491,28 @@ class OAuthProxy:
             return None
         await self._best_effort_cache_delete(record_key)
         return record
+
+    @classmethod
+    def _store_bounded(
+        cls,
+        store: dict[bytes, Any],
+        key: bytes,
+        record: Any,
+        *,
+        now: float,
+        capacity: int,
+    ) -> None:
+        while store:
+            first_key = next(iter(store))
+            if store[first_key].expires_at <= now:
+                del store[first_key]
+            else:
+                break
+        if len(store) >= capacity:
+            cls._prune_expired(store, now)
+            if len(store) >= capacity:
+                del store[next(iter(store))]
+        store[key] = record
 
     @staticmethod
     def _prune_expired(store: dict[bytes, Any], now: float) -> None:
