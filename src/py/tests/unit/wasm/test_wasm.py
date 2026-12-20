@@ -412,16 +412,18 @@ def test_wasm_host_enforces_wasi_limits_and_epoch_ticker_idle_exit(
 
     assert ("engine_init", (True, True)) in events
     assert ("set_fuel", 5000) in events
-    assert ("set_limits", 4096) in events
+    assert ("set_limits", (4096, 10_000)) in events
     assert ("set_epoch_deadline", 16) in events
     assert ("inherit_network", True) in events
     assert ("env", [("APP_ENV", "test-token-placeholder")]) in events
     resolved_dir = str(tmp_path.resolve())
-    assert ("preopen_dir", (resolved_dir, resolved_dir)) in events
+    assert ("preopen_dir", (resolved_dir, "/preopen/0", False)) in events
     assert ("set_wasi", False) in events
     assert ("define_wasi", None) in events
-    assert ("linker_instantiate", None) in events
+    assert ("linker_instantiate_pre", True) in events
+    assert ("instance_pre_instantiate", None) in events
     assert not any(ev[0] == "inherit_env" for ev in events)
+    assert events.index(("set_wasi", False)) < events.index(("set_epoch_deadline", 16))
     assert ticker_seen == [True]
 
     with pytest.raises(WASMExecutionError, match="epoch trap"):
@@ -1225,7 +1227,7 @@ def test_wasm_component_fake_runtime_wires_wasip2_and_wasi_http(
     resolved_dir = str(tmp_path.resolve())
     assert ("inherit_network", True) in events
     assert ("env", [("TOKEN", "test-token-placeholder")]) in events
-    assert ("preopen_dir", (resolved_dir, resolved_dir)) in events
+    assert ("preopen_dir", (resolved_dir, "/preopen/0", False)) in events
     assert ("set_wasi", False) in events
     assert ("add_wasip2", None) in events
     assert ("set_wasi_http", None) in events
@@ -1301,3 +1303,292 @@ def test_wasm_component_sockets_only_allow_network(monkeypatch: pytest.MonkeyPat
     with pytest.raises(ImproperConfigurationError, match="wasi:http"):
         host.register_module(WASMModuleConfig(name="http_comp", wasm_source=WASM_COMPONENT_MAGIC_HEADER + b"http"))
     assert "http_comp" not in host.registered_modules
+
+
+_TABLE_GROW_WAT = """
+(module
+  (table 1 funcref)
+  (func (export "grow_or_trap") (param $delta i32) (result i32)
+    (local $prev i32)
+    (local.set $prev (table.grow (ref.null func) (local.get $delta)))
+    (if (i32.eq (local.get $prev) (i32.const -1))
+      (then (unreachable)))
+    (local.get $prev)))
+"""
+
+_OWNED_V1_ECHO_WAT = """
+(module
+  (memory (export "memory") 2)
+  (global $bump (mut i32) (i32.const 1024))
+  (global $free_count (mut i32) (i32.const 0))
+  (func (export "alloc") (param $size i32) (result i32)
+    (local $ptr i32)
+    (local.set $ptr (global.get $bump))
+    (global.set $bump (i32.add (global.get $bump) (i32.and (i32.add (local.get $size) (i32.const 7)) (i32.const -8))))
+    (local.get $ptr))
+  (func (export "free") (param $ptr i32) (param $size i32)
+    (global.set $free_count (i32.add (global.get $free_count) (i32.const 1))))
+  (func (export "echo") (param $in_ptr i32) (param $in_len i32) (result i64)
+    (local $out_ptr i32)
+    (local $idx i32)
+    (local.set $out_ptr (global.get $bump))
+    (global.set $bump (i32.add (global.get $bump) (i32.and (i32.add (local.get $in_len) (i32.const 7)) (i32.const -8))))
+    (block $done
+      (loop $copy
+        (br_if $done (i32.ge_u (local.get $idx) (local.get $in_len)))
+        (i32.store8
+          (i32.add (local.get $out_ptr) (local.get $idx))
+          (i32.load8_u (i32.add (local.get $in_ptr) (local.get $idx))))
+        (local.set $idx (i32.add (local.get $idx) (i32.const 1)))
+        (br $copy)))
+    (i64.or
+      (i64.shl (i64.extend_i32_u (local.get $out_ptr)) (i64.const 32))
+      (i64.extend_i32_u (local.get $in_len)))))
+"""
+
+
+@pytest.mark.parametrize("call_path", ["call_json", "call_msgpack"])
+def test_wasm_generic_return_types_do_not_crash(call_path: str) -> None:
+    """Verify generic and PEP 604 union return_type annotations succeed on both encoded and direct host outputs."""
+    host = WASMPluginHost()
+    host.register_module(
+        WASMModuleConfig(name="generic_guest", wasm_source=WASM_MAGIC_HEADER),
+        exports={
+            "echo_bytes": bytes,
+            "direct_list": lambda _mv: [1, 2, 3],
+            "direct_dict": lambda _mv: {"a": 1, "b": 2},
+            "direct_none": lambda _mv: None,
+        },
+    )
+    caller = getattr(host, call_path)
+    assert caller("generic_guest", "echo_bytes", [10, 20], return_type=list[int]) == [10, 20]
+    assert caller("generic_guest", "echo_bytes", {"k": 7}, return_type=dict[str, int] | None) == {"k": 7}
+    assert caller("generic_guest", "echo_bytes", None, return_type=dict[str, int] | None) is None
+    assert caller("generic_guest", "direct_list", [1], return_type=list[int]) == [1, 2, 3]
+    assert caller("generic_guest", "direct_dict", {"a": 1}, return_type=dict[str, int] | None) == {"a": 1, "b": 2}
+    assert caller("generic_guest", "direct_dict", {"a": 1}, return_type=dict[str, Any]) == {"a": 1, "b": 2}
+    assert caller("generic_guest", "direct_none", None, return_type=dict[str, int] | None) is None
+
+
+def test_wasm_policy_freezes_env_vars_and_encodes_with_msgspec() -> None:
+    """Verify WASMSandboxPolicy.env_vars is a FrozenDict that rejects mutation and encodes via msgspec."""
+    source = {"APP_ENV": "edge"}
+    policy = WASMSandboxPolicy(env_vars=source)
+    source["MUTATED"] = "yes"
+    assert dict(policy.env_vars) == {"APP_ENV": "edge"}
+
+    with pytest.raises(TypeError, match="FrozenDict"):
+        policy.env_vars["X"] = "1"
+
+    encoded = msgspec.json.encode(policy)
+    decoded = msgspec.json.decode(encoded, type=WASMSandboxPolicy)
+    assert decoded == policy
+    with pytest.raises(TypeError, match="FrozenDict"):
+        decoded.env_vars["Y"] = "2"
+
+
+@_requires_wasmtime
+def test_wasm_max_table_elements_enforced_and_widened_fields_checked(tmp_path: Path) -> None:
+    """Verify max_table_elements traps table.grow exhaustion and _widened_fields catches table and write widening."""
+    with pytest.raises(ValueError, match="max_table_elements must be > 0"):
+        WASMSandboxPolicy(max_table_elements=0)
+
+    wt = pytest.importorskip("wasmtime")
+    table_bytes = bytes(wt.wat2wasm(_TABLE_GROW_WAT))
+    host = WASMPluginHost(
+        policy=WASMSandboxPolicy(
+            max_table_elements=8,
+            allowed_preopen_dirs=(str(tmp_path),),
+            allow_preopen_write=False,
+        )
+    )
+    host.register_module(WASMModuleConfig(name="table_guest", wasm_source=table_bytes))
+    assert host.call_export("table_guest", "grow_or_trap", 4) == 1
+    with pytest.raises(WASMExecutionError, match="unreachable"):
+        host.call_export("table_guest", "grow_or_trap", 32)
+
+    with pytest.raises(ImproperConfigurationError, match=r"WASMSandboxPolicy\.max_table_elements"):
+        host.register_module(
+            WASMModuleConfig(
+                name="wide_table",
+                wasm_source=_ADD_WASM,
+                policy=WASMSandboxPolicy(max_table_elements=64),
+            )
+        )
+    with pytest.raises(ImproperConfigurationError, match=r"WASMSandboxPolicy\.allow_preopen_write"):
+        host.register_module(
+            WASMModuleConfig(
+                name="wide_write",
+                wasm_source=_ADD_WASM,
+                policy=WASMSandboxPolicy(allow_preopen_write=True),
+            )
+        )
+
+
+def test_wasm_preopen_opt_in_writable_and_virtual_guest_paths(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify multiple preopens map to /preopen/0, /preopen/1 and honor opt-in allow_preopen_write."""
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    events: list[tuple[str, Any]] = []
+    fake_wt = build_fake_wasmtime_module(
+        wasi=True,
+        events=events,
+        linker_exports={"ping": lambda _st: 1},
+    )
+    monkeypatch.setattr(wasm_mod, "_wasmtime", fake_wt)
+
+    ro_host = WASMPluginHost(policy=WASMSandboxPolicy(allowed_preopen_dirs=(str(dir_a), str(dir_b))))
+    ro_host.register_module(WASMModuleConfig(name="ro_mod", wasm_source=WASM_MAGIC_HEADER))
+    assert ro_host.call_export("ro_mod", "ping") == 1
+    assert ("preopen_dir", (str(dir_a.resolve()), "/preopen/0", False)) in events
+    assert ("preopen_dir", (str(dir_b.resolve()), "/preopen/1", False)) in events
+
+    events.clear()
+    rw_host = WASMPluginHost(
+        policy=WASMSandboxPolicy(
+            allowed_preopen_dirs=(str(dir_a),),
+            allow_preopen_write=True,
+        )
+    )
+    rw_host.register_module(WASMModuleConfig(name="rw_mod", wasm_source=WASM_MAGIC_HEADER))
+    assert rw_host.call_export("rw_mod", "ping") == 1
+    assert ("preopen_dir", (str(dir_a.resolve()), "/preopen/0", True)) in events
+
+
+def test_wasm_shared_engine_cached_instance_pre_and_bounded_epoch_ticker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify repeated modules share one Engine, reuse InstancePre and ticker thread, and close immediately."""
+    events: list[tuple[str, Any]] = []
+    seen_thread_ids: list[int] = []
+    ticker_name = "vertebra-wasm-epoch-mod_a"
+
+    def _capture_ticker(_st: Any) -> int:
+        seen_thread_ids.extend(
+            thread.ident for thread in threading.enumerate() if thread.name == ticker_name and thread.ident is not None
+        )
+        return 1
+
+    fake_wt = build_fake_wasmtime_module(
+        epoch_interruption=True,
+        wasi=True,
+        events=events,
+        exports={"run": _capture_ticker},
+    )
+    monkeypatch.setattr(wasm_mod, "_wasmtime", fake_wt)
+
+    host = WASMPluginHost()
+    host.register_module(WASMModuleConfig(name="mod_a", wasm_source=WASM_MAGIC_HEADER, policy=_PRODUCTION_POLICY))
+    host.register_module(WASMModuleConfig(name="mod_b", wasm_source=WASM_MAGIC_HEADER, policy=_PRODUCTION_POLICY))
+
+    assert sum(1 for ev in events if ev[0] == "engine_init") == 1
+    assert sum(1 for ev in events if ev[0] == "linker_instantiate_pre") == 2
+
+    assert host.call_export("mod_a", "run") == 1
+    assert host.call_export("mod_b", "run") == 1
+    assert len(seen_thread_ids) == 2
+    assert seen_thread_ids[0] == seen_thread_ids[1]
+    assert sum(1 for ev in events if ev[0] == "instance_pre_instantiate") == 2
+
+    started = time.perf_counter()
+    host.close()
+    assert time.perf_counter() - started < 0.2
+    assert not any(t.name == ticker_name and t.is_alive() for t in threading.enumerate())
+    assert host.registered_modules == ()
+
+
+@_requires_wasmtime
+def test_wasm_concurrent_host_registrations_and_calls() -> None:
+    """Verify concurrent register_module and call_export calls under the host lock are race-free."""
+    host = WASMPluginHost()
+    barrier = threading.Barrier(4)
+    results_lock = threading.Lock()
+    results: list[tuple[int, int, int]] = []
+
+    def _worker(idx: int) -> None:
+        barrier.wait()
+        name = f"worker_{idx}"
+        host.register_module(WASMModuleConfig(name=name, wasm_source=_ADD_WASM, policy=_PRODUCTION_POLICY))
+        local_results = [(idx, n, host.call_export(name, "add", idx, n)) for n in range(10)]
+        with results_lock:
+            results.extend(local_results)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    host.close()
+
+    assert len(results) == 40
+    assert all(actual == idx + n for idx, n, actual in results)
+
+
+@_requires_wasmtime
+@pytest.mark.parametrize("call_path", ["call_json", "call_msgpack"])
+def test_wasm_core_owned_v1_linear_memory_round_trip(call_path: str) -> None:
+    """Verify core Wasm modules exporting memory/alloc/free round-trip JSON and MsgPack via owned-v1 ABI."""
+    wt = pytest.importorskip("wasmtime")
+    wasm_bytes = bytes(wt.wat2wasm(_OWNED_V1_ECHO_WAT))
+    host = WASMPluginHost()
+    host.register_module(WASMModuleConfig(name="owned_echo", wasm_source=wasm_bytes, policy=_PRODUCTION_POLICY))
+
+    caller = getattr(host, call_path)
+    payload = MyStruct(id=42, data="owned-v1")
+    assert caller("owned_echo", "echo", payload, return_type=MyStruct) == payload
+    assert caller("owned_echo", "echo", [1, 2, 3], return_type=list[int]) == [1, 2, 3]
+    host.close()
+
+
+def test_wasm_core_owned_v1_frees_input_and_output_buffers_on_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify owned-v1 linear-memory ABI frees both output and input buffers via nested try/finally on error."""
+    freed: list[tuple[int, int]] = []
+    mem_buf = bytearray(4096)
+
+    class _FakeMemory:
+        def data_len(self, _store: Any) -> int:
+            return len(mem_buf)
+
+        def write(self, _store: Any, data: bytes, start: int) -> int:
+            mem_buf[start : start + len(data)] = data
+            return len(data)
+
+        def read(self, _store: Any, start: int, stop: int) -> bytearray:
+            _ = (start, stop)
+            msg = "read failed"
+            raise RuntimeError(msg)
+
+    def _alloc(_store: Any, size: int) -> int:
+        _ = size
+        return 64
+
+    def _free(_store: Any, ptr: int, size: int) -> None:
+        freed.append((ptr, size))
+        if ptr == 512:
+            msg = "output free failed"
+            raise RuntimeError(msg)
+
+    def _export(_store: Any, _in_ptr: int, _in_len: int) -> int:
+        return (512 << 32) | 16
+
+    fake_wt = build_fake_wasmtime_module(
+        exports={
+            "memory": _FakeMemory(),
+            "alloc": _alloc,
+            "free": _free,
+            "echo": _export,
+        }
+    )
+    monkeypatch.setattr(wasm_mod, "_wasmtime", fake_wt)
+
+    host = WASMPluginHost()
+    host.register_module(WASMModuleConfig(name="err_owned", wasm_source=WASM_MAGIC_HEADER))
+    with pytest.raises(WASMExecutionError, match="output free failed"):
+        host.call_json("err_owned", "echo", {"k": "v"})
+
+    assert freed == [(512, 16), (64, len(b'{"k":"v"}'))]

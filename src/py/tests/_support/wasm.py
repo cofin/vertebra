@@ -13,6 +13,7 @@ __all__ = (
     "FakeWasmConfig",
     "FakeWasmEngine",
     "FakeWasmInstance",
+    "FakeWasmInstancePre",
     "FakeWasmLinker",
     "FakeWasmModule",
     "FakeWasmStore",
@@ -90,7 +91,7 @@ class FakeWasiConfig:
         self._events = events
         self.inherited_env: bool = False
         self.inherited_network: bool | None = None
-        self.preopened_dirs: list[tuple[str, str]] = []
+        self.preopened_dirs: list[tuple[str, str, bool]] = []
         self.env_pairs: list[tuple[str, str]] = []
         if self._events is not None:
             self._events.append(("wasi_init", None))
@@ -114,11 +115,11 @@ class FakeWasiConfig:
 
     env = property(fset=_set_env)
 
-    def preopen_dir(self, host_path: str, guest_path: str) -> None:
+    def preopen_dir(self, host_path: str, guest_path: str, fs_mutable: bool = True) -> None:
         """Record a preopened directory mapping."""
-        self.preopened_dirs.append((host_path, guest_path))
+        self.preopened_dirs.append((host_path, guest_path, fs_mutable))
         if self._events is not None:
-            self._events.append(("preopen_dir", (host_path, guest_path)))
+            self._events.append(("preopen_dir", (host_path, guest_path, fs_mutable)))
 
 
 class _BaseWasmStore:
@@ -146,14 +147,15 @@ class _BaseWasmStore:
         if self._events is not None:
             self._events.append(("set_fuel", fuel))
 
-    def set_limits(self, *, memory_size: int) -> None:
-        """Record the configured linear memory limit or raise a scripted failure."""
+    def set_limits(self, *, memory_size: int, table_elements: int = -1) -> None:
+        """Record the configured linear memory and table limits or raise a scripted failure."""
         if self._limit_failures is not None and next(self._limit_failures, None) is not None:
             msg = f"limits rejected {memory_size}"
             raise RuntimeError(msg)
         self.limits["memory_size"] = memory_size
+        self.limits["table_elements"] = table_elements
         if self._events is not None:
-            self._events.append(("set_limits", memory_size))
+            self._events.append(("set_limits", (memory_size, table_elements)))
 
 
 class _EpochStoreMixin:
@@ -208,8 +210,8 @@ class FakeWasmInstance:
         module: FakeWasmModule,
         imports: list[Any],
         *,
-        exports: Mapping[str, Callable[..., Any]] | None = None,
-        exports_factory: Callable[[Any, Any], Mapping[str, Callable[..., Any]]] | None = None,
+        exports: Mapping[str, Any] | None = None,
+        exports_factory: Callable[[Any, Any], Mapping[str, Any]] | None = None,
         events: list[tuple[str, Any]] | None = None,
     ) -> None:
         self.store = store
@@ -220,28 +222,62 @@ class FakeWasmInstance:
         if events is not None:
             events.append(("direct_instance", None))
 
-    def exports(self, store: _BaseWasmStore) -> dict[str, Callable[..., Any]]:
+    def exports(self, store: _BaseWasmStore) -> dict[str, Any]:
         """Return the export mapping for the given store."""
         if self._exports_factory is not None:
             return dict(self._exports_factory(store, self.module))
         return dict(self._exports)
 
 
+class FakeWasmInstancePre:
+    """Wasmtime pre-instantiated core module double."""
+
+    def __init__(
+        self,
+        module: FakeWasmModule,
+        *,
+        exports: Mapping[str, Any] | None = None,
+        exports_factory: Callable[[Any, Any], Mapping[str, Any]] | None = None,
+        events: list[tuple[str, Any]] | None = None,
+    ) -> None:
+        self.module = module
+        self._exports = exports
+        self._exports_factory = exports_factory
+        self._events = events
+
+    def instantiate(self, store: _BaseWasmStore) -> FakeWasmInstance:
+        """Instantiate the pre-linked module against ``store``."""
+        if self._events is not None:
+            self._events.append(("instance_pre_instantiate", None))
+        return FakeWasmInstance(
+            store,
+            self.module,
+            [],
+            exports=self._exports,
+            exports_factory=self._exports_factory,
+            events=self._events,
+        )
+
+
 class FakeWasmLinker:
-    """Wasmtime core linker double supporting WASI registration and instantiation."""
+    """Wasmtime core linker double supporting WASI registration, pre-instantiation, and instantiation."""
 
     def __init__(
         self,
         engine: _BaseWasmEngine,
         *,
-        exports: Mapping[str, Callable[..., Any]] | None = None,
-        exports_factory: Callable[[Any, Any], Mapping[str, Callable[..., Any]]] | None = None,
+        exports: Mapping[str, Any] | None = None,
+        exports_factory: Callable[[Any, Any], Mapping[str, Any]] | None = None,
+        wasi_exports: Mapping[str, Any] | None = None,
+        wasi_exports_factory: Callable[[Any, Any], Mapping[str, Any]] | None = None,
         events: list[tuple[str, Any]] | None = None,
     ) -> None:
         self.engine = engine
         self.defined_wasi: bool = False
         self._exports = exports
         self._exports_factory = exports_factory
+        self._wasi_exports = wasi_exports if wasi_exports is not None else exports
+        self._wasi_exports_factory = wasi_exports_factory if wasi_exports_factory is not None else exports_factory
         self._events = events
 
     def define_wasi(self) -> None:
@@ -249,6 +285,17 @@ class FakeWasmLinker:
         self.defined_wasi = True
         if self._events is not None:
             self._events.append(("define_wasi", None))
+
+    def instantiate_pre(self, module: FakeWasmModule) -> FakeWasmInstancePre:
+        """Pre-instantiate ``module`` using WASI exports when ``define_wasi`` was called."""
+        if self._events is not None:
+            self._events.append(("linker_instantiate_pre", self.defined_wasi))
+        return FakeWasmInstancePre(
+            module,
+            exports=self._wasi_exports if self.defined_wasi else self._exports,
+            exports_factory=self._wasi_exports_factory if self.defined_wasi else self._exports_factory,
+            events=self._events,
+        )
 
     def instantiate(self, store: _BaseWasmStore, module: FakeWasmModule) -> FakeWasmInstance:
         """Instantiate ``module`` against ``store`` via the linker."""
@@ -258,8 +305,8 @@ class FakeWasmLinker:
             store,
             module,
             [],
-            exports=self._exports,
-            exports_factory=self._exports_factory,
+            exports=self._wasi_exports if self.defined_wasi else self._exports,
+            exports_factory=self._wasi_exports_factory if self.defined_wasi else self._exports_factory,
             events=self._events,
         )
 
@@ -405,10 +452,10 @@ def build_fake_wasmtime_module(
     component: bool = False,
     on_increment: Callable[[], object] | None = None,
     set_limits_failures: int = 0,
-    exports: Mapping[str, Callable[..., Any]] | None = None,
-    exports_factory: Callable[[Any, Any], Mapping[str, Callable[..., Any]]] | None = None,
-    linker_exports: Mapping[str, Callable[..., Any]] | None = None,
-    linker_exports_factory: Callable[[Any, Any], Mapping[str, Callable[..., Any]]] | None = None,
+    exports: Mapping[str, Any] | None = None,
+    exports_factory: Callable[[Any, Any], Mapping[str, Any]] | None = None,
+    linker_exports: Mapping[str, Any] | None = None,
+    linker_exports_factory: Callable[[Any, Any], Mapping[str, Any]] | None = None,
     imports_spec: Sequence[Any] = (),
     component_imports: Mapping[str, Any]
     | Mapping[bytes, Mapping[str, Any]]
@@ -510,8 +557,10 @@ def build_fake_wasmtime_module(
             def __init__(self, engine: _BaseWasmEngine) -> None:
                 super().__init__(
                     engine,
-                    exports=effective_linker_exports,
-                    exports_factory=effective_linker_factory,
+                    exports=exports,
+                    exports_factory=exports_factory,
+                    wasi_exports=effective_linker_exports,
+                    wasi_exports_factory=effective_linker_factory,
                     events=recorded_events,
                 )
 
