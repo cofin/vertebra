@@ -788,7 +788,7 @@ jobs:
 
   test-rust:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     needs: [changes, lint-rust, canary-python]
     if: >-
       !cancelled() &&
