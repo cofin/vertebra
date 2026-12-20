@@ -6,7 +6,7 @@ from uuid import uuid4
 
 import pytest
 
-from tests.unit.db._doubles import settle
+from tests._support import settle
 from vertebra.db.adapters.postgres import (
     AsyncPostgreSQLDriver,
     AsyncPostgresQueueStore,

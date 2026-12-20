@@ -62,9 +62,7 @@ from sqlalchemy.pool import NullPool
 from sqlalchemy.schema import CreateIndex, CreateSequence, CreateTable, DropSequence, DropTable
 from sqlalchemy.types import UserDefinedType
 
-from tests.unit.db.adapters.spanner._doubles import (
-    ClosableFakeSpannerClient,
-)
+from tests._support.sql_adapters.spanner import ClosableFakeSpannerClient
 from vertebra.db import (
     DatabaseRegistry,
 )

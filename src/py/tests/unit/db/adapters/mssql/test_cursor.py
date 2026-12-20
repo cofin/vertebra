@@ -8,8 +8,8 @@ from typing import Any, Literal, cast
 import pytest
 
 import vertebra.db.adapters.mssql._native as mssql_native
-from tests.unit.db._doubles import settle
-from tests.unit.db.adapters.mssql._doubles import _LoopbackTdsServer
+from tests._support import settle
+from tests._support.sql_adapters.mssql import LoopbackTdsServer
 from vertebra._vertebra import (
     DatabaseError,
     IntegrityError,
@@ -35,7 +35,7 @@ class TypedParameter:
 
 def test_sync_cursor_matrix_and_fetch_semantics() -> None:
     """Verify `SyncMSSQLCursor` across select, command, DML, OUTPUT, empty, positional, executemany, multi-set, and errors."""
-    server = _LoopbackTdsServer()
+    server = LoopbackTdsServer()
     client = mssql_native.SyncMSSQLClient(server.dsn)
     try:
         cur = client.cursor()
@@ -157,7 +157,7 @@ def test_sync_cursor_matrix_and_fetch_semantics() -> None:
 
 def test_sync_cursor_lazy_begin_and_rollback_commit() -> None:
     """Verify `lazy_begin=True` opens transactions on demand, rolls back rows, re-opens after commit, and clears on begin failure."""
-    server = _LoopbackTdsServer()
+    server = LoopbackTdsServer()
     client = mssql_native.SyncMSSQLClient(server.dsn)
     try:
         default_cur = client.cursor()
@@ -211,7 +211,7 @@ def test_sync_cursor_lazy_begin_and_rollback_commit() -> None:
 
 def test_sync_cursor_client_lease_lifecycle() -> None:
     """Verify `SyncMSSQLClient` lease attach, idempotent release, replacement, close, and GC drop."""
-    server = _LoopbackTdsServer()
+    server = LoopbackTdsServer()
     try:
         calls: list[str] = []
         client = mssql_native.SyncMSSQLClient(server.dsn)
@@ -240,7 +240,7 @@ def test_async_cursor_matrix_and_concurrent_guard() -> None:
     """Verify `AsyncMSSQLCursor` across the full matrix, pagination, errors, closed checks, and in-flight guard."""
 
     async def _run() -> None:
-        server = _LoopbackTdsServer()
+        server = LoopbackTdsServer()
         client = mssql_native.AsyncMSSQLClient(server.dsn)
         try:
             cur = client.cursor()
@@ -362,7 +362,7 @@ def test_async_cursor_fetch_returns_completed_awaitable() -> None:
     """Verify `AsyncMSSQLCursor.fetchall` returns a completed awaitable without yielding."""
 
     async def _run() -> None:
-        server = _LoopbackTdsServer()
+        server = LoopbackTdsServer()
         client = mssql_native.AsyncMSSQLClient(server.dsn)
         try:
             cur = client.cursor()
@@ -382,7 +382,7 @@ def test_async_cursor_close_takes_effect_at_call() -> None:
     """Verify `AsyncMSSQLCursor.close` closes state at call time and `fetchone` raises on await."""
 
     async def _run() -> None:
-        server = _LoopbackTdsServer()
+        server = LoopbackTdsServer()
         client = mssql_native.AsyncMSSQLClient(server.dsn)
         try:
             cur = client.cursor()
@@ -401,7 +401,7 @@ def test_async_cursor_fetchmany_errors_raise_at_call() -> None:
     """Verify `AsyncMSSQLCursor.fetchmany` raises negative-size and closed-cursor errors at call time."""
 
     async def _run() -> None:
-        server = _LoopbackTdsServer()
+        server = LoopbackTdsServer()
         client = mssql_native.AsyncMSSQLClient(server.dsn)
         try:
             cur = client.cursor()
@@ -421,7 +421,7 @@ def test_async_cursor_lazy_begin_and_lease_lifecycle() -> None:
     """Verify `AsyncMSSQLCursor` `lazy_begin` transitions and `AsyncMSSQLClient` lease release semantics."""
 
     async def _run() -> None:
-        server = _LoopbackTdsServer()
+        server = LoopbackTdsServer()
         client = mssql_native.AsyncMSSQLClient(server.dsn)
         try:
             default_cur = client.cursor()
@@ -493,7 +493,7 @@ async def test_mssql_driver_native_cursor_query_matrix(mode: Literal["sync", "as
     """Verify sync and async MSSQL drivers route query methods, `cursor()`, `lazy_begin`, and closed checks natively."""
     driver_cls: Any = {"sync": SyncMSSQLDriver, "async": AsyncMSSQLDriver}[mode]
     cursor_cls: Any = {"sync": mssql_native.SyncMSSQLCursor, "async": mssql_native.AsyncMSSQLCursor}[mode]
-    server = _LoopbackTdsServer()
+    server = LoopbackTdsServer()
     driver = driver_cls(server.dsn)
     try:
         await settle(mode, driver.connect())
@@ -622,7 +622,7 @@ def test_mssql_native_clients_and_cursors_support_weakref() -> None:
 async def test_mssql_cursor_nextset_advances_multi_result_sets(mode: Literal["sync", "async"]) -> None:
     """Verify `nextset()` steps through buffered `SELECT_MULTI` result sets and clears state when exhausted."""
     client_cls: Any = {"sync": mssql_native.SyncMSSQLClient, "async": mssql_native.AsyncMSSQLClient}[mode]
-    server = _LoopbackTdsServer()
+    server = LoopbackTdsServer()
     client = client_cls(server.dsn)
     try:
         cur: Any = client.cursor()
@@ -660,7 +660,7 @@ async def test_mssql_cursor_nextset_advances_multi_result_sets(mode: Literal["sy
 @pytest.mark.parametrize("raise_exc", [False, True])
 async def test_async_cursor_context_manager_closes_and_propagates_exceptions(raise_exc: bool) -> None:
     """Verify `AsyncMSSQLCursor` async context manager yields self, closes on exit, and propagates exceptions."""
-    server = _LoopbackTdsServer()
+    server = LoopbackTdsServer()
     client = mssql_native.AsyncMSSQLClient(server.dsn)
     try:
         cursor = client.cursor()

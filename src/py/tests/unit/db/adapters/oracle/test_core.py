@@ -9,10 +9,7 @@ import msgspec
 import pytest
 
 import vertebra.db.adapters.oracle.core as oracle_core_mod
-from tests.unit.db.adapters.oracle._doubles import (
-    _StubAsyncOracleClient,
-    _StubSyncOracleClient,
-)
+from tests._support.sql_adapters.oracle import StubAsyncOracleClient, StubSyncOracleClient
 from vertebra._vertebra import VectorBatchView, VectorView
 from vertebra.db.adapters.oracle import (
     AsyncOracleDriver,
@@ -256,7 +253,7 @@ async def test_oracle_positional_and_named_bind_lowering(
     canned = _oracle.OracleQueryResult(cols, [(42, "Ada", expected_uuid.bytes, oson_bytes, vec_bytes)], rowcount=1)
     vv_cfg = OracleConfig(driver_features=OracleDriverFeatures(vector_return_format="vector_view"))
 
-    sync_stub = _StubSyncOracleClient()
+    sync_stub = StubSyncOracleClient()
     sync_stub.queued_results.append(canned)
     sync_driver = SyncOracleDriver(vv_cfg, client=sync_stub)
     rows = sync_driver.select(sql, params)
@@ -285,7 +282,7 @@ async def test_oracle_positional_and_named_bind_lowering(
         assert coerced[4].startswith(b"\xdb\x01")
     sync_driver.close()
 
-    async_stub = _StubAsyncOracleClient()
+    async_stub = StubAsyncOracleClient()
     async_stub.queued_results.append(canned)
     async_driver = AsyncOracleDriver(vv_cfg, client=async_stub)
     async_rows = await async_driver.select(sql, params)
@@ -302,7 +299,7 @@ async def test_oracle_dml_returning_into_single_round_trip() -> None:
     dml_sql = "INSERT INTO items (name) VALUES (:name) RETURNING id, name INTO :id, :name"
     cols = [_oracle.OracleColumn("ID", "NUMBER"), _oracle.OracleColumn("NAME", "VARCHAR2")]
 
-    sync_stub = _StubSyncOracleClient()
+    sync_stub = StubSyncOracleClient()
     sync_stub.queued_results.extend(
         [
             _oracle.OracleQueryResult(cols, [], rowcount=1, out_binds={"id": 101, "name": "widget"}),
@@ -318,7 +315,7 @@ async def test_oracle_dml_returning_into_single_round_trip() -> None:
     assert sync_stub.cursor_calls == []
     sync_driver.close()
 
-    async_stub = _StubAsyncOracleClient()
+    async_stub = StubAsyncOracleClient()
     async_stub.queued_results.extend(
         [
             _oracle.OracleQueryResult(cols, [], rowcount=1, out_binds={"id": 101, "name": "widget"}),
@@ -423,7 +420,7 @@ async def test_oracle_embedding_pushdown_batch_vectors_and_similarity_search() -
         3,
     ) == [[0.25, -0.5, 1.0], [0.5, 0.25, -0.75]]
 
-    async_stub = _StubAsyncOracleClient()
+    async_stub = StubAsyncOracleClient()
     async_stub.queued_results.extend(
         [
             _oracle.OracleQueryResult(

@@ -20,7 +20,7 @@ import vertebra.db.dbapi as dbapi_pkg
 import vertebra.db.dbapi as vertebra_dbapi
 import vertebra.db.dbapi._sync as dbapi_sync
 import vertebra.db.driver._common as driver_common
-from tests.unit.db._doubles import settle
+from tests._support import settle
 from vertebra.db.adapters.databricks import AsyncDatabricksDriver, DatabricksConfig, SyncDatabricksDriver
 from vertebra.db.adapters.duckdb._native import AsyncDuckDBCursor, SyncDuckDBCursor
 from vertebra.db.adapters.spanner import AsyncSpannerDriver, SpannerConfig, StalenessBound, SyncSpannerDriver

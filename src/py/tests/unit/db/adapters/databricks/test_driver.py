@@ -22,7 +22,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker, settle
+from tests._support import settle
+from tests._support.broker import AsyncRecordingBroker, RecordingBroker
 from vertebra._vertebra import ConnectionFailure, DatabaseError, InterfaceError, NotSupportedError
 from vertebra.db.adapters.databricks import (
     AsyncDatabricksDriver,

@@ -15,7 +15,7 @@ from typing import Any, cast
 
 import pytest
 
-from tests.unit.db._doubles import FakeReader, FakeWriter
+from tests._support.sql import FakeReader, FakeWriter
 from vertebra.db import (
     AlloyDBClusterURI,
     AsyncAlloyDBDialer,

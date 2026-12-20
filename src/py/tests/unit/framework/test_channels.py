@@ -7,10 +7,7 @@ from typing import Any, cast
 
 import pytest
 
-from tests.unit.db._doubles import (
-    ConformingAsyncChangeSource,
-    ConformingNotificationSource,
-)
+from tests._support.sql import ConformingAsyncChangeSource, ConformingNotificationSource
 from vertebra.db import (
     CDCConfig,
     ChangeEvent,

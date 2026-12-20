@@ -11,7 +11,8 @@ import msgspec
 import pyarrow as pa
 import pytest
 
-from tests.unit.db._doubles import CountingClient, settle
+from tests._support import settle
+from tests._support.sql import CountingClient
 from tests.unit.db._pipeline_contract import (
     PIPELINE_EXIT_SCENARIOS,
     PipelineExitScenario,

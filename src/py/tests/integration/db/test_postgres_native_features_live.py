@@ -12,7 +12,7 @@ import msgspec
 import pyarrow as pa
 import pytest
 
-from tests.unit.db._doubles import settle
+from tests._support import settle
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.postgres import (
     ARROW_SHM_THRESHOLD_ROWS,

@@ -6,7 +6,7 @@ from typing import Any
 import msgspec
 import pytest
 
-from tests.unit.db.adapters.oracle._doubles import _StubAsyncOracleClient, _StubSyncOracleClient
+from tests._support.sql_adapters.oracle import StubAsyncOracleClient, StubSyncOracleClient
 from vertebra.db.adapters import oracle
 from vertebra.db.adapters.oracle import (
     AsyncOracleChangeStreamSource,
@@ -80,8 +80,8 @@ def test_oracle_change_stream_exports_and_protocols() -> None:
     store = MemoryOracleCheckpointStore()
     assert isinstance(store, OracleCheckpointStore)
 
-    sync_driver = SyncOracleDriver(client=_StubSyncOracleClient())
-    async_driver = AsyncOracleDriver(client=_StubAsyncOracleClient())
+    sync_driver = SyncOracleDriver(client=StubSyncOracleClient())
+    async_driver = AsyncOracleDriver(client=StubAsyncOracleClient())
     custom_feed = ChangeFeed(CDCConfig(channel="custom_oracle"))
     try:
         sync_src = sync_driver.open_change_stream(cfg, store)
@@ -434,12 +434,12 @@ def test_oracle_change_stream_truncation_preserves_rows_beyond_max_row_scn() -> 
 async def test_oracle_closed_driver_and_closed_source_fail_closed() -> None:
     """Closed drivers reject open_change_stream and closed sources reject poll_once."""
     cfg = OracleChangeConfig(table="ORDERS")
-    sync_driver = SyncOracleDriver(client=_StubSyncOracleClient())
+    sync_driver = SyncOracleDriver(client=StubSyncOracleClient())
     sync_driver.close()
     with pytest.raises(InterfaceError, match="closed"):
         sync_driver.open_change_stream(cfg)
 
-    async_driver = AsyncOracleDriver(client=_StubAsyncOracleClient())
+    async_driver = AsyncOracleDriver(client=StubAsyncOracleClient())
     await async_driver.close()
     with pytest.raises(InterfaceError, match="closed"):
         async_driver.open_change_stream(cfg)

@@ -9,9 +9,9 @@ from typing import Any, Literal
 
 import pytest
 
-from tests.unit.db._doubles import settle
-from tests.unit.db.adapters.spanner._doubles import FakeAsyncSpannerClient, FakeSpannerClient
-from tests.unit.db.adapters.spanner._doubles import in_process_spanner_wire_server as _in_process_spanner_wire_server
+from tests._support import settle
+from tests._support.sql_adapters.spanner import FakeAsyncSpannerClient, FakeSpannerClient
+from tests._support.sql_adapters.spanner import in_process_spanner_wire_server as _in_process_spanner_wire_server
 from vertebra._vertebra import (
     SpannerAbortedError,
 )

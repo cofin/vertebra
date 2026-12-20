@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 import pytest
 
-from tests.unit.db._doubles import settle
+from tests._support import settle
 from vertebra._vertebra import SerializationFailure
 from vertebra.db.adapters.duckdb import (
     AsyncDuckDBDriver,

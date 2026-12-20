@@ -17,7 +17,7 @@ from sqlalchemy.schema import CreateTable
 from sqlalchemy.types import UserDefinedType
 
 import vertebra.db.adapters.oracle._native as _oracle_native
-from tests.unit.db.adapters.oracle._doubles import _StubAsyncOracleClient, _StubSyncOracleClient
+from tests._support.sql_adapters.oracle import StubAsyncOracleClient, StubSyncOracleClient
 from vertebra.db.adapters.oracle import (
     AsyncOracleDriver,
     OracleConfig,
@@ -468,7 +468,7 @@ def test_sqlalchemy_dialects_type_descriptor(dialect_cls: type[Any]) -> None:
         assert type(inst.type_descriptor(generic_json)) is not SAJSON
 
 
-class _OracleJsonBlobClient(_StubSyncOracleClient):
+class _OracleJsonBlobClient(StubSyncOracleClient):
     """In-memory Oracle native client double servicing SQLAlchemy init and BLOB JSON round-trips."""
 
     def __init__(self) -> None:
@@ -623,7 +623,7 @@ async def test_advanced_alchemy_1130b2_oracle_jsonb_blob_transport_and_returning
             sync_engine.dispose()
         return
 
-    async_stub = _StubAsyncOracleClient()
+    async_stub = StubAsyncOracleClient()
     async_stub._sync = _OracleJsonBlobClient()
     async_driver = AsyncOracleDriver(OracleConfig(), client=async_stub)
     async_engine = create_async_engine(

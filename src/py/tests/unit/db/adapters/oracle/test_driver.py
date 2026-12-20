@@ -16,16 +16,18 @@ import pytest
 from sqlspec import StatementStack
 from sqlspec.core.parameters import ParameterStyle
 
-from tests.unit.db._doubles import AsyncRecordingBroker, CountingAwaitable, RecordingBroker, settle
-from tests.unit.db.adapters.oracle._doubles import (
-    _AsyncDriverDouble,
-    _EmployeeRow,
-    _reserve_closed_local_port,
-    _StubAsyncOracleClient,
-    _StubAsyncOraclePool,
-    _StubSyncOracleClient,
-    _StubSyncOraclePool,
-    _SyncDriverDouble,
+from tests._support import settle
+from tests._support.broker import AsyncRecordingBroker, RecordingBroker
+from tests._support.sql import CountingAwaitable
+from tests._support.sql_adapters.oracle import (
+    AsyncDriverDouble,
+    EmployeeRow,
+    StubAsyncOracleClient,
+    StubAsyncOraclePool,
+    StubSyncOracleClient,
+    StubSyncOraclePool,
+    SyncDriverDouble,
+    reserve_closed_local_port,
 )
 from vertebra.db.adapters.oracle import (
     OSON_MAGIC,
@@ -110,7 +112,7 @@ def test_oracle_native_client_constructor_validation_and_immutability(
 
 def test_sync_oracle_client_fail_loud_connect_local_state_and_post_close() -> None:
     """Verify SyncOracleClient fails loud on unreachable ports and preserves local state invariants."""
-    closed_port = _reserve_closed_local_port()
+    closed_port = reserve_closed_local_port()
     client = _oracle.SyncOracleClient(
         host="127.0.0.1",
         port=closed_port,
@@ -163,7 +165,7 @@ def test_sync_oracle_client_fail_loud_connect_local_state_and_post_close() -> No
 
 async def test_async_oracle_client_drainer_fail_loud_connect_and_lifecycle() -> None:
     """Verify AsyncOracleClient completion drainer, fail-loud connect(), and post-close checks."""
-    closed_port = _reserve_closed_local_port()
+    closed_port = reserve_closed_local_port()
     client = _oracle.AsyncOracleClient(
         host="127.0.0.1",
         port=closed_port,
@@ -207,7 +209,7 @@ async def test_async_oracle_client_drainer_fail_loud_connect_and_lifecycle() -> 
 async def test_oracle_execute_many_batches_and_empty_short_circuit() -> None:
     """Verify execute_many dispatches a single batch call and short-circuits empty inputs."""
     batch = [(1, "a"), (2, "b"), (3, "c")]
-    sync_stub = _StubSyncOracleClient()
+    sync_stub = StubSyncOracleClient()
     sync_driver = SyncOracleDriver(client=sync_stub)
     assert sync_driver.execute_many("INSERT INTO items (id, name) VALUES (:1, :2)", []) == 0
     assert sync_stub.calls == []
@@ -217,7 +219,7 @@ async def test_oracle_execute_many_batches_and_empty_short_circuit() -> None:
     assert sync_stub.calls[0][1]["params_seq"] == [[1, "a"], [2, "b"], [3, "c"]]
     sync_driver.close()
 
-    async_stub = _StubAsyncOracleClient()
+    async_stub = StubAsyncOracleClient()
     async_driver = AsyncOracleDriver(client=async_stub)
     assert await async_driver.execute_many("INSERT INTO items (id, name) VALUES (:1, :2)", []) == 0
     assert async_stub.calls == []
@@ -236,7 +238,7 @@ async def test_oracle_lowercase_column_names_toggle() -> None:
         rowcount=1,
     )
 
-    lower_stub = _StubSyncOracleClient()
+    lower_stub = StubSyncOracleClient()
     lower_stub.queued_results.extend([raw_res, raw_res, raw_res])
     lower_driver = SyncOracleDriver(
         OracleConfig(driver_features=OracleDriverFeatures(enable_lowercase_column_names=True)),
@@ -246,10 +248,10 @@ async def test_oracle_lowercase_column_names_toggle() -> None:
     assert cols == ("employee_id", "first_name")
     assert rows == [(1, "Ada")]
     assert lower_driver.select(query) == [{"employee_id": 1, "first_name": "Ada"}]
-    assert lower_driver.select(query, schema_type=_EmployeeRow) == [_EmployeeRow(employee_id=1, first_name="Ada")]
+    assert lower_driver.select(query, schema_type=EmployeeRow) == [EmployeeRow(employee_id=1, first_name="Ada")]
     lower_driver.close()
 
-    upper_stub = _StubSyncOracleClient()
+    upper_stub = StubSyncOracleClient()
     upper_stub.queued_results.extend([raw_res, raw_res])
     upper_driver = SyncOracleDriver(
         OracleConfig(driver_features=OracleDriverFeatures(enable_lowercase_column_names=False)),
@@ -261,7 +263,7 @@ async def test_oracle_lowercase_column_names_toggle() -> None:
     assert upper_driver.select(query) == [{"EMPLOYEE_ID": 1, "FIRST_NAME": "Ada"}]
     upper_driver.close()
 
-    async_stub = _StubAsyncOracleClient()
+    async_stub = StubAsyncOracleClient()
     async_stub.queued_results.extend([raw_res, raw_res])
     async_upper = AsyncOracleDriver(
         OracleConfig(driver_features=OracleDriverFeatures(enable_lowercase_column_names=False)),
@@ -279,7 +281,7 @@ async def test_oracle_arrow59_inline_and_shm_escalation() -> None:
     sample_rows = [(idx, f"item_{idx}") for idx in range(1, 6)]
     sample_cols = ("ID", "NAME")
 
-    sync_stub = _StubSyncOracleClient()
+    sync_stub = StubSyncOracleClient()
     sync_stub.queued_arrow.extend([(sample_rows, sample_cols), (sample_rows, sample_cols)])
     sync_driver = SyncOracleDriver(client=sync_stub)
     with sync_driver.select_to_arrow(query, force_shm=False) as inline_cur:
@@ -297,7 +299,7 @@ async def test_oracle_arrow59_inline_and_shm_escalation() -> None:
         assert shm_tbl.to_pydict()["id"] == [1, 2, 3, 4, 5]
     sync_driver.close()
 
-    async_stub = _StubAsyncOracleClient()
+    async_stub = StubAsyncOracleClient()
     async_stub.queued_arrow.extend([(sample_rows, sample_cols), (sample_rows, sample_cols)])
     async_driver = AsyncOracleDriver(client=async_stub)
     with await async_driver.select_to_arrow(query, force_shm=False) as a_inline:
@@ -322,7 +324,7 @@ async def test_oracle_stream_arrow_batches_sync_and_async() -> None:
         rowcount=5,
     )
 
-    sync_stub = _StubSyncOracleClient()
+    sync_stub = StubSyncOracleClient()
     sync_stub.queued_results.append(res)
     sync_driver = SyncOracleDriver(client=sync_stub)
     sync_batches = list(sync_driver.stream_arrow_batches(query, batch_size=2))
@@ -330,7 +332,7 @@ async def test_oracle_stream_arrow_batches_sync_and_async() -> None:
     assert sum(len(b.buffer_view()) for b in sync_batches) > 0
     sync_driver.close()
 
-    async_stub = _StubAsyncOracleClient()
+    async_stub = StubAsyncOracleClient()
     async_stub.queued_results.append(res)
     async_driver = AsyncOracleDriver(client=async_stub)
     async_lengths: list[int] = []
@@ -347,7 +349,7 @@ async def test_oracle_load_from_arrow_direct_path_and_identifier_validation() ->
     table = pa.Table.from_pydict({"id": [1, 2], "name": ["a", "b"]})
     empty_table = pa.Table.from_pydict({"id": [], "name": []})
 
-    sync_stub = _StubSyncOracleClient()
+    sync_stub = StubSyncOracleClient()
     sync_driver = SyncOracleDriver(client=sync_stub)
     assert sync_driver.load_from_arrow("items", empty_table) == 0
     assert sync_stub.calls == []
@@ -362,7 +364,7 @@ async def test_oracle_load_from_arrow_direct_path_and_identifier_validation() ->
         sync_driver.load_from_arrow("items", table, columns=("id", "bad;col"))
     sync_driver.close()
 
-    async_stub = _StubAsyncOracleClient()
+    async_stub = StubAsyncOracleClient()
     async_driver = AsyncOracleDriver(client=async_stub)
     assert await async_driver.load_from_arrow("items", empty_table) == 0
     assert await async_driver.load_from_arrow("items", table, direct_path=True) == 2
@@ -421,7 +423,7 @@ def test_oracle_pool_zero_io_init_and_bounds_validation(bad_kwargs: dict[str, An
 
 async def test_native_oracle_pool_fail_loud_connect_rolls_back_opening_slot() -> None:
     """Verify native `_oracle` pools raise ConnectionFailure on dead ports and release reserved opening slots."""
-    closed_port = _reserve_closed_local_port()
+    closed_port = reserve_closed_local_port()
     pool = _oracle.SyncOraclePool(
         host="127.0.0.1",
         port=closed_port,
@@ -463,7 +465,7 @@ async def test_native_oracle_pool_fail_loud_connect_rolls_back_opening_slot() ->
 
 async def test_oracle_pool_acquire_release_exhaustion_rollback_and_evict() -> None:
     """Verify Python pool facades propagate PoolExhaustedError (53300), rollback dirty leases, and evict."""
-    pool = SyncOraclePool(native_pool=_StubSyncOraclePool(min_size=0, max_size=1))
+    pool = SyncOraclePool(native_pool=StubSyncOraclePool(min_size=0, max_size=1))
     c1 = pool.acquire()
     assert pool.size == 1
     assert pool.borrowed_size == 1
@@ -480,7 +482,7 @@ async def test_oracle_pool_acquire_release_exhaustion_rollback_and_evict() -> No
     pool.release(c1)
     in_tx = c1.in_transaction
     assert in_tx is False
-    assert ("rollback", None) in cast("_StubSyncOracleClient", c1).calls
+    assert ("rollback", None) in cast("StubSyncOracleClient", c1).calls
     assert pool.borrowed_size == 0
     assert pool.idle_size == 1
 
@@ -496,7 +498,7 @@ async def test_oracle_pool_acquire_release_exhaustion_rollback_and_evict() -> No
     assert c2.closed is True
     pool.close()
 
-    apool = AsyncOraclePool(native_pool=_StubAsyncOraclePool(min_size=0, max_size=1))
+    apool = AsyncOraclePool(native_pool=StubAsyncOraclePool(min_size=0, max_size=1))
     ac1 = await apool.acquire()
     await ac1.begin()
     with pytest.raises(PoolExhaustedError) as aexc:
@@ -512,7 +514,7 @@ async def test_oracle_pool_acquire_release_exhaustion_rollback_and_evict() -> No
 
 async def test_oracle_drcp_purity_validation_and_tag_matching() -> None:
     """Verify DRCP cclass, purity (SELF vs NEW), and connection_tag matching on pool checkout."""
-    pool = SyncOraclePool(native_pool=_StubSyncOraclePool(min_size=0, max_size=2, cclass="VTB_POOL", purity="SELF"))
+    pool = SyncOraclePool(native_pool=StubSyncOraclePool(min_size=0, max_size=2, cclass="VTB_POOL", purity="SELF"))
     c_a = pool.acquire_from_pool()
     c_b = pool.acquire_from_pool()
     assert c_a.cclass == "VTB_POOL"
@@ -537,7 +539,7 @@ async def test_oracle_drcp_purity_validation_and_tag_matching() -> None:
     pool.close()
 
     apool = AsyncOraclePool(
-        native_pool=_StubAsyncOraclePool(min_size=0, max_size=2, cclass="VTB_ASYNC_POOL", purity="SELF")
+        native_pool=StubAsyncOraclePool(min_size=0, max_size=2, cclass="VTB_ASYNC_POOL", purity="SELF")
     )
     ac1 = await apool.acquire_from_pool()
     await apool.release_to_pool(ac1, connection_tag="ASYNC_TAG")
@@ -571,7 +573,7 @@ async def test_python_oracle_pool_lease_and_driver_piggyback() -> None:
     """Verify SyncOraclePool and AsyncOraclePool lease() checkout and driver last_piggyback_frame."""
     one_row = _oracle.OracleQueryResult([_oracle.OracleColumn("VAL", "NUMBER")], [(1,)], rowcount=1)
 
-    sync_native = _StubSyncOraclePool(min_size=0, max_size=2)
+    sync_native = StubSyncOraclePool(min_size=0, max_size=2)
     with SyncOraclePool(native_pool=sync_native) as pool:
         assert pool.min_size == 0
         assert pool.max_size == 2
@@ -581,7 +583,7 @@ async def test_python_oracle_pool_lease_and_driver_piggyback() -> None:
         assert pool_is_closed is False
         with pool.lease(client_identifier="t-0") as drv:
             assert pool.borrowed_size == 1
-            cast("_StubSyncOracleClient", drv.client).queued_results.append(one_row)
+            cast("StubSyncOracleClient", drv.client).queued_results.append(one_row)
             drv.set_session_attrs(client_identifier="t-1", module="api")
             assert drv.select_value("SELECT 1 FROM DUAL") == 1
             frame = drv.last_piggyback_frame
@@ -594,11 +596,11 @@ async def test_python_oracle_pool_lease_and_driver_piggyback() -> None:
     pool_is_closed = pool.is_closed
     assert pool_is_closed is True
 
-    async_native = _StubAsyncOraclePool(min_size=0, max_size=2)
+    async_native = StubAsyncOraclePool(min_size=0, max_size=2)
     async with AsyncOraclePool(native_pool=async_native) as apool:
         async with apool.lease() as adrv:
             assert apool.borrowed_size == 1
-            cast("_StubAsyncOracleClient", adrv.client).queued_results.append(one_row)
+            cast("StubAsyncOracleClient", adrv.client).queued_results.append(one_row)
             adrv.set_session_attrs(client_identifier="t-async", module="worker")
             assert await adrv.select_value("SELECT 1 FROM DUAL") == 1
             aframe = adrv.last_piggyback_frame
@@ -612,7 +614,7 @@ async def test_python_oracle_pool_lease_and_driver_piggyback() -> None:
 async def test_oracle_driver_transaction_pins_lease_and_guards_child_tasks() -> None:
     """Verify AsyncOracleDriver transaction() pins a dedicated lease and isolates spawned child tasks."""
     ok_res = _oracle.OracleQueryResult([_oracle.OracleColumn("OK", "NUMBER")], [(1,)], rowcount=1)
-    async_native = _StubAsyncOraclePool(min_size=0, max_size=2)
+    async_native = StubAsyncOraclePool(min_size=0, max_size=2)
     async with AsyncOraclePool(native_pool=async_native) as apool:
         driver = AsyncOracleDriver(pool=apool)
         in_tx = driver.in_transaction
@@ -631,7 +633,7 @@ async def test_oracle_driver_transaction_pins_lease_and_guards_child_tasks() -> 
                 rows = await driver.select("SELECT 1 AS ok FROM DUAL")
                 return in_tx, apool.size, driver.client, rows
 
-            child_client = _StubAsyncOracleClient()
+            child_client = StubAsyncOracleClient()
             child_client.queued_results.append(ok_res)
             async_native._idle.append(child_client)
 
@@ -643,7 +645,7 @@ async def test_oracle_driver_transaction_pins_lease_and_guards_child_tasks() -> 
             assert apool.borrowed_size == 1
             assert apool.idle_size == 1
 
-            cast("_StubAsyncOracleClient", pinned_client).queued_results.append(ok_res)
+            cast("StubAsyncOracleClient", pinned_client).queued_results.append(ok_res)
             assert await driver.select_value("SELECT COUNT(*) FROM tx_guard") == 1
 
         assert driver.in_transaction is False
@@ -654,7 +656,7 @@ async def test_oracle_driver_transaction_pins_lease_and_guards_child_tasks() -> 
 
 async def test_oracle_driver_savepoint_and_rollback_to_savepoint() -> None:
     """Verify savepoint, rollback_to_savepoint, release_savepoint, and identifier validation."""
-    sync_stub = _StubSyncOracleClient()
+    sync_stub = StubSyncOracleClient()
     with SyncOracleDriver(client=sync_stub) as sync_driver, sync_driver.transaction():
         sync_driver.savepoint("sp_1")
         sync_driver.rollback_to_savepoint("sp_1")
@@ -672,7 +674,7 @@ async def test_oracle_driver_savepoint_and_rollback_to_savepoint() -> None:
         with pytest.raises(ValueError, match="savepoint"):
             sync_driver.release_savepoint("bad;name")
 
-    async_stub = _StubAsyncOracleClient()
+    async_stub = StubAsyncOracleClient()
     async with AsyncOracleDriver(client=async_stub) as async_driver, async_driver.transaction():
         await async_driver.savepoint("sp_1")
         await async_driver.rollback_to_savepoint("sp_1")
@@ -792,7 +794,7 @@ def test_relay_constructor_wrong_type(cls: type[Any]) -> None:
 
 def test_sync_oracle_driver_execute_dml_ddl_tuples_out_bind_and_errors() -> None:
     """Verify DML rowcount, DDL empty description, tuples, out-bind population, and ORA-00001 IntegrityError."""
-    stub = _StubSyncOracleClient()
+    stub = StubSyncOracleClient()
     stub.queued_results.extend(
         [
             _oracle.OracleQueryResult(
@@ -830,7 +832,7 @@ def test_sync_oracle_driver_execute_dml_ddl_tuples_out_bind_and_errors() -> None
 
 def test_sync_oracle_driver_session_context_only_tracked_when_flagged(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify track_session_context_sql runs only when cursor.touches_session_context is true."""
-    stub = _StubSyncOracleClient()
+    stub = StubSyncOracleClient()
     stub.queued_results.extend(
         [
             _oracle.OracleQueryResult([_oracle.OracleColumn("A", "NUMBER")], [(1,)], rowcount=1),
@@ -865,7 +867,7 @@ def test_sync_oracle_driver_session_context_only_tracked_when_flagged(monkeypatc
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_oracle_driver_lease_no_broker_runs_no_lease_calls(mode: Literal["sync", "async"]) -> None:
     """Verify ten statements with broker=None never invoke lease attachment or release."""
-    stub_cls: Any = {"sync": _StubSyncOracleClient, "async": _StubAsyncOracleClient}[mode]
+    stub_cls: Any = {"sync": StubSyncOracleClient, "async": StubAsyncOracleClient}[mode]
     driver_cls: Any = {"sync": SyncOracleDriver, "async": AsyncOracleDriver}[mode]
     stub = stub_cls()
     driver = driver_cls(client=stub, broker=None)
@@ -881,7 +883,7 @@ async def test_oracle_driver_lease_no_broker_runs_no_lease_calls(mode: Literal["
 def test_sync_oracle_driver_lease_pooled_transaction_and_error_discard() -> None:
     """Verify pooled checkout acquires one lease per checkout and releases on commit or fatal error."""
     broker = RecordingBroker()
-    raw_pool = _StubSyncOraclePool(min_size=0, max_size=2)
+    raw_pool = StubSyncOraclePool(min_size=0, max_size=2)
     pool = SyncOraclePool(native_pool=raw_pool)
     driver = SyncOracleDriver(pool=pool, broker=broker)
 
@@ -911,7 +913,7 @@ def test_sync_oracle_driver_lease_pooled_transaction_and_error_discard() -> None
 
 def test_sync_oracle_driver_lease_pool_attach_failure_releases_client() -> None:
     """Verify a raising lease attach returns the pooled client before propagating."""
-    raw_pool = _StubSyncOraclePool(min_size=0, max_size=2)
+    raw_pool = StubSyncOraclePool(min_size=0, max_size=2)
     pool = SyncOraclePool(native_pool=raw_pool)
 
     class _AsyncBroker:
@@ -939,7 +941,7 @@ def test_sync_oracle_driver_lease_pool_attach_failure_releases_client() -> None:
 async def test_oracle_driver_lease_unpooled_lifecycle_refusal_and_gc(mode: Literal["sync", "async"]) -> None:
     """Verify single-client lease connect/close, refused acquire, and GC drop release."""
     broker_cls: Any = {"sync": RecordingBroker, "async": AsyncRecordingBroker}[mode]
-    stub_cls: Any = {"sync": _StubSyncOracleClient, "async": _StubAsyncOracleClient}[mode]
+    stub_cls: Any = {"sync": StubSyncOracleClient, "async": StubAsyncOracleClient}[mode]
     driver_cls: Any = {"sync": SyncOracleDriver, "async": AsyncOracleDriver}[mode]
 
     broker = broker_cls()
@@ -982,7 +984,7 @@ def test_async_oracle_driver_execute_dml_many_out_bind_and_errors() -> None:
     """Verify async DML rowcount, execute_many, out-bind population, and ORA-00001 IntegrityError."""
 
     async def _run() -> None:
-        stub = _StubAsyncOracleClient()
+        stub = StubAsyncOracleClient()
         stub.queued_results.extend(
             [
                 _oracle.OracleQueryResult(
@@ -1035,7 +1037,7 @@ def test_async_oracle_driver_lease_pooled_transaction_and_cancel(
 
     async def _run() -> None:
         broker = broker_factory()
-        raw_pool = _StubAsyncOraclePool(min_size=0, max_size=2)
+        raw_pool = StubAsyncOraclePool(min_size=0, max_size=2)
         pool = AsyncOraclePool(native_pool=raw_pool)
         driver = AsyncOracleDriver(pool=pool, broker=broker)
 
@@ -1103,7 +1105,7 @@ async def test_oracle_driver_single_call_single_client(
     expected_result: Any,
 ) -> None:
     """Verify each sync/async OracleDriver query method makes one native single-call without cursor()."""
-    stub: Any = _StubSyncOracleClient() if mode == "sync" else _CountingAsyncOracleClient()
+    stub: Any = StubSyncOracleClient() if mode == "sync" else _CountingAsyncOracleClient()
     stub.queued_results.append(_make_single_call_result(method_name))
     driver: Any = SyncOracleDriver(client=stub) if mode == "sync" else AsyncOracleDriver(client=stub)
 
@@ -1137,7 +1139,7 @@ async def test_oracle_driver_single_call_pooled_direct_route(
 ) -> None:
     """Verify pooled sync/async OracleDriver without a broker dispatches directly to native pool single-call methods."""
     raw_pool: Any = (
-        _StubSyncOraclePool(min_size=0, max_size=2)
+        StubSyncOraclePool(min_size=0, max_size=2)
         if mode == "sync"
         else _CountingAsyncOraclePool(min_size=0, max_size=2)
     )
@@ -1169,7 +1171,7 @@ async def test_oracle_driver_single_call_pooled_direct_route(
 async def test_oracle_driver_single_call_pinned_transaction_route(mode: Literal["sync", "async"]) -> None:
     """Verify statements inside begin()/rollback() run on the pinned client without pool single-calls."""
     raw_pool: Any = (
-        _StubSyncOraclePool(min_size=0, max_size=2)
+        StubSyncOraclePool(min_size=0, max_size=2)
         if mode == "sync"
         else _CountingAsyncOraclePool(min_size=0, max_size=2)
     )
@@ -1212,8 +1214,8 @@ async def test_oracle_driver_query_methods_skip_checkout_generators(
     route: str,
 ) -> None:
     """Verify none of the eight sync or async query methods enter checkout_cursor or _checkout_client."""
-    stub_cls: Any = {"sync": _StubSyncOracleClient, "async": _StubAsyncOracleClient}[mode]
-    raw_pool_cls: Any = {"sync": _StubSyncOraclePool, "async": _StubAsyncOraclePool}[mode]
+    stub_cls: Any = {"sync": StubSyncOracleClient, "async": StubAsyncOracleClient}[mode]
+    raw_pool_cls: Any = {"sync": StubSyncOraclePool, "async": StubAsyncOraclePool}[mode]
     pool_cls: Any = {"sync": SyncOraclePool, "async": AsyncOraclePool}[mode]
     driver_cls: Any = {"sync": SyncOracleDriver, "async": AsyncOracleDriver}[mode]
 
@@ -1262,7 +1264,7 @@ async def test_oracle_driver_query_methods_skip_checkout_generators(
 
 def test_sync_oracle_driver_typed_select_value_type_dml_and_out_binds_reset() -> None:
     """Verify schema_type hydration via fetch_rows, value_type coercion, NotFoundError, and out_binds reset."""
-    stub = _StubSyncOracleClient()
+    stub = StubSyncOracleClient()
     stub.queued_results.extend(
         [
             _oracle.OracleQueryResult(
@@ -1286,8 +1288,8 @@ def test_sync_oracle_driver_typed_select_value_type_dml_and_out_binds_reset() ->
     )
     driver = SyncOracleDriver(client=stub)
 
-    hydrated = driver.select("SELECT employee_id, first_name FROM employees", schema_type=_EmployeeRow)
-    assert hydrated == [_EmployeeRow(employee_id=1, first_name="Ada")]
+    hydrated = driver.select("SELECT employee_id, first_name FROM employees", schema_type=EmployeeRow)
+    assert hydrated == [EmployeeRow(employee_id=1, first_name="Ada")]
     assert [k for k, _ in stub.calls if k in _SINGLE_CALL_NATIVE_METHODS] == ["fetch_rows"]
     assert stub.cursor_calls == []
 
@@ -1339,7 +1341,7 @@ def test_sync_oracle_driver_pending_session_attrs_then_direct_route(
     """Verify pending session attributes apply once on first statement, then later statements take the direct route."""
     cfg = OracleConfig(client_identifier="user-7")
     if use_pool:
-        raw_pool = _StubSyncOraclePool(min_size=0, max_size=2)
+        raw_pool = StubSyncOraclePool(min_size=0, max_size=2)
         pool = SyncOraclePool(cfg, native_pool=raw_pool)
         driver = SyncOracleDriver(cfg, pool=pool)
         assert raw_pool.created_clients == []
@@ -1359,7 +1361,7 @@ def test_sync_oracle_driver_pending_session_attrs_then_direct_route(
         pool.close()
         return
 
-    stub = _StubSyncOracleClient()
+    stub = StubSyncOracleClient()
     stub.queued_results.extend(
         [
             _oracle.OracleQueryResult([_oracle.OracleColumn("A", "NUMBER")], [(1,)], rowcount=1),
@@ -1393,7 +1395,7 @@ def test_sync_oracle_driver_pooled_broker_autocommit_leases_and_fatal_discard(
 ) -> None:
     """Verify pooled driver with broker acquires one lease per autocommit statement and discards on ORA-03113."""
     broker = RecordingBroker()
-    raw_pool = _StubSyncOraclePool(min_size=0, max_size=2)
+    raw_pool = StubSyncOraclePool(min_size=0, max_size=2)
     pool = SyncOraclePool(native_pool=raw_pool)
     driver = SyncOracleDriver(pool=pool, broker=broker)
 
@@ -1437,7 +1439,7 @@ def test_sync_oracle_driver_pooled_broker_autocommit_leases_and_fatal_discard(
     pool.close()
 
 
-class _CountingAsyncOracleClient(_StubAsyncOracleClient):
+class _CountingAsyncOracleClient(StubAsyncOracleClient):
     """Async client double returning `CountingAwaitable` from plain `def` single-call methods."""
 
     def __init__(self, *, counter: list[int] | None = None) -> None:
@@ -1455,7 +1457,7 @@ class _CountingAsyncOracleClient(_StubAsyncOracleClient):
         vector_return_format: str = "list",
         enable_lowercase_column_names: bool = True,
     ) -> Any:
-        """Return a counted awaitable delegating to `_StubAsyncOracleClient.fetch_rows`."""
+        """Return a counted awaitable delegating to `StubAsyncOracleClient.fetch_rows`."""
         return CountingAwaitable(
             super().fetch_rows(
                 sql,
@@ -1480,7 +1482,7 @@ class _CountingAsyncOracleClient(_StubAsyncOracleClient):
         vector_return_format: str = "list",
         enable_lowercase_column_names: bool = True,
     ) -> Any:
-        """Return a counted awaitable delegating to `_StubAsyncOracleClient.fetch_dicts`."""
+        """Return a counted awaitable delegating to `StubAsyncOracleClient.fetch_dicts`."""
         return CountingAwaitable(
             super().fetch_dicts(
                 sql,
@@ -1505,7 +1507,7 @@ class _CountingAsyncOracleClient(_StubAsyncOracleClient):
         vector_return_format: str = "list",
         enable_lowercase_column_names: bool = True,
     ) -> Any:
-        """Return a counted awaitable delegating to `_StubAsyncOracleClient.fetch_value`."""
+        """Return a counted awaitable delegating to `StubAsyncOracleClient.fetch_value`."""
         return CountingAwaitable(
             super().fetch_value(
                 sql,
@@ -1530,7 +1532,7 @@ class _CountingAsyncOracleClient(_StubAsyncOracleClient):
         vector_return_format: str = "list",
         enable_lowercase_column_names: bool = True,
     ) -> Any:
-        """Return a counted awaitable delegating to `_StubAsyncOracleClient.execute_dml`."""
+        """Return a counted awaitable delegating to `StubAsyncOracleClient.execute_dml`."""
         return CountingAwaitable(
             super().execute_dml(
                 sql,
@@ -1545,7 +1547,7 @@ class _CountingAsyncOracleClient(_StubAsyncOracleClient):
         )
 
 
-class _CountingAsyncOraclePool(_StubAsyncOraclePool):
+class _CountingAsyncOraclePool(StubAsyncOraclePool):
     """Async pool double returning `CountingAwaitable` from plain `def` single-call methods."""
 
     def __init__(self, *, min_size: int = 0, max_size: int = 2) -> None:
@@ -1563,7 +1565,7 @@ class _CountingAsyncOraclePool(_StubAsyncOraclePool):
         vector_return_format: str = "list",
         enable_lowercase_column_names: bool = True,
     ) -> Any:
-        """Return a counted awaitable delegating to `_StubAsyncOraclePool.fetch_rows`."""
+        """Return a counted awaitable delegating to `StubAsyncOraclePool.fetch_rows`."""
         return CountingAwaitable(
             super().fetch_rows(
                 sql,
@@ -1588,7 +1590,7 @@ class _CountingAsyncOraclePool(_StubAsyncOraclePool):
         vector_return_format: str = "list",
         enable_lowercase_column_names: bool = True,
     ) -> Any:
-        """Return a counted awaitable delegating to `_StubAsyncOraclePool.fetch_dicts`."""
+        """Return a counted awaitable delegating to `StubAsyncOraclePool.fetch_dicts`."""
         return CountingAwaitable(
             super().fetch_dicts(
                 sql,
@@ -1613,7 +1615,7 @@ class _CountingAsyncOraclePool(_StubAsyncOraclePool):
         vector_return_format: str = "list",
         enable_lowercase_column_names: bool = True,
     ) -> Any:
-        """Return a counted awaitable delegating to `_StubAsyncOraclePool.fetch_value`."""
+        """Return a counted awaitable delegating to `StubAsyncOraclePool.fetch_value`."""
         return CountingAwaitable(
             super().fetch_value(
                 sql,
@@ -1638,7 +1640,7 @@ class _CountingAsyncOraclePool(_StubAsyncOraclePool):
         vector_return_format: str = "list",
         enable_lowercase_column_names: bool = True,
     ) -> Any:
-        """Return a counted awaitable delegating to `_StubAsyncOraclePool.execute_dml`."""
+        """Return a counted awaitable delegating to `StubAsyncOraclePool.execute_dml`."""
         return CountingAwaitable(
             super().execute_dml(
                 sql,
@@ -1696,7 +1698,7 @@ def test_async_oracle_driver_typed_select_value_type_returning_and_out_binds_res
     """Verify async schema_type hydration, value_type, NotFoundError, exec_returning, and out_binds reset."""
 
     async def _run() -> None:
-        stub = _StubAsyncOracleClient()
+        stub = StubAsyncOracleClient()
         stub.queued_results.extend(
             [
                 _oracle.OracleQueryResult(
@@ -1732,8 +1734,8 @@ def test_async_oracle_driver_typed_select_value_type_returning_and_out_binds_res
         )
         driver = AsyncOracleDriver(client=stub)
 
-        hydrated = await driver.select("SELECT employee_id, first_name FROM employees", schema_type=_EmployeeRow)
-        assert hydrated == [_EmployeeRow(employee_id=1, first_name="Ada")]
+        hydrated = await driver.select("SELECT employee_id, first_name FROM employees", schema_type=EmployeeRow)
+        assert hydrated == [EmployeeRow(employee_id=1, first_name="Ada")]
         assert [k for k, _ in stub.calls if k in _SINGLE_CALL_NATIVE_METHODS] == ["fetch_rows"]
         assert stub.cursor_calls == []
 
@@ -1785,8 +1787,8 @@ def test_async_oracle_driver_typed_select_value_type_returning_and_out_binds_res
         assert await driver.exec_returning(
             returning_sql,
             {"first_name": "Linus"},
-            schema_type=_EmployeeRow,
-        ) == [_EmployeeRow(employee_id=8, first_name="Linus")]
+            schema_type=EmployeeRow,
+        ) == [EmployeeRow(employee_id=8, first_name="Linus")]
         await driver.close()
 
     asyncio.run(_run())
@@ -1798,7 +1800,7 @@ def test_async_oracle_driver_session_context_tracking_and_plain_dml(
     """Verify async execute tracks DBMS_SESSION.SET_IDENTIFIER and skips tracking on plain DML."""
 
     async def _run() -> None:
-        stub = _StubAsyncOracleClient()
+        stub = StubAsyncOracleClient()
         driver = AsyncOracleDriver(client=stub)
 
         await driver.execute(
@@ -1908,7 +1910,7 @@ def test_async_oracle_driver_pooled_broker_autocommit_cancel_and_fatal_discard(
 
     async def _run() -> None:
         broker = AsyncRecordingBroker()
-        raw_pool = _StubAsyncOraclePool(min_size=0, max_size=2)
+        raw_pool = StubAsyncOraclePool(min_size=0, max_size=2)
         pool = AsyncOraclePool(native_pool=raw_pool)
         driver = AsyncOracleDriver(pool=pool, broker=broker)
 
@@ -1995,7 +1997,7 @@ async def test_oracle_load_from_arrow_routes_c_data_interface_directly(source_ki
             return base_table.__arrow_c_stream__()
         return ArrowCursor.from_rows([(1, "a"), (2, "b")], columns=("id", "label"))
 
-    sync_stub = _StubSyncOracleClient()
+    sync_stub = StubSyncOracleClient()
     with SyncOracleDriver(client=sync_stub) as sync_driver:
         loaded = sync_driver.load_from_arrow("items", _make_source(), columns=("id", "label"), direct_path=True)
         assert loaded == 2
@@ -2006,7 +2008,7 @@ async def test_oracle_load_from_arrow_routes_c_data_interface_directly(source_ki
         assert arrow_calls[0]["columns"] == ["id", "label"]
         assert arrow_calls[0]["direct_path"] is True
 
-    async_stub = _StubAsyncOracleClient()
+    async_stub = StubAsyncOracleClient()
     async with AsyncOracleDriver(client=async_stub) as async_driver:
         loaded = await async_driver.load_from_arrow("items", _make_source(), columns=("id", "label"), direct_path=False)
         assert loaded == 2
@@ -2098,8 +2100,8 @@ async def test_oracle_session_callback_variants_and_sqlspec_hooks() -> None:
 def test_oracle_driver_and_pool_base_mro_and_shared_limits() -> None:
     """Verify sync and async Oracle pools report matching limits and stats."""
     cfg = OracleConfig(host="db.internal", service_name="FREEPDB1", pool_min_size=1, pool_max_size=4)
-    sync_pool = SyncOraclePool(cfg, native_pool=_StubSyncOraclePool(min_size=1, max_size=4))
-    async_pool = AsyncOraclePool(cfg, native_pool=_StubAsyncOraclePool(min_size=1, max_size=4))
+    sync_pool = SyncOraclePool(cfg, native_pool=StubSyncOraclePool(min_size=1, max_size=4))
+    async_pool = AsyncOraclePool(cfg, native_pool=StubAsyncOraclePool(min_size=1, max_size=4))
     assert (sync_pool.min_size, sync_pool.max_size, sync_pool.size) == (
         async_pool.min_size,
         async_pool.max_size,
@@ -2117,7 +2119,7 @@ async def test_oracle_pool_checkout_session_callbacks_and_driver_close() -> None
         sync_events.append(tag)
 
     sync_cfg = OracleConfig(session_callback=_sync_cb)
-    with SyncOraclePool(sync_cfg, native_pool=_StubSyncOraclePool(min_size=0, max_size=2)) as sync_pool:
+    with SyncOraclePool(sync_cfg, native_pool=StubSyncOraclePool(min_size=0, max_size=2)) as sync_pool:
         c1 = sync_pool.acquire(connection_tag="alpha")
         assert sync_events == ["alpha"]
         sync_pool.release(c1, connection_tag="alpha")
@@ -2129,7 +2131,7 @@ async def test_oracle_pool_checkout_session_callbacks_and_driver_close() -> None
         assert sync_events == ["alpha", "beta"]
         sync_pool.release(c3, connection_tag="beta")
 
-    sync_stub = _StubSyncOracleClient()
+    sync_stub = StubSyncOracleClient()
     sync_drv = SyncOracleDriver(sync_cfg, client=sync_stub)
     sync_drv.connect()
     assert sync_events == ["alpha", "beta", None]
@@ -2144,7 +2146,7 @@ async def test_oracle_pool_checkout_session_callbacks_and_driver_close() -> None
         async_events.append(tag)
 
     async_cfg = OracleConfig(session_callback=_async_cb)
-    async with AsyncOraclePool(async_cfg, native_pool=_StubAsyncOraclePool(min_size=0, max_size=2)) as async_pool:
+    async with AsyncOraclePool(async_cfg, native_pool=StubAsyncOraclePool(min_size=0, max_size=2)) as async_pool:
         ac1 = await async_pool.acquire(connection_tag="alpha")
         assert async_events == ["alpha"]
         await async_pool.release(ac1, connection_tag="alpha")
@@ -2156,7 +2158,7 @@ async def test_oracle_pool_checkout_session_callbacks_and_driver_close() -> None
         assert async_events == ["alpha", "beta"]
         await async_pool.release(ac3, connection_tag="beta")
 
-    async_stub = _StubAsyncOracleClient()
+    async_stub = StubAsyncOracleClient()
     async_drv = AsyncOracleDriver(async_cfg, client=async_stub)
     await async_drv.connect()
     assert async_events == ["alpha", "beta", None]
@@ -2236,27 +2238,27 @@ def test_oracle_core_rejects_malicious_context_package_proc(bad_proc: str) -> No
 
 async def test_tenant_connection_scope_resets_on_rollback_and_evicts_on_reset_error() -> None:
     """Verify SyncTenantConnectionScope and AsyncTenantConnectionScope reset on rollback and evict on reset failure."""
-    sync_ok = _SyncDriverDouble(fail_reset=False)
+    sync_ok = SyncDriverDouble(fail_reset=False)
     with pytest.raises(RuntimeError, match="rolled back body"), SyncTenantConnectionScope(sync_ok, "tenant-a"):
         raise RuntimeError("rolled back body")
     assert sync_ok.evicted is False
     assert [e[0] for e in sync_ok.events] == ["enter", "exit"]
     assert sync_ok.events[1][1] == ("BEGIN DBMS_SESSION.CLEAR_IDENTIFIER; END;", {})
 
-    sync_bad = _SyncDriverDouble(fail_reset=True)
+    sync_bad = SyncDriverDouble(fail_reset=True)
     with pytest.raises(OperationalError, match="ORA-03113"), SyncTenantConnectionScope(sync_bad, "tenant-a"):
         pass
     assert sync_bad.evicted is True
     assert [e[0] for e in sync_bad.events] == ["enter", "exit", "evict"]
 
-    async_ok = _AsyncDriverDouble(fail_reset=False)
+    async_ok = AsyncDriverDouble(fail_reset=False)
     with pytest.raises(RuntimeError, match="async body failure"):
         async with AsyncTenantConnectionScope(async_ok, "tenant-a"):
             raise RuntimeError("async body failure")
     assert async_ok.evicted is False
     assert [e[0] for e in async_ok.events] == ["enter", "exit"]
 
-    async_bad = _AsyncDriverDouble(fail_reset=True)
+    async_bad = AsyncDriverDouble(fail_reset=True)
     with pytest.raises(OperationalError, match="ORA-03113"):
         async with AsyncTenantConnectionScope(async_bad, "tenant-a"):
             pass
@@ -2270,7 +2272,7 @@ async def test_sqlspec_oracle_drivers_declare_named_colon_and_compile_stack() ->
     assert OracleAsyncDriver._execution_parameter_style == ParameterStyle.NAMED_COLON
 
     cols = [_oracle.OracleColumn("ID", "NUMBER"), _oracle.OracleColumn("LABEL", "VARCHAR2")]
-    sync_stub = _StubSyncOracleClient()
+    sync_stub = StubSyncOracleClient()
     sync_stub.queued_pipeline.append(
         [
             _oracle.OraclePipelineOutcome("completed", _oracle.OracleQueryResult([], [], rowcount=1)),
@@ -2296,7 +2298,7 @@ async def test_sqlspec_oracle_drivers_declare_named_colon_and_compile_stack() ->
         assert stack_results[1].result is not None
         assert stack_results[1].result.data == [{"id": 7, "label": "seven"}]
 
-    async_stub = _StubAsyncOracleClient()
+    async_stub = StubAsyncOracleClient()
     async_stub.queued_pipeline.append(
         [
             _oracle.OraclePipelineOutcome("completed", _oracle.OracleQueryResult([], [], rowcount=1)),
@@ -2319,7 +2321,7 @@ async def test_sqlspec_oracle_drivers_declare_named_colon_and_compile_stack() ->
 
 async def test_sqlspec_oracle_apply_tenant_predicate_and_driver_scope_dispatches() -> None:
     """Verify apply_tenant_predicate and driver tenant scope hooks issue SET_IDENTIFIER or trusted PL/SQL."""
-    sync_stub = _StubSyncOracleClient()
+    sync_stub = StubSyncOracleClient()
     with SyncOracleDriver(client=sync_stub) as sync_default:
         sync_adapter_default = OracleSyncDriver(sync_default)
         pred_sql = sync_adapter_default.apply_tenant_predicate(TenantPredicate(tenant_value="t-99"))
@@ -2339,7 +2341,7 @@ async def test_sqlspec_oracle_apply_tenant_predicate_and_driver_scope_dispatches
         context_package_proc="SEC_PKG.SET_CTX",
         context_clear_proc="SEC_PKG.CLEAR_CTX",
     )
-    trusted_sync_stub = _StubSyncOracleClient()
+    trusted_sync_stub = StubSyncOracleClient()
     with SyncOracleDriver(trusted_cfg, client=trusted_sync_stub) as sync_trusted:
         sync_adapter_trusted = OracleSyncDriver(sync_trusted)
         assert (
@@ -2353,7 +2355,7 @@ async def test_sqlspec_oracle_apply_tenant_predicate_and_driver_scope_dispatches
         trusted_execs = [payload for kind, payload in trusted_sync_stub.calls if kind == "execute"]
         assert trusted_execs[2]["sql"] == "BEGIN SEC_PKG.CLEAR_CTX(:namespace, :attribute); END;"
 
-    trusted_async_stub = _StubAsyncOracleClient()
+    trusted_async_stub = StubAsyncOracleClient()
     async with AsyncOracleDriver(trusted_cfg, client=trusted_async_stub) as async_trusted:
         async_adapter_trusted = OracleAsyncDriver(async_trusted)
         apred = await async_adapter_trusted.apply_tenant_predicate(TenantPredicate(tenant_value="async-tr"))
@@ -2541,25 +2543,25 @@ async def test_oracle_session_callback_runs_before_query_set_session_attrs(
     )
 
     pool: SyncOraclePool | AsyncOraclePool | None = None
-    client: _StubSyncOracleClient | _StubAsyncOracleClient
+    client: StubSyncOracleClient | StubAsyncOracleClient
     driver: SyncOracleDriver | AsyncOracleDriver
 
     if use_pool:
         if mode == "sync":
-            raw_sync = _StubSyncOraclePool(min_size=0, max_size=2)
+            raw_sync = StubSyncOraclePool(min_size=0, max_size=2)
             pool = SyncOraclePool(cfg, native_pool=raw_sync)
             driver = SyncOracleDriver(cfg, pool=pool)
-            raw_pool: _StubSyncOraclePool | _StubAsyncOraclePool = raw_sync
+            raw_pool: StubSyncOraclePool | StubAsyncOraclePool = raw_sync
         else:
-            raw_async = _StubAsyncOraclePool(min_size=0, max_size=2)
+            raw_async = StubAsyncOraclePool(min_size=0, max_size=2)
             pool = AsyncOraclePool(cfg, native_pool=raw_async)
             driver = AsyncOracleDriver(cfg, pool=pool)
             raw_pool = raw_async
     elif mode == "sync":
-        client = _StubSyncOracleClient()
+        client = StubSyncOracleClient()
         driver = SyncOracleDriver(cfg, client=client)
     else:
-        client = _StubAsyncOracleClient()
+        client = StubAsyncOracleClient()
         driver = AsyncOracleDriver(cfg, client=client)
 
     driver.set_session_attrs(module="query-mod", action="query-act")
@@ -2614,8 +2616,8 @@ async def test_oracle_driver_out_binds_preserved_when_supplied_and_reset_when_no
     method_name: str,
 ) -> None:
     """Verify query methods capture fresh out_binds when supplied and reset to None when absent."""
-    stub: _StubSyncOracleClient | _StubAsyncOracleClient = (
-        _StubSyncOracleClient() if mode == "sync" else _StubAsyncOracleClient()
+    stub: StubSyncOracleClient | StubAsyncOracleClient = (
+        StubSyncOracleClient() if mode == "sync" else StubAsyncOracleClient()
     )
     stub.queued_results.extend(
         [
@@ -2663,8 +2665,8 @@ async def test_oracle_driver_close_rolls_back_uncommitted_pooled_transaction(
     rollback_fails: bool,
 ) -> None:
     """Verify driver.close() rolls back pinned uncommitted pooled transactions before releasing to the pool."""
-    raw_pool: _StubSyncOraclePool | _StubAsyncOraclePool = (
-        _StubSyncOraclePool(min_size=0, max_size=2) if mode == "sync" else _StubAsyncOraclePool(min_size=0, max_size=2)
+    raw_pool: StubSyncOraclePool | StubAsyncOraclePool = (
+        StubSyncOraclePool(min_size=0, max_size=2) if mode == "sync" else StubAsyncOraclePool(min_size=0, max_size=2)
     )
     pool: SyncOraclePool | AsyncOraclePool = (
         SyncOraclePool(native_pool=raw_pool) if mode == "sync" else AsyncOraclePool(native_pool=raw_pool)
@@ -2728,7 +2730,7 @@ async def test_oracle_driver_close_rolls_back_uncommitted_pooled_transaction(
     await settle(mode, pool.close())
 
 
-class _SessionlessSyncClient(_StubSyncOracleClient):
+class _SessionlessSyncClient(StubSyncOracleClient):
     """Sync stub client recording sessionless transaction, TXN_PRIORITY, and suspend_on_success calls."""
 
     def __init__(self, *, fail_execute: bool = False) -> None:
@@ -2807,7 +2809,7 @@ class _SessionlessSyncClient(_StubSyncOracleClient):
         return self._pop_result(enable_lowercase_column_names)
 
 
-class _SessionlessAsyncClient(_StubAsyncOracleClient):
+class _SessionlessAsyncClient(StubAsyncOracleClient):
     """Async stub client recording sessionless transaction, TXN_PRIORITY, and suspend_on_success calls."""
 
     def __init__(self, *, fail_execute: bool = False) -> None:
@@ -2883,7 +2885,7 @@ class _SessionlessAsyncClient(_StubAsyncOracleClient):
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_oracle_native_client_sessionless_and_priority_validation(mode: Literal["sync", "async"]) -> None:
     """Verify native SyncOracleClient/AsyncOracleClient sessionless validation and deferred state."""
-    closed_port = _reserve_closed_local_port()
+    closed_port = reserve_closed_local_port()
     client: Any = (
         _oracle.SyncOracleClient(host="127.0.0.1", port=closed_port, service_name="FREEPDB1", user="hr", password="pw")
         if mode == "sync"
@@ -2951,8 +2953,8 @@ async def test_oracle_driver_sessionless_lifecycle_priority_and_pool_release_wit
             _oracle.OracleQueryResult([], [], rowcount=2),
         ]
     )
-    raw_pool: _StubSyncOraclePool | _StubAsyncOraclePool = (
-        _StubSyncOraclePool(min_size=0, max_size=2) if mode == "sync" else _StubAsyncOraclePool(min_size=0, max_size=2)
+    raw_pool: StubSyncOraclePool | StubAsyncOraclePool = (
+        StubSyncOraclePool(min_size=0, max_size=2) if mode == "sync" else StubAsyncOraclePool(min_size=0, max_size=2)
     )
     raw_pool._idle.append(cast("Any", stub_client))
     pool: SyncOraclePool | AsyncOraclePool = (
@@ -3051,8 +3053,8 @@ async def test_oracle_driver_suspend_on_success_preserves_pinned_lease_on_error(
     stub_client: _SessionlessSyncClient | _SessionlessAsyncClient = (
         _SessionlessSyncClient(fail_execute=True) if mode == "sync" else _SessionlessAsyncClient(fail_execute=True)
     )
-    raw_pool: _StubSyncOraclePool | _StubAsyncOraclePool = (
-        _StubSyncOraclePool(min_size=0, max_size=1) if mode == "sync" else _StubAsyncOraclePool(min_size=0, max_size=1)
+    raw_pool: StubSyncOraclePool | StubAsyncOraclePool = (
+        StubSyncOraclePool(min_size=0, max_size=1) if mode == "sync" else StubAsyncOraclePool(min_size=0, max_size=1)
     )
     raw_pool._idle.append(cast("Any", stub_client))
     pool: SyncOraclePool | AsyncOraclePool = (

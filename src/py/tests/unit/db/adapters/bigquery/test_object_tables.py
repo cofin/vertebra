@@ -5,7 +5,7 @@ from pathlib import Path
 import msgspec
 import pytest
 
-from tests.unit.db.adapters.bigquery._doubles import MockBigQueryRestServer
+from tests._support.sql_adapters.bigquery import MockBigQueryRestServer
 from vertebra.db import (
     ArrowCursor,
 )

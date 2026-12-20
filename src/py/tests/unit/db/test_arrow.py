@@ -24,7 +24,7 @@ import vertebra.db.adapters.oracle as db_oracle_mod
 import vertebra.db.adapters.postgres as db_postgres_mod
 import vertebra.db.adapters.sqlite as db_sqlite_mod
 import vertebra.db.arrow as db_arrow_mod
-from tests.unit.db._doubles import settle
+from tests._support import settle
 from tests.unit.shm_test_support import shm_exists
 from vertebra._vertebra import ArrowCursor as NativeArrowCursor
 from vertebra.db import (

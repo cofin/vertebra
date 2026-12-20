@@ -11,8 +11,8 @@ from sqlspec.core import StatementStack
 
 import vertebra.db.adapters.bigquery as bq_pkg
 import vertebra.db.adapters.bigquery.object_tables as bq_object_tables_mod
-from tests.unit.db._doubles import settle
-from tests.unit.db.adapters.bigquery._doubles import AsyncBigQueryToolClient, BigQueryToolClient, MockBigQueryRestServer
+from tests._support import settle
+from tests._support.sql_adapters.bigquery import AsyncBigQueryToolClient, BigQueryToolClient, MockBigQueryRestServer
 from vertebra._vertebra import (
     BigQueryError,
 )

@@ -17,22 +17,23 @@ import pytest
 from sqlalchemy import Column, MetaData, Table, create_engine, select, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker, settle
+from tests._support import settle
+from tests._support.broker import AsyncRecordingBroker, RecordingBroker
+from tests._support.sql_adapters.mysql import (
+    extract_handshake_auth_data,
+    mysql_err_packet,
+    mysql_handshake_v10,
+    mysql_native_scramble,
+    mysql_ok_packet,
+    mysql_packet,
+    read_mysql_packet,
+)
 from tests.unit.db._pipeline_contract import (
     PIPELINE_EXIT_SCENARIOS,
     PipelineExitScenario,
     PipelineSql,
     run_async_pipeline_exit,
     run_sync_pipeline_exit,
-)
-from tests.unit.db.adapters.mysql._doubles import (
-    _extract_handshake_auth_data,
-    _mysql_err_packet,
-    _mysql_handshake_v10,
-    _mysql_native_scramble,
-    _mysql_ok_packet,
-    _mysql_packet,
-    _read_mysql_packet,
 )
 from vertebra.db import (
     ArrowCursor,
@@ -588,31 +589,31 @@ async def test_mysql_drivers_token_provider_refresh_and_auth_retry(mode: str) ->
 
         def _handle_conn(conn: socket.socket, conn_idx: int) -> None:
             with conn:
-                conn.sendall(_mysql_packet(0, _mysql_handshake_v10(conn_idx + 1, nonce)))
+                conn.sendall(mysql_packet(0, mysql_handshake_v10(conn_idx + 1, nonce)))
                 try:
-                    seq, payload = _read_mysql_packet(conn)
+                    seq, payload = read_mysql_packet(conn)
                 except EOFError:
                     return
-                auth_data = _extract_handshake_auth_data(payload)
+                auth_data = extract_handshake_auth_data(payload)
                 latest_token = issued[-1] if issued else ""
-                expected_scramble = _mysql_native_scramble(latest_token, nonce)
+                expected_scramble = mysql_native_scramble(latest_token, nonce)
                 matched = auth_data == expected_scramble
                 auth_results.append((conn_idx, matched))
                 if conn_idx in reject_conn_indices or not matched:
-                    conn.sendall(_mysql_packet(seq + 1, _mysql_err_packet(1045, "28000", "Access denied for user")))
+                    conn.sendall(mysql_packet(seq + 1, mysql_err_packet(1045, "28000", "Access denied for user")))
                     return
-                conn.sendall(_mysql_packet(seq + 1, _mysql_ok_packet()))
+                conn.sendall(mysql_packet(seq + 1, mysql_ok_packet()))
                 while True:
                     try:
-                        cmd_seq, cmd_payload = _read_mysql_packet(conn)
+                        cmd_seq, cmd_payload = read_mysql_packet(conn)
                     except EOFError:
                         break
                     if not cmd_payload or cmd_payload[0] == 0x01:
                         break
                     if cmd_payload[0] == 0x0E:
-                        conn.sendall(_mysql_packet(cmd_seq + 1, _mysql_ok_packet()))
+                        conn.sendall(mysql_packet(cmd_seq + 1, mysql_ok_packet()))
                     else:
-                        conn.sendall(_mysql_packet(cmd_seq + 1, _mysql_ok_packet()))
+                        conn.sendall(mysql_packet(cmd_seq + 1, mysql_ok_packet()))
 
         def _server() -> None:
             idx = 0
@@ -750,31 +751,31 @@ async def test_mysql_drivers_azure_entra_default_scope_wire_auth_and_refresh(
 
         def _handle_conn(conn: socket.socket, conn_idx: int) -> None:
             with conn:
-                conn.sendall(_mysql_packet(0, _mysql_handshake_v10(conn_idx + 1, nonce)))
+                conn.sendall(mysql_packet(0, mysql_handshake_v10(conn_idx + 1, nonce)))
                 try:
-                    seq, payload = _read_mysql_packet(conn)
+                    seq, payload = read_mysql_packet(conn)
                 except EOFError:
                     return
-                auth_data = _extract_handshake_auth_data(payload)
+                auth_data = extract_handshake_auth_data(payload)
                 latest_token = issued[-1] if issued else ""
-                matched = auth_data == _mysql_native_scramble(latest_token, nonce)
+                matched = auth_data == mysql_native_scramble(latest_token, nonce)
                 auth_results.append(matched)
                 if not matched:
-                    conn.sendall(_mysql_packet(seq + 1, _mysql_err_packet(1045, "28000", "Access denied for user")))
+                    conn.sendall(mysql_packet(seq + 1, mysql_err_packet(1045, "28000", "Access denied for user")))
                     return
-                conn.sendall(_mysql_packet(seq + 1, _mysql_ok_packet()))
+                conn.sendall(mysql_packet(seq + 1, mysql_ok_packet()))
                 while True:
                     try:
-                        cmd_seq, cmd_payload = _read_mysql_packet(conn)
+                        cmd_seq, cmd_payload = read_mysql_packet(conn)
                     except EOFError:
                         break
                     if not cmd_payload or cmd_payload[0] == 0x01:
                         break
                     if cmd_payload[0] == 0x16:
                         prep_ok = b"\x00" + struct.pack("<IHHBH", 1, 0, 0, 0, 0)
-                        conn.sendall(_mysql_packet(cmd_seq + 1, prep_ok))
+                        conn.sendall(mysql_packet(cmd_seq + 1, prep_ok))
                     else:
-                        conn.sendall(_mysql_packet(cmd_seq + 1, _mysql_ok_packet()))
+                        conn.sendall(mysql_packet(cmd_seq + 1, mysql_ok_packet()))
 
         def _server() -> None:
             idx = 0
@@ -1282,27 +1283,27 @@ async def test_mysql_driver_lease_across_auth_refresh(mode: str) -> None:
 
         def _handle_conn(conn: socket.socket, conn_idx: int) -> None:
             with conn:
-                conn.sendall(_mysql_packet(0, _mysql_handshake_v10(conn_idx + 1, nonce)))
+                conn.sendall(mysql_packet(0, mysql_handshake_v10(conn_idx + 1, nonce)))
                 try:
-                    seq, _payload = _read_mysql_packet(conn)
+                    seq, _payload = read_mysql_packet(conn)
                 except EOFError:
                     return
                 if conn_idx == 0:
-                    conn.sendall(_mysql_packet(seq + 1, _mysql_err_packet(1045, "28000", "Access denied for user")))
+                    conn.sendall(mysql_packet(seq + 1, mysql_err_packet(1045, "28000", "Access denied for user")))
                     return
-                conn.sendall(_mysql_packet(seq + 1, _mysql_ok_packet()))
+                conn.sendall(mysql_packet(seq + 1, mysql_ok_packet()))
                 while True:
                     try:
-                        cmd_seq, cmd_payload = _read_mysql_packet(conn)
+                        cmd_seq, cmd_payload = read_mysql_packet(conn)
                     except EOFError:
                         break
                     if not cmd_payload or cmd_payload[0] == 0x01:
                         break
                     if cmd_payload[0] == 0x16:
                         prep_ok = b"\x00" + struct.pack("<IHHBH", 1, 0, 0, 0, 0)
-                        conn.sendall(_mysql_packet(cmd_seq + 1, prep_ok))
+                        conn.sendall(mysql_packet(cmd_seq + 1, prep_ok))
                     else:
-                        conn.sendall(_mysql_packet(cmd_seq + 1, _mysql_ok_packet()))
+                        conn.sendall(mysql_packet(cmd_seq + 1, mysql_ok_packet()))
 
         def _server() -> None:
             idx = 0

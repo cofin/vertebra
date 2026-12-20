@@ -8,13 +8,13 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pytest
 
-from tests.unit.db._doubles import settle
-from tests.unit.db.adapters.oracle._doubles import (
-    _reserve_closed_local_port,
-    _StubAsyncOracleClient,
-    _StubAsyncOraclePool,
-    _StubSyncOracleClient,
-    _StubSyncOraclePool,
+from tests._support import settle
+from tests._support.sql_adapters.oracle import (
+    StubAsyncOracleClient,
+    StubAsyncOraclePool,
+    StubSyncOracleClient,
+    StubSyncOraclePool,
+    reserve_closed_local_port,
 )
 from vertebra.db.adapters.oracle import (
     AsyncOracleDriver,
@@ -44,7 +44,7 @@ def test_sync_cursor_creation_options_and_validation(vector_return_format: str) 
     """Verify SyncOracleClient.cursor() zero-I/O creation, options, fetch controls, and context manager."""
     client = _oracle.SyncOracleClient(
         host="127.0.0.1",
-        port=_reserve_closed_local_port(),
+        port=reserve_closed_local_port(),
         service_name="FREEPDB1",
         user="hr",
         password="test-token-placeholder",
@@ -94,7 +94,7 @@ async def test_async_cursor_context_manager_closes_and_propagates_exceptions(rai
     """Verify AsyncOracleCursor async context manager yields self, closes on exit, and propagates exceptions."""
     client = _oracle.AsyncOracleClient(
         host="127.0.0.1",
-        port=_reserve_closed_local_port(),
+        port=reserve_closed_local_port(),
         service_name="FREEPDB1",
         user="hr",
         password="test-token-placeholder",
@@ -125,7 +125,7 @@ async def test_cursor_closed_bind_validation_and_session_flag(mode: Literal["syn
     client_cls: Any = {"sync": _oracle.SyncOracleClient, "async": _oracle.AsyncOracleClient}[mode]
     client = client_cls(
         host="127.0.0.1",
-        port=_reserve_closed_local_port(),
+        port=reserve_closed_local_port(),
         service_name="FREEPDB1",
         user="hr",
         password="test-token-placeholder",
@@ -182,7 +182,7 @@ async def test_cursor_lazy_begin_and_lease_lifecycle(mode: Literal["sync", "asyn
     client_cls: Any = {"sync": _oracle.SyncOracleClient, "async": _oracle.AsyncOracleClient}[mode]
     client = client_cls(
         host="127.0.0.1",
-        port=_reserve_closed_local_port(),
+        port=reserve_closed_local_port(),
         service_name="FREEPDB1",
         user="hr",
         password="test-token-placeholder",
@@ -236,7 +236,7 @@ async def test_cursor_lazy_begin_and_lease_lifecycle(mode: Literal["sync", "asyn
     drop_calls: list[int] = []
     ephemeral = client_cls(
         host="127.0.0.1",
-        port=_reserve_closed_local_port(),
+        port=reserve_closed_local_port(),
         service_name="FREEPDB1",
         user="hr",
         password="test-token-placeholder",
@@ -252,7 +252,7 @@ async def test_async_cursor_creation_options_and_validation(vector_return_format
     """Verify AsyncOracleClient.cursor() zero-I/O creation, options, and fetch controls."""
     client = _oracle.AsyncOracleClient(
         host="127.0.0.1",
-        port=_reserve_closed_local_port(),
+        port=reserve_closed_local_port(),
         service_name="FREEPDB1",
         user="hr",
         password="test-token-placeholder",
@@ -333,7 +333,7 @@ async def test_cursor_out_bind_cursor_var_and_size_noops() -> None:
     """Verify SyncOracleCursor and AsyncOracleCursor var(), setinputsizes(), setoutputsize(), and out_binds."""
     sync_client = _oracle.SyncOracleClient(
         host="127.0.0.1",
-        port=_reserve_closed_local_port(),
+        port=reserve_closed_local_port(),
         service_name="FREEPDB1",
         user="hr",
         password="test-token-placeholder",
@@ -341,7 +341,7 @@ async def test_cursor_out_bind_cursor_var_and_size_noops() -> None:
     )
     async_client = _oracle.AsyncOracleClient(
         host="127.0.0.1",
-        port=_reserve_closed_local_port(),
+        port=reserve_closed_local_port(),
         service_name="FREEPDB1",
         user="hr",
         password="test-token-placeholder",
@@ -397,7 +397,7 @@ async def test_cursor_out_bind_executemany_rejected(param_shape: str) -> None:
 
     sync_client = _oracle.SyncOracleClient(
         host="127.0.0.1",
-        port=_reserve_closed_local_port(),
+        port=reserve_closed_local_port(),
         service_name="FREEPDB1",
         user="hr",
         password="test-token-placeholder",
@@ -405,7 +405,7 @@ async def test_cursor_out_bind_executemany_rejected(param_shape: str) -> None:
     )
     async_client = _oracle.AsyncOracleClient(
         host="127.0.0.1",
-        port=_reserve_closed_local_port(),
+        port=reserve_closed_local_port(),
         service_name="FREEPDB1",
         user="hr",
         password="test-token-placeholder",
@@ -469,7 +469,7 @@ async def test_cursor_out_bind_execute_accepts_vars_and_keyword_hints(
     """Verify SyncOracleCursor and AsyncOracleCursor execute accept out-bind vars and keyword-only out_binds."""
     sync_client = _oracle.SyncOracleClient(
         host="127.0.0.1",
-        port=_reserve_closed_local_port(),
+        port=reserve_closed_local_port(),
         service_name="FREEPDB1",
         user="hr",
         password="test-token-placeholder",
@@ -477,7 +477,7 @@ async def test_cursor_out_bind_execute_accepts_vars_and_keyword_hints(
     )
     async_client = _oracle.AsyncOracleClient(
         host="127.0.0.1",
-        port=_reserve_closed_local_port(),
+        port=reserve_closed_local_port(),
         service_name="FREEPDB1",
         user="hr",
         password="test-token-placeholder",
@@ -502,7 +502,7 @@ async def test_cursor_out_bind_execute_keyword_only_and_validation() -> None:
     """Verify execute rejects positional out_binds with TypeError and string out_binds with InterfaceError."""
     sync_client = _oracle.SyncOracleClient(
         host="127.0.0.1",
-        port=_reserve_closed_local_port(),
+        port=reserve_closed_local_port(),
         service_name="FREEPDB1",
         user="hr",
         password="test-token-placeholder",
@@ -510,7 +510,7 @@ async def test_cursor_out_bind_execute_keyword_only_and_validation() -> None:
     )
     async_client = _oracle.AsyncOracleClient(
         host="127.0.0.1",
-        port=_reserve_closed_local_port(),
+        port=reserve_closed_local_port(),
         service_name="FREEPDB1",
         user="hr",
         password="test-token-placeholder",
@@ -549,7 +549,7 @@ async def test_oracle_driver_cursor_select_and_casing(
     expected_rows: list[dict[str, Any]],
 ) -> None:
     """Verify OracleDriver.select routes through single-call fetch_dicts with cached _cursor_options."""
-    stub_cls: Any = {"sync": _StubSyncOracleClient, "async": _StubAsyncOracleClient}[mode]
+    stub_cls: Any = {"sync": StubSyncOracleClient, "async": StubAsyncOracleClient}[mode]
     driver_cls: Any = {"sync": SyncOracleDriver, "async": AsyncOracleDriver}[mode]
     stub = stub_cls()
     stub.queued_results.append(_oracle.OracleQueryResult([_oracle.OracleColumn("A", "NUMBER")], [(1,)], rowcount=1))
@@ -592,8 +592,8 @@ async def test_oracle_driver_cursor_and_checkout_cursor_contracts(
         with cm as value:
             yield value
 
-    stub_cls: Any = {"sync": _StubSyncOracleClient, "async": _StubAsyncOracleClient}[mode]
-    raw_pool_cls: Any = {"sync": _StubSyncOraclePool, "async": _StubAsyncOraclePool}[mode]
+    stub_cls: Any = {"sync": StubSyncOracleClient, "async": StubAsyncOracleClient}[mode]
+    raw_pool_cls: Any = {"sync": StubSyncOraclePool, "async": StubAsyncOraclePool}[mode]
     pool_cls: Any = {"sync": SyncOraclePool, "async": AsyncOraclePool}[mode]
     driver_cls: Any = {"sync": SyncOracleDriver, "async": AsyncOracleDriver}[mode]
 
@@ -635,7 +635,7 @@ async def test_oracle_driver_cursor_and_checkout_cursor_contracts(
     try:
         tx_cur: Any = pooled_driver.cursor(lazy_begin=lazy_begin)
         if mode == "async":
-            assert tx_cur._sync._client is cast("_StubAsyncOracleClient", pooled_driver.client)._sync
+            assert tx_cur._sync._client is cast("StubAsyncOracleClient", pooled_driver.client)._sync
         else:
             assert tx_cur._client is cast("Any", pooled_driver.client)
         assert tx_cur.lazy_begin is lazy_begin
@@ -709,7 +709,7 @@ async def test_native_cursor_execute_suspend_on_success_signature_and_validation
     client_cls: Any = {"sync": _oracle.SyncOracleClient, "async": _oracle.AsyncOracleClient}[mode]
     client = client_cls(
         host="127.0.0.1",
-        port=_reserve_closed_local_port(),
+        port=reserve_closed_local_port(),
         service_name="FREEPDB1",
         user="hr",
         password="test-token-placeholder",

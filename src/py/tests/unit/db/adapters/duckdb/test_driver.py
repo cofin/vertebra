@@ -20,7 +20,8 @@ import vertebra._vertebra as native_core_mod
 import vertebra.db.adapters.duckdb._native as native_duckdb_mod
 import vertebra.db.adapters.duckdb.driver as duckdb_async_mod
 import vertebra.db.adapters.duckdb.driver as duckdb_base_mod
-from tests.unit.db._doubles import CountingClient, settle
+from tests._support import settle
+from tests._support.sql import CountingClient
 from vertebra.db import (
     ArrowCursor,
     DatabaseError,

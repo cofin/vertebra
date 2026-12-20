@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 import msgspec
 import pytest
 
-from tests.unit.db.adapters.mysql._doubles import _MySQLTlsLoopbackServer
+from tests._support.sql_adapters.mysql import MySQLTlsLoopbackServer
 from vertebra.db import (
     DatabaseError,
 )
@@ -167,7 +167,7 @@ def test_mysql_tls_handshake_with_inline_and_path_ssl_ca(
     else:
         ssl_ca = trusted_cert
 
-    srv = _MySQLTlsLoopbackServer(server_cert, server_key)
+    srv = MySQLTlsLoopbackServer(server_cert, server_key)
     try:
         cfg = MySQLConfig(
             host="127.0.0.1",

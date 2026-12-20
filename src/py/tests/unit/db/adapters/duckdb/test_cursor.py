@@ -17,7 +17,8 @@ import pytest
 
 import vertebra._vertebra as native_core_mod
 import vertebra.db.dbapi as dbapi_mod
-from tests.unit.db._doubles import CountingClient, settle
+from tests._support import settle
+from tests._support.sql import CountingClient
 from vertebra.db import (
     ArrowCursor,
     DatabaseError,

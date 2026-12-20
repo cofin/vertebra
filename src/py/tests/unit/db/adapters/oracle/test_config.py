@@ -11,10 +11,7 @@ from cryptography.hazmat.decrepit.ciphers.algorithms import TripleDES
 from cryptography.hazmat.primitives.ciphers import Cipher, modes
 from cryptography.hazmat.primitives.padding import PKCS7
 
-from tests.unit.db.adapters.oracle._doubles import (
-    _MOCK_OAUTH_TOKEN,
-    _build_wallet_zip_bytes,
-)
+from tests._support.sql_adapters.oracle import MOCK_OAUTH_TOKEN, build_wallet_zip_bytes
 from vertebra.db.adapters.oracle import _native as _oracle
 from vertebra.db.adapters.oracle.config import (
     DEFAULT_ORACLE_DSN,
@@ -157,7 +154,7 @@ def test_oracle_config_topology_and_wallet_resolution(tmp_path: "Path") -> None:
     assert topo_desc.service_name == "RAC_SVC"
     assert topo_desc.protocol == "TCPS"
 
-    wallet_bytes = _build_wallet_zip_bytes()
+    wallet_bytes = build_wallet_zip_bytes()
     wallet_cfg = OracleConfig(wallet_zip=wallet_bytes, tns_alias="mydb_high")
     wallet_desc = wallet_cfg.connect_descriptor()
     assert wallet_desc.host == "adb.us-ashburn-1.oraclecloud.com"
@@ -172,7 +169,7 @@ def test_oracle_config_topology_and_wallet_resolution(tmp_path: "Path") -> None:
         tns_alias="mydb_high",
         drcp=OracleDRCPConfig(cclass="APP_POOL", purity="SELF", connection_tag="ROLE=ADMIN"),
         auth_mode="token",
-        access_token=_MOCK_OAUTH_TOKEN,
+        access_token=MOCK_OAUTH_TOKEN,
     )
     path_desc = path_cfg.connect_descriptor()
     assert path_desc.host == "adb.us-ashburn-1.oraclecloud.com"
@@ -180,7 +177,7 @@ def test_oracle_config_topology_and_wallet_resolution(tmp_path: "Path") -> None:
     assert path_cfg.drcp.purity == "SELF"
     assert path_cfg.drcp.connection_tag == "ROLE=ADMIN"
     assert path_cfg.auth_mode == "token"
-    assert path_cfg.access_token == _MOCK_OAUTH_TOKEN
+    assert path_cfg.access_token == MOCK_OAUTH_TOKEN
     wallet = OracleWallet.from_path(zip_file)
     assert "MYDB_HIGH" in wallet.aliases
 

@@ -7,7 +7,8 @@ from typing import Any, Literal, cast
 import msgspec
 import pytest
 
-from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker, settle
+from tests._support import settle
+from tests._support.broker import AsyncRecordingBroker, RecordingBroker
 from vertebra._vertebra import InterfaceError, NotFoundError, OperationalError, PoolExhaustedError
 from vertebra.db.adapters.sybase import (
     AsyncSybaseDriver,

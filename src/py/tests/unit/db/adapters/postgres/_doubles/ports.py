@@ -12,7 +12,7 @@ from typing import Any, Literal, cast
 
 import pyarrow as pa
 
-from tests.unit.db._doubles import CountingAwaitable
+from tests._support.sql import CountingAwaitable
 from vertebra._vertebra import IntegrityError, InterfaceError, NotFoundError, OperationalError, PoolExhaustedError
 from vertebra.db.adapters.postgres.binds import compile_postgres_binds
 from vertebra.db.adapters.postgres.types import (

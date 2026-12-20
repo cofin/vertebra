@@ -49,12 +49,12 @@ from sqlalchemy.sql import quoted_name
 from sqlalchemy.util.concurrency import greenlet_spawn
 
 import vertebra.db.adapters.oracle._native as _oracle_native
-from tests.unit.db.adapters.oracle._doubles import _StubAsyncOracleClient, _StubSyncOracleClient
+from tests._support.sql import NativeBindConnection
+from tests._support.sql_adapters.oracle import StubAsyncOracleClient, StubSyncOracleClient
 from tests.unit.db.adapters.postgres._doubles.ports import (
     FakePostgresCluster,
     FakeSyncPostgresPool,
 )
-from tests.unit.extensions.sqlspec._doubles import NativeBindConnection
 from vertebra.db import (
     DatabaseRegistry,
 )
@@ -156,7 +156,7 @@ def test_sync_dialect_sqlite_transaction_ownership(autocommit: bool) -> None:
 @pytest.mark.parametrize("autocommit", [False, True])
 async def test_dbapi_native_dml_transaction_ownership(mode: Literal["sync", "async"], autocommit: bool) -> None:
     """Sync and async DB-API cursors honor implicit transaction boundaries for single and batched DML."""
-    from tests.unit.db._doubles import settle
+    from tests._support import settle
 
     port: NativeBindConnection | None = None
     driver: Any
@@ -1363,7 +1363,7 @@ def test_sqlalchemy_native_cursor_integrity_error_and_lastrowid() -> None:
 async def test_oracle_dbapi_native_cursor_type_and_out_bind_var(asynchronous: bool) -> None:
     """Verify Oracle DB-API connections return native cursors and cursor.var(NUMBER) yields OracleOutBindVar."""
 
-    class _OutBindBlockClient(_StubSyncOracleClient):
+    class _OutBindBlockClient(StubSyncOracleClient):
         def execute(
             self,
             sql: str,
@@ -1394,7 +1394,7 @@ async def test_oracle_dbapi_native_cursor_type_and_out_bind_var(asynchronous: bo
             conn.close()
         return
 
-    async_stub = _StubAsyncOracleClient()
+    async_stub = StubAsyncOracleClient()
     async_stub._sync = _OutBindBlockClient()
     async_driver = AsyncOracleDriver(OracleConfig(), client=async_stub)
     async_conn = AsyncDBAPIConnection(
