@@ -155,6 +155,7 @@ class MCPHttpHandler:
         self._app: Vertebra | None = None
         self._well_known_document: DiscoveryDocument | None = None
         self._webmcp_document: DiscoveryDocument | None = None
+        self._registry_has_scopes: bool | None = None
         self._path = "/" + self.config.path.strip("/")
         if (card := self.bindings.server_card) is not None:
             if (card.name, card.version) != (self.config.server_name, self.config.server_version):
@@ -293,7 +294,14 @@ class MCPHttpHandler:
                 )
                 if self.bindings.authorization is not None and len(request.headers.get_all("authorization")) > 1:
                     lower = lower.without("authorization")
-            return await self.handle_request(method, path, lower, request.body or b"", context)
+            return await self.handle_request(
+                method,
+                path,
+                lower,
+                request.body or b"",
+                context,
+                _host_origin_validated=method != "OPTIONS",
+            )
 
         def discovery(request: Request) -> tuple[int, dict[str, str], bytes]:
             return self._discovery[request.path].response(request.method, request.headers.get("if-none-match") or "")
@@ -348,6 +356,7 @@ class MCPHttpHandler:
         context: AgentContext | None,
         *,
         adopt_context: bool = True,
+        _host_origin_validated: bool = False,
     ) -> MCPHttpResponse:
         """Authorize regular MCP operations before handing them to the protocol core.
 
@@ -362,7 +371,7 @@ class MCPHttpHandler:
         request_host = lower.get("host")
         request_origin = lower.get("origin")
         config = self.service.config
-        host_origin_ok = (
+        host_origin_ok = _host_origin_validated or (
             "host" not in lower.duplicates
             and match_allowed_host(request_host, config.allowed_hosts)
             and "origin" not in lower.duplicates
@@ -385,11 +394,20 @@ class MCPHttpHandler:
                 else:
                     context.identity = authorized
                 origin = resolved_origin if resolved_origin and resolved_origin != "*" else None
+        parsed_body: Any | None = None
         if upper_method == "POST" and host_origin_ok and body:
-            step_up = self._check_tool_call_scopes(body, context, policy, resolved_origin)
+            step_up, parsed_body = self._check_tool_call_scopes(body, context, policy, resolved_origin)
             if step_up is not None:
                 return step_up
-        http_request = MCPHttpRequest(method=method, path=path, headers=lower, body=body, context=context)
+        http_request = MCPHttpRequest(
+            method=method,
+            path=path,
+            headers=lower,
+            body=body,
+            context=context,
+            parsed_body=parsed_body,
+            host_origin_validated=host_origin_ok,
+        )
         response = (
             await self.service.handle(http_request, adopt_context=True)
             if adopt_context
@@ -415,9 +433,18 @@ class MCPHttpHandler:
         headers: Mapping[str, str],
         body: bytes,
         context: AgentContext | None = None,
+        *,
+        _host_origin_validated: bool = False,
     ) -> "tuple[int, dict[str, str], bytes | StreamBody]":
         """Process an incoming HTTP request through MCPCore.handle."""
-        response = await self.dispatch(method, path, headers, body, context)
+        response = await self.dispatch(
+            method,
+            path,
+            headers,
+            body,
+            context,
+            _host_origin_validated=_host_origin_validated,
+        )
         payload: bytes | StreamBody = response.stream if response.stream is not None else response.body
         return response.status, response.headers, payload
 
@@ -432,27 +459,41 @@ class MCPHttpHandler:
             if not spec.guards and spec.name not in scoped_tools and registry.mcp_tool_visible(spec, apps_enabled=False)
         ]
 
+    def _has_configured_tool_scopes(self, policy: "MCPAuthPolicy | None") -> bool:
+        if policy is not None or self.bindings.tool_scopes:
+            return True
+        cached = self._registry_has_scopes
+        if cached is None:
+            cached = any(
+                _extract_tool_spec_scopes(spec, authenticated=True)
+                for spec in self.service.registry.list_specs(exposure="mcp")
+            )
+            self._registry_has_scopes = cached
+        return cached
+
     def _check_tool_call_scopes(
         self,
         body: bytes,
         context: AgentContext | None,
         policy: "MCPAuthPolicy | None",
         resolved_origin: str | None,
-    ) -> MCPHttpResponse | None:
+    ) -> tuple[MCPHttpResponse | None, Any | None]:
+        if not self._has_configured_tool_scopes(policy):
+            return None, None
         if b"tools/call" not in body:
-            return None
+            return None, None
         try:
             decoded = decode_json(body)
         except (ValueError, msgspec.DecodeError):
-            return None
+            return None, None
         if type(decoded) is not dict or decoded.get("method") != "tools/call":
-            return None
+            return None, decoded
         params = decoded.get("params")
         if not isinstance(params, Mapping):
-            return None
+            return None, decoded
         tool_name = params.get("name")
         if not isinstance(tool_name, str) or not tool_name:
-            return None
+            return None, decoded
         is_authenticated = policy is not None or (context is not None and context.identity.is_authenticated)
         extra_scopes: list[str] = []
         binding_scopes = self.bindings.tool_scopes
@@ -465,22 +506,25 @@ class MCPHttpHandler:
         if policy is not None:
             needed = policy.required_scopes_for_tool(tool_name, extra_scopes=extra_scopes)
             if not needed:
-                return None
+                return None, decoded
             caller_scopes = set(context.identity.scopes) if context is not None else set()
             if not set(needed).issubset(caller_scopes):
-                return policy.step_up_challenge(needed, origin=resolved_origin)
-            return None
+                return policy.step_up_challenge(needed, origin=resolved_origin), decoded
+            return None, decoded
         if not extra_scopes or not (is_authenticated or has_binding_scope):
-            return None
+            return None, decoded
         deduped = tuple(dict.fromkeys(extra_scopes))
         caller_scopes = set(context.identity.scopes) if context is not None else set()
         if not set(deduped).issubset(caller_scopes):
-            return insufficient_scope_response(
-                deduped,
-                resource_metadata=self.bindings.resource_metadata_url,
-                origin=resolved_origin,
+            return (
+                insufficient_scope_response(
+                    deduped,
+                    resource_metadata=self.bindings.resource_metadata_url,
+                    origin=resolved_origin,
+                ),
+                decoded,
             )
-        return None
+        return None, decoded
 
     def _translate_permission_scope_error(
         self,
@@ -528,6 +572,7 @@ class MCPHttpHandler:
         """Drop both manifest memos and republish them when the handler is mounted."""
         self._well_known_document = None
         self._webmcp_document = None
+        self._registry_has_scopes = None
         if (app := self._app) is not None:
             for document in self._manifest_documents():
                 app.publish_discovery_document(document)
@@ -536,12 +581,24 @@ class MCPHttpHandler:
 class AsgiMCPApp:
     """Shared ASGI 3.0 application and Starlette/FastAPI endpoint wrapper over MCPCore."""
 
-    def __init__(self, core: MCPCore, *, bindings: MCPBindingsConfig | None = None) -> None:
+    def __init__(
+        self,
+        core: MCPCore,
+        *,
+        bindings: MCPBindingsConfig | None = None,
+        handler: MCPHttpHandler | None = None,
+        on_startup: Callable[[], Awaitable[Any]] | None = None,
+        on_shutdown: Callable[[], Awaitable[Any]] | None = None,
+        expose_manifests: bool = False,
+    ) -> None:
         core.require_python_streams()
         self.core = core
         self.config: MCPConfig = core.config
-        self.handler = MCPHttpHandler(core, bindings=bindings)
+        self.handler = handler if handler is not None else MCPHttpHandler(core, bindings=bindings)
         self.bindings: MCPBindingsConfig = self.handler.bindings
+        self._on_startup = on_startup
+        self._on_shutdown = on_shutdown
+        self._expose_manifests = expose_manifests
 
     def metadata_paths(self) -> tuple[str, ...]:
         """Return opted-in static discovery metadata routes from ``MCPBindingsConfig``."""
@@ -564,8 +621,22 @@ class AsgiMCPApp:
                 message = await receive()
                 msg_type = message.get("type") if isinstance(message, Mapping) else None
                 if msg_type == "lifespan.startup":
+                    if self._on_startup is not None:
+                        try:
+                            await self._on_startup()
+                        except Exception as exc:
+                            _logger.exception("AsgiMCPApp lifespan startup failed")
+                            await send({"type": "lifespan.startup.failed", "message": str(exc)})
+                            return
                     await send({"type": "lifespan.startup.complete"})
                 elif msg_type == "lifespan.shutdown":
+                    if self._on_shutdown is not None:
+                        try:
+                            await self._on_shutdown()
+                        except Exception as exc:
+                            _logger.exception("AsgiMCPApp lifespan shutdown failed")
+                            await send({"type": "lifespan.shutdown.failed", "message": str(exc)})
+                            return
                     await send({"type": "lifespan.shutdown.complete"})
                     return
         method = str(scope.get("method", "POST") if hasattr(scope, "get") else scope["method"]).upper()
@@ -574,6 +645,26 @@ class AsgiMCPApp:
         norm_path = path.rstrip("/") or "/"
         if norm_path in self.handler._discovery and method in ("GET", "HEAD", "OPTIONS"):
             resp = self.handler.metadata_response(method, norm_path, headers.get("if-none-match", ""))
+        elif (
+            self._expose_manifests
+            and method in ("GET", "HEAD")
+            and self.config.expose_well_known
+            and norm_path == self.handler.well_known_path
+        ):
+            status, resp_headers, body = self.handler.well_known_document().response(
+                method, headers.get("if-none-match", "")
+            )
+            resp = MCPHttpResponse(status=status, headers=resp_headers, body=body)
+        elif (
+            self._expose_manifests
+            and method in ("GET", "HEAD")
+            and self.handler.webmcp_path is not None
+            and norm_path == self.handler.webmcp_path
+        ):
+            status, resp_headers, body = self.handler.webmcp_document().response(
+                method, headers.get("if-none-match", "")
+            )
+            resp = MCPHttpResponse(status=status, headers=resp_headers, body=body)
         else:
             body = await self._read_scope_body(scope, receive)
             identity_source = None if self.bindings.authorization is not None else self.config.identity_source

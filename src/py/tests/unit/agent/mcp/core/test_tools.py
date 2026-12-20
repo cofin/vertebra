@@ -1681,3 +1681,41 @@ async def test_mcp_tool_is_error_and_output_schema_mismatch_rollback_sqlspec_ses
     finally:
         verify_conn.close()
     assert rows == [("committed-ok",)]
+
+
+async def test_mcp_tool_di_bindings_cached_and_invalidated_on_provider_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated DI tool calls reuse cached bindings and invalidate when registry providers change."""
+    registry = DIRegistry()
+    registry.register("greeting", lambda: "hello", scope="app")
+    core = MCPCore(di_registry=registry)
+
+    @tool(name="greet")
+    def greet(name: str, greeting: Annotated[str, Dependency("greeting")]) -> str:
+        return f"{greeting}, {name}"
+
+    core.registry.register_tool(greet)
+
+    resolve_calls = 0
+    original_resolve = DIRegistry.resolve_callable_bindings
+
+    def _counting_resolve(self: DIRegistry, *args: Any, **kwargs: Any) -> Any:
+        nonlocal resolve_calls
+        if args and args[0] is greet.fn:
+            resolve_calls += 1
+        return original_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(DIRegistry, "resolve_callable_bindings", _counting_resolve)
+
+    first = await core.handle_tool_call({"name": "greet", "arguments": {"name": "world"}})
+    second = await core.handle_tool_call({"name": "greet", "arguments": {"name": "again"}})
+    assert first["content"][0]["text"] == "hello, world"
+    assert second["content"][0]["text"] == "hello, again"
+    assert resolve_calls == 1
+
+    registry.register("extra", lambda: "v2", scope="request")
+    third = await core.handle_tool_call({"name": "greet", "arguments": {"name": "rebuilt"}})
+    assert third["content"][0]["text"] == "hello, rebuilt"
+    assert resolve_calls == 2
+    await core.aclose()

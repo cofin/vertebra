@@ -9,7 +9,7 @@ and completions with OpenTelemetry observability.
 import asyncio
 import itertools
 import threading
-from collections.abc import Callable, Hashable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Hashable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import msgspec
@@ -59,7 +59,7 @@ from vertebra.agent.mcp._core.base import (
     logger,
 )
 from vertebra.agent.mcp._core.http import HttpHandlers
-from vertebra.agent.mcp._core.lifecycle import LifecycleHandlers
+from vertebra.agent.mcp._core.lifecycle import LifecycleHandlers, compile_middleware_chain
 from vertebra.agent.mcp._core.resources import ResourceHandlers
 from vertebra.agent.mcp._core.skills import SkillHandlers
 from vertebra.agent.mcp._core.streams import PendingServerRequest, StreamHandlers
@@ -100,10 +100,11 @@ from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
+    from vertebra.agent.mcp.context import MCPContext
     from vertebra.agent.mcp.events import EventsBinding
     from vertebra.agent.mcp.middleware import MCPMiddleware
     from vertebra.agent.mcp.mrtr import MRTRManager
-    from vertebra.framework.di import DIContext, DIRegistry
+    from vertebra.framework.di import DependencyBinding, DIContext, DIRegistry
     from vertebra.utils.concurrency import CancelScope
 
 __all__ = [
@@ -166,6 +167,7 @@ class MCPCore(
         self._app_di_context: DIContext | None = app_di_context
         self._di_lock = threading.Lock()
         self._mcp_di_registry_cache: dict[DIRegistry, tuple[int, bool, DIRegistry]] = {}
+        self._tool_di_bindings_cache: dict[tuple[Tool, DIRegistry], tuple[int, tuple[DependencyBinding, ...], bool]] = {}
         self._owned_app_di_contexts: dict[DIRegistry, DIContext] = {}
         self._owned_sync_cache = None
         self._owned_async_cache: AsyncCacheStore | None = None
@@ -230,6 +232,8 @@ class MCPCore(
         self._listen_registrations: dict[str, ListenRegistration] = {}
         self._event_subscriptions: dict[str, EventPushRegistration] = {}
         self._event_stream_index: dict[str, str] = {}
+        self._event_subscriptions_lock = threading.Lock()
+        self._pending_event_subscriptions: dict[tuple[str | None, str | None], int] = {}
         self._session_skill_subscribers: dict[tuple[str, str], tuple[int, AgentContext]] = {}
         self._session_skill_cleanup_at = 0
         self._event_ids = SseEventIdSequence("mcp-evt")
@@ -247,6 +251,9 @@ class MCPCore(
             list[tuple[CancelScope, AgentContext]],
         ] = {}
         self._middleware: tuple[MCPMiddleware, ...] = tuple(middleware)
+        self._compiled_middleware: Callable[[MCPContext, dict[str, Any]], Awaitable[Any]] | None = (
+            compile_middleware_chain(self._middleware)
+        )
         self._lifespan_state: Any = None
         self._pages = CatalogPageCache()
         self._binding_generation = 0
@@ -304,6 +311,7 @@ class MCPCore(
     def add_middleware(self, middleware: "MCPMiddleware") -> None:
         """Append a bidirectional ``MCPMiddleware`` to the request dispatch pipeline."""
         self._middleware = (*self._middleware, middleware)
+        self._compiled_middleware = compile_middleware_chain(self._middleware)
         self._pages.clear()
 
     def set_lifespan_state(self, state: Any) -> None:
@@ -318,6 +326,8 @@ class MCPCore(
         """Bind a native Vertebra ``DIRegistry`` and optional app-scoped ``DIContext`` for tool DI."""
         self._di_registry = registry
         self._app_di_context = app_context
+        with self._di_lock:
+            self._tool_di_bindings_cache.clear()
 
     def mark_native_mount(self) -> None:
         """Record that a native Vertebra route serves this core, so its streams may use the ingress hub.
@@ -687,7 +697,13 @@ class MCPCore(
         for pending in cancelled:
             pending.resolve(error=err)
 
-    def reject_early(self, method: str, headers: LoweredHeaders) -> MCPHttpResponse | None:
+    def reject_early(
+        self,
+        method: str,
+        headers: LoweredHeaders,
+        *,
+        skip_host_origin: bool = False,
+    ) -> MCPHttpResponse | None:
         """Return the response for a request rejected from its method and headers alone.
 
         It covers a disallowed host or origin, an unsupported ``MCP-Protocol-Version`` on
@@ -697,27 +713,29 @@ class MCPCore(
         Args:
             method: HTTP method.
             headers: Request headers with lower-case names.
+            skip_host_origin: Skip Host and Origin checks when the transport edge already validated them.
 
         Returns:
             The rejection response, or ``None`` when the request needs full handling.
         """
-        host = headers.get("host")
-        if self.config.allowed_hosts and (
-            "host" in headers.duplicates or not match_allowed_host(host, self.config.allowed_hosts)
-        ):
-            return MCPHttpResponse(
-                status=403,
-                headers={"Content-Type": "text/plain"},
-                body=b"Host not allowed",
-            )
-        if "origin" in headers.duplicates or not origin_allowed(
-            headers.get("origin"), host, self.config.allowed_origins
-        ):
-            return MCPHttpResponse(
-                status=403,
-                headers={"Content-Type": "text/plain"},
-                body=b"Forbidden: Disallowed Origin",
-            )
+        if not skip_host_origin:
+            host = headers.get("host")
+            if self.config.allowed_hosts and (
+                "host" in headers.duplicates or not match_allowed_host(host, self.config.allowed_hosts)
+            ):
+                return MCPHttpResponse(
+                    status=403,
+                    headers={"Content-Type": "text/plain"},
+                    body=b"Host not allowed",
+                )
+            if "origin" in headers.duplicates or not origin_allowed(
+                headers.get("origin"), host, self.config.allowed_origins
+            ):
+                return MCPHttpResponse(
+                    status=403,
+                    headers={"Content-Type": "text/plain"},
+                    body=b"Forbidden: Disallowed Origin",
+                )
         verb = method.upper()
         if verb in {"GET", "DELETE"}:
             header_version = headers.get("mcp-protocol-version")
@@ -796,6 +814,9 @@ class MCPCore(
     def _on_registry_changed(self, kind: RegistryChangeKind) -> None:
         if kind in ("resources", "tools"):
             self._a2ui_binding = self._resolve_a2ui_binding()
+        if kind == "tools":
+            with self._di_lock:
+                self._tool_di_bindings_cache.clear()
         super()._on_registry_changed(kind)
 
     def _server_capabilities(self, *, protocol_version: str = MCP_PROTOCOL_VERSION) -> dict[str, Any]:

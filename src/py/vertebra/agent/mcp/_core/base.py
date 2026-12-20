@@ -9,7 +9,7 @@ if TYPE_CHECKING:
     import asyncio
     import itertools
     import threading
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from vertebra.agent.confirmation import AsyncConfirmationGate
     from vertebra.agent.core.context import AgentContext, LoweredHeaders
@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from vertebra.agent.mcp._core.streams import PendingServerRequest
     from vertebra.agent.mcp._core.subscriptions import EventPushRegistration, ListenRegistration
     from vertebra.agent.mcp.catalog_pages import CatalogPage, CatalogPageCache
+    from vertebra.agent.mcp.context import MCPContext
     from vertebra.agent.mcp.events import EventsBinding
     from vertebra.agent.mcp.extensions import ExtensionBinding, ExtensionCatalogScope, MCPExtensionRegistry
     from vertebra.agent.mcp.models import (
@@ -40,7 +41,7 @@ if TYPE_CHECKING:
     from vertebra.agent.mcp.tasks import MCPTaskStore, TaskRecord
     from vertebra.agent.telemetry import AgentTelemetryRecorder
     from vertebra.cache import AsyncCacheStore
-    from vertebra.framework.di import DIContext, DIRegistry
+    from vertebra.framework.di import DependencyBinding, DIContext, DIRegistry
 
 __all__ = (
     "CACHEABLE_METHODS",
@@ -117,6 +118,8 @@ class CoreBase:
     _listen_registrations: "dict[str, ListenRegistration]"
     _event_subscriptions: "dict[str, EventPushRegistration]"
     _event_stream_index: "dict[str, str]"
+    _event_subscriptions_lock: "threading.Lock"
+    _pending_event_subscriptions: "dict[tuple[str | None, str | None], int]"
     _session_skill_subscribers: "dict[tuple[str, str], tuple[int, AgentContext]]"
     _session_skill_cleanup_at: int
     _event_ids: "SseEventIdSequence"
@@ -137,7 +140,9 @@ class CoreBase:
     _app_di_context: "DIContext | None"
     _di_lock: "threading.Lock"
     _mcp_di_registry_cache: "dict[DIRegistry, tuple[int, bool, DIRegistry]]"
+    _tool_di_bindings_cache: "dict[tuple[Tool, DIRegistry], tuple[int, tuple[DependencyBinding, ...], bool]]"
     _owned_app_di_contexts: "dict[DIRegistry, DIContext]"
+    _compiled_middleware: "Callable[[MCPContext, dict[str, Any]], Awaitable[Any]] | None"
 
     if TYPE_CHECKING:
 
@@ -147,7 +152,13 @@ class CoreBase:
         @stream_broker.setter
         def stream_broker(self, broker: "SseStreamBroker") -> None: ...
 
-        def reject_early(self, method: str, headers: "LoweredHeaders") -> "MCPHttpResponse | None": ...
+        def reject_early(
+            self,
+            method: str,
+            headers: "LoweredHeaders",
+            *,
+            skip_host_origin: bool = False,
+        ) -> "MCPHttpResponse | None": ...
 
         def caller_owner(self, context: Any) -> str | None: ...
 

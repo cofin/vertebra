@@ -1,5 +1,6 @@
 """Unit tests for MCPCore lifecycle, discovery, capability gating, session init, and context binding."""
 
+import asyncio
 from typing import Any
 
 import pytest
@@ -454,4 +455,111 @@ async def test_mcp_method_not_found_truncates_method_and_null_id_returns_respons
     assert resp.status == 404
     assert ("m" * 128).encode() in resp.body
     assert ("m" * 129).encode() not in resp.body
+    await core.aclose()
+
+
+async def test_jsonrpc_batch_forks_agent_context_per_item() -> None:
+    """Concurrent JSON-RPC batch items mutate per-item AgentContext without cross-talk."""
+    core = MCPCore()
+    barrier = asyncio.Event()
+    entered = 0
+    seen_values: dict[str, tuple[str | None, str | int | None]] = {}
+
+    @tool(name="tag_item")
+    async def tag_item(label: str, context: AgentContext) -> str:
+        nonlocal entered
+        context.metadata["batch_label"] = label
+        entered += 1
+        if entered == 2:
+            barrier.set()
+        await barrier.wait()
+        await asyncio.sleep(0)
+        seen_values[label] = (context.metadata.get("batch_label"), context.progress_reporter.progress_token)
+        return label
+
+    core.registry.register_tool(tag_item)
+    owner = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t1"))
+    init_resp = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            context=owner,
+            body=encode_json_bytes(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}
+            ),
+        )
+    )
+    sid = init_resp.headers["Mcp-Session-Id"]
+    batch_body = encode_json_bytes(
+        [
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {"name": "tag_item", "arguments": {"label": "alpha"}, "_meta": {"progressToken": "p-alpha"}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {"name": "tag_item", "arguments": {"label": "beta"}, "_meta": {"progressToken": "p-beta"}},
+            },
+        ]
+    )
+    resp = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            context=owner,
+            headers={"MCP-Protocol-Version": "2025-03-26", "Mcp-Session-Id": sid},
+            body=batch_body,
+        )
+    )
+    assert resp.status == 200
+    assert seen_values == {"alpha": ("alpha", "p-alpha"), "beta": ("beta", "p-beta")}
+    assert "batch_label" not in owner.metadata
+    await core.aclose()
+
+
+async def test_compiled_middleware_reused_across_requests_without_recompiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MCPCore compiles the middleware chain on add_middleware and reuses it across dispatches."""
+    import vertebra.agent.mcp._core.lifecycle as lifecycle_mod
+    from vertebra.agent.mcp.middleware import MCPCallNext, MCPMiddleware
+
+    core = MCPCore()
+    calls: list[str] = []
+
+    class _RecordingMiddleware(MCPMiddleware):
+        async def on_message(self, context: Any, params: dict[str, Any], call_next: MCPCallNext) -> Any:
+            calls.append(str(context.method))
+            return await call_next(context, params)
+
+    core.add_middleware(_RecordingMiddleware())
+    compiled_chain = core._compiled_middleware
+    assert compiled_chain is not None
+
+    compile_count = 0
+    original_compile = lifecycle_mod.compile_middleware_chain
+
+    def _counting_compile(middlewares: Any) -> Any:
+        nonlocal compile_count
+        compile_count += 1
+        return original_compile(middlewares)
+
+    monkeypatch.setattr(lifecycle_mod, "compile_middleware_chain", _counting_compile)
+    for req_id in (1, 2, 3):
+        resp = await core.handle(
+            MCPHttpRequest(
+                method="POST",
+                path="/mcp",
+                headers={"MCP-Protocol-Version": "2025-11-25"},
+                body=encode_json_bytes({"jsonrpc": "2.0", "id": req_id, "method": "ping"}),
+            )
+        )
+        assert resp.status == 200
+    assert calls == ["ping", "ping", "ping"]
+    assert compile_count == 0
+    assert core._compiled_middleware is compiled_chain
     await core.aclose()

@@ -11,6 +11,7 @@ from tests._support.http import init_mcp_session, stateless_mcp_request
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import IconDescriptor, Tool
 from vertebra.agent.mcp import (
+    AsgiMCPApp,
     MCPConfig,
     MCPContext,
     MCPHttpRequest,
@@ -339,6 +340,8 @@ async def test_mcp_server_lifespan_stdio_asgi_and_native_app() -> None:
     assert by_id[2]["result"]["content"][0]["text"] == "postgres://internal"
 
     asgi_app = mcp.as_asgi()
+    assert isinstance(asgi_app, AsgiMCPApp)
+    assert asgi_app.handler is mcp.http_handler
     lifespan_msgs: list[dict[str, Any]] = []
     lifespan_inbox = iter([{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}])
 

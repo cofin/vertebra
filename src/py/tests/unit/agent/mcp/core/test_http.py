@@ -23,6 +23,7 @@ from vertebra.agent.mcp import (
     MCPCore,
     MCPHttpHandler,
     MCPHttpRequest,
+    MCPHttpResponse,
     ToolRegistry,
     decode_mcp_header_value,
     encode_mcp_header_value,
@@ -456,4 +457,96 @@ async def test_mcp_allowed_hosts_enforced_across_http_methods(
     else:
         assert resp.status == 403
         assert resp.body == b"Host not allowed"
+    await core.aclose()
+
+
+async def test_stateful_post_skips_lazy_sse_when_client_lacks_sampling_and_elicitation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Clients without sampling or elicitation capabilities bypass _dispatch_stateful_post_with_lazy_sse."""
+    core = MCPCore()
+    lazy_calls = 0
+    original_lazy = core._dispatch_stateful_post_with_lazy_sse
+
+    async def _tracked_lazy(**kwargs: Any) -> MCPHttpResponse:
+        nonlocal lazy_calls
+        lazy_calls += 1
+        return await original_lazy(**kwargs)
+
+    monkeypatch.setattr(core, "_dispatch_stateful_post_with_lazy_sse", _tracked_lazy)
+
+    @tool(name="ping_tool")
+    def ping_tool() -> str:
+        return "pong"
+
+    core.registry.register_tool(ping_tool)
+    owner = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t1"))
+
+    plain_init = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            context=owner,
+            body=encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2025-11-25", "capabilities": {"roots": {}}},
+                }
+            ),
+        )
+    )
+    plain_sid = plain_init.headers["Mcp-Session-Id"]
+    plain_resp = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            context=owner,
+            headers={
+                "MCP-Protocol-Version": "2025-11-25",
+                "Mcp-Session-Id": plain_sid,
+                "Accept": "application/json, text/event-stream",
+            },
+            body=encode_json_bytes(
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "ping_tool"}}
+            ),
+        )
+    )
+    assert plain_resp.status == 200
+    assert lazy_calls == 0
+
+    sampling_init = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            context=owner,
+            body=encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2025-11-25", "capabilities": {"sampling": {}}},
+                }
+            ),
+        )
+    )
+    sampling_sid = sampling_init.headers["Mcp-Session-Id"]
+    sampling_resp = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            context=owner,
+            headers={
+                "MCP-Protocol-Version": "2025-11-25",
+                "Mcp-Session-Id": sampling_sid,
+                "Accept": "application/json, text/event-stream",
+            },
+            body=encode_json_bytes(
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "ping_tool"}}
+            ),
+        )
+    )
+    assert sampling_resp.status == 200
+    assert lazy_calls == 1
     await core.aclose()

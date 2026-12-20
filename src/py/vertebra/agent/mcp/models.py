@@ -271,6 +271,10 @@ class MCPHttpRequest(FrozenBaseStruct, frozen=True, kw_only=True):
     """Raw HTTP request body bytes."""
     context: Any | None = None
     """Optional active `AgentContext` associated with the caller."""
+    parsed_body: Any | None = None
+    """Optional pre-decoded JSON body passed by HTTP ingress to avoid double decoding."""
+    host_origin_validated: bool = False
+    """Whether the ingress layer already validated Host and Origin headers."""
 
 
 class MCPHttpResponse(FrozenBaseStruct, frozen=True, kw_only=True):

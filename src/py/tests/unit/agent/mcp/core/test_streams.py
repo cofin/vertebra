@@ -1,5 +1,6 @@
 """Unit tests for MCPCore SSE streams, replay, logging, task frames, and stateful POST elicitation."""
 
+import asyncio
 from collections.abc import Callable
 from typing import Any
 
@@ -22,6 +23,7 @@ from vertebra.agent.mcp import (
     MCPHttpRequest,
     MCPInputRequest,
     MCPInputRequired,
+    NegotiatedProtocol,
     ToolRegistry,
 )
 from vertebra.agent.mcp.mrtr import CONTINUATION_CONTEXT_KEY
@@ -430,4 +432,188 @@ async def test_task_status_frame_carries_payload_bytes_framed_once() -> None:
     )
     assert frame.data == expected
     assert frame.encode() == b"event: notifications/tasks/status\ndata: " + expected + b"\n\n"
+    await core.aclose()
+
+
+async def test_post_progress_stream_enforces_max_streams_per_owner_and_redacts_internal_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """POST progress streams return HTTP 503 when max_streams_per_owner is exceeded and redact unhandled errors."""
+    core = MCPCore(config=MCPConfig(max_streams_per_owner=1))
+    owner = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t1"))
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    @tool(name="slow_progress")
+    async def slow_progress(context: AgentContext) -> str:
+        started.set()
+        await release.wait()
+        return "done"
+
+    core.registry.register_tool(slow_progress)
+    sid = await init_mcp_session(core, context=owner)
+    req_headers = {
+        "MCP-Protocol-Version": "2025-11-25",
+        "Mcp-Session-Id": sid,
+        "Accept": "application/json, text/event-stream",
+    }
+    first_body = encode_json_bytes(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "slow_progress", "arguments": {}, "_meta": {"progressToken": "tok-1"}},
+        }
+    )
+    second_body = encode_json_bytes(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "slow_progress", "arguments": {}, "_meta": {"progressToken": "tok-2"}},
+        }
+    )
+
+    first_resp = await core.handle(
+        MCPHttpRequest(method="POST", path="/mcp", headers=req_headers, body=first_body, context=owner)
+    )
+    assert first_resp.status == 200 and first_resp.stream is not None
+    await started.wait()
+
+    capped_resp = await core.handle(
+        MCPHttpRequest(method="POST", path="/mcp", headers=req_headers, body=second_body, context=owner)
+    )
+    assert capped_resp.status == 503
+    capped_payload = decode_json(capped_resp.body)
+    assert capped_payload["id"] == 2
+    assert capped_payload["error"]["code"] == SESSION_CAPACITY_EXHAUSTED
+
+    release.set()
+    first_stream = python_stream(first_resp.stream)
+    chunks = [chunk async for chunk in first_stream]
+    assert chunks
+
+    async def _boom(*_args: Any, **_kwargs: Any) -> bytes | None:
+        raise RuntimeError("secret-db-password-leak")
+
+    monkeypatch.setattr(core, "_dispatch_decoded", _boom)
+    err_resp = await core.handle(
+        MCPHttpRequest(method="POST", path="/mcp", headers=req_headers, body=first_body, context=owner)
+    )
+    assert err_resp.status == 200 and err_resp.stream is not None
+    err_chunks = [chunk async for chunk in python_stream(err_resp.stream)]
+    combined = b"".join(err_chunks)
+    assert b"Internal error" in combined
+    assert b"secret-db-password-leak" not in combined
+    await core.aclose()
+
+
+async def test_lazy_sse_enforces_stream_cap_cancels_on_caller_cancel_and_preserves_headers() -> None:
+    """Lazy-SSE enforces max_streams_per_owner (503), cancels run_task on disconnect, and keeps ETag/session headers."""
+    core = MCPCore(config=MCPConfig(max_streams_per_owner=1))
+    owner = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t1"))
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    @tool(name="ask_client")
+    async def ask_client(context: AgentContext) -> str:
+        await core._send_server_request(context, method="sampling/createMessage", params={"messages": []})
+        return "ok"
+
+    @tool(name="hang_tool")
+    async def hang_tool() -> str:
+        started.set()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return "done"
+
+    @tool(name="quick_tool")
+    async def quick_tool(context: AgentContext) -> str:
+        context.metadata["mcp_created_session_id"] = "mcp_custom_created"
+        return "quick"
+
+    core.registry.register_tool(ask_client)
+    core.registry.register_tool(hang_tool)
+    core.registry.register_tool(quick_tool)
+
+    init_resp = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            context=owner,
+            body=encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2025-11-25", "capabilities": {"sampling": {}}},
+                }
+            ),
+        )
+    )
+    sid = init_resp.headers["Mcp-Session-Id"]
+    session = await core.session_store.get(sid, owner.identity.owner_key())
+    assert session is not None
+
+    held_stream = await core.open_session_stream(sid, owner_id=owner.identity.owner_key())
+    try:
+        capped_resp = await core.handle(
+            MCPHttpRequest(
+                method="POST",
+                path="/mcp",
+                context=owner,
+                headers={
+                    "MCP-Protocol-Version": "2025-11-25",
+                    "Mcp-Session-Id": sid,
+                    "Accept": "application/json, text/event-stream",
+                },
+                body=encode_json_bytes(
+                    {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "ask_client"}}
+                ),
+            )
+        )
+        assert capped_resp.status == 503
+        assert capped_resp.stream is None
+        assert decode_json(capped_resp.body)["error"]["code"] == SESSION_CAPACITY_EXHAUSTED
+    finally:
+        await python_stream(held_stream).aclose()
+
+    hang_task = asyncio.create_task(
+        core.handle(
+            MCPHttpRequest(
+                method="POST",
+                path="/mcp",
+                context=owner,
+                headers={
+                    "MCP-Protocol-Version": "2025-11-25",
+                    "Mcp-Session-Id": sid,
+                    "Accept": "application/json, text/event-stream",
+                },
+                body=encode_json_bytes(
+                    {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "hang_tool"}}
+                ),
+            )
+        )
+    )
+    await started.wait()
+    hang_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await hang_task
+    await asyncio.wait_for(cancelled.wait(), timeout=2.0)
+
+    negotiated = NegotiatedProtocol(version="2025-11-25", stateless=False)
+    quick_ctx = owner.fork()
+    quick_resp = await core._dispatch_stateful_post_with_lazy_sse(
+        decoded_body={"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "quick_tool"}},
+        context=quick_ctx,
+        negotiated=negotiated,
+        session=session,
+        current_etag='"etag-123"',
+    )
+    assert quick_resp.status == 200
+    assert quick_resp.headers["ETag"] == '"etag-123"'
+    assert quick_resp.headers["Mcp-Session-Id"] == "mcp_custom_created"
     await core.aclose()

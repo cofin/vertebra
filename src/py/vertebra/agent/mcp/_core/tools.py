@@ -7,7 +7,7 @@ import inspect
 import logging
 import secrets
 import types
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Annotated, Any, Final, NoReturn, Union, cast, get_args, get_origin
 
 import msgspec
@@ -643,15 +643,7 @@ class ToolHandlers(CoreBase):
             return self._finalize_di_outcome(raw_result, finalize_result)
 
         mcp_registry = self._get_mcp_di_registry(eff_registry)
-        bindings = mcp_registry.resolve_callable_bindings(
-            target_tool.fn, signature=target_tool.signature, hints=target_tool.resolved_hints
-        )
-        di_bindings = [
-            binding
-            for binding in bindings
-            if not binding.is_variadic
-            and (binding.marker is not None or unwrap_optional_type(binding.annotation) in (DIRegistry, DIContext))
-        ]
+        di_bindings, has_app_scope = self._resolve_cached_tool_di_bindings(target_tool, mcp_registry)
         if not di_bindings:
             raw_result = await self._invoke_with_context(target_tool.call, exec_ctx, caller, arguments, context=exec_ctx)
             return self._finalize_di_outcome(raw_result, finalize_result)
@@ -665,11 +657,7 @@ class ToolHandlers(CoreBase):
                 )
 
         parent_app_ctx = self._app_di_context
-        if (
-            parent_app_ctx is None
-            and "app" in mcp_registry.scopes
-            and any(provider.scope == "app" for provider in mcp_registry.providers.values())
-        ):
+        if parent_app_ctx is None and has_app_scope:
             parent_app_ctx = self._get_or_create_owned_app_di_context(mcp_registry)
 
         request_seeds: dict[DependencyKey, Any] = {}
@@ -760,6 +748,33 @@ class ToolHandlers(CoreBase):
             )
             return self._finalize_di_outcome(raw_result, finalize_result, active_ctx)
 
+    def _resolve_cached_tool_di_bindings(
+        self,
+        target_tool: "Tool",
+        mcp_registry: DIRegistry,
+    ) -> tuple[tuple[DependencyBinding, ...], bool]:
+        cache_key = (target_tool, mcp_registry)
+        provider_count = len(mcp_registry.providers)
+        with self._di_lock:
+            cached = self._tool_di_bindings_cache.get(cache_key)
+            if cached is not None and cached[0] == provider_count:
+                return cached[1], cached[2]
+        bindings = mcp_registry.resolve_callable_bindings(
+            target_tool.fn, signature=target_tool.signature, hints=target_tool.resolved_hints
+        )
+        di_bindings = tuple(
+            binding
+            for binding in bindings
+            if not binding.is_variadic
+            and (binding.marker is not None or unwrap_optional_type(binding.annotation) in (DIRegistry, DIContext))
+        )
+        has_app_scope = "app" in mcp_registry.scopes and any(
+            provider.scope == "app" for provider in mcp_registry.providers.values()
+        )
+        with self._di_lock:
+            self._tool_di_bindings_cache[cache_key] = (provider_count, di_bindings, has_app_scope)
+        return di_bindings, has_app_scope
+
     def _get_mcp_di_registry(self, registry: DIRegistry) -> DIRegistry:
         if registry.is_frozen and ("request" not in registry.scopes or AgentContext in registry.providers):
             return registry
@@ -774,6 +789,7 @@ class ToolHandlers(CoreBase):
                 derived.register_seed(AgentContext, scope="request")
             derived.freeze()
             self._mcp_di_registry_cache[registry] = (provider_count, is_frozen, derived)
+            self._tool_di_bindings_cache.clear()
             return derived
 
     def _get_or_create_owned_app_di_context(self, registry: DIRegistry) -> DIContext:
@@ -788,7 +804,7 @@ class ToolHandlers(CoreBase):
     @staticmethod
     async def _resolve_tool_di_kwargs(
         tool_name: str,
-        di_bindings: list[DependencyBinding],
+        di_bindings: Sequence[DependencyBinding],
         mcp_registry: DIRegistry,
         active_ctx: DIContext,
     ) -> dict[str, Any]:

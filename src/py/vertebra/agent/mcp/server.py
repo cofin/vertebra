@@ -717,60 +717,16 @@ class MCPServer:
         app.on_shutdown(self.shutdown)
         return app
 
-    def as_asgi(self) -> Callable[..., Awaitable[None]]:
+    def as_asgi(self) -> AsgiMCPApp:
         """Build a standalone ASGI 3.0 application supporting lifespan, discovery manifests, and MCP HTTP."""
-        asgi_mcp = AsgiMCPApp(self.core, bindings=self.bindings)
-        handler = self.http_handler
-        server = self
-
-        async def _asgi_app(
-            scope: Mapping[str, Any],
-            receive: Callable[..., Any],
-            send: Callable[..., Any],
-        ) -> None:
-            scope_type = scope.get("type")
-            if scope_type == "lifespan":
-                while True:
-                    message = await receive()
-                    msg_type = message.get("type")
-                    if msg_type == "lifespan.startup":
-                        try:
-                            await server.startup()
-                        except Exception as exc:
-                            logger.exception("MCPServer ASGI lifespan startup failed")
-                            await send({"type": "lifespan.startup.failed", "message": str(exc)})
-                            return
-                        await send({"type": "lifespan.startup.complete"})
-                    elif msg_type == "lifespan.shutdown":
-                        try:
-                            await server.shutdown()
-                        except Exception as exc:
-                            logger.exception("MCPServer ASGI lifespan shutdown failed")
-                            await send({"type": "lifespan.shutdown.failed", "message": str(exc)})
-                            return
-                        await send({"type": "lifespan.shutdown.complete"})
-                        return
-
-            method = str(scope.get("method", "GET")).upper()
-            path = str(scope.get("path", "/"))
-            norm_path = path.rstrip("/") or "/"
-            if method in ("GET", "HEAD") and server.config.expose_well_known and norm_path == handler.well_known_path:
-                headers = AsgiMCPApp._extract_scope_headers(scope)
-                status, resp_headers, body = handler.well_known_document().response(
-                    method, headers.get("if-none-match", "")
-                )
-                await _send_asgi_bytes(send, status, resp_headers, body)
-                return
-            if method in ("GET", "HEAD") and handler.webmcp_path is not None and norm_path == handler.webmcp_path:
-                headers = AsgiMCPApp._extract_scope_headers(scope)
-                status, resp_headers, body = handler.webmcp_document().response(
-                    method, headers.get("if-none-match", "")
-                )
-                await _send_asgi_bytes(send, status, resp_headers, body)
-                return
-            await asgi_mcp(scope, receive, send)
-
-        return _asgi_app
+        return AsgiMCPApp(
+            self.core,
+            bindings=self.bindings,
+            handler=self.http_handler,
+            on_startup=self.startup,
+            on_shutdown=self.shutdown,
+            expose_manifests=True,
+        )
 
     def as_wsgi(self) -> WsgiMCPApp:
         """Build a PEP 3333 WSGI application over this server's ``MCPCore`` and bindings."""
@@ -1245,14 +1201,3 @@ def _maybe_offload(fn: Callable[..., Any], sync_to_thread: bool) -> Callable[...
 
     cast("Any", _offloaded)._mcp_sync_to_thread = True
     return _offloaded
-
-
-async def _send_asgi_bytes(
-    send: Callable[..., Any],
-    status: int,
-    headers: Mapping[str, str],
-    body: bytes,
-) -> None:
-    raw_headers = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in headers.items()]
-    await send({"type": "http.response.start", "status": status, "headers": raw_headers})
-    await send({"type": "http.response.body", "body": body, "more_body": False})

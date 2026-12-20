@@ -21,7 +21,7 @@ from vertebra.agent.mcp._core.base import (
 )
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, SESSION_CAPACITY_EXHAUSTED, MCPHttpResponse
 from vertebra.agent.mcp.registry import RegistryChangeKind
-from vertebra.agent.mcp.tasks import TaskLookupError
+from vertebra.agent.mcp.tasks import TaskLookupError, TaskRecord
 from vertebra.typing import VertebraError
 
 if TYPE_CHECKING:
@@ -167,8 +167,9 @@ class SubscriptionHandlers(CoreBase):
                 message=f"taskIds exceeds max_subscriptions_per_session ({max_subs})",
                 req_id=frame_id,
             )
+        validated_task_ids: list[str] = []
+        task_binding = self._bindings.binding_for_method("tasks/get", MCP_PROTOCOL_VERSION)
         if task_ids:
-            task_binding = self._bindings.binding_for_method("tasks/get", MCP_PROTOCOL_VERSION)
             if task_binding is not None and not task_binding.accepts(
                 MCP_PROTOCOL_VERSION, self._client_capabilities(context)
             ):
@@ -180,7 +181,7 @@ class SubscriptionHandlers(CoreBase):
                     data={"requiredCapabilities": {"extensions": {TASKS_EXTENSION: {}}}},
                 )
             caller_owner = self.caller_owner(context)
-            for task_id in task_ids:
+            for task_id in dict.fromkeys(task_ids):
                 try:
                     await self.task_store.get(task_id, caller_owner)
                 except TaskLookupError:
@@ -190,6 +191,7 @@ class SubscriptionHandlers(CoreBase):
                         message="Task not found",
                         req_id=frame_id,
                     )
+                validated_task_ids.append(task_id)
         if any(key in notifications and not isinstance(notifications[key], bool) for key in _LISTEN_FILTERS):
             return self._jsonrpc_http_error(
                 status=200, code=INVALID_PARAMS, message="Invalid list change notification filter", req_id=frame_id
@@ -242,7 +244,12 @@ class SubscriptionHandlers(CoreBase):
         for key, kind in _LISTEN_FILTERS.items():
             if notifications.get(key) and self._is_family_enabled(kind):
                 acknowledged[key] = True
+        subscribed_task_ids: list[str] = []
+        if validated_task_ids and task_binding is None:
+            subscribed_task_ids = validated_task_ids
+            acknowledged["taskIds"] = subscribed_task_ids
         resource_uris: list[str] = []
+        explicit_resource_uris: list[str] = []
         if self.config.resources_enabled and self.config.resource_subscriptions:
             for uri in dict.fromkeys(raw_uris):
                 if any(uri not in scope.resources for scope in scopes):
@@ -253,11 +260,28 @@ class SubscriptionHandlers(CoreBase):
                     await self._authorize_subscription(uri, context)
                 except JSONRPCException:
                     continue
-                if len(resource_uris) >= self.config.max_subscriptions_per_session:
+                if len(resource_uris) >= max_subs:
                     break
                 resource_uris.append(uri)
             if resource_uris:
                 acknowledged["resourceSubscriptions"] = resource_uris
+            if raw_resource_uris is not None:
+                seen_uris = set(resource_uris)
+                for uri in dict.fromkeys(raw_resource_uris):
+                    if any(uri not in scope.resources for scope in scopes):
+                        continue
+                    if not uri.startswith("skill://") and not self._is_resolvable_resource_uri(uri):
+                        continue
+                    try:
+                        await self._authorize_subscription(uri, context)
+                    except JSONRPCException:
+                        continue
+                    if len(seen_uris) >= max_subs and uri not in seen_uris:
+                        break
+                    seen_uris.add(uri)
+                    explicit_resource_uris.append(uri)
+                if explicit_resource_uris:
+                    acknowledged["resourceUris"] = explicit_resource_uris
 
         raw_event_subs = notifications.get("eventSubscriptions")
         event_sub_regs: list[EventPushRegistration] = []
@@ -320,7 +344,8 @@ class SubscriptionHandlers(CoreBase):
         self._listen_registrations[stream_id] = ListenRegistration(
             subscription_id=frame_id,
             stream_id=stream_id,
-            resource_uris=frozenset(resource_uris),
+            resource_uris=frozenset((*resource_uris, *explicit_resource_uris)),
+            task_ids=frozenset(subscribed_task_ids),
             list_changed_kinds=frozenset(kind for key, kind in _LISTEN_FILTERS.items() if key in acknowledged),
             event_subscription_ids=tuple(reg.subscription_id for reg in event_sub_regs),
             owner_id=owner_id,
@@ -352,6 +377,27 @@ class SubscriptionHandlers(CoreBase):
                     self._stop_event_registration_sync(event_reg)
             self.stream_broker.close_session(stream_id)
 
+    def notify_task_updated(self, task: TaskRecord) -> int:
+        """Push ``notifications/tasks/status`` to stateless listen streams subscribed to ``task.task_id``."""
+        delivered = 0
+        for reg in list(self._listen_registrations.values()):
+            if task.task_id not in reg.task_ids or reg.owner_id != task.owner_id:
+                continue
+            payload = {
+                "jsonrpc": "2.0",
+                "method": "notifications/tasks/status",
+                "params": {
+                    "taskId": task.task_id,
+                    "status": task.status,
+                    "statusMessage": task.status_message,
+                    "isTerminal": task.is_terminal,
+                    "_meta": {SUBSCRIPTION_ID_META: reg.subscription_id},
+                },
+            }
+            if self.stream_broker.publish(reg.stream_id, self._make_sse_frame(payload, stateless=True)):
+                delivered += 1
+        return delivered
+
     async def _handle_events_subscribe(
         self,
         params: Mapping[str, Any],
@@ -364,8 +410,12 @@ class SubscriptionHandlers(CoreBase):
         stateless = bool(context.metadata.get("mcp_stateless_mode"))
         raw_sid = None if stateless else (context.metadata.get("mcp_session_id") or context.session_id)
         session_id = raw_sid if isinstance(raw_sid, str) and raw_sid else None
-        self._enforce_event_subscription_cap(owner_id, session_id)
-        bound_sub = await self._events_binding.subscribe_events_from_params(params, context)
+        cap_key = self._reserve_event_subscription_slot(owner_id, session_id)
+        try:
+            bound_sub = await self._events_binding.subscribe_events_from_params(params, context)
+        except BaseException:
+            self._release_event_subscription_slot(cap_key)
+            raise
         reg = EventPushRegistration(
             subscription=bound_sub,
             owner_id=owner_id,
@@ -375,7 +425,7 @@ class SubscriptionHandlers(CoreBase):
             stateless=stateless,
             terminate_on_stream=False,
         )
-        self._event_subscriptions[reg.subscription_id] = reg
+        self._commit_event_subscription(cap_key, reg)
         if session_id is not None:
             reg.pump_task = asyncio.create_task(self._pump_event_subscription(reg))
         return {
@@ -444,6 +494,7 @@ class SubscriptionHandlers(CoreBase):
         session_id = raw_sid if isinstance(raw_sid, str) and raw_sid else None
         existing_sub_id = params.get("subscriptionId")
         created_here = False
+        reserved_cap_key: tuple[str | None, str | None] | None = None
         if existing_sub_id is not None and "name" not in params:
             if not isinstance(existing_sub_id, str) or not existing_sub_id:
                 return self._jsonrpc_http_error(
@@ -469,9 +520,11 @@ class SubscriptionHandlers(CoreBase):
             reg = existing
         else:
             try:
-                self._enforce_event_subscription_cap(owner_id, session_id)
+                reserved_cap_key = self._reserve_event_subscription_slot(owner_id, session_id)
                 bound_sub = await self._events_binding.subscribe_events_from_params(params, context)
             except JSONRPCException as exc:
+                if reserved_cap_key is not None:
+                    self._release_event_subscription_slot(reserved_cap_key)
                 return self._jsonrpc_http_error(
                     status=200,
                     code=exc.error.code,
@@ -479,6 +532,10 @@ class SubscriptionHandlers(CoreBase):
                     data=exc.error.data,
                     req_id=frame_id,
                 )
+            except BaseException:
+                if reserved_cap_key is not None:
+                    self._release_event_subscription_slot(reserved_cap_key)
+                raise
             reg = EventPushRegistration(
                 subscription=bound_sub,
                 owner_id=owner_id,
@@ -505,18 +562,31 @@ class SubscriptionHandlers(CoreBase):
             )
         except StreamLimitExceededError as exc:
             self.stream_broker.close_session(stream_id)
+            if reserved_cap_key is not None:
+                self._release_event_subscription_slot(reserved_cap_key)
             if created_here:
                 await reg.subscription.aclose()
             return self._jsonrpc_http_error(
                 status=503, code=SESSION_CAPACITY_EXHAUSTED, message=str(exc), req_id=frame_id
             )
+        except BaseException:
+            self.stream_broker.close_session(stream_id)
+            if reserved_cap_key is not None:
+                self._release_event_subscription_slot(reserved_cap_key)
+            if created_here:
+                await reg.subscription.aclose()
+            raise
 
         reg.stream_id = stream_id
         reg.sse_meta_id = frame_id if frame_id is not None else reg.subscription_id
         reg.stateless = negotiated.stateless
         reg.terminate_on_stream = True
-        self._event_subscriptions[reg.subscription_id] = reg
-        self._event_stream_index[stream_id] = reg.subscription_id
+        if reserved_cap_key is not None:
+            self._commit_event_subscription(reserved_cap_key, reg, stream_id=stream_id)
+        else:
+            with self._event_subscriptions_lock:
+                self._event_subscriptions[reg.subscription_id] = reg
+                self._event_stream_index[stream_id] = reg.subscription_id
         reg.pump_task = asyncio.create_task(self._pump_event_subscription(reg))
 
         sse_headers: dict[str, str] = {
@@ -529,20 +599,72 @@ class SubscriptionHandlers(CoreBase):
             sse_headers["Mcp-Session-Id"] = session_id
         return MCPHttpResponse(status=200, headers=sse_headers, body=b"", stream=stream)
 
+    def _reserve_event_subscription_slot(
+        self,
+        owner_id: str | None,
+        session_id: str | None,
+    ) -> tuple[str | None, str | None]:
+        max_subs = self.config.max_subscriptions_per_session
+        cap_key = (owner_id, session_id)
+        with self._event_subscriptions_lock:
+            active = sum(
+                1
+                for reg in self._event_subscriptions.values()
+                if not reg.closed and reg.owner_id == owner_id and reg.session_id == session_id
+            )
+            pending = self._pending_event_subscriptions.get(cap_key, 0)
+            if active + pending >= max_subs:
+                raise JSONRPCException(
+                    JSONRPCError(
+                        code=INVALID_PARAMS,
+                        message=f"Event subscriptions exceed max_subscriptions_per_session ({max_subs})",
+                    )
+                )
+            self._pending_event_subscriptions[cap_key] = pending + 1
+        return cap_key
+
+    def _release_event_subscription_slot(self, cap_key: tuple[str | None, str | None]) -> None:
+        with self._event_subscriptions_lock:
+            remaining = self._pending_event_subscriptions.get(cap_key, 0) - 1
+            if remaining > 0:
+                self._pending_event_subscriptions[cap_key] = remaining
+            else:
+                self._pending_event_subscriptions.pop(cap_key, None)
+
+    def _commit_event_subscription(
+        self,
+        cap_key: tuple[str | None, str | None],
+        reg: "EventPushRegistration",
+        *,
+        stream_id: str | None = None,
+    ) -> None:
+        with self._event_subscriptions_lock:
+            self._event_subscriptions[reg.subscription_id] = reg
+            if stream_id is not None:
+                self._event_stream_index[stream_id] = reg.subscription_id
+            remaining = self._pending_event_subscriptions.get(cap_key, 0) - 1
+            if remaining > 0:
+                self._pending_event_subscriptions[cap_key] = remaining
+            else:
+                self._pending_event_subscriptions.pop(cap_key, None)
+
     def _enforce_event_subscription_cap(self, owner_id: str | None, session_id: str | None) -> None:
         max_subs = self.config.max_subscriptions_per_session
-        active = sum(
-            1
-            for reg in self._event_subscriptions.values()
-            if not reg.closed and reg.owner_id == owner_id and reg.session_id == session_id
-        )
-        if active >= max_subs:
-            raise JSONRPCException(
-                JSONRPCError(
-                    code=INVALID_PARAMS,
-                    message=f"Event subscriptions exceed max_subscriptions_per_session ({max_subs})",
-                )
+        cap_key = (owner_id, session_id)
+        with self._event_subscriptions_lock:
+            active = sum(
+                1
+                for reg in self._event_subscriptions.values()
+                if not reg.closed and reg.owner_id == owner_id and reg.session_id == session_id
             )
+            pending = self._pending_event_subscriptions.get(cap_key, 0)
+            if active + pending >= max_subs:
+                raise JSONRPCException(
+                    JSONRPCError(
+                        code=INVALID_PARAMS,
+                        message=f"Event subscriptions exceed max_subscriptions_per_session ({max_subs})",
+                    )
+                )
 
     async def _pump_event_subscription(self, reg: "EventPushRegistration") -> None:
         try:
@@ -700,6 +822,7 @@ class ListenRegistration(msgspec.Struct, frozen=True, kw_only=True):
     resource_uris: frozenset[str]
     list_changed_kinds: frozenset[RegistryChangeKind]
     context: AgentContext
+    task_ids: frozenset[str] = frozenset()
     event_subscription_ids: tuple[str, ...] = ()
     owner_id: str | None = None
 

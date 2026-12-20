@@ -1,12 +1,19 @@
 """Protocol negotiation, dispatch, page cache, capabilities, and lifecycle mixin for ``MCPCore``."""
 
 import logging
-from collections.abc import Hashable, Mapping
+from collections.abc import Awaitable, Callable, Hashable, Mapping
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
 
-from vertebra.agent.core.context import AgentContext, ProgressReporter, current_agent_context
+from vertebra.agent.core.context import (
+    AgentContext,
+    ProgressReporter,
+    bind_agent_context,
+    current_agent_context,
+    reset_agent_context,
+)
 from vertebra.agent.core.guards import BudgetExceededError, PermissionDeniedError, RateLimitExceededError
 from vertebra.agent.core.jsonrpc import (
     INTERNAL_ERROR,
@@ -56,11 +63,53 @@ if TYPE_CHECKING:
     from vertebra.agent.mcp.extensions import ExtensionBinding, ExtensionCatalogScope
     from vertebra.agent.mcp.middleware import MCPMiddleware
 
-__all__ = ("LifecycleHandlers",)
+__all__ = ("LifecycleHandlers", "compile_middleware_chain")
 
 logger = logging.getLogger("vertebra.agent.mcp")
 
 type _InflightRequestKey = tuple[str | None, str | None, type[str | int], str | int]
+type _CompiledMiddlewareChain = Callable[[MCPContext, dict[str, Any]], Awaitable[Any]]
+
+_ACTIVE_MIDDLEWARE_TARGET: ContextVar[tuple[JSONRPCRouter, str] | None] = ContextVar(
+    "vertebra_mcp_middleware_target",
+    default=None,
+)
+
+
+async def _invoke_compiled_terminal(ctx: MCPContext, params: dict[str, Any]) -> Any:
+    target = _ACTIVE_MIDDLEWARE_TARGET.get()
+    if target is None:
+        raise JSONRPCException(JSONRPCError(code=INTERNAL_ERROR, message="Internal error"))
+    router, method = target
+    entry = router._handlers.get(method)
+    if entry is None:
+        raise JSONRPCException(
+            JSONRPCError(
+                code=METHOD_NOT_FOUND,
+                message=f"Method not found: {truncate_method_name(method)}",
+            )
+        )
+    return await router._invoke_handler(entry[0], entry[1], params, ctx)
+
+
+def compile_middleware_chain(middlewares: "tuple[MCPMiddleware, ...]") -> _CompiledMiddlewareChain | None:
+    """Precompile bidirectional middleware wrappers around the router terminal once per configuration."""
+    if not middlewares:
+        return None
+    chain: _CompiledMiddlewareChain = _invoke_compiled_terminal
+    for mw in reversed(middlewares):
+        next_call = chain
+
+        async def _wrapped(
+            ctx: MCPContext,
+            params: dict[str, Any],
+            _mw: "MCPMiddleware" = mw,
+            _next: _CompiledMiddlewareChain = next_call,
+        ) -> Any:
+            return await _mw(ctx, params, _next)
+
+        chain = _wrapped
+    return chain
 
 
 class LifecycleHandlers(CoreBase):
@@ -368,33 +417,15 @@ class LifecycleHandlers(CoreBase):
         mcp_ctx.metadata["mcp_method"] = req.method
         mcp_ctx.metadata["mcp_request_id"] = None if req.is_notification else req.id
 
-        async def _invoke_terminal(ctx: MCPContext, params: dict[str, Any]) -> Any:
-            entry = router._handlers.get(req.method)
-            if entry is None:
-                raise JSONRPCException(
-                    JSONRPCError(
-                        code=METHOD_NOT_FOUND,
-                        message=f"Method not found: {truncate_method_name(req.method)}",
-                    )
-                )
-            return await router._invoke_handler(entry[0], entry[1], params, ctx)
-
-        chain = _invoke_terminal
-        for middleware in reversed(self._middleware):
-            next_call = chain
-            mw = middleware
-
-            async def _wrapped(
-                ctx: MCPContext,
-                params: dict[str, Any],
-                _mw: "MCPMiddleware" = mw,
-                _next: Any = next_call,
-            ) -> Any:
-                return await _mw(ctx, params, _next)
-
-            chain = _wrapped
+        chain = self._compiled_middleware
+        if chain is None:
+            chain = compile_middleware_chain(self._middleware)
+            self._compiled_middleware = chain
+        if chain is None:
+            return await router.dispatch(req, context)
 
         params_dict = req.params if isinstance(req.params, dict) else {}
+        target_token = _ACTIVE_MIDDLEWARE_TARGET.set((router, req.method))
         try:
             raw_result = await chain(mcp_ctx, params_dict)
         except JSONRPCException as exc:
@@ -443,6 +474,7 @@ class LifecycleHandlers(CoreBase):
                 },
             }
         finally:
+            _ACTIVE_MIDDLEWARE_TARGET.reset(target_token)
             if prior_method is None:
                 mcp_ctx.metadata.pop("mcp_method", None)
             else:
@@ -559,7 +591,14 @@ class LifecycleHandlers(CoreBase):
                         "error": exc.error.to_dict(),
                     }
                     return
-                batch_results[index] = await self._dispatch_request(req, context, stateless=stateless, in_batch=True)
+                item_context = context.fork()
+                token = bind_agent_context(item_context)
+                try:
+                    batch_results[index] = await self._dispatch_request(
+                        req, item_context, stateless=stateless, in_batch=True
+                    )
+                finally:
+                    reset_agent_context(token)
 
             async with TaskGroup() as tg:
                 for idx, entry in enumerate(parsed):
