@@ -5,7 +5,7 @@ chapter_id: ch02-xdist-isolation-and-runners
 title: "xdist Parallel Isolation and Unified Test Runners"
 description: "Fix ConformanceGate xdist aggregation, isolate integration database objects and unit global state, and unify Makefile and CI parallel test runners."
 status: stable
-state: active
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -15,8 +15,8 @@ replan_trigger: null
 plan_revision: 3
 plan_commit: f9db7db3
 current_task: null
-last_verified_checkpoint: null
-last_reviewed_commit: null
+last_verified_checkpoint: 7aabb8ff
+last_reviewed_commit: 7aabb8ff
 generated:
   by: "flow/0.30.1"
   at: "2026-12-19T20:50:00Z"
@@ -24,6 +24,9 @@ verified:
   - by: agent:spec-reviewer
     at: "2026-12-19T21:35:00Z"
     commit: f9db7db3
+  - by: agent:chapter-reviewer
+    at: "2026-12-20T01:19:30Z"
+    commit: 7aabb8ff
 sources:
   - id: test-audit
     resource: repo:.agents/bundles/specs/polyglot-test-suite-overhaul/research/polyglot-test-suite-overhaul_20261219.md
@@ -184,9 +187,9 @@ uv run --no-sync ruff check src/py/tests/conftest.py src/py/tests/integration/co
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `active` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`).
-- **Completed tasks**: `7/7` completed (`ch02:t01`..`ch02:t07`), pending independent chapter review.
-- **Next step**: Complete independent chapter review over `da48c1a9..HEAD` and stamp `last_reviewed_commit`.
+- **State**: `completed` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`, `last_reviewed_commit: 7aabb8ff`).
+- **Completed tasks**: `7/7` completed and independently reviewed (`ch02:t01`..`ch02:t07`).
+- **Next step**: Complete `ch03-rust-binary-consolidation` and `ch04-contracts-monoliths-and-coverage`.
 
 [^test-audit]: `.agents/bundles/specs/polyglot-test-suite-overhaul/research/polyglot-test-suite-overhaul_20261219.md`
 [^root-conftest]: `src/py/tests/conftest.py`
