@@ -4,7 +4,6 @@ import argparse
 import json
 import math
 import os
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -12,6 +11,7 @@ from pathlib import Path
 import msgspec
 
 from tools.benchmarks.micro import run_all_micro_benchmarks
+from tools.benchmarks.revision import get_git_commit
 from vertebra.utils.module_loader import import_optional
 
 
@@ -29,23 +29,6 @@ class BaselineRecord(msgspec.Struct, frozen=True):
     micro_iterations: int = 1000
 
 
-def get_git_commit(repo_root: Path) -> str:
-    """Retrieve the current Git commit hash or fallback string."""
-    try:
-        res = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=repo_root,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except OSError:
-        return "unknown"
-    if res.returncode == 0 and res.stdout.strip():
-        return res.stdout.strip()
-    return "unknown"
-
-
 def find_criterion_estimates(repo_root: Path) -> dict[str, float]:
     """Search for Criterion estimates.json files and parse median/mean ns per iter."""
     results: dict[str, float] = {}
@@ -53,7 +36,9 @@ def find_criterion_estimates(repo_root: Path) -> dict[str, float]:
     target = Path(os.environ.get("CARGO_TARGET_DIR", repo_root / "src/rs/target"))
     search_dirs = [target / "criterion"]
     marker = repo_root / "src/rs/target/.criterion-start"
-    started = marker.stat().st_mtime_ns if marker.exists() else 0
+    if not marker.is_file():
+        return {}
+    started = marker.stat().st_mtime_ns
 
     seen_benchmarks: set[str] = set()
 
@@ -172,15 +157,30 @@ def compare_baselines(
     return regressions
 
 
-def compare_supplemental(reference: Path, candidate: Path) -> list[str]:
+def compare_supplemental(reference: Path, candidate: Path, *, commit: str | None = None) -> list[str]:
     """Check each archived free-threaded and adapter workload with its original configuration."""
     failures: list[str] = []
-    for path in sorted(reference.glob("*.json")):
+    reports = sorted(reference.glob("*.json"))
+    if not reports:
+        return [f"Missing reference reports in {reference}"]
+    if reference.name == "pre-perf-20261219":
+        required = ("ft-summary", "sql-sqlite", "sql-duckdb", "sql-sqlspec-sqlite", "storage-memory", "storage-local")
+        failures.extend(
+            f"Missing reference report {name}" for name in required if not (reference / f"{name}.json").is_file()
+        )
+    for path in reports:
         current = candidate / path.name
         if not current.is_file():
             failures.append(f"Missing report {current}")
             continue
         before, after = (json.loads(item.read_bytes()) for item in (path, current))
+        identity: tuple[str, ...]
+        metrics: tuple[str, ...]
+        if commit is not None:
+            timestamp = "timestamp" if path.name == "ft-summary.json" else "generated_at"
+            if after.get("commit") != commit or after.get(timestamp, "") <= before[timestamp]:
+                failures.append(f"Stale or mismatched report {current}")
+                continue
         if path.name == "ft-summary.json":
             header = ("python_version", "ft_python", "host", "gil_enabled")
             cases = "e2e_results"
@@ -194,6 +194,8 @@ def compare_supplemental(reference: Path, candidate: Path) -> list[str]:
         if any(k not in before or before[k] != after.get(k) for k in header):
             failures.append(f"Incompatible configuration {path.name}")
             continue
+        if not before.get(cases):
+            failures.append(f"Empty reference {path.name}")
         for row in before[cases]:
             label = f"{path.name} {row[identity[0]]} {row.get('scenario', row.get('driver'))}"
             matches = [r for r in after.get(cases, []) if all(r.get(k) == row[k] for k in identity)]
@@ -254,18 +256,20 @@ def check_command(args: argparse.Namespace, repo_root: Path) -> int:
         current = collect_baseline(
             "current",
             repo_root,
-            skip_e2e=True,
+            skip_e2e=not baseline.e2e_rps,
             micro_iterations=args.iterations,
         )
 
     regressions = compare_baselines(baseline, current)
 
     supplemental = baseline_dir / args.baseline
-    if supplemental.is_dir():
+    if supplemental.is_dir() or args.baseline == "pre-perf-20261219":
         candidate = (
             Path(args.current).with_suffix("") if args.current else repo_root / "tools/benchmarks/results/current"
         )
-        regressions.extend(compare_supplemental(supplemental, candidate))
+        if baseline_file.resolve() == Path(args.current or ".").resolve() or current.commit == "unknown":
+            regressions.append("Expected an independent candidate revision")
+        regressions.extend(compare_supplemental(supplemental, candidate, commit=current.commit))
 
     if regressions:
         sys.stderr.write("Benchmark check FAILED with regressions:\n")

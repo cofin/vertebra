@@ -7,11 +7,13 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 import msgspec
 
+from tools.benchmarks.revision import get_git_commit
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
@@ -249,7 +251,9 @@ def redact_target_uri(uri: str) -> str:
 def format_adapter_report_bytes(report: AdapterBenchmarkReport) -> bytes:
     """Serialize `AdapterBenchmarkReport` as UTF-8 JSON bytes after strict schema validation."""
     _validate_adapter_report(report)
-    return encode_json_bytes(report)
+    payload = msgspec.to_builtins(report)
+    payload["commit"] = get_git_commit(Path(__file__).resolve().parents[3])
+    return encode_json_bytes(payload)
 
 
 def parse_adapter_report_bytes(payload: bytes | str) -> AdapterBenchmarkReport:

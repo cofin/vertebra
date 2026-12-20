@@ -138,6 +138,7 @@ def test_stale_criterion_estimate_is_excluded(tmp_path: Path, monkeypatch: pytes
     estimate = target / "criterion/case/new/estimates.json"
     estimate.parent.mkdir(parents=True)
     estimate.write_text('{"median":{"point_estimate":1}}')
+    assert find_criterion_estimates(tmp_path) == {}
     os.utime(estimate, (1, 1))
     (target / ".criterion-start").touch()
     assert find_criterion_estimates(tmp_path) == {}
@@ -149,3 +150,5 @@ def test_supplemental_reports_require_all_cases(tmp_path: Path) -> None:
     """Include independent adapter and GIL-disabled reports in the gate."""
     assert not compare_supplemental(SUBDIR_BASELINES_PATH, SUBDIR_BASELINES_PATH)
     assert compare_supplemental(SUBDIR_BASELINES_PATH, tmp_path)
+    assert compare_supplemental(SUBDIR_BASELINES_PATH, SUBDIR_BASELINES_PATH, commit="other")
+    assert compare_supplemental(tmp_path, SUBDIR_BASELINES_PATH)
