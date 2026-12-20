@@ -241,6 +241,15 @@ impl CompiledProxyHeaders {
             };
         }
 
+        self.apply_forwarding(headers, peer, secure)
+    }
+
+    fn apply_forwarding(
+        &self,
+        headers: &mut HeaderMap,
+        peer: SocketAddr,
+        secure: bool,
+    ) -> ProxyForwardingOutcome {
         if self.trusted_proxy_hops == Some(0) || headers.is_empty() {
             return ProxyForwardingOutcome {
                 effective_peer: peer,
@@ -669,28 +678,98 @@ pub fn inject_verified_client_identity_headers(headers: &mut HeaderMap, identity
     }
 }
 
-/// Inject parsed XFCC client identity fields from trusted proxy metadata into canonical headers.
-pub fn inject_xfcc_identity_headers(headers: &mut HeaderMap, auth: &ProxyAuthMetadata) {
-    if let Some(subject) = auth.xfcc_subject.as_deref()
+/// Strip untrusted proxy headers, inject trusted XFCC identity headers, and resolve effective
+/// client forwarding metadata in a single header-stripping pass.
+pub fn apply_ingress_proxy_headers(
+    headers: &mut HeaderMap,
+    raw_tcp_peer: SocketAddr,
+    secure: bool,
+    trusted_proxies: &TrustedProxyConfig,
+    proxy_headers: Option<&CompiledProxyHeaders>,
+) -> ProxyForwardingOutcome {
+    if let Some(ph) = proxy_headers {
+        let identity_trusted = ph.identity_trusted.is_trusted(raw_tcp_peer);
+        let forwarding_trusted = ph.trusted.is_trusted(raw_tcp_peer);
+        if !headers.is_empty() {
+            remove_proxy_headers(
+                headers,
+                !identity_trusted,
+                !forwarding_trusted && ph.strip_untrusted,
+            );
+        }
+        if identity_trusted {
+            inject_xfcc_from_headers(headers);
+        }
+        if forwarding_trusted {
+            return ph.apply_forwarding(headers, raw_tcp_peer, secure);
+        }
+        return ProxyForwardingOutcome {
+            effective_peer: raw_tcp_peer,
+            effective_secure: secure,
+        };
+    }
+
+    if trusted_proxies.is_trusted(raw_tcp_peer) {
+        inject_xfcc_from_headers(headers);
+    } else if !headers.is_empty() {
+        remove_proxy_headers(headers, true, !trusted_proxies.trusted_cidrs.is_empty());
+    }
+
+    ProxyForwardingOutcome {
+        effective_peer: raw_tcp_peer,
+        effective_secure: secure,
+    }
+}
+
+fn inject_xfcc_from_headers(headers: &mut HeaderMap) {
+    let Some(xfcc_raw) = headers
+        .get(&PROXY_HDR_XFCC)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let (subject, uri, hash) = parse_xfcc_fields(xfcc_raw);
+    inject_xfcc_fields(headers, subject.as_deref(), uri.as_deref(), hash.as_deref());
+}
+
+fn inject_xfcc_fields(
+    headers: &mut HeaderMap,
+    subject: Option<&str>,
+    uri: Option<&str>,
+    hash: Option<&str>,
+) {
+    if let Some(subject) = subject
         && !subject.is_empty()
         && let Ok(val) = HeaderValue::from_str(subject)
     {
         headers.insert(PROXY_HDR_MTLS_SUBJECT, val);
     }
 
-    if let Some(uri) = auth.xfcc_uri.as_deref()
+    if let Some(uri) = uri
         && !uri.is_empty()
         && let Ok(val) = HeaderValue::from_str(uri)
     {
         headers.insert(PROXY_HDR_SAN_URI, val);
     }
 
-    if let Some(hash) = auth.xfcc_hash.as_deref()
+    if let Some(hash) = hash
         && !hash.is_empty()
         && let Ok(val) = HeaderValue::from_str(hash)
     {
         headers.insert(PROXY_HDR_MTLS_SHA256, val);
     }
+}
+
+/// Inject parsed XFCC client identity fields from trusted proxy metadata into canonical headers.
+pub fn inject_xfcc_identity_headers(headers: &mut HeaderMap, auth: &ProxyAuthMetadata) {
+    inject_xfcc_fields(
+        headers,
+        auth.xfcc_subject.as_deref(),
+        auth.xfcc_uri.as_deref(),
+        auth.xfcc_hash.as_deref(),
+    );
 }
 
 fn split_xfcc_unquoted(input: &str, delimiter: char) -> Option<Vec<&str>> {

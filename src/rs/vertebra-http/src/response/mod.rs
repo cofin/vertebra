@@ -166,31 +166,15 @@ async fn dispatch_request(
     peer_identity: Option<Arc<ClientIdentity>>,
     state: Arc<ServerState>,
 ) -> Result<HttpResponse, Infallible> {
-    let raw_tcp_peer = peer_addr;
-    let identity_trusted = state
-        .proxy_headers
-        .as_ref()
-        .map_or(&state.config.trusted_proxies, |ph| &ph.identity_trusted);
-    let proxy_auth = crate::tls::normalize_trusted_proxy_headers(
+    let outcome = crate::tls::apply_ingress_proxy_headers(
         &mut parts.headers,
-        raw_tcp_peer,
-        identity_trusted,
+        peer_addr,
+        secure,
+        &state.config.trusted_proxies,
+        state.proxy_headers.as_ref(),
     );
-    if identity_trusted.is_trusted(raw_tcp_peer) {
-        crate::tls::inject_xfcc_identity_headers(&mut parts.headers, &proxy_auth);
-    }
-
-    if let Some(ref proxy_headers) = state.proxy_headers {
-        let outcome = proxy_headers.apply(&mut parts.headers, peer_addr, secure);
-        peer_addr = outcome.effective_peer;
-        secure = outcome.effective_secure;
-    } else {
-        crate::tls::strip_untrusted_proxy_headers(
-            &mut parts.headers,
-            peer_addr,
-            &state.config.trusted_proxies,
-        );
-    }
+    peer_addr = outcome.effective_peer;
+    secure = outcome.effective_secure;
 
     if let Some(identity) = peer_identity.as_deref() {
         crate::tls::inject_verified_client_identity_headers(&mut parts.headers, identity);
@@ -428,9 +412,9 @@ async fn dispatch_request_inner(
                 .and_then(|v| v.to_str().ok())
                 .is_some();
         if !is_cors_preflight && jwks.should_verify_path(req_path) {
-            match jwks.verify_headers(&parts.headers).await {
+            match jwks.verify_headers_for_ingress(&parts.headers).await {
                 Ok(Some(verified)) => {
-                    jwks.inject_identity_headers(&mut parts.headers, &verified);
+                    jwks.inject_ingress_identity_headers(&mut parts.headers, &verified);
                 }
                 Ok(None) => {
                     if jwks.is_required() {

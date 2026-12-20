@@ -1,10 +1,11 @@
 //! Native Hyper gRPC 5-byte Length-Prefixed Message (LPM) wire framing,
 //! `grpc-timeout` parsing, percent-encoded `grpc-message` trailers, and
 //! `FLAG_TRAILERS` HTTP/2 trailer emission.
+use std::collections::VecDeque;
+
 use bytes::{Bytes, BytesMut};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use hyper::body::Frame;
-use tokio::sync::mpsc;
 
 pub use vertebra_core::grpc::{
     DEFAULT_MAX_GRPC_MESSAGE_SIZE, GRPC_HEADER_LEN, GrpcError, GrpcFrame, GrpcStatus,
@@ -130,30 +131,27 @@ pub fn build_grpc_response_with_trailers(
     message: Option<&str>,
     flags: u16,
 ) -> Response<crate::body::FrameReceiver> {
-    let (tx, rx) = mpsc::channel(frames.len() + 2);
-    let trailers = if (flags & FLAG_TRAILERS) != 0 {
-        Some(build_grpc_trailers(status, message))
-    } else {
-        None
-    };
-
-    tokio::spawn(async move {
+    let has_trailers = (flags & FLAG_TRAILERS) != 0;
+    let mut out_frames = VecDeque::with_capacity(frames.len() + usize::from(has_trailers));
+    if !frames.is_empty() {
+        let total_bytes: usize = frames
+            .iter()
+            .map(|frame| GRPC_HEADER_LEN + frame.payload.len())
+            .sum();
+        let mut buf = BytesMut::with_capacity(total_bytes);
         for frame in frames {
-            let mut buf = BytesMut::with_capacity(GRPC_HEADER_LEN + frame.payload.len());
             encode_grpc_frame(&frame.payload, frame.compressed, &mut buf);
-            if tx.send(Ok(Frame::data(buf.freeze()))).await.is_err() {
-                return;
-            }
+            out_frames.push_back(Frame::data(buf.split().freeze()));
         }
-        if let Some(tr) = trailers {
-            let _ = tx.send(Ok(Frame::trailers(tr))).await;
-        }
-    });
+    }
+    if has_trailers {
+        out_frames.push_back(Frame::trailers(build_grpc_trailers(status, message)));
+    }
 
     Response::builder()
         .status(StatusCode::OK)
         .header(http::header::CONTENT_TYPE, wire_format.content_type_str())
-        .body(crate::body::FrameReceiver::new(rx))
+        .body(crate::body::FrameReceiver::from_frames(out_frames))
         .expect("gRPC response must build")
 }
 
@@ -213,5 +211,115 @@ mod tests {
         let r0 = decoded.row_f32(0).unwrap();
         let norm0: f32 = r0.iter().map(|v| v * v).sum::<f32>().sqrt();
         assert!((norm0 - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn build_grpc_response_with_trailers_streams_inline_without_tokio_runtime() {
+        use hyper::body::Body as _;
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
+
+        // Runs on a plain #[test] thread with no Tokio runtime to prove zero tokio::spawn.
+        let frames = vec![
+            GrpcFrame {
+                compressed: false,
+                payload: Bytes::from_static(b"hello"),
+            },
+            GrpcFrame {
+                compressed: true,
+                payload: Bytes::from_static(b"world!"),
+            },
+        ];
+        let resp = build_grpc_response_with_trailers(
+            GrpcWireFormat::Proto,
+            frames,
+            GrpcStatus::Ok,
+            Some("all good"),
+            FLAG_TRAILERS,
+        );
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(http::header::CONTENT_TYPE).unwrap(),
+            "application/grpc+proto"
+        );
+
+        let mut body = resp.into_body();
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let next_frame =
+            |b: &mut crate::body::FrameReceiver, cx: &mut Context<'_>| match Pin::new(b)
+                .poll_frame(cx)
+            {
+                Poll::Ready(item) => item,
+                Poll::Pending => panic!("inline FrameReceiver must never return Pending"),
+            };
+
+        let f1 = next_frame(&mut body, &mut cx)
+            .expect("first data frame")
+            .unwrap()
+            .into_data()
+            .expect("data frame");
+        let f2 = next_frame(&mut body, &mut cx)
+            .expect("second data frame")
+            .unwrap()
+            .into_data()
+            .expect("data frame");
+        let tr = next_frame(&mut body, &mut cx)
+            .expect("trailers frame")
+            .unwrap()
+            .into_trailers()
+            .expect("trailers frame");
+        assert!(next_frame(&mut body, &mut cx).is_none());
+
+        let mut combined = BytesMut::new();
+        combined.extend_from_slice(&f1);
+        combined.extend_from_slice(&f2);
+        let decoded = decode_grpc_frames(&mut combined, DEFAULT_MAX_GRPC_MESSAGE_SIZE).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert!(!decoded[0].compressed);
+        assert_eq!(decoded[0].payload, Bytes::from_static(b"hello"));
+        assert!(decoded[1].compressed);
+        assert_eq!(decoded[1].payload, Bytes::from_static(b"world!"));
+        assert_eq!(tr.get("grpc-status").unwrap(), "0");
+        assert_eq!(tr.get("grpc-message").unwrap(), "all%20good");
+    }
+
+    #[test]
+    fn build_grpc_response_without_trailers_and_into_inner_bridge() {
+        let resp = build_grpc_response_with_trailers(
+            GrpcWireFormat::Json,
+            vec![GrpcFrame {
+                compressed: false,
+                payload: Bytes::from_static(b"{}"),
+            }],
+            GrpcStatus::Ok,
+            None,
+            0,
+        );
+        let mut rx = resp.into_body().into_inner();
+        let first = rx
+            .try_recv()
+            .expect("inline frame bridged to channel")
+            .unwrap()
+            .into_data()
+            .unwrap();
+        let mut first_mut = BytesMut::from(first.as_ref());
+        let decoded = decode_grpc_frames(&mut first_mut, DEFAULT_MAX_GRPC_MESSAGE_SIZE).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].payload, Bytes::from_static(b"{}"));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
+
+        // Empty frames + empty trailers
+        let empty_resp = build_grpc_response_with_trailers(
+            GrpcWireFormat::Msgpack,
+            Vec::new(),
+            GrpcStatus::Ok,
+            None,
+            0,
+        );
+        assert!(empty_resp.into_body().try_into_channel().is_none());
     }
 }

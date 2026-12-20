@@ -3,6 +3,7 @@
 //! Provides `FrameReceiver` for progressive chunk and trailer streaming,
 //! and `ResponseBody` as the unified dual-path response body enum.
 
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -13,9 +14,15 @@ use hyper::Response;
 use hyper::body::{Body, Frame};
 use tokio::sync::mpsc;
 
-/// Progressive multi-chunk and trailer body stream wrapping an `mpsc::Receiver`.
+enum FrameSource {
+    Channel(mpsc::Receiver<Result<Frame<Bytes>, Infallible>>),
+    Inline(VecDeque<Frame<Bytes>>),
+}
+
+/// Progressive multi-chunk and trailer body stream backed either by an `mpsc::Receiver`
+/// or an inline queue of pre-encoded frames.
 pub struct FrameReceiver {
-    rx: Option<mpsc::Receiver<Result<Frame<Bytes>, Infallible>>>,
+    source: Option<FrameSource>,
     on_drop: Option<Box<dyn FnOnce() + Send>>,
 }
 
@@ -24,7 +31,16 @@ impl FrameReceiver {
     #[inline]
     pub fn new(rx: mpsc::Receiver<Result<Frame<Bytes>, Infallible>>) -> Self {
         Self {
-            rx: Some(rx),
+            source: Some(FrameSource::Channel(rx)),
+            on_drop: None,
+        }
+    }
+
+    /// Wrap a pre-encoded queue of HTTP body frames without allocating an `mpsc` channel.
+    #[inline]
+    pub fn from_frames(frames: VecDeque<Frame<Bytes>>) -> Self {
+        Self {
+            source: Some(FrameSource::Inline(frames)),
             on_drop: None,
         }
     }
@@ -36,18 +52,44 @@ impl FrameReceiver {
         on_drop: impl FnOnce() + Send + 'static,
     ) -> Self {
         Self {
-            rx: Some(rx),
+            source: Some(FrameSource::Channel(rx)),
             on_drop: Some(Box::new(on_drop)),
         }
     }
 
-    /// Consume the wrapper and return the underlying channel receiver without running the drop hook.
+    /// Return the underlying `mpsc::Receiver` if channel-backed, or `None` for inline frame queues.
+    #[inline]
+    pub fn try_into_channel(mut self) -> Option<mpsc::Receiver<Result<Frame<Bytes>, Infallible>>> {
+        self.on_drop = None;
+        match self.source.take() {
+            Some(FrameSource::Channel(rx)) => Some(rx),
+            Some(FrameSource::Inline(_)) | None => None,
+        }
+    }
+
+    /// Consume the wrapper and return a channel receiver without running the drop hook.
+    ///
+    /// For channel-backed receivers this returns the underlying `mpsc::Receiver` directly.
+    /// For inline frame queues created via [`FrameReceiver::from_frames`], all queued frames
+    /// are drained into a bounded `mpsc::channel` sized to `frames.len().max(1)` so callers
+    /// expecting a channel receiver observe identical frames without panicking.
     #[inline]
     pub fn into_inner(mut self) -> mpsc::Receiver<Result<Frame<Bytes>, Infallible>> {
         self.on_drop = None;
-        self.rx
+        match self
+            .source
             .take()
-            .expect("FrameReceiver inner receiver already taken")
+            .expect("FrameReceiver inner source already taken")
+        {
+            FrameSource::Channel(rx) => rx,
+            FrameSource::Inline(frames) => {
+                let (tx, rx) = mpsc::channel(frames.len().max(1));
+                for frame in frames {
+                    let _ = tx.try_send(Ok(frame));
+                }
+                rx
+            }
+        }
     }
 }
 
@@ -73,9 +115,18 @@ impl Body for FrameReceiver {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        match self.rx.as_mut() {
-            Some(rx) => rx.poll_recv(cx),
+        match self.source.as_mut() {
+            Some(FrameSource::Channel(rx)) => rx.poll_recv(cx),
+            Some(FrameSource::Inline(frames)) => Poll::Ready(frames.pop_front().map(Ok)),
             None => Poll::Ready(None),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self.source.as_ref() {
+            Some(FrameSource::Inline(frames)) => frames.is_empty(),
+            Some(FrameSource::Channel(_)) => false,
+            None => true,
         }
     }
 }

@@ -1,10 +1,10 @@
 //! Native inbound Bearer JWKS token verification for `vertebra-http`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use jsonwebtoken::jwk::{JwkSet, PublicKeyUse};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
@@ -146,6 +146,166 @@ pub struct VerifiedJwtClaims {
     pub claims_header_value: String,
 }
 
+/// Verified JWT ingress identity metadata extracted without building a full JSON claim tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedJwtIngress {
+    pub subject: Option<String>,
+    pub claims_header_value: String,
+}
+
+struct BorrowedKey<'de>(Cow<'de, str>);
+
+impl<'de> Deserialize<'de> for BorrowedKey<'de> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct KeyVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for KeyVisitor {
+            type Value = BorrowedKey<'de>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object key")
+            }
+
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(BorrowedKey(Cow::Borrowed(v)))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(BorrowedKey(Cow::Owned(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(BorrowedKey(Cow::Owned(v)))
+            }
+        }
+
+        deserializer.deserialize_str(KeyVisitor)
+    }
+}
+
+struct SubClaimValue(Option<String>);
+
+impl<'de> Deserialize<'de> for SubClaimValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct SubVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for SubVisitor {
+            type Value = SubClaimValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any JSON value for JWT sub claim")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                let trimmed = v.trim();
+                Ok(SubClaimValue(
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+                ))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    Ok(SubClaimValue(None))
+                } else if trimmed.len() == v.len() {
+                    Ok(SubClaimValue(Some(v)))
+                } else {
+                    Ok(SubClaimValue(Some(trimmed.to_owned())))
+                }
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(SubClaimValue(None))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(SubClaimValue(None))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(SubClaimValue(None))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(SubClaimValue(None))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(SubClaimValue(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(SubClaimValue(None))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(SubClaimValue(None))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(SubClaimValue(None))
+            }
+        }
+
+        deserializer.deserialize_any(SubVisitor)
+    }
+}
+
+struct IngressJwtClaims {
+    subject: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for IngressJwtClaims {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct IngressClaimsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for IngressClaimsVisitor {
+            type Value = IngressJwtClaims;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object of JWT claims")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut subject = None;
+                while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
+                    if key.0 == "sub" {
+                        subject = map.next_value::<SubClaimValue>()?.0;
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(IngressJwtClaims { subject })
+            }
+        }
+
+        deserializer.deserialize_map(IngressClaimsVisitor)
+    }
+}
+
 #[derive(Default)]
 struct JwksCache {
     keys_by_kid: HashMap<String, DecodingKey>,
@@ -198,7 +358,7 @@ impl JwksCache {
 /// Concurrent, cache-backed JWKS token verifier used by the Rust HTTP ingress.
 pub struct JwksVerifier {
     config: JwksConfig,
-    allowed_algorithms: Vec<Algorithm>,
+    validations: Vec<(Algorithm, Validation)>,
     claims_header: HeaderName,
     subject_header: HeaderName,
     exclude_matcher: CompiledPathMatcher,
@@ -272,10 +432,14 @@ impl JwksVerifier {
         let mut normalized_config = config;
         normalized_config.jwks_uri = normalized_uri;
         normalized_config.static_jwks_json = normalized_static;
+        let validations = allowed_algorithms
+            .into_iter()
+            .map(|alg| (alg, build_validation(alg, &normalized_config)))
+            .collect();
 
         Ok(Self {
             config: normalized_config,
-            allowed_algorithms,
+            validations,
             claims_header,
             subject_header,
             exclude_matcher,
@@ -309,7 +473,7 @@ impl JwksVerifier {
                         protected_prefixes: fallback_prefixes.clone(),
                         ..JwksConfig::default()
                     },
-                    allowed_algorithms: Vec::new(),
+                    validations: Vec::new(),
                     claims_header,
                     subject_header,
                     exclude_matcher: CompiledPathMatcher::compile(&fallback_excludes),
@@ -351,10 +515,36 @@ impl JwksVerifier {
 
     /// Inject verified claims (base64url no-pad JSON) and optional `sub` into request headers.
     pub fn inject_identity_headers(&self, headers: &mut HeaderMap, verified: &VerifiedJwtClaims) {
-        if let Ok(claims_val) = HeaderValue::from_str(&verified.claims_header_value) {
+        self.inject_verified_headers(
+            headers,
+            &verified.claims_header_value,
+            verified.subject.as_deref(),
+        );
+    }
+
+    /// Inject verified ingress claims (base64url no-pad JSON) and optional `sub` into request headers.
+    pub fn inject_ingress_identity_headers(
+        &self,
+        headers: &mut HeaderMap,
+        verified: &VerifiedJwtIngress,
+    ) {
+        self.inject_verified_headers(
+            headers,
+            &verified.claims_header_value,
+            verified.subject.as_deref(),
+        );
+    }
+
+    fn inject_verified_headers(
+        &self,
+        headers: &mut HeaderMap,
+        claims_header_value: &str,
+        subject: Option<&str>,
+    ) {
+        if let Ok(claims_val) = HeaderValue::from_str(claims_header_value) {
             headers.insert(self.claims_header.clone(), claims_val);
         }
-        if let Some(ref sub) = verified.subject
+        if let Some(sub) = subject
             && let Ok(sub_val) = HeaderValue::from_str(sub)
         {
             headers.insert(self.subject_header.clone(), sub_val);
@@ -387,8 +577,30 @@ impl JwksVerifier {
         self.verify_token(token).await.map(Some)
     }
 
-    /// Verify a raw JWT string against cached or refreshed JWKS keys.
-    pub async fn verify_token(&self, token: &str) -> Result<VerifiedJwtClaims, JwksError> {
+    /// Verify an `Authorization: Bearer <token>` header for HTTP ingress without building a
+    /// `serde_json::Value` tree or re-encoding the verified claims payload.
+    ///
+    /// Returns `Ok(None)` when no `Bearer` token is present.
+    pub async fn verify_headers_for_ingress(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<Option<VerifiedJwtIngress>, JwksError> {
+        let Some(token) = extract_bearer_token(headers)? else {
+            return Ok(None);
+        };
+        self.verify_token_for_ingress(token).await.map(Some)
+    }
+
+    fn validation_for(&self, alg: Algorithm) -> Option<&Validation> {
+        self.validations
+            .iter()
+            .find_map(|(allowed, validation)| (*allowed == alg).then_some(validation))
+    }
+
+    async fn prepare_verification<'a>(
+        &'a self,
+        token: &'a str,
+    ) -> Result<(&'a str, DecodingKey, &'a Validation), JwksError> {
         if let Some(ref err) = self.startup_error {
             return Err(JwksError::InvalidConfig(err.clone()));
         }
@@ -399,30 +611,35 @@ impl JwksVerifier {
 
         let header =
             decode_header(token).map_err(|e| JwksError::InvalidToken(format!("header: {e}")))?;
-        if !self.allowed_algorithms.contains(&header.alg) {
+        let Some(validation) = self.validation_for(header.alg) else {
             return Err(JwksError::DisallowedAlgorithm(format!("{:?}", header.alg)));
-        }
+        };
 
         let decoding_key = self.resolve_decoding_key(header.kid.as_deref()).await?;
+        Ok((token, decoding_key, validation))
+    }
 
-        let mut validation = Validation::new(header.alg);
-        validation.algorithms = vec![header.alg];
-        validation.leeway = self.config.leeway_secs;
-        validation.validate_exp = true;
-        validation.validate_nbf = true;
+    /// Verify a raw JWT string for HTTP ingress without allocating a `serde_json::Value` tree
+    /// or re-encoding the verified claims segment.
+    pub async fn verify_token_for_ingress(
+        &self,
+        token: &str,
+    ) -> Result<VerifiedJwtIngress, JwksError> {
+        let (token, decoding_key, validation) = self.prepare_verification(token).await?;
+        let token_data = decode::<IngressJwtClaims>(token, &decoding_key, validation)
+            .map_err(|e| JwksError::InvalidToken(e.to_string()))?;
+        let claims_header_value = extract_payload_segment(token)?;
 
-        if !self.config.issuers.is_empty() {
-            validation.set_issuer(&self.config.issuers);
-            validation.required_spec_claims.insert("iss".to_owned());
-        }
-        if !self.config.audiences.is_empty() {
-            validation.set_audience(&self.config.audiences);
-            validation.required_spec_claims.insert("aud".to_owned());
-        } else {
-            validation.validate_aud = false;
-        }
+        Ok(VerifiedJwtIngress {
+            subject: token_data.claims.subject,
+            claims_header_value,
+        })
+    }
 
-        let token_data = decode::<serde_json::Value>(token, &decoding_key, &validation)
+    /// Verify a raw JWT string against cached or refreshed JWKS keys.
+    pub async fn verify_token(&self, token: &str) -> Result<VerifiedJwtClaims, JwksError> {
+        let (token, decoding_key, validation) = self.prepare_verification(token).await?;
+        let token_data = decode::<serde_json::Value>(token, &decoding_key, validation)
             .map_err(|e| JwksError::InvalidToken(e.to_string()))?;
         if !token_data.claims.is_object() {
             return Err(JwksError::InvalidToken(
@@ -438,10 +655,7 @@ impl JwksVerifier {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
-        let claims_bytes = serde_json::to_vec(&token_data.claims)
-            .map_err(|e| JwksError::InvalidToken(e.to_string()))?;
-        let claims_header_value =
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&claims_bytes);
+        let claims_header_value = extract_payload_segment(token)?;
 
         Ok(VerifiedJwtClaims {
             claims: token_data.claims,
@@ -582,6 +796,34 @@ pub fn extract_bearer_token(headers: &HeaderMap) -> Result<Option<&str>, JwksErr
     Ok(None)
 }
 
+fn build_validation(alg: Algorithm, config: &JwksConfig) -> Validation {
+    let mut validation = Validation::new(alg);
+    validation.algorithms = vec![alg];
+    validation.leeway = config.leeway_secs;
+    validation.validate_exp = true;
+    validation.validate_nbf = true;
+
+    if !config.issuers.is_empty() {
+        validation.set_issuer(&config.issuers);
+        validation.required_spec_claims.insert("iss".to_owned());
+    }
+    if !config.audiences.is_empty() {
+        validation.set_audience(&config.audiences);
+        validation.required_spec_claims.insert("aud".to_owned());
+    } else {
+        validation.validate_aud = false;
+    }
+    validation
+}
+
+fn extract_payload_segment(token: &str) -> Result<String, JwksError> {
+    let payload = token
+        .split('.')
+        .nth(1)
+        .ok_or_else(|| JwksError::InvalidToken("malformed JWT structure".to_owned()))?;
+    Ok(payload.trim_end_matches('=').to_owned())
+}
+
 fn parse_header_name(raw: &str, field: &str) -> Result<HeaderName, JwksError> {
     let trimmed = raw.trim().to_ascii_lowercase();
     if trimmed.is_empty() {
@@ -655,6 +897,7 @@ fn path_matches_prefix(req_path: &str, prefix: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     use jsonwebtoken::{EncodingKey, Header, encode};
     use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -931,5 +1174,134 @@ mod tests {
             HeaderValue::from_static("bearer  tok.en.sig "),
         );
         assert_eq!(extract_bearer_token(&hdrs).unwrap(), Some("tok.en.sig"));
+    }
+
+    #[tokio::test]
+    async fn verify_headers_for_ingress_matches_verify_token_across_edge_cases() {
+        let secret = b"ingress-parity-test-secret-bytes-32";
+        let hs_jwk = make_hs256_jwk(secret, "hs-parity");
+        let jwks_json = serde_json::json!({ "keys": [hs_jwk] }).to_string();
+        let verifier = JwksVerifier::from_config(JwksConfig {
+            static_jwks_json: Some(jwks_json),
+            algorithms: vec!["HS256".to_owned()],
+            issuers: vec!["https://issuer.test".to_owned()],
+            audiences: vec!["api.test".to_owned()],
+            leeway_secs: 5,
+            ..JwksConfig::default()
+        })
+        .unwrap();
+
+        let enc_key = EncodingKey::from_secret(secret);
+        let mut header = Header::new(Algorithm::HS256);
+        header.kid = Some("hs-parity".to_owned());
+
+        // Valid token: verify_headers_for_ingress and verify_token emit identical headers
+        let valid_claims = TestClaims {
+            sub: Some("  user-99  "),
+            iss: Some("https://issuer.test"),
+            aud: Some("api.test"),
+            exp: now_secs() + 120,
+            nbf: None,
+            role: "editor",
+        };
+        let valid_token = encode(&header, &valid_claims, &enc_key).unwrap();
+        let full = verifier.verify_token(&valid_token).await.unwrap();
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {valid_token}")).unwrap(),
+        );
+        let ingress = verifier
+            .verify_headers_for_ingress(&hdrs)
+            .await
+            .unwrap()
+            .expect("verified ingress");
+        assert_eq!(ingress.subject, full.subject);
+        assert_eq!(ingress.subject.as_deref(), Some("user-99"));
+        assert_eq!(ingress.claims_header_value, full.claims_header_value);
+        assert!(!ingress.claims_header_value.contains('='));
+        assert_eq!(
+            ingress.claims_header_value,
+            valid_token.split('.').nth(1).unwrap()
+        );
+
+        let mut h_full = HeaderMap::new();
+        let mut h_ingress = HeaderMap::new();
+        verifier.inject_identity_headers(&mut h_full, &full);
+        verifier.inject_ingress_identity_headers(&mut h_ingress, &ingress);
+        assert_eq!(h_full, h_ingress);
+
+        // Non-string sub claim -> subject is None in both paths without erroring
+        let numeric_sub_claims = serde_json::json!({
+            "sub": 12345,
+            "iss": "https://issuer.test",
+            "aud": "api.test",
+            "exp": now_secs() + 120,
+        });
+        let numeric_sub_token = encode(&header, &numeric_sub_claims, &enc_key).unwrap();
+        let full_num = verifier.verify_token(&numeric_sub_token).await.unwrap();
+        let ingress_num = verifier
+            .verify_token_for_ingress(&numeric_sub_token)
+            .await
+            .unwrap();
+        assert_eq!(full_num.subject, None);
+        assert_eq!(ingress_num.subject, None);
+        assert_eq!(
+            ingress_num.claims_header_value,
+            full_num.claims_header_value
+        );
+
+        // Non-object JSON payload (array) -> rejected by both paths
+        let non_obj_verifier = JwksVerifier::from_config(JwksConfig {
+            static_jwks_json: Some(
+                serde_json::json!({ "keys": [make_hs256_jwk(secret, "hs-parity")] }).to_string(),
+            ),
+            algorithms: vec!["HS256".to_owned()],
+            ..JwksConfig::default()
+        })
+        .unwrap();
+        let array_token = encode(&header, &serde_json::json!([1, 2, 3]), &enc_key).unwrap();
+        assert!(matches!(
+            non_obj_verifier.verify_token(&array_token).await,
+            Err(JwksError::InvalidToken(_))
+        ));
+        assert!(matches!(
+            non_obj_verifier
+                .verify_token_for_ingress(&array_token)
+                .await,
+            Err(JwksError::InvalidToken(_))
+        ));
+
+        // Expired, wrong-iss, wrong-aud -> rejected identically by ingress path
+        for bad_claims in [
+            TestClaims {
+                exp: now_secs() - 60,
+                ..valid_claims
+            },
+            TestClaims {
+                iss: Some("https://evil.test"),
+                ..valid_claims
+            },
+            TestClaims {
+                aud: Some("wrong.test"),
+                ..valid_claims
+            },
+        ] {
+            let bad_token = encode(&header, &bad_claims, &enc_key).unwrap();
+            assert!(matches!(
+                verifier.verify_token(&bad_token).await,
+                Err(JwksError::InvalidToken(_))
+            ));
+            assert!(matches!(
+                verifier.verify_token_for_ingress(&bad_token).await,
+                Err(JwksError::InvalidToken(_))
+            ));
+        }
+
+        // Padded base64url payload segment is trimmed of trailing '='
+        assert_eq!(
+            extract_payload_segment("hdr.eyJzdWIiOiJhIn0==.sig").unwrap(),
+            "eyJzdWIiOiJhIn0"
+        );
     }
 }
