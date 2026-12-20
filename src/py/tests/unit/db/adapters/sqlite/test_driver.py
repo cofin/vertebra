@@ -499,14 +499,14 @@ async def test_sqlite_driver_single_call_dispatch_and_hydration(mode: Literal["s
             "id": 1,
             "label": "alpha",
         }
-        assert counter.calls == ["fetch_dicts"]
+        assert counter.calls == ["fetch_rows"]
 
         counter.calls.clear()
         assert await settle(mode, driver.select_one_or_none("SELECT id, label FROM items WHERE id = ?", (1,))) == {
             "id": 1,
             "label": "alpha",
         }
-        assert counter.calls == ["fetch_dicts"]
+        assert counter.calls == ["fetch_rows"]
 
         counter.calls.clear()
         assert await settle(mode, driver.select_value("SELECT label FROM items WHERE id = ?", (1,))) == "alpha"
@@ -532,7 +532,7 @@ async def test_sqlite_driver_single_call_dispatch_and_hydration(mode: Literal["s
             mode,
             driver.select("SELECT id, label FROM items ORDER BY id", schema_type=_ItemSchema),
         ) == [_ItemSchema(id=1, label="alpha")]
-        assert counter.calls == ["fetch_rows"]
+        assert counter.calls == ["fetch_structs"]
 
         counter.calls.clear()
         assert await settle(
@@ -1359,3 +1359,68 @@ def test_sqlite_config_shared_in_memory_uri_parsing(
     assert cfg.path == expected_path
     assert cfg.is_in_memory is True
     assert (cfg.pool_key() is not None) is expect_shared_pool_key
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_sqlite_select_routes_msgspec_struct_and_single_row_hydration(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`select(schema_type=Struct)` uses native `fetch_structs` and `select_one*` hydrates only one row."""
+    from dataclasses import dataclass
+
+    class ItemStruct(msgspec.Struct, frozen=True, gc=False):
+        id: int
+        name: str
+
+    @dataclass(frozen=True)
+    class ItemData:
+        id: int
+        name: str
+
+    driver_cls: Any = SyncSQLiteDriver if mode == "sync" else AsyncSQLiteDriver
+    driver = driver_cls(SQLiteConfig(path=":memory:"))
+    try:
+        await settle(mode, driver.execute("CREATE TABLE items (id INTEGER, name TEXT)"))
+        await settle(mode, driver.execute_many("INSERT INTO items VALUES (?, ?)", [(1, "a"), (2, "b"), (3, "c")]))
+
+        fetch_structs_calls = 0
+        orig_fetch_structs = driver._fetch_structs
+
+        def _spy_fetch_structs(*args: Any, **kwargs: Any) -> Any:
+            nonlocal fetch_structs_calls
+            fetch_structs_calls += 1
+            return orig_fetch_structs(*args, **kwargs)
+
+        monkeypatch.setattr(driver, "_fetch_structs", _spy_fetch_structs)
+        structs = await settle(mode, driver.select("SELECT id, name FROM items ORDER BY id", schema_type=ItemStruct))
+        assert fetch_structs_calls == 1
+        assert structs == [ItemStruct(1, "a"), ItemStruct(2, "b"), ItemStruct(3, "c")]
+
+        extra_col = await settle(
+            mode, driver.select("SELECT id, name, 99 AS extra FROM items ORDER BY id", schema_type=ItemStruct)
+        )
+        assert fetch_structs_calls == 2
+        assert extra_col == [ItemStruct(1, "a"), ItemStruct(2, "b"), ItemStruct(3, "c")]
+
+        dc_rows = await settle(mode, driver.select("SELECT id, name FROM items ORDER BY id", schema_type=ItemData))
+        assert fetch_structs_calls == 2
+        assert dc_rows == [ItemData(1, "a"), ItemData(2, "b"), ItemData(3, "c")]
+
+        hydrated_lengths: list[int] = []
+        orig_hydrate = driver_cls.hydrate_rows
+
+        def _spy_hydrate(self_drv: Any, rows: Any, cols: Any, schema_type: Any = None) -> list[Any]:
+            hydrated_lengths.append(len(rows))
+            return orig_hydrate(self_drv, rows, cols, schema_type)
+
+        monkeypatch.setattr(driver_cls, "hydrate_rows", _spy_hydrate)
+        first = await settle(mode, driver.select_one("SELECT id, name FROM items ORDER BY id", schema_type=ItemStruct))
+        first_opt = await settle(
+            mode, driver.select_one_or_none("SELECT id, name FROM items ORDER BY id", schema_type=ItemData)
+        )
+        assert first == ItemStruct(1, "a")
+        assert first_opt == ItemData(1, "a")
+        assert hydrated_lengths == [1, 1]
+    finally:
+        await settle(mode, driver.close())

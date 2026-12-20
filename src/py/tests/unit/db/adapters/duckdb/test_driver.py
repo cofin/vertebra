@@ -807,7 +807,7 @@ async def test_duckdb_driver_single_call_counts_and_schema_hydration(mode: Liter
         )
         assert typed_rows == [_SingleCallRow(id=1, name="a"), _SingleCallRow(id=2, name="b")]
         assert all(isinstance(row, _SingleCallRow) for row in typed_rows)
-        assert counter.calls == ["fetch_rows"]
+        assert counter.calls == ["fetch_structs"]
 
         counter.calls.clear()
         typed_one = await settle(
@@ -2582,3 +2582,56 @@ async def test_duckdb_queue_store_claim_conflict_retry_reserve_race_and_cancel_t
             )
     finally:
         await _close_store(mode, store)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_duckdb_select_routes_msgspec_struct_and_falls_back(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`select(..., schema_type=T)` uses native `fetch_structs` for msgspec.Struct and falls back cleanly."""
+    from dataclasses import dataclass
+
+    class MetricStruct(msgspec.Struct, frozen=True):
+        id: int
+        label: str
+
+    @dataclass(frozen=True)
+    class MetricData:
+        id: int
+        label: str
+
+    driver_cls: Any = SyncDuckDBDriver if mode == "sync" else AsyncDuckDBDriver
+    driver = driver_cls(DuckDBConfig(path=":memory:"))
+    try:
+        fetch_structs_calls = 0
+        orig_fetch_structs = driver._fetch_structs
+
+        def _spy_fetch_structs(*args: Any, **kwargs: Any) -> Any:
+            nonlocal fetch_structs_calls
+            fetch_structs_calls += 1
+            return orig_fetch_structs(*args, **kwargs)
+
+        monkeypatch.setattr(driver, "_fetch_structs", _spy_fetch_structs)
+        rows = await settle(
+            mode,
+            driver.select("SELECT 1 AS id, 'x' AS label UNION ALL SELECT 2, 'y' ORDER BY id", schema_type=MetricStruct),
+        )
+        assert fetch_structs_calls == 1
+        assert rows == [MetricStruct(1, "x"), MetricStruct(2, "y")]
+
+        fallback_rows = await settle(
+            mode,
+            driver.select("SELECT 1 AS id, 'x' AS label, 99 AS extra", schema_type=MetricStruct),
+        )
+        assert fetch_structs_calls == 2
+        assert fallback_rows == [MetricStruct(1, "x")]
+
+        dc_rows = await settle(
+            mode,
+            driver.select("SELECT 1 AS id, 'x' AS label", schema_type=MetricData),
+        )
+        assert fetch_structs_calls == 2
+        assert dc_rows == [MetricData(1, "x")]
+    finally:
+        await settle(mode, driver.close())

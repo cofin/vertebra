@@ -393,3 +393,37 @@ async def test_async_transport_and_custom_async_source_checkout_and_reject_sync(
 
     with pytest.raises(TypeError, match=r"SyncBrokerLeaseSource.*AsyncBrokerLeaseSource"):
         _Driver(object(), broker=cast("Any", _BadAsyncBroker()))
+
+
+async def test_acquire_broker_lease_async_offloads_sync_broker_without_blocking_loop() -> None:
+    """Sync broker acquire in `_acquire_broker_lease_async` runs off-loop so concurrent tasks keep ticking."""
+
+    class _BlockingSyncSource:
+        def __init__(self) -> None:
+            self.lease = _SelfReleasingLease()
+
+        def acquire(self, *, bind_key: str | None = "default", worker_id: int | None = None) -> _SelfReleasingLease:
+            _ = (bind_key, worker_id)
+            time.sleep(0.08)
+            return self.lease
+
+        def quarantine(self, lease: Any) -> None:
+            _ = lease
+
+    source = _BlockingSyncSource()
+    driver = _LeaseTestDriver(_LeaseTestConfig(), broker=source)
+    ticks = 0
+
+    async def ticker() -> None:
+        nonlocal ticks
+        for _ in range(4):
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    tick_task = asyncio.create_task(ticker())
+    lease = await driver._acquire_broker_lease_async(timeout_ms=1000)
+    await tick_task
+    assert lease is source.lease
+    assert ticks == 4
+    driver._release_pid_lease(lease)
+    assert source.lease.releases == 1

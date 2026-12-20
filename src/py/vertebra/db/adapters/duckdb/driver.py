@@ -19,7 +19,7 @@ from vertebra.db.arrow import (
     is_arrow_bulk_input,
 )
 from vertebra.db.driver import AsyncDatabaseDriver, SyncDatabaseDriver
-from vertebra.db.driver._common import CommonDriverMixin
+from vertebra.db.driver._common import CommonDriverMixin, is_msgspec_struct_type
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.module_loader import ensure_module
@@ -102,38 +102,23 @@ class _DuckDBDriverBase(CommonDriverMixin[DuckDBConfig]):
             return
         fetch_point_dict = getattr(client, "fetch_point_dict", None)
         fetch_point_row = getattr(client, "fetch_point_row", None)
-        if not self._dynamic_secrets:
-            self._fetch_dicts = client.fetch_dicts
-            self._fetch_rows = client.fetch_rows
-            self._fetch_value = client.fetch_value
-            self._fetch_structs = client.fetch_structs
-            self._fetch_point_dict = fetch_point_dict if callable(fetch_point_dict) else self._fallback_fetch_point_dict
-            self._fetch_point_row = fetch_point_row if callable(fetch_point_row) else self._fallback_fetch_point_row
-            self._fetch_json_bytes = client.fetch_json_bytes
-            self._fetch_msgpack_bytes = client.fetch_msgpack_bytes
-            self._fetch_raw_json_value = client.fetch_raw_json_value
-            self._run_dml = client.execute_dml
-            self._run_many = client.execute_many
-            self._select_to_arrow = client.select_to_arrow
-            self._stream_arrow_batches = client.stream_arrow_batches
-            self._load_from_arrow = client.load_from_arrow
-            return
-        self._fetch_dicts = wrap(client.fetch_dicts)
-        self._fetch_rows = wrap(client.fetch_rows)
-        self._fetch_value = wrap(client.fetch_value)
-        self._fetch_structs = wrap(client.fetch_structs)
+        bind: Callable[[Callable[..., Any]], Callable[..., Any]] = wrap if self._dynamic_secrets else _identity
+        self._fetch_dicts = bind(client.fetch_dicts)
+        self._fetch_rows = bind(client.fetch_rows)
+        self._fetch_value = bind(client.fetch_value)
+        self._fetch_structs = bind(client.fetch_structs)
         self._fetch_point_dict = (
-            wrap(fetch_point_dict) if callable(fetch_point_dict) else self._fallback_fetch_point_dict
+            bind(fetch_point_dict) if callable(fetch_point_dict) else self._fallback_fetch_point_dict
         )
-        self._fetch_point_row = wrap(fetch_point_row) if callable(fetch_point_row) else self._fallback_fetch_point_row
-        self._fetch_json_bytes = wrap(client.fetch_json_bytes)
-        self._fetch_msgpack_bytes = wrap(client.fetch_msgpack_bytes)
-        self._fetch_raw_json_value = wrap(client.fetch_raw_json_value)
-        self._run_dml = wrap(client.execute_dml)
-        self._run_many = wrap(client.execute_many)
-        self._select_to_arrow = wrap(client.select_to_arrow)
-        self._stream_arrow_batches = wrap(client.stream_arrow_batches)
-        self._load_from_arrow = wrap(client.load_from_arrow)
+        self._fetch_point_row = bind(fetch_point_row) if callable(fetch_point_row) else self._fallback_fetch_point_row
+        self._fetch_json_bytes = bind(client.fetch_json_bytes)
+        self._fetch_msgpack_bytes = bind(client.fetch_msgpack_bytes)
+        self._fetch_raw_json_value = bind(client.fetch_raw_json_value)
+        self._run_dml = bind(client.execute_dml)
+        self._run_many = bind(client.execute_many)
+        self._select_to_arrow = bind(client.select_to_arrow)
+        self._stream_arrow_batches = bind(client.stream_arrow_batches)
+        self._load_from_arrow = bind(client.load_from_arrow)
 
     @property
     def executed_bootstrap_statements(self) -> tuple[str, ...]:
@@ -287,6 +272,11 @@ class _DuckDBDriverBase(CommonDriverMixin[DuckDBConfig]):
             release_fn = getattr(remaining, "release", None)
             if callable(release_fn):
                 release_fn()
+
+
+def _identity[T](value: T) -> T:
+    """Return `value` unchanged."""
+    return value
 
 
 def _raise_closed(*args: Any, **kwargs: Any) -> NoReturn:
@@ -561,6 +551,11 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
         if schema_type is None or schema_type is dict:
             dict_rows: list[Any] = self._fetch_dicts(sql, parameters)
             return dict_rows
+        if is_msgspec_struct_type(schema_type):
+            try:
+                return self.fetch_structs(sql, parameters, schema_type, **kwargs)
+            except (TypeError, AttributeError):
+                pass
         rows, cols = self._fetch_rows(sql, parameters)
         return self.hydrate_rows(rows, cols, schema_type)
 
@@ -1090,6 +1085,11 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
         if schema_type is None or schema_type is dict:
             dict_rows: list[Any] = await self._fetch_dicts(sql, parameters)
             return dict_rows
+        if is_msgspec_struct_type(schema_type):
+            try:
+                return await self.fetch_structs(sql, parameters, schema_type, **kwargs)
+            except (TypeError, AttributeError):
+                pass
         rows, cols = await self._fetch_rows(sql, parameters)
         return self.hydrate_rows(rows, cols, schema_type)
 

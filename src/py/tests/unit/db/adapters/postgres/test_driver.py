@@ -1811,3 +1811,46 @@ async def test_async_postgres_driver_isolates_tx_savepoint_and_tenant_state_per_
     finally:
         await driver.close()
         assert driver._state_var.get() is None
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_select_routes_msgspec_struct_to_fetch_structs_and_falls_back(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`select(..., schema_type=T)` uses native `fetch_structs` for msgspec.Struct and falls back cleanly."""
+    from dataclasses import dataclass
+    from unittest.mock import MagicMock
+
+    class StructRow(msgspec.Struct, frozen=True):
+        key: int
+
+    @dataclass(frozen=True)
+    class DataRow:
+        key: int
+
+    cluster = FakePostgresCluster()
+    pool_cls: Any = FakeSyncPostgresPool if mode == "sync" else FakeAsyncPostgresPool
+    driver_cls: Any = SyncPostgreSQLDriver if mode == "sync" else AsyncPostgreSQLDriver
+    recorder: Any = MagicMock if mode == "sync" else AsyncMock
+    pool = pool_cls(cluster, max_size=2)
+    driver = await settle(mode, driver_cls(PostgreSQLConfig(), pool=pool).connect())
+    try:
+        structs_spy = recorder(return_value=[StructRow(7)])
+        monkeypatch.setattr(pool, "fetch_structs", structs_spy, raising=False)
+        assert await settle(mode, driver.select("SELECT 7 AS key", schema_type=StructRow)) == [StructRow(7)]
+        structs_spy.assert_called_once()
+
+        fetch_rows_spy = recorder(return_value=([(7,)], ("key",)))
+        monkeypatch.setattr(pool, "fetch_rows", fetch_rows_spy)
+        assert await settle(mode, driver.select("SELECT 7 AS key", schema_type=DataRow)) == [DataRow(7)]
+        assert structs_spy.call_count == 1
+        fetch_rows_spy.assert_called_once()
+
+        failing_structs = recorder(side_effect=TypeError("unsupported shape"))
+        monkeypatch.setattr(pool, "fetch_structs", failing_structs, raising=False)
+        assert await settle(mode, driver.select("SELECT 7 AS key", schema_type=StructRow)) == [StructRow(7)]
+        failing_structs.assert_called_once()
+        assert fetch_rows_spy.call_count == 2
+    finally:
+        await settle(mode, driver.close())

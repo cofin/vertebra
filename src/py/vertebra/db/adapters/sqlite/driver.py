@@ -11,7 +11,6 @@ from vertebra.db.adapters.sqlite.pipeline import AsyncSQLitePipeline, SyncSQLite
 from vertebra.db.arrow import (
     ARROW_SHM_THRESHOLD_ROWS,
     ArrowCursor,
-    _table_to_rows_and_cols,
     is_arrow_bulk_input,
 )
 from vertebra.db.driver import (
@@ -21,9 +20,10 @@ from vertebra.db.driver import (
     InterfaceError,
     SyncDatabaseDriver,
 )
+from vertebra.db.driver._common import is_msgspec_struct_type, prepare_tabular_insert
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.schema import to_value_type
-from vertebra.utils.text import quote_dialect_identifier, validate_identifier
+from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.sqlite._native import (
@@ -135,6 +135,36 @@ class _SQLiteDriverBase[ClientT: _SQLiteClientShape](CommonDriverMixin[SQLiteCon
             raise InterfaceError(msg)
         return self._client
 
+    def _prepare_arrow_load(
+        self,
+        table_name: str,
+        data: Any,
+        columns: Sequence[str] | None,
+    ) -> tuple[bool, Any, Any]:
+        """Validate identifiers and return `(is_native, payload_or_sql, cols_or_rows)` for Arrow bulk load."""
+        validate_identifier(table_name, "table_name", allow_dots=True)
+        col_list: list[str] | None = None
+        if columns is not None:
+            col_list = []
+            for col in columns:
+                col_str = str(col)
+                validate_identifier(col_str, "column", allow_dots=False)
+                col_list.append(col_str)
+        if is_arrow_bulk_input(data):
+            schema = getattr(data, "schema", None)
+            if schema is not None and col_list is None:
+                for field_name in getattr(schema, "names", ()):
+                    validate_identifier(str(field_name), "column", allow_dots=False)
+            num_rows = getattr(data, "num_rows", None)
+            if isinstance(num_rows, int) and not isinstance(num_rows, bool) and num_rows == 0:
+                return True, None, None
+            payload = data.buffer_view() if isinstance(data, ArrowCursor) else data
+            return True, payload, col_list
+        prepared = prepare_tabular_insert(table_name, data, columns, self.dialect)
+        if prepared is None:
+            return False, None, None
+        return False, prepared[0], prepared[1]
+
 
 def _raise_closed(*args: Any, **kwargs: Any) -> NoReturn:
     """Raise the closed-driver error in place of a native call."""
@@ -142,21 +172,28 @@ def _raise_closed(*args: Any, **kwargs: Any) -> NoReturn:
     raise InterfaceError(msg)
 
 
+def _raise_no_fetch_structs(*args: Any, **kwargs: Any) -> NoReturn:
+    """Raise `AttributeError` when a custom SQLite client double omits `fetch_structs`."""
+    msg = "SQLite client does not implement fetch_structs"
+    raise AttributeError(msg)
+
+
 class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver[SQLiteConfig]):
     """Synchronous SQLite WAL driver backed by native `vertebra.db.adapters.sqlite._native.SyncSQLiteClient`."""
 
     if TYPE_CHECKING:
-        __slots__ = ("_client", "_fetch_dicts", "_fetch_rows", "_fetch_value", "_run_dml")
+        __slots__ = ("_client", "_fetch_dicts", "_fetch_rows", "_fetch_structs", "_fetch_value", "_run_dml")
 
         def cursor(self, *, lazy_begin: bool = False) -> "SyncSQLiteCursor":
             """Return a native synchronous SQLite cursor bound to this driver."""
             ...
     else:
-        __slots__ = ("_client", "_fetch_dicts", "_fetch_rows", "_fetch_value", "_run_dml", "cursor")
+        __slots__ = ("_client", "_fetch_dicts", "_fetch_rows", "_fetch_structs", "_fetch_value", "_run_dml", "cursor")
 
     _client: "SyncSQLiteClient | None"
     _fetch_dicts: Callable[..., list[dict[str, Any]]]
     _fetch_rows: Callable[..., tuple[list[tuple[Any, ...]], tuple[str, ...]]]
+    _fetch_structs: Callable[..., list[Any]]
     _fetch_value: Callable[..., Any]
     _run_dml: Callable[..., tuple[int, int | None]]
 
@@ -205,6 +242,11 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
         """Execute a `SELECT` query and hydrate rows into dictionaries or `schema_type` instances."""
         if schema_type is None or schema_type is dict:
             return self._fetch_dicts(sql, parameters)
+        if is_msgspec_struct_type(schema_type):
+            try:
+                return self.fetch_structs(sql, parameters, schema_type, **kwargs)
+            except (TypeError, AttributeError):
+                pass
         rows, cols = self._fetch_rows(sql, parameters)
         return self.hydrate_rows(rows, cols, schema_type)
 
@@ -217,15 +259,11 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
         **kwargs: Any,
     ) -> Any:
         """Execute a query and return the first row, raising `NotFoundError` when 0 rows match."""
-        if schema_type is None or schema_type is dict:
-            rows = self._fetch_dicts(sql, parameters)
-        else:
-            raw, cols = self._fetch_rows(sql, parameters)
-            rows = self.hydrate_rows(raw, cols, schema_type)
-        if not rows:
+        raw, cols = self._fetch_rows(sql, parameters)
+        if not raw:
             msg = "Query returned no rows"
             raise NotFoundError(msg)
-        return rows[0]
+        return self.hydrate_rows((raw[0],), cols, schema_type)[0]
 
     def select_one_or_none(
         self,
@@ -236,12 +274,10 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
         **kwargs: Any,
     ) -> Any | None:
         """Execute a query and return the first row or `None` when empty."""
-        if schema_type is None or schema_type is dict:
-            rows = self._fetch_dicts(sql, parameters)
-        else:
-            raw, cols = self._fetch_rows(sql, parameters)
-            rows = self.hydrate_rows(raw, cols, schema_type)
-        return rows[0] if rows else None
+        raw, cols = self._fetch_rows(sql, parameters)
+        if not raw:
+            return None
+        return self.hydrate_rows((raw[0],), cols, schema_type)[0]
 
     def select_value(
         self,
@@ -322,7 +358,7 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
         json_decode_mode: Literal["decode", "raw"] = "decode",
     ) -> list[T]:
         """Construct schema instances directly from SQLite rows."""
-        return self._require_client().fetch_structs(sql, parameters, schema_type, json_decode_mode=json_decode_mode)
+        return self._fetch_structs(sql, parameters, schema_type, json_decode_mode=json_decode_mode)
 
     def execute_dml(
         self,
@@ -397,34 +433,12 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
         **kwargs: Any,
     ) -> int:
         """Bulk-ingest an Arrow C stream/array, `ArrowCursor`, IPC bytes, or row sequence into `table_name`."""
-        validate_identifier(table_name, "table_name", allow_dots=True)
-        col_list: list[str] | None = None
-        if columns is not None:
-            col_list = []
-            for col in columns:
-                col_str = str(col)
-                validate_identifier(col_str, "column", allow_dots=False)
-                col_list.append(col_str)
-        if is_arrow_bulk_input(data):
-            schema = getattr(data, "schema", None)
-            if schema is not None and col_list is None:
-                for field_name in getattr(schema, "names", ()):
-                    validate_identifier(str(field_name), "column", allow_dots=False)
-            num_rows = getattr(data, "num_rows", None)
-            if isinstance(num_rows, int) and not isinstance(num_rows, bool) and num_rows == 0:
-                return 0
-            payload = data.buffer_view() if isinstance(data, ArrowCursor) else data
-            return self._require_client().load_from_arrow(table_name, payload, columns=col_list)
-        rows, cols = _table_to_rows_and_cols(data, columns)
-        for col in cols:
-            validate_identifier(str(col), "column", allow_dots=False)
-        if not rows or not cols:
+        is_native, first, second = self._prepare_arrow_load(table_name, data, columns)
+        if first is None:
             return 0
-        placeholders = ", ".join("?" for _ in cols)
-        quoted_table = quote_dialect_identifier(table_name, self.dialect)
-        col_sql = ", ".join(quote_dialect_identifier(str(col), self.dialect) for col in cols)
-        sql = f"INSERT INTO {quoted_table} ({col_sql}) VALUES ({placeholders})"
-        return self.execute_many(sql, rows)
+        if is_native:
+            return self._require_client().load_from_arrow(table_name, first, columns=second)
+        return self.execute_many(first, second)
 
     def execute_script(self, sql_script: str) -> None:
         """Execute multiple SQL statements separated by semicolons."""
@@ -484,11 +498,14 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
         """Set the client and bind its native methods, or the closed-driver error when there is none."""
         self._client = client
         if client is None:
-            self._fetch_dicts = self._fetch_rows = self._fetch_value = self._run_dml = _raise_closed
+            self._fetch_dicts = self._fetch_rows = self._fetch_structs = self._fetch_value = self._run_dml = (
+                _raise_closed
+            )
             object.__setattr__(self, "cursor", _raise_closed)
             return
         self._fetch_dicts = client.fetch_dicts
         self._fetch_rows = client.fetch_rows
+        self._fetch_structs = getattr(client, "fetch_structs", _raise_no_fetch_structs)
         self._fetch_value = client.fetch_value
         self._run_dml = client.execute_dml
         object.__setattr__(self, "cursor", client.cursor)
@@ -502,11 +519,12 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
 class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDriver[SQLiteConfig]):
     """Asynchronous SQLite WAL driver backed by native `vertebra.db.adapters.sqlite._native.AsyncSQLiteClient`."""
 
-    __slots__ = ("_client", "_fetch_dicts", "_fetch_rows", "_fetch_value", "_run_dml")
+    __slots__ = ("_client", "_fetch_dicts", "_fetch_rows", "_fetch_structs", "_fetch_value", "_run_dml")
 
     _client: "AsyncSQLiteClient | None"
     _fetch_dicts: Callable[..., Awaitable[list[dict[str, Any]]]]
     _fetch_rows: Callable[..., Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...]]]]
+    _fetch_structs: Callable[..., Awaitable[list[Any]]]
     _fetch_value: Callable[..., Awaitable[Any]]
     _run_dml: Callable[..., Awaitable[tuple[int, int | None]]]
 
@@ -559,6 +577,11 @@ class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDri
         """Execute a `SELECT` query and hydrate rows into dictionaries or `schema_type` instances."""
         if schema_type is None or schema_type is dict:
             return await self._fetch_dicts(sql, parameters)
+        if is_msgspec_struct_type(schema_type):
+            try:
+                return await self.fetch_structs(sql, parameters, schema_type, **kwargs)
+            except (TypeError, AttributeError):
+                pass
         rows, cols = await self._fetch_rows(sql, parameters)
         return self.hydrate_rows(rows, cols, schema_type)
 
@@ -571,15 +594,11 @@ class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDri
         **kwargs: Any,
     ) -> Any:
         """Execute a query and return the first row, raising `NotFoundError` when 0 rows match."""
-        if schema_type is None or schema_type is dict:
-            rows = await self._fetch_dicts(sql, parameters)
-        else:
-            raw, cols = await self._fetch_rows(sql, parameters)
-            rows = self.hydrate_rows(raw, cols, schema_type)
-        if not rows:
+        raw, cols = await self._fetch_rows(sql, parameters)
+        if not raw:
             msg = "Query returned no rows"
             raise NotFoundError(msg)
-        return rows[0]
+        return self.hydrate_rows((raw[0],), cols, schema_type)[0]
 
     async def select_one_or_none(
         self,
@@ -590,12 +609,10 @@ class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDri
         **kwargs: Any,
     ) -> Any | None:
         """Execute a query and return the first row or `None` when empty."""
-        if schema_type is None or schema_type is dict:
-            rows = await self._fetch_dicts(sql, parameters)
-        else:
-            raw, cols = await self._fetch_rows(sql, parameters)
-            rows = self.hydrate_rows(raw, cols, schema_type)
-        return rows[0] if rows else None
+        raw, cols = await self._fetch_rows(sql, parameters)
+        if not raw:
+            return None
+        return self.hydrate_rows((raw[0],), cols, schema_type)[0]
 
     async def select_value(
         self,
@@ -676,9 +693,7 @@ class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDri
         json_decode_mode: Literal["decode", "raw"] = "decode",
     ) -> list[T]:
         """Construct schema instances directly from SQLite rows."""
-        return await self._require_client().fetch_structs(
-            sql, parameters, schema_type, json_decode_mode=json_decode_mode
-        )
+        return await self._fetch_structs(sql, parameters, schema_type, json_decode_mode=json_decode_mode)
 
     async def execute_dml(
         self,
@@ -754,34 +769,12 @@ class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDri
         **kwargs: Any,
     ) -> int:
         """Bulk-ingest an Arrow C stream/array, `ArrowCursor`, IPC bytes, or row sequence into `table_name`."""
-        validate_identifier(table_name, "table_name", allow_dots=True)
-        col_list: list[str] | None = None
-        if columns is not None:
-            col_list = []
-            for col in columns:
-                col_str = str(col)
-                validate_identifier(col_str, "column", allow_dots=False)
-                col_list.append(col_str)
-        if is_arrow_bulk_input(data):
-            schema = getattr(data, "schema", None)
-            if schema is not None and col_list is None:
-                for field_name in getattr(schema, "names", ()):
-                    validate_identifier(str(field_name), "column", allow_dots=False)
-            num_rows = getattr(data, "num_rows", None)
-            if isinstance(num_rows, int) and not isinstance(num_rows, bool) and num_rows == 0:
-                return 0
-            payload = data.buffer_view() if isinstance(data, ArrowCursor) else data
-            return await self._require_client().load_from_arrow(table_name, payload, columns=col_list)
-        rows, cols = _table_to_rows_and_cols(data, columns)
-        for col in cols:
-            validate_identifier(str(col), "column", allow_dots=False)
-        if not rows or not cols:
+        is_native, first, second = self._prepare_arrow_load(table_name, data, columns)
+        if first is None:
             return 0
-        placeholders = ", ".join("?" for _ in cols)
-        quoted_table = quote_dialect_identifier(table_name, self.dialect)
-        col_sql = ", ".join(quote_dialect_identifier(str(col), self.dialect) for col in cols)
-        sql = f"INSERT INTO {quoted_table} ({col_sql}) VALUES ({placeholders})"
-        return await self.execute_many(sql, rows)
+        if is_native:
+            return await self._require_client().load_from_arrow(table_name, first, columns=second)
+        return await self.execute_many(first, second)
 
     async def execute_script(self, sql_script: str) -> None:
         """Execute multiple SQL statements separated by semicolons."""
@@ -846,10 +839,13 @@ class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDri
         """Set the client and bind its single-call methods, or the closed-driver error when there is none."""
         self._client = client
         if client is None:
-            self._fetch_dicts = self._fetch_rows = self._fetch_value = self._run_dml = _raise_closed
+            self._fetch_dicts = self._fetch_rows = self._fetch_structs = self._fetch_value = self._run_dml = (
+                _raise_closed
+            )
             return
         self._fetch_dicts = client.fetch_dicts
         self._fetch_rows = client.fetch_rows
+        self._fetch_structs = getattr(client, "fetch_structs", _raise_no_fetch_structs)
         self._fetch_value = client.fetch_value
         self._run_dml = client.execute_dml
 

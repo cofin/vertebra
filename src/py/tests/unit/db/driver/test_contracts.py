@@ -1604,3 +1604,66 @@ def test_bigquery_and_spanner_drivers_raise_missing_dependency_when_wheel_absent
     finally:
         reset_dependency_cache("vertebra.db.adapters.bigquery._native")
         reset_dependency_cache("vertebra.db.adapters.spanner._native")
+
+
+async def test_select_one_hydrates_only_first_row() -> None:
+    """`select_one` and `select_one_or_none` hydrate a 1-tuple instead of all N returned rows."""
+    from vertebra.db.driver import AsyncDatabaseDriver, BaseDatabaseConfig, SyncDatabaseDriver
+
+    sample_rows: list[tuple[Any, ...]] = [(1, "a"), (2, "b"), (3, "c")]
+
+    class _SyncCountingDriver(SyncDatabaseDriver[BaseDatabaseConfig]):
+        __slots__ = ("hydrated_batches",)
+
+        def __init__(self) -> None:
+            super().__init__(BaseDatabaseConfig())
+            self.hydrated_batches: list[int] = []
+
+        def execute_with_description(
+            self,
+            sql: str,
+            parameters: Any = None,
+            **kwargs: Any,
+        ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+            _ = (parameters, kwargs)
+            return ([], ("id", "name")) if "EMPTY" in sql else (sample_rows, ("id", "name"))
+
+        def hydrate_rows(self, rows: Any, columns: Any, schema_type: Any = None) -> list[Any]:
+            self.hydrated_batches.append(len(rows))
+            return super().hydrate_rows(rows, columns, schema_type)
+
+    class _AsyncCountingDriver(AsyncDatabaseDriver[BaseDatabaseConfig]):
+        __slots__ = ("hydrated_batches",)
+
+        def __init__(self) -> None:
+            super().__init__(BaseDatabaseConfig())
+            self.hydrated_batches: list[int] = []
+
+        async def execute_with_description(
+            self,
+            sql: str,
+            parameters: Any = None,
+            **kwargs: Any,
+        ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+            _ = (parameters, kwargs)
+            return ([], ("id", "name")) if "EMPTY" in sql else (sample_rows, ("id", "name"))
+
+        def hydrate_rows(self, rows: Any, columns: Any, schema_type: Any = None) -> list[Any]:
+            self.hydrated_batches.append(len(rows))
+            return super().hydrate_rows(rows, columns, schema_type)
+
+    sync_drv = _SyncCountingDriver()
+    assert sync_drv.select_one("SELECT id, name FROM t") == {"id": 1, "name": "a"}
+    assert sync_drv.select_one_or_none("SELECT id, name FROM t") == {"id": 1, "name": "a"}
+    assert sync_drv.select_one_or_none("SELECT EMPTY") is None
+    with pytest.raises(NotFoundError, match="Query returned no rows"):
+        sync_drv.select_one("SELECT EMPTY")
+    assert sync_drv.hydrated_batches == [1, 1]
+
+    async_drv = _AsyncCountingDriver()
+    assert await async_drv.select_one("SELECT id, name FROM t") == {"id": 1, "name": "a"}
+    assert await async_drv.select_one_or_none("SELECT id, name FROM t") == {"id": 1, "name": "a"}
+    assert await async_drv.select_one_or_none("SELECT EMPTY") is None
+    with pytest.raises(NotFoundError, match="Query returned no rows"):
+        await async_drv.select_one("SELECT EMPTY")
+    assert async_drv.hydrated_batches == [1, 1]

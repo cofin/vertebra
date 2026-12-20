@@ -716,8 +716,8 @@ async def test_single_call_pool_route_counts_one_call_per_method(mode: Literal["
 
         assert pool.calls == [
             "fetch_dicts",
-            "fetch_dicts",
-            "fetch_dicts",
+            "fetch_rows",
+            "fetch_rows",
             "fetch_value",
             "fetch_rows",
             "fetch_rows",
@@ -803,8 +803,8 @@ async def test_single_call_pinned_transaction_and_tenant_routes(mode: Literal["s
         assert pool.calls == ["acquire"]
         assert tx_all_client.calls == [
             "fetch_dicts",
-            "fetch_dicts",
-            "fetch_dicts",
+            "fetch_rows",
+            "fetch_rows",
             "fetch_value",
             "fetch_rows",
             "fetch_rows",
@@ -839,8 +839,8 @@ async def test_single_call_pinned_transaction_and_tenant_routes(mode: Literal["s
         assert tenant_client.calls == [
             "execute_dml",
             "fetch_dicts",
-            "fetch_dicts",
-            "fetch_dicts",
+            "fetch_rows",
+            "fetch_rows",
             "fetch_value",
             "fetch_rows",
             "fetch_rows",
@@ -880,10 +880,13 @@ async def test_single_call_value_options_not_found_and_trace_comment(mode: Liter
         TraceContext.set_current(ctx)
         try:
             assert await settle(mode, drv.select_value("SELECT 7")) == 7
+            default_sql = pool.recorded_calls[-1][1]
+            assert default_sql == "SELECT 7"
+            assert await settle(mode, drv.select_value("SELECT 7", propagate_trace=True)) == 7
+            traced_sql = pool.recorded_calls[-1][1]
         finally:
             TraceContext.set_current(prev_ctx)
-        traced_sql = pool.recorded_calls[-1][1]
-        assert traced_sql.endswith(f"/*traceparent='{ctx.format()}'*/")
+        assert traced_sql == f"SELECT 7 /*traceparent='{ctx.format()}'*/"
     finally:
         await settle(mode, drv.close())
 

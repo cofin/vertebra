@@ -40,7 +40,12 @@ from vertebra.db.adapters.postgres.options import build_native_client_options, i
 from vertebra.db.adapters.postgres.pipeline import AsyncPostgresPipeline, SyncPostgresPipeline
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor
 from vertebra.db.driver._async import AsyncDatabaseDriver
-from vertebra.db.driver._common import POSTGRES_DIALECT_TAG, CommonDriverMixin, _release_lease
+from vertebra.db.driver._common import (
+    POSTGRES_DIALECT_TAG,
+    CommonDriverMixin,
+    _release_lease,
+    is_msgspec_struct_type,
+)
 from vertebra.db.driver._sync import SyncDatabaseDriver
 from vertebra.db.rls import TenantScopeConfig
 from vertebra.typing import ImproperConfigurationError
@@ -360,6 +365,15 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
         state.next_savepoint_token += 1
         return state.next_savepoint_token
 
+    def _require_savepoint_client(self, token: int | None) -> tuple[ClientT, int]:
+        """Validate an active transaction and return `(tx_conn, resolved_token)` for savepoint operations."""
+        self._ensure_open()
+        tx_conn = self._tx_conn
+        if not self._in_transaction or tx_conn is None:
+            msg = "Savepoints require an active PostgreSQL transaction"
+            raise InterfaceError(msg)
+        return tx_conn, PostgreSQLCore.validate_savepoint_token(token, self._next_token)
+
     async def _open_direct_async_client(self, *, feature: str) -> "AsyncPostgresClient":
         """Dial a dedicated non-pooled ``AsyncPostgresClient`` for event streaming."""
         self._ensure_open()
@@ -554,34 +568,22 @@ class SyncPostgreSQLDriver(
 
     def savepoint(self, token: int | None = None) -> int:
         """Create a numeric savepoint inside the active transaction."""
-        self._ensure_open()
-        if not self._in_transaction or self._tx_conn is None:
-            msg = "Savepoints require an active PostgreSQL transaction"
-            raise InterfaceError(msg)
-        resolved = PostgreSQLCore.validate_savepoint_token(token, self._next_token)
-        self._tx_conn.savepoint(resolved)
+        tx_conn, resolved = self._require_savepoint_client(token)
+        tx_conn.savepoint(resolved)
         self._savepoint_tokens.append(resolved)
         return resolved
 
     def release_savepoint(self, token: int) -> None:
         """Release an active numeric savepoint inside the active transaction."""
-        self._ensure_open()
-        if not self._in_transaction or self._tx_conn is None:
-            msg = "Savepoints require an active PostgreSQL transaction"
-            raise InterfaceError(msg)
-        resolved = PostgreSQLCore.validate_savepoint_token(token, self._next_token)
-        self._tx_conn.release_savepoint(resolved)
+        tx_conn, resolved = self._require_savepoint_client(token)
+        tx_conn.release_savepoint(resolved)
         with contextlib.suppress(ValueError):
             self._savepoint_tokens.remove(resolved)
 
     def rollback_to_savepoint(self, token: int) -> None:
         """Roll back the active transaction state to numeric savepoint ``token``."""
-        self._ensure_open()
-        if not self._in_transaction or self._tx_conn is None:
-            msg = "Savepoints require an active PostgreSQL transaction"
-            raise InterfaceError(msg)
-        resolved = PostgreSQLCore.validate_savepoint_token(token, self._next_token)
-        self._tx_conn.rollback_to_savepoint(resolved)
+        tx_conn, resolved = self._require_savepoint_client(token)
+        tx_conn.rollback_to_savepoint(resolved)
 
     def enter_tenant_scope(
         self,
@@ -834,6 +836,11 @@ class SyncPostgreSQLDriver(
         if schema_type is None or schema_type is dict:
             dict_rows: list[Any] = self._single_call(_FETCH_DICTS, sql, parameters, kwargs)
             return dict_rows
+        if is_msgspec_struct_type(schema_type):
+            try:
+                return self.fetch_structs(sql, parameters, schema_type, **kwargs)
+            except (TypeError, AttributeError):
+                pass
         rows, names = self._single_call(_FETCH_ROWS, sql, parameters, kwargs)
         return self.hydrate_rows(rows, names, schema_type)
 
@@ -1252,7 +1259,7 @@ class SyncPostgreSQLDriver(
         """Run one statement through one native single-call method and return its result."""
         timeout = kwargs.pop("timeout", None)
         parameter_oids = kwargs.pop("parameter_oids", None)
-        annotated_sql = self._annotate_sql(sql, **kwargs)
+        annotated_sql = self._annotate_sql(sql, **kwargs) if kwargs else sql
         params: Sequence[Any] | Mapping[str, Any] = parameters or ()
         state = self._state_var.get()
         target: Any = (state.tx_conn or state.tenant_conn) if state is not None else None
@@ -1543,34 +1550,22 @@ class AsyncPostgreSQLDriver(
 
     async def savepoint(self, token: int | None = None) -> int:
         """Create a numeric savepoint inside the active async transaction."""
-        self._ensure_open()
-        if not self._in_transaction or self._tx_conn is None:
-            msg = "Savepoints require an active PostgreSQL transaction"
-            raise InterfaceError(msg)
-        resolved = PostgreSQLCore.validate_savepoint_token(token, self._next_token)
-        await self._tx_conn.savepoint(resolved)
+        tx_conn, resolved = self._require_savepoint_client(token)
+        await tx_conn.savepoint(resolved)
         self._savepoint_tokens.append(resolved)
         return resolved
 
     async def release_savepoint(self, token: int) -> None:
         """Release an active numeric savepoint inside the active async transaction."""
-        self._ensure_open()
-        if not self._in_transaction or self._tx_conn is None:
-            msg = "Savepoints require an active PostgreSQL transaction"
-            raise InterfaceError(msg)
-        resolved = PostgreSQLCore.validate_savepoint_token(token, self._next_token)
-        await self._tx_conn.release_savepoint(resolved)
+        tx_conn, resolved = self._require_savepoint_client(token)
+        await tx_conn.release_savepoint(resolved)
         with contextlib.suppress(ValueError):
             self._savepoint_tokens.remove(resolved)
 
     async def rollback_to_savepoint(self, token: int) -> None:
         """Roll back the active async transaction state to numeric savepoint ``token``."""
-        self._ensure_open()
-        if not self._in_transaction or self._tx_conn is None:
-            msg = "Savepoints require an active PostgreSQL transaction"
-            raise InterfaceError(msg)
-        resolved = PostgreSQLCore.validate_savepoint_token(token, self._next_token)
-        await self._tx_conn.rollback_to_savepoint(resolved)
+        tx_conn, resolved = self._require_savepoint_client(token)
+        await tx_conn.rollback_to_savepoint(resolved)
 
     async def enter_tenant_scope(
         self,
@@ -1823,6 +1818,11 @@ class AsyncPostgreSQLDriver(
         if schema_type is None or schema_type is dict:
             dict_rows: list[Any] = await self._single_call(_FETCH_DICTS, sql, parameters, kwargs)
             return dict_rows
+        if is_msgspec_struct_type(schema_type):
+            try:
+                return await self.fetch_structs(sql, parameters, schema_type, **kwargs)
+            except (TypeError, AttributeError):
+                pass
         rows, names = await self._single_call(_FETCH_ROWS, sql, parameters, kwargs)
         return self.hydrate_rows(rows, names, schema_type)
 
@@ -2269,7 +2269,7 @@ class AsyncPostgreSQLDriver(
         """Return the awaitable of one native single-call method for one statement."""
         timeout = kwargs.pop("timeout", None)
         parameter_oids = kwargs.pop("parameter_oids", None)
-        annotated_sql = self._annotate_sql(sql, **kwargs)
+        annotated_sql = self._annotate_sql(sql, **kwargs) if kwargs else sql
         params: Sequence[Any] | Mapping[str, Any] = parameters or ()
         state = self._state_var.get()
         target: Any = (state.tx_conn or state.tenant_conn) if state is not None else None
@@ -2403,7 +2403,43 @@ class _AsyncPipelineLease:
             await _maybe_await(self._release(client, evict))
 
 
-class _LeasedSyncPostgresCursor:
+class _LeasedPostgresCursorBase[CursorT]:
+    """Shared DB-API metadata forwarding for leased sync and async PostgreSQL cursors."""
+
+    __slots__ = ()
+
+    _cursor: CursorT
+
+    @property
+    def description(self) -> tuple[tuple[str, int, None, None, None, None, None], ...] | None:
+        """Return column metadata from the underlying native cursor."""
+        return cast(
+            "tuple[tuple[str, int, None, None, None, None, None], ...] | None",
+            cast("Any", self._cursor).description,
+        )
+
+    @property
+    def rowcount(self) -> int:
+        """Return affected or returned row count from the underlying native cursor."""
+        return int(cast("Any", self._cursor).rowcount)
+
+    @property
+    def lastrowid(self) -> Any | None:
+        """Return lastrowid from the underlying native cursor."""
+        return cast("Any", self._cursor).lastrowid
+
+    @property
+    def arraysize(self) -> int:
+        """Return the default fetch batch size from the underlying native cursor."""
+        return int(cast("Any", self._cursor).arraysize)
+
+    @arraysize.setter
+    def arraysize(self, value: int) -> None:
+        """Set the default fetch batch size on the underlying native cursor."""
+        cast("Any", self._cursor).arraysize = value
+
+
+class _LeasedSyncPostgresCursor(_LeasedPostgresCursorBase["SyncPostgresCursor"]):
     """Synchronous cursor wrapper releasing a broker checkout lease on close, exit, or GC."""
 
     __slots__ = ("__weakref__", "_closed", "_cursor", "_finalizer")
@@ -2421,31 +2457,6 @@ class _LeasedSyncPostgresCursor:
             weakref.finalize(self, _release_cursor_lease, broker, lease) if lease is not None else None
         )
 
-    @property
-    def description(self) -> tuple[tuple[str, int, None, None, None, None, None], ...] | None:
-        """Return column metadata from the underlying native cursor."""
-        return self._cursor.description
-
-    @property
-    def rowcount(self) -> int:
-        """Return affected or returned row count from the underlying native cursor."""
-        return self._cursor.rowcount
-
-    @property
-    def lastrowid(self) -> Any | None:
-        """Return lastrowid from the underlying native cursor."""
-        return self._cursor.lastrowid
-
-    @property
-    def arraysize(self) -> int:
-        """Return the default fetch batch size from the underlying native cursor."""
-        return self._cursor.arraysize
-
-    @arraysize.setter
-    def arraysize(self, value: int) -> None:
-        """Set the default fetch batch size on the underlying native cursor."""
-        self._cursor.arraysize = value
-
     def execute(
         self,
         sql: str,
@@ -2455,12 +2466,7 @@ class _LeasedSyncPostgresCursor:
         timeout: float | None = None,
     ) -> Self:
         """Execute a statement on the underlying cursor and return this wrapper."""
-        kwargs: dict[str, Any] = {}
-        if parameter_oids is not None:
-            kwargs["parameter_oids"] = parameter_oids
-        if timeout is not None:
-            kwargs["timeout"] = timeout
-        self._cursor.execute(sql, params, **kwargs)
+        self._cursor.execute(sql, params, **_build_executemany_kwargs(parameter_oids=parameter_oids, timeout=timeout))
         return self
 
     def executemany(
@@ -2472,12 +2478,9 @@ class _LeasedSyncPostgresCursor:
         timeout: float | None = None,
     ) -> Self:
         """Execute a statement across parameter batches on the underlying cursor."""
-        kwargs: dict[str, Any] = {}
-        if parameter_oids is not None:
-            kwargs["parameter_oids"] = parameter_oids
-        if timeout is not None:
-            kwargs["timeout"] = timeout
-        self._cursor.executemany(sql, seq_of_params, **kwargs)
+        self._cursor.executemany(
+            sql, seq_of_params, **_build_executemany_kwargs(parameter_oids=parameter_oids, timeout=timeout)
+        )
         return self
 
     def fetchone(self) -> tuple[Any, ...] | None:
@@ -2529,7 +2532,7 @@ class _LeasedSyncPostgresCursor:
             finalizer()
 
 
-class _LeasedAsyncPostgresCursor:
+class _LeasedAsyncPostgresCursor(_LeasedPostgresCursorBase["AsyncPostgresCursor"]):
     """Asynchronous cursor wrapper acquiring broker checkout leases lazily on async operations."""
 
     __slots__ = (
@@ -2555,31 +2558,6 @@ class _LeasedAsyncPostgresCursor:
         self._lease: Any = None
         self._lease_finalizer: weakref.finalize[Any, Any] | None = None
 
-    @property
-    def description(self) -> tuple[tuple[str, int, None, None, None, None, None], ...] | None:
-        """Return column metadata from the underlying native cursor."""
-        return self._cursor.description
-
-    @property
-    def rowcount(self) -> int:
-        """Return affected or returned row count from the underlying native cursor."""
-        return self._cursor.rowcount
-
-    @property
-    def lastrowid(self) -> Any | None:
-        """Return lastrowid from the underlying native cursor."""
-        return self._cursor.lastrowid
-
-    @property
-    def arraysize(self) -> int:
-        """Return the default fetch batch size from the underlying native cursor."""
-        return self._cursor.arraysize
-
-    @arraysize.setter
-    def arraysize(self, value: int) -> None:
-        """Set the default fetch batch size on the underlying native cursor."""
-        self._cursor.arraysize = value
-
     async def execute(
         self,
         sql: str,
@@ -2589,12 +2567,12 @@ class _LeasedAsyncPostgresCursor:
         timeout: float | None = None,
     ) -> Self:
         """Execute a statement asynchronously under a broker checkout lease and return this wrapper."""
-        kwargs: dict[str, Any] = {}
-        if parameter_oids is not None:
-            kwargs["parameter_oids"] = parameter_oids
-        if timeout is not None:
-            kwargs["timeout"] = timeout
-        await self._run_leased(self._cursor.execute, sql, params, **kwargs)
+        await self._run_leased(
+            self._cursor.execute,
+            sql,
+            params,
+            **_build_executemany_kwargs(parameter_oids=parameter_oids, timeout=timeout),
+        )
         return self
 
     async def executemany(
@@ -2606,12 +2584,12 @@ class _LeasedAsyncPostgresCursor:
         timeout: float | None = None,
     ) -> Self:
         """Execute a statement across parameter batches asynchronously under a broker checkout lease."""
-        kwargs: dict[str, Any] = {}
-        if parameter_oids is not None:
-            kwargs["parameter_oids"] = parameter_oids
-        if timeout is not None:
-            kwargs["timeout"] = timeout
-        await self._run_leased(self._cursor.executemany, sql, seq_of_params, **kwargs)
+        await self._run_leased(
+            self._cursor.executemany,
+            sql,
+            seq_of_params,
+            **_build_executemany_kwargs(parameter_oids=parameter_oids, timeout=timeout),
+        )
         return self
 
     async def fetchone(self) -> tuple[Any, ...] | None:
