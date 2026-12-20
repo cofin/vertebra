@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-executor
+    at: "2026-12-20T07:30:00Z"
+    commit: f49ccab80
   - by: agent:flow-learn
     at: "2026-12-19T17:35:00Z"
     commit: "309c17a5"
@@ -179,7 +182,7 @@ sources:
 - `tools.benchmarks` stores 8 matrix columns (`adapter`, `protocol`, `transport`, `broker_mode`, `load_mode`, `target_rps`, `pool_size`, `gil_enabled`) in DuckDB with idempotent legacy migration, renders summaries with plain Click + `vertebra.cli.theme.format_table`, dispatches closed-loop and open-loop load via `oha`, `h2load`, `ghz`, and `k6` (failing loud with install hints when absent), supervises SHM `BrokerHostHook` lifecycles, and forbids MinIO in favor of `rustfs`, `floci_*`, `azurite`, `local`, and `memory`.
 - `DataBackend` supports `memory`, `sqlite`, and `postgres` (`VTB_BENCH_DB_BACKEND`) across `native`, `asyncpg`, `psycopg`, `sqlspec`, `advanced_alchemy`, and `stdlib` (`VTB_BENCH_DB_ADAPTER`, `VTB_BENCH_DB_ADAPTER_FLAVOR=vertebra|upstream|upstream_asyncpg|upstream_psycopg`) backed by `tools/benchmarks/apps/db/` (`core.py`, `seed.py`, `sqlite.py`, `postgres.py`, including `AsyncpgWorldDriver`, `PsycopgAsyncWorldDriver`, `strip_shm_broker_dsn`, and sorted `row_id` update parity) and `_db_orm_drivers.py` (`SQLSpecWorldDriver` wrapping upstream `AsyncpgConfig`/`PsycopgAsyncConfig` in `ProxyAsyncConfig` when `broker_mode == "shm_broker"`), serving `/json` (per-request `encode_json_hello()`), `/plaintext`, `/fortunes`, and `/async-db` across ports `8160`–`8170` plus 5 PostgreSQL SHM ablation targets on `8171`–`8175` (`pg-ablation`).
 - `tools/benchmarks/external/` holds lean standalone submission packages (`http_arena`, `the_benchmarker`, `techempower`) excluded from bulk `mypy` in `pyproject.toml`; `make bench-external-check` runs per-entry `mypy` across each package, and `make bench-pg-ablation` runs `pg-ablation` across `http_arena_db`.
-- Use the same host, toolchain, workers and release profile for both runs. `[profile.release]` in `src/rs/Cargo.toml` uses full LTO, one codegen unit, optimization level 3 and unwind on panic. `make bench-baseline` and `make bench-check` share the default name `pre-refactor`.
+- Use the same host, toolchain, workers and release profile for both runs. `[profile.release]` in `src/rs/Cargo.toml` uses full LTO, one codegen unit, optimization level 3 and unwind on panic. `make bench-baseline` and `make bench-check` share the default name `pre-refactor` (override with `BASELINE=<name>`), and `tools.benchmarks.adapters.{sql,storage,cache} compare --candidate <post-json> --baseline tools/benchmarks/baselines/<name>/<file>.json` checks standalone adapter throughput and p99 ratios against saved baselines.
 - Run `make postgres-bench-check` offline to execute Criterion `postgres_native` benches in test mode, and `src/py/tests/unit/db/test_optional_driver_wheels.py` to enforce `duckdb` and `postgres-bench` dependency-group isolation.
 - `python -m tools.benchmarks.adapters.sql check` pairs Vertebra cases (including `advanced_alchemy` SQLite and PostgreSQL sync/async via `capture_advanced_alchemy_report`) against comparators through `COMPARATOR_PAIRS`, defaults to `--max-median-ratio 1.0`, prints `[ALLOW]` for `COMPARATOR_ALLOW_LIST` drivers and `[SKIP]` for `COMPARATORLESS_CASES`, and exits non-zero on any slower unlisted case or missing comparator unless `--allow-missing` is set.
 <!-- truth: end -->
@@ -205,7 +208,7 @@ For HTTP/2, use `make bench TARGETS=vtb-h2c,vtb-h2-tls SCENARIOS=plaintext`. Bot
 | `make rs-bench` | `cargo bench` with the feature sets in the Makefile | Run core benches with compression, HTTP `server_throughput` (including `Router::resolve_method`), `static_serving` and `sse_hub` with Python, TLS, HTTP/3 and compression, then `postgres_native`. |
 | `cargo bench` | `cd src/rs && cargo bench` | Criterion: `spsc`, `guards`, `ring_throughput`, `codec`, `shm_transport` (`vertebra-core`), `put_checksum` (`vertebra-storage`), `ssr_render` (`vertebra-bundler`), `server_throughput`, `static_serving`, `sse_hub` (`vertebra-http`[^src-vertebra-http-cargo-toml]), and `postgres_native` (`vertebra-postgres`)[^src-vertebra-postgres-cargo-toml] [^src-postgres-native-bench-rs]. Save and compare same-machine HTTP baselines (such as `pre-ch06`) via `cargo bench --manifest-path src/rs/Cargo.toml -p vertebra-http --bench server_throughput --bench static_serving --bench sse_hub -- --save-baseline pre-ch06` and `--baseline pre-ch06`. |
 
-On an Apple M1 Max running CPython 3.12.13, the median of five fresh processes after warmup was 25.65 ms for `import vertebra`, 36.62 ms for `import vertebra.framework` and 88.25 ms for `from vertebra import Vertebra, get`. These samples include interpreter startup and shutdown during a concurrent release build. Use an idle host for regression thresholds [^src-tools-benchmarks-micro-py].
+On an Apple M1 Max running CPython 3.12.13, the median of five fresh processes after warmup is 25.17 ms for `import vertebra`, 33.72 ms for `import vertebra.framework`, and 91.50 ms for `from vertebra import Vertebra, get`. These samples include interpreter startup and shutdown; use an idle host for regression thresholds [^src-tools-benchmarks-micro-py].
 
 `FREETHREADED_TARGETS` and `DATA_FREETHREADED_TARGETS` require `src/rs/target-ft/release/vertebra-server` and raise `FileNotFoundError` immediately if `make bench-ft` has not built the free-threaded binary.
 
