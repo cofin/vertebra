@@ -713,7 +713,7 @@ class WorkerRunner:
             return 0
         now = time.monotonic()
         interval = self._scheduler_tick_interval_seconds
-        next_interval_fn = getattr(self._scheduler, "next_tick_interval", None)
+        next_interval_fn: Any = getattr(self._scheduler, "next_tick_interval", None)
         if callable(next_interval_fn):
             interval = float(next_interval_fn(interval))
         if self._last_scheduler_tick_at > 0.0 and (now - self._last_scheduler_tick_at) < interval:
