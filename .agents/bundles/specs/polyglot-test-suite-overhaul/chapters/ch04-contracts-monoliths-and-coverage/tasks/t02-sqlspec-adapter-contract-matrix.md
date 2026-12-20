@@ -5,7 +5,7 @@ chapter_id: ch04-contracts-monoliths-and-coverage
 title: "Consolidate SQLSpec adapter event suites and invariants into AdapterContractCase"
 description: "Fold 6 per-adapter *_events.py files and repeated cross-adapter invariants across 12 adapter suites into AdapterContractCase saving 4,000-6,000 LOC."
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: characterization
 worksheet_format: compact
@@ -53,7 +53,7 @@ tests:
 estimated_loc: 1400
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 8e2fc33f
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:50:00Z"

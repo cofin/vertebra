@@ -5,7 +5,7 @@ chapter_id: ch04-contracts-monoliths-and-coverage
 title: "Sync OKF testing knowledge chapters and AGENTS.md"
 description: "Update polyglot-test-matrix.md, workflow.md, agentic-review.md, distributed-queues-and-email.md, live-state.md, logging-tracing-and-genai.md, database-driver-limitations.md, and AGENTS.md in present tense to document the overhauled test architecture and coverage gates."
 status: stable
-state: pending
+state: completed
 priority: medium
 verification_strategy: static_validation
 worksheet_format: compact
@@ -36,7 +36,7 @@ tests: []
 estimated_loc: 200
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 0dc8feb7
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:50:00Z"

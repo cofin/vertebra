@@ -5,7 +5,7 @@ chapter_id: ch04-contracts-monoliths-and-coverage
 title: "Configure Vitest V8 line and branch coverage gate for TypeScript SDK"
 description: "Add vitest.config.ts, @vitest/coverage-v8, and test:coverage script in src/ts/vertebra-client enforcing >= 85% lines and >= 80% branches."
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -26,7 +26,12 @@ tests:
 estimated_loc: 280
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 1df9a430
+last_verified_at: "2026-12-20T01:55:00Z"
+last_verified_commit: 1df9a430
+verification_evidence: "vitest --coverage 514/514 passed (89.98% lines, 81.52% branches), biome 91 files clean, tsc clean"
+claimed_by: null
+claimed_at: null
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:50:00Z"

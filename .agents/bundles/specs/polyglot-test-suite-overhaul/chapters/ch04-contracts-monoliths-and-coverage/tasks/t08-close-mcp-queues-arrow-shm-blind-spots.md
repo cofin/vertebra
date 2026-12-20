@@ -5,7 +5,7 @@ chapter_id: ch04-contracts-monoliths-and-coverage
 title: "Close blind spots in MCP proxy, queue backends, Postgres Arrow, and SHM fallback"
 description: "Add behavioral branch-coverage suites for agent/mcp/proxy.py, framework/queues/backends/, db/adapters/postgres/arrow.py, broker transport error/cache behavior, and Rust ShmRegion /tmp/vtb-* fallback."
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -38,7 +38,12 @@ tests:
 estimated_loc: 760
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 4372fbb6
+last_verified_at: "2026-12-20T02:03:00Z"
+last_verified_commit: 4372fbb6
+verification_evidence: "ruff/mypy clean, pytest 46 passed (PG arrow 99%, MCP proxy 88%, queues/broker branch gates), cargo test shm::unix 5 passed"
+claimed_by: null
+claimed_at: null
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:50:00Z"

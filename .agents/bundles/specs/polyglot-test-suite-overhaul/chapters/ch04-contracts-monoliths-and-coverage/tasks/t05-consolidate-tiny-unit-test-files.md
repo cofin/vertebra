@@ -5,7 +5,7 @@ chapter_id: ch04-contracts-monoliths-and-coverage
 title: "Absorb 34 tiny 1-3 test unit files into owning domain modules"
 description: "Merge all 34 verified 1-3 test files (5,648 LOC) under src/py/tests/unit/ into their owning domain modules without losing collected tests or breaking xdist isolation."
 status: stable
-state: pending
+state: completed
 priority: medium
 verification_strategy: characterization
 worksheet_format: compact
@@ -170,7 +170,7 @@ tests:
 estimated_loc: 900
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 99374ad5
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:50:00Z"

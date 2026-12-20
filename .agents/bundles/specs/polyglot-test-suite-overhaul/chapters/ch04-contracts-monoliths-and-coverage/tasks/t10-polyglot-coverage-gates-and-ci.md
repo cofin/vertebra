@@ -5,7 +5,7 @@ chapter_id: ch04-contracts-monoliths-and-coverage
 title: "Enable polyglot line/branch coverage thresholds, Makefile targets, and CI gates"
 description: "Configure Python branch/parallel coverage with ratcheted fail_under, add check_coverage_thresholds.py, add make rs-coverage and make ts-coverage, and enforce gates in CI."
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: integration_acceptance
 worksheet_format: compact
@@ -37,7 +37,7 @@ tests:
 estimated_loc: 320
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 1116d931
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:50:00Z"

@@ -5,7 +5,7 @@ chapter_id: ch04-contracts-monoliths-and-coverage
 title: "Split Oracle driver, SQLAlchemy dialects, cloud-auth, and DB-API monoliths"
 description: "Split Oracle driver, cloud-auth, and PEP 249 DB-API monoliths into domain modules and unify SQLAlchemy dialect compilation matrices and GCP doubles."
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: characterization
 worksheet_format: compact
@@ -47,7 +47,12 @@ tests:
 estimated_loc: 1500
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 5ed348c9
+last_verified_at: "2026-12-20T01:54:00Z"
+last_verified_commit: 5ed348c9
+verification_evidence: "ruff check, mypy 34 files clean, pytest -n auto 1850 passed (+16 GCP auth tests)"
+claimed_by: null
+claimed_at: null
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:50:00Z"

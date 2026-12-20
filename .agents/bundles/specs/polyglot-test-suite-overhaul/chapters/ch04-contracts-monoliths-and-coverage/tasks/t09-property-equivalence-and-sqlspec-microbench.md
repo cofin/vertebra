@@ -5,7 +5,7 @@ chapter_id: ch04-contracts-monoliths-and-coverage
 title: "Add hypothesis/proptest equivalence tests and SQLSpec microbenchmark gate"
 description: "Add hypothesis to pyproject.toml [dependency-groups].test-core (composed into test) + uv.lock, add Python/Rust property-based equivalence tests, and add a deterministic SQLSpec microbenchmark CLI and unit contract test."
 status: stable
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -31,7 +31,12 @@ tests:
 estimated_loc: 560
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 6f61ecd5
+last_verified_at: "2026-12-20T02:02:00Z"
+last_verified_commit: 6f61ecd5
+verification_evidence: "ruff/mypy/pyright clean, pytest 12 passed, sqlspec_micro --check PASS, cargo clippy -D warnings clean, wire_proptests 8 passed"
+claimed_by: null
+claimed_at: null
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:50:00Z"

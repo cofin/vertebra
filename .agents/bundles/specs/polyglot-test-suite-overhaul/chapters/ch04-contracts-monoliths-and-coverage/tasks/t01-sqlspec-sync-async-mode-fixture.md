@@ -5,7 +5,7 @@ chapter_id: ch04-contracts-monoliths-and-coverage
 title: "Add shared sync/async mode fixture and parametrize core SQLSpec suites"
 description: "Define the mode fixture in unit/extensions/sqlspec/conftest.py (re-exporting canonical settle and enter_context from tests._support) and fold duplicated sync/async twins across five core SQLSpec unit suites."
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: characterization
 worksheet_format: compact
@@ -34,7 +34,12 @@ tests:
 estimated_loc: 900
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: fe3a6a4b
+last_verified_at: "2026-12-20T01:32:00Z"
+last_verified_commit: fe3a6a4b
+verification_evidence: "ruff check/format, mypy 6 files clean, pytest -n auto 720 passed (-274 LOC)"
+claimed_by: null
+claimed_at: null
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:50:00Z"

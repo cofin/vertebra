@@ -5,7 +5,7 @@ chapter_id: ch04-contracts-monoliths-and-coverage
 title: "Close low-coverage branch blind spots in build and sqlspec modules"
 description: "Add targeted behavioral branch tests covering build/ (spa, packaging/standalone, _orchestrator, codegen/watch) and sqlspec (postgres/oracle events, litestar, bigquery core)."
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -32,7 +32,7 @@ tests:
 estimated_loc: 850
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 7c062f16
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:50:00Z"

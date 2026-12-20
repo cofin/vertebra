@@ -5,7 +5,7 @@ chapter_id: ch04-contracts-monoliths-and-coverage
 title: "Chapter 04: Contract Matrices, Monolith Splits, and Polyglot Coverage"
 description: "Parametrize sync/async and SQLSpec adapter contracts, split >2,300-LOC monoliths and tiny test files, enforce Python/Rust/TS line and branch coverage gates, and close verified blind spots."
 status: stable
-state: planned
+state: active
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -16,7 +16,7 @@ replan_trigger: null
 plan_revision: 3
 plan_commit: f9db7db3
 current_task: null
-last_verified_checkpoint: null
+last_verified_checkpoint: 0dc8feb7
 last_reviewed_commit: null
 generated:
   by: flow/0.30.1
@@ -167,16 +167,16 @@ Chapter objectives:
 
 ## 3. Documentation & OKF Knowledge Plan
 
-Tracking `[0/8 files documented]` (executed in `ch04:t11`):
+Tracking `[8/8 files documented]` (executed in `ch04:t11`):
 
-- [ ] `.agents/bundles/knowledge/testing/polyglot-test-matrix.md` — Document sync/async `mode` parametrization, `AdapterContractCase`, monolith layout, `hypothesis`/`proptest` equivalence tests, and Python/Rust/TS coverage thresholds.
-- [ ] `.agents/bundles/knowledge/workflow.md` — Document `make coverage` branch/parallel combine workflow, `make rs-coverage`, `make ts-coverage`, and SQLSpec microbenchmark gate.
-- [ ] `.agents/bundles/knowledge/testing/agentic-review.md` — Document branch-coverage thresholds, property-equivalence expectations, and strict anti-sprawl test review rules.
-- [ ] `.agents/bundles/knowledge/domains/framework/distributed-queues-and-email.md` — Update retired `test_queue_backends_and_channels.py` citations to split `test_queue_backends_{sql,resp,shm_memory}.py` and `test_channels.py`.
-- [ ] `.agents/bundles/knowledge/domains/framework/live-state.md` — Update retired `unit/testing/test_client.py` citations to split `test_client_{http,realtime,di_overrides}.py`.
-- [ ] `.agents/bundles/knowledge/domains/telemetry/logging-tracing-and-genai.md` — Replace retired `test_db_propagation.py` source, link, and footnote with `src/py/tests/unit/telemetry/test_otel.py`.
-- [ ] `.agents/bundles/knowledge/domains/data/database-driver-limitations.md` — Update retired `adapters/{spanner,bigquery}/_doubles.py` prose paths to `src/py/tests/_support/sql_adapters/{spanner,bigquery}.py`.
-- [ ] `AGENTS.md` — Update Quick Verification Commands with `make rs-coverage`, `make ts-coverage`, and updated `make coverage` branch-gate behavior[^agents-md].
+- [x] `.agents/bundles/knowledge/testing/polyglot-test-matrix.md` — Document sync/async `mode` parametrization, `AdapterContractCase`, monolith layout, `hypothesis`/`proptest` equivalence tests, and Python/Rust/TS coverage thresholds.
+- [x] `.agents/bundles/knowledge/workflow.md` — Document `make coverage` branch/parallel combine workflow, `make rs-coverage`, `make ts-coverage`, and SQLSpec microbenchmark gate.
+- [x] `.agents/bundles/knowledge/testing/agentic-review.md` — Document branch-coverage thresholds, property-equivalence expectations, and strict anti-sprawl test review rules.
+- [x] `.agents/bundles/knowledge/domains/framework/distributed-queues-and-email.md` — Update retired `test_queue_backends_and_channels.py` citations to split `test_queue_backends_{sql,resp,shm_memory}.py` and `test_channels.py`.
+- [x] `.agents/bundles/knowledge/domains/framework/live-state.md` — Update retired `unit/testing/test_client.py` citations to split `test_client_{http,realtime,di_overrides}.py`.
+- [x] `.agents/bundles/knowledge/domains/telemetry/logging-tracing-and-genai.md` — Replace retired `test_db_propagation.py` source, link, and footnote with `src/py/tests/unit/telemetry/test_otel.py`.
+- [x] `.agents/bundles/knowledge/domains/data/database-driver-limitations.md` — Update retired `adapters/{spanner,bigquery}/_doubles.py` prose paths to `src/py/tests/_support/sql_adapters/{spanner,bigquery}.py`.
+- [x] `AGENTS.md` — Update Quick Verification Commands with `make rs-coverage`, `make ts-coverage`, and updated `make coverage` branch-gate behavior[^agents-md].
 
 ## 4. Requirement-to-Task Traceability Matrix
 
@@ -195,17 +195,17 @@ Tracking `[0/8 files documented]` (executed in `ch04:t11`):
 
 ## 5. Implementation Plan
 
-- [ ] `ch04:t01` — Add shared sync/async `mode` fixture (re-exporting canonical `tests._support.{settle,enter_context}`) and parametrize core SQLSpec suites (`tasks/t01-sqlspec-sync-async-mode-fixture.md`)
-- [ ] `ch04:t02` — Fold 6 `*_events.py` files and 12-adapter repeated invariants into `AdapterContractCase` (`tasks/t02-sqlspec-adapter-contract-matrix.md`)
-- [ ] `ch04:t03` — Split framework queue/channel (3 domain queue files + existing `test_channels.py` + `ci-full.yml`), testing client, and FastAPI/Litestar ASGI monoliths (`tasks/t03-split-framework-testing-asgi-monoliths.md`)
-- [ ] `ch04:t04` — Split Oracle driver (`core`, `leases_and_pool`, `sessionless_and_context`), SQLAlchemy dialect, cloud-auth, and DB-API monoliths (`tasks/t04-split-db-sqlalchemy-monoliths.md`)
-- [ ] `ch04:t05` — Absorb all 34 verified tiny 1–3 test unit files into owning domain modules (`tasks/t05-consolidate-tiny-unit-test-files.md`)
-- [ ] `ch04:t06` — Add `vitest.config.ts`, `@vitest/coverage-v8` line/branch gate, and `biome.json` `!**/coverage` ignore for `@vertebra/client` (`tasks/t06-ts-vitest-coverage-config.md`)
-- [ ] `ch04:t07` — Close low-coverage branch blind spots in `build/` (`spa`, `packaging/standalone`, `_orchestrator`, `codegen/watch`) and `sqlspec` (`tasks/t07-close-build-and-sqlspec-blind-spots.md`)
-- [ ] `ch04:t08` — Close low-coverage branch blind spots in `mcp/proxy.py`, `queues/backends/`, `postgres/arrow.py`, broker transport, and Rust `ShmRegion` `/tmp/vtb-*` fallback (`tasks/t08-close-mcp-queues-arrow-shm-blind-spots.md`)
-- [ ] `ch04:t09` — Add `hypothesis` dependency + `uv.lock`, `hypothesis`/`proptest` equivalence tests, and SQLSpec microbenchmark gate (`tasks/t09-property-equivalence-and-sqlspec-microbench.md`)
-- [ ] `ch04:t10` — Enable Python branch/parallel coverage thresholds, `make rs-coverage`, `make ts-coverage`, and CI gates (`tasks/t10-polyglot-coverage-gates-and-ci.md`)
-- [ ] `ch04:t11` — Sync 8 OKF knowledge chapters and `AGENTS.md` (`tasks/t11-sync-testing-okf-knowledge-and-agents-md.md`)
+- [x] [fe3a6a4b] `ch04:t01` — Add shared sync/async `mode` fixture (re-exporting canonical `tests._support.{settle,enter_context}`) and parametrize core SQLSpec suites (`tasks/t01-sqlspec-sync-async-mode-fixture.md`)
+- [x] [8e2fc33f] `ch04:t02` — Fold 6 `*_events.py` files and 12-adapter repeated invariants into `AdapterContractCase` (`tasks/t02-sqlspec-adapter-contract-matrix.md`)
+- [x] [c9c2a6eb] `ch04:t03` — Split framework queue/channel (3 domain queue files + existing `test_channels.py` + `ci-full.yml`), testing client, and FastAPI/Litestar ASGI monoliths (`tasks/t03-split-framework-testing-asgi-monoliths.md`)
+- [x] [5ed348c9] `ch04:t04` — Split Oracle driver (`core`, `leases_and_pool`, `sessionless_and_context`), SQLAlchemy dialect, cloud-auth, and DB-API monoliths (`tasks/t04-split-db-sqlalchemy-monoliths.md`)
+- [x] [99374ad5] `ch04:t05` — Absorb all 34 verified tiny 1–3 test unit files into owning domain modules (`tasks/t05-consolidate-tiny-unit-test-files.md`)
+- [x] [1df9a430] `ch04:t06` — Add `vitest.config.ts`, `@vitest/coverage-v8` line/branch gate, and `biome.json` `!**/coverage` ignore for `@vertebra/client` (`tasks/t06-ts-vitest-coverage-config.md`)
+- [x] [7c062f16] `ch04:t07` — Close low-coverage branch blind spots in `build/` (`spa`, `packaging/standalone`, `_orchestrator`, `codegen/watch`) and `sqlspec` (`tasks/t07-close-build-and-sqlspec-blind-spots.md`)
+- [x] [4372fbb6] `ch04:t08` — Close low-coverage branch blind spots in `mcp/proxy.py`, `queues/backends/`, `postgres/arrow.py`, broker transport, and Rust `ShmRegion` `/tmp/vtb-*` fallback (`tasks/t08-close-mcp-queues-arrow-shm-blind-spots.md`)
+- [x] [6f61ecd5] `ch04:t09` — Add `hypothesis` dependency + `uv.lock`, `hypothesis`/`proptest` equivalence tests, and SQLSpec microbenchmark gate (`tasks/t09-property-equivalence-and-sqlspec-microbench.md`)
+- [x] [1116d931] `ch04:t10` — Enable Python branch/parallel coverage thresholds, `make rs-coverage`, `make ts-coverage`, and CI gates (`tasks/t10-polyglot-coverage-gates-and-ci.md`)
+- [x] [0dc8feb7] `ch04:t11` — Sync 8 OKF knowledge chapters and `AGENTS.md` (`tasks/t11-sync-testing-okf-knowledge-and-agents-md.md`)
 
 ### Fast Chapter Gate (`< 60s`)
 
@@ -218,9 +218,9 @@ uv run --no-sync ruff check src/py/tests/unit/extensions/sqlspec tools/scripts/c
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `planned` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`).
-- **Remaining tasks**: All 11 tasks (`ch04:t01`–`ch04:t11`) are `pending`.
-- **Concurrency summary**: Six independent tasks (`t01`, `t03`, `t04`, `t06`, `t08`, `t09`) can execute immediately once `ch01` and `ch02` finish, followed by `t02`, parallel `t05` + `t07`, `t10` (also waiting on `ch03:t06`), and `t11` (waiting on `ch03:t06` and `t10`).
+- **State**: `active` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`, `last_verified_checkpoint: 0dc8feb7`).
+- **Remaining tasks**: None — all 11 tasks (`ch04:t01`–`ch04:t11`) are `completed` and awaiting independent chapter review.
+- **Documentation**: `[8/8 files documented]` synced in `0dc8feb7`.
 
 [^root-spec]: `../../spec.md`
 [^test-audit]: `../../research/polyglot-test-suite-overhaul_20261219.md`

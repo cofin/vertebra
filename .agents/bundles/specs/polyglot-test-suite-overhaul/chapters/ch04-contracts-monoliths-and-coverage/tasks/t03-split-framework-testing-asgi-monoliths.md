@@ -5,7 +5,7 @@ chapter_id: ch04-contracts-monoliths-and-coverage
 title: "Split framework queue, testing client, and ASGI extension monoliths"
 description: "Merge the single channel-backend wiring test into existing test_channels.py, split the 63 queue-backend tests into three domain modules under 1,500 LOC, update ci-full.yml Windows queue paths, split unit/testing/test_client.py, and extract shared ASGI extension contracts."
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: characterization
 worksheet_format: compact
@@ -46,7 +46,12 @@ tests:
 estimated_loc: 1200
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: c9c2a6eb
+last_verified_at: "2026-12-20T01:51:00Z"
+last_verified_commit: c9c2a6eb
+verification_evidence: "ruff check, mypy 14 files clean, ci-full.yml YAML OK, pytest -n auto 639 passed"
+claimed_by: null
+claimed_at: null
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:50:00Z"
