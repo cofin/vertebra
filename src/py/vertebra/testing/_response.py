@@ -19,7 +19,7 @@ __all__ = (
 class ResponseHeaders(Mapping[str, str]):
     """Case-insensitive immutable view over HTTP response headers preserving multi-value entries."""
 
-    __slots__ = ("_lookup", "_pairs")
+    __slots__ = ("_grouped", "_lookup", "_pairs")
 
     def __init__(self, pairs: Sequence[tuple[str, str]] = ()) -> None:
         """Build a case-insensitive header view from ordered ``(name, value)`` pairs."""
@@ -27,8 +27,9 @@ class ResponseHeaders(Mapping[str, str]):
         grouped: dict[str, list[str]] = {}
         for name, value in self._pairs:
             grouped.setdefault(name.lower(), []).append(value)
+        self._grouped: dict[str, tuple[str, ...]] = {name: tuple(values) for name, values in grouped.items()}
         self._lookup: dict[str, str] = {
-            name: values[0] if len(values) == 1 else ", ".join(values) for name, values in grouped.items()
+            name: values[0] if len(values) == 1 else ", ".join(values) for name, values in self._grouped.items()
         }
 
     def __getitem__(self, key: str) -> str:
@@ -53,8 +54,7 @@ class ResponseHeaders(Mapping[str, str]):
 
     def get_all(self, name: str) -> list[str]:
         """Return every header value matching ``name`` (case-insensitive) in wire order."""
-        target = name.lower()
-        return [value for key, value in self._pairs if key.lower() == target]
+        return list(self._grouped.get(name.lower(), ()))
 
 
 class TestResponse:

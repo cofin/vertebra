@@ -434,3 +434,108 @@ def test_parameterized_websocket_mount_resolution(
         else:
             with client.websocket_connect(request_path) as ws:
                 assert ws.receive_json() == expected_scope
+
+
+def test_websocket_router_and_mount_routers_cached_across_handshakes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify WebSocket and mount PyO3 ``Router`` and ``ProxyHeadersMiddleware`` are cached across handshakes."""
+    import vertebra.testing._common as common_mod
+    import vertebra.testing._mounts as mounts_mod
+    import vertebra.testing._websocket as ws_mod
+    from vertebra.framework.middleware.builtin import ProxyHeadersConfig, ProxyHeadersMiddleware
+
+    async def leaf_asgi_ws(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] == "lifespan":
+            return
+        await receive()
+        await send({"type": "websocket.accept"})
+        await send(
+            {
+                "type": "websocket.send",
+                "text": (
+                    f'{{"root_path":"{scope["root_path"]}",'
+                    f'"path":"{scope["path"]}",'
+                    f'"tenant":"{scope["path_params"]["tenant_id"]}",'
+                    f'"channel":"{scope["path_params"]["channel"]}"}}'
+                ),
+            }
+        )
+
+    nested_app = Vertebra()
+
+    @nested_app.websocket("/rooms/{room_id:int}")
+    async def room_ws(socket: WebSocket, room_id: int) -> None:
+        await socket.accept()
+        await socket.send_json(
+            {
+                "root_path": socket.scope["root_path"],
+                "path": socket.scope["path"],
+                "room_id": room_id,
+                "tenant_id": socket.scope["path_params"]["tenant_id"],
+            }
+        )
+
+    nested_app.mount("/live/{channel}", leaf_asgi_ws, protocol="asgi")
+
+    root_app = Vertebra(proxy_headers_config=ProxyHeadersConfig(trusted_hosts=["127.0.0.1"]))
+    root_app.mount("/tenants/{tenant_id:int}", nested_app)
+
+    router_allocations = 0
+    orig_router = ws_mod.Router
+
+    def _counting_router() -> Any:
+        nonlocal router_allocations
+        router_allocations += 1
+        return orig_router()
+
+    proxy_mw_allocations = 0
+
+    def _counting_proxy_mw(config: Any) -> ProxyHeadersMiddleware:
+        nonlocal proxy_mw_allocations
+        proxy_mw_allocations += 1
+        return ProxyHeadersMiddleware(config)
+
+    with SyncTestClient(root_app) as client:
+        monkeypatch.setattr(ws_mod, "Router", _counting_router)
+        monkeypatch.setattr(mounts_mod, "Router", _counting_router)
+        monkeypatch.setattr(common_mod, "ProxyHeadersMiddleware", _counting_proxy_mw)
+
+        for idx in range(1, 11):
+            with client.websocket_connect(f"/tenants/{idx}/rooms/{idx * 10}") as ws:
+                assert ws.receive_json() == {
+                    "root_path": f"/tenants/{idx}",
+                    "path": f"/rooms/{idx * 10}",
+                    "room_id": idx * 10,
+                    "tenant_id": str(idx),
+                }
+            with client.websocket_connect(f"/tenants/{idx}/live/ch-{idx}/stream") as ws:
+                assert ws.receive_json() == {
+                    "root_path": f"/tenants/{idx}/live/ch-{idx}",
+                    "path": "/stream",
+                    "tenant": str(idx),
+                    "channel": f"ch-{idx}",
+                }
+
+        assert router_allocations == 0
+        assert proxy_mw_allocations == 1
+
+
+def test_dynamic_websocket_route_registration_invalidates_cached_routers() -> None:
+    """Verify registering a new WebSocket route after initial handshakes invalidates cached WS routers."""
+    app = Vertebra()
+
+    @app.websocket("/first")
+    async def first_ws(socket: WebSocket) -> None:
+        await socket.accept()
+        await socket.send_text("first")
+
+    with SyncTestClient(app) as client:
+        with client.websocket_connect("/first") as ws:
+            assert ws.receive_text() == "first"
+
+        @app.websocket("/second")
+        async def second_ws(socket: WebSocket) -> None:
+            await socket.accept()
+            await socket.send_text("second")
+
+        with client.websocket_connect("/second") as ws:
+            assert ws.receive_text() == "second"

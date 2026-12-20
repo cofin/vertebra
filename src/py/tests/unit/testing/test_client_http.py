@@ -1369,3 +1369,108 @@ async def test_client_encodes_multipart_files_and_form_data(
 
         with pytest.raises(ValueError, match="Cannot combine 'files' with 'content' or 'json'"):
             await client.post("/upload-file", json={"a": 1}, files={"file": b"x"})
+
+
+class _SpyRouter:
+    """Thin proxy counting calls to PyO3 ``Router.resolve``."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.calls: list[tuple[str, str]] = []
+
+    def resolve(self, method: str, path: str) -> Any:
+        self.calls.append((method, path))
+        return self._inner.resolve(method, path)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_single_radix_lookup_through_middleware_and_rewrite_fallback(mode: Literal["sync", "async"]) -> None:
+    """Verify TestClient resolves the PyO3 Router once through middleware unless method or path is rewritten."""
+
+    @get("/original")
+    def original() -> dict[str, str]:
+        return {"route": "original"}
+
+    @get("/rewritten")
+    def rewritten() -> dict[str, str]:
+        return {"route": "rewritten"}
+
+    @post("/original")
+    def original_post() -> dict[str, str]:
+        return {"route": "original-post"}
+
+    async def passthrough_mw(request: Request, next_handler: Any) -> Any:
+        response = await next_handler(request)
+        response.append_header("x-mw", "seen")
+        return response
+
+    app = Vertebra(route_handlers=[original, rewritten, original_post], middleware=[passthrough_mw])
+    async with _UnifiedClient(mode, app) as client:
+        spy = _SpyRouter(client._client._router)
+        client._client._router = spy
+        res = await client.get("/original")
+        assert res.status_code == 200
+        assert res.json() == {"route": "original"}
+        assert res.headers["x-mw"] == "seen"
+        assert spy.calls == [("GET", "/original")]
+
+    async def rewrite_path_mw(request: Request, next_handler: Any) -> Any:
+        if request.path == "/original":
+            rewritten_req = Request.from_parts(
+                request.method,
+                "/rewritten",
+                request_id=request.request_id,
+                headers=request.headers.items(),
+            )
+            return await next_handler(rewritten_req)
+        return await next_handler(request)
+
+    app_rewrite_path = Vertebra(route_handlers=[original, rewritten], middleware=[rewrite_path_mw])
+    async with _UnifiedClient(mode, app_rewrite_path) as client:
+        spy = _SpyRouter(client._client._router)
+        client._client._router = spy
+        res = await client.get("/original")
+        assert res.status_code == 200
+        assert res.json() == {"route": "rewritten"}
+        assert spy.calls == [("GET", "/original"), ("GET", "/rewritten")]
+
+    async def rewrite_method_mw(request: Request, next_handler: Any) -> Any:
+        if request.method == "GET":
+            rewritten_req = Request.from_parts(
+                "POST",
+                request.raw_path.decode(),
+                request_id=request.request_id,
+                headers=request.headers.items(),
+            )
+            return await next_handler(rewritten_req)
+        return await next_handler(request)
+
+    app_rewrite_method = Vertebra(route_handlers=[original, original_post], middleware=[rewrite_method_mw])
+    async with _UnifiedClient(mode, app_rewrite_method) as client:
+        spy = _SpyRouter(client._client._router)
+        client._client._router = spy
+        res = await client.get("/original")
+        assert res.status_code == 200
+        assert res.json() == {"route": "original-post"}
+        assert spy.calls == [("GET", "/original"), ("POST", "/original")]
+
+
+def test_response_headers_get_all_o1_indexed_copy() -> None:
+    """Verify ``ResponseHeaders.get_all`` uses O(1) ``_grouped`` lookup and returns a fresh mutable list copy."""
+    from vertebra.testing._response import ResponseHeaders
+
+    pairs: list[tuple[str, str]] = [(f"X-Custom-{idx}", f"val-{idx}") for idx in range(47)]
+    pairs.insert(5, ("Set-Cookie", "a=1; Path=/"))
+    pairs.insert(20, ("set-cookie", "b=2; Path=/"))
+    pairs.insert(40, ("SET-COOKIE", "c=3; Path=/"))
+
+    headers = ResponseHeaders(pairs)
+    assert headers._grouped["set-cookie"] == ("a=1; Path=/", "b=2; Path=/", "c=3; Path=/")
+
+    first = headers.get_all("SET-COOKIE")
+    assert first == ["a=1; Path=/", "b=2; Path=/", "c=3; Path=/"]
+
+    first.append("mutated=1")
+    first.clear()
+    assert headers.get_all("set-cookie") == ["a=1; Path=/", "b=2; Path=/", "c=3; Path=/"]
+    assert headers.get_all("x-missing") == []

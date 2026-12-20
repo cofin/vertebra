@@ -2,22 +2,23 @@
 
 import asyncio
 import contextlib
-from collections.abc import Coroutine, Iterator, Mapping, Sequence
+from collections.abc import Coroutine, Generator, Mapping, Sequence
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, Unpack
 
-from vertebra.testing._capture import _max_unread_frames
 from vertebra.testing._common import (
     _BaseTestClient,
     _BodyContentInput,
+    _BodyRequestOptions,
     _CookiesInput,
     _FilesInput,
     _FormDataInput,
     _HeadersInput,
     _QueryParamsInput,
+    _ReadRequestOptions,
 )
 from vertebra.testing._response import TestResponse
-from vertebra.testing._websocket import AsyncWebSocketTestSession, SyncWebSocketTestSession
+from vertebra.testing._websocket import SyncWebSocketTestSession
 from vertebra.utils.concurrency import create_runner, run_async
 
 if TYPE_CHECKING:
@@ -180,176 +181,37 @@ class SyncTestClient(_BaseTestClient):
             netloc=netloc,
         )
 
-    def get(
-        self,
-        url: str,
-        *,
-        params: "_QueryParamsInput" = None,
-        headers: "_HeadersInput" = None,
-        cookies: "_CookiesInput" = None,
-        client: tuple[str, int] | None = None,
-    ) -> TestResponse:
+    def get(self, url: str, **kwargs: Unpack[_ReadRequestOptions]) -> TestResponse:
         """Send an HTTP ``GET`` request."""
-        return self.request("GET", url, params=params, headers=headers, cookies=cookies, client=client)
+        return self.request("GET", url, **kwargs)
 
-    def post(
-        self,
-        url: str,
-        *,
-        params: "_QueryParamsInput" = None,
-        headers: "_HeadersInput" = None,
-        cookies: "_CookiesInput" = None,
-        content: "_BodyContentInput" = None,
-        data: "_FormDataInput" = None,
-        json: Any = None,
-        files: "_FilesInput" = None,
-        client: tuple[str, int] | None = None,
-    ) -> TestResponse:
+    def post(self, url: str, **kwargs: Unpack[_BodyRequestOptions]) -> TestResponse:
         """Send an HTTP ``POST`` request."""
-        return self.request(
-            "POST",
-            url,
-            params=params,
-            headers=headers,
-            cookies=cookies,
-            content=content,
-            data=data,
-            json=json,
-            files=files,
-            client=client,
-        )
+        return self.request("POST", url, **kwargs)
 
-    def put(
-        self,
-        url: str,
-        *,
-        params: "_QueryParamsInput" = None,
-        headers: "_HeadersInput" = None,
-        cookies: "_CookiesInput" = None,
-        content: "_BodyContentInput" = None,
-        data: "_FormDataInput" = None,
-        json: Any = None,
-        files: "_FilesInput" = None,
-        client: tuple[str, int] | None = None,
-    ) -> TestResponse:
+    def put(self, url: str, **kwargs: Unpack[_BodyRequestOptions]) -> TestResponse:
         """Send an HTTP ``PUT`` request."""
-        return self.request(
-            "PUT",
-            url,
-            params=params,
-            headers=headers,
-            cookies=cookies,
-            content=content,
-            data=data,
-            json=json,
-            files=files,
-            client=client,
-        )
+        return self.request("PUT", url, **kwargs)
 
-    def patch(
-        self,
-        url: str,
-        *,
-        params: "_QueryParamsInput" = None,
-        headers: "_HeadersInput" = None,
-        cookies: "_CookiesInput" = None,
-        content: "_BodyContentInput" = None,
-        data: "_FormDataInput" = None,
-        json: Any = None,
-        files: "_FilesInput" = None,
-        client: tuple[str, int] | None = None,
-    ) -> TestResponse:
+    def patch(self, url: str, **kwargs: Unpack[_BodyRequestOptions]) -> TestResponse:
         """Send an HTTP ``PATCH`` request."""
-        return self.request(
-            "PATCH",
-            url,
-            params=params,
-            headers=headers,
-            cookies=cookies,
-            content=content,
-            data=data,
-            json=json,
-            files=files,
-            client=client,
-        )
+        return self.request("PATCH", url, **kwargs)
 
-    def delete(
-        self,
-        url: str,
-        *,
-        params: "_QueryParamsInput" = None,
-        headers: "_HeadersInput" = None,
-        cookies: "_CookiesInput" = None,
-        content: "_BodyContentInput" = None,
-        data: "_FormDataInput" = None,
-        json: Any = None,
-        files: "_FilesInput" = None,
-        client: tuple[str, int] | None = None,
-    ) -> TestResponse:
+    def delete(self, url: str, **kwargs: Unpack[_BodyRequestOptions]) -> TestResponse:
         """Send an HTTP ``DELETE`` request."""
-        return self.request(
-            "DELETE",
-            url,
-            params=params,
-            headers=headers,
-            cookies=cookies,
-            content=content,
-            data=data,
-            json=json,
-            files=files,
-            client=client,
-        )
+        return self.request("DELETE", url, **kwargs)
 
-    def head(
-        self,
-        url: str,
-        *,
-        params: "_QueryParamsInput" = None,
-        headers: "_HeadersInput" = None,
-        cookies: "_CookiesInput" = None,
-        client: tuple[str, int] | None = None,
-    ) -> TestResponse:
+    def head(self, url: str, **kwargs: Unpack[_ReadRequestOptions]) -> TestResponse:
         """Send an HTTP ``HEAD`` request."""
-        return self.request("HEAD", url, params=params, headers=headers, cookies=cookies, client=client)
+        return self.request("HEAD", url, **kwargs)
 
-    def options(
-        self,
-        url: str,
-        *,
-        params: "_QueryParamsInput" = None,
-        headers: "_HeadersInput" = None,
-        cookies: "_CookiesInput" = None,
-        client: tuple[str, int] | None = None,
-    ) -> TestResponse:
+    def options(self, url: str, **kwargs: Unpack[_ReadRequestOptions]) -> TestResponse:
         """Send an HTTP ``OPTIONS`` request."""
-        return self.request("OPTIONS", url, params=params, headers=headers, cookies=cookies, client=client)
+        return self.request("OPTIONS", url, **kwargs)
 
-    def query(
-        self,
-        url: str,
-        *,
-        params: "_QueryParamsInput" = None,
-        headers: "_HeadersInput" = None,
-        cookies: "_CookiesInput" = None,
-        content: "_BodyContentInput" = None,
-        data: "_FormDataInput" = None,
-        json: Any = None,
-        files: "_FilesInput" = None,
-        client: tuple[str, int] | None = None,
-    ) -> TestResponse:
+    def query(self, url: str, **kwargs: Unpack[_BodyRequestOptions]) -> TestResponse:
         """Send an HTTP ``QUERY`` request."""
-        return self.request(
-            "QUERY",
-            url,
-            params=params,
-            headers=headers,
-            cookies=cookies,
-            content=content,
-            data=data,
-            json=json,
-            files=files,
-            client=client,
-        )
+        return self.request("QUERY", url, **kwargs)
 
     @contextlib.contextmanager
     def websocket_connect(
@@ -363,7 +225,7 @@ class SyncTestClient(_BaseTestClient):
         client: tuple[str, int] | None = None,
         extensions: Mapping[str, Mapping[str, Any]] | None = None,
         handshake_timeout: float | None = 5.0,
-    ) -> Iterator[SyncWebSocketTestSession]:
+    ) -> Generator[SyncWebSocketTestSession]:
         """Open a synchronous in-process WebSocket session against a native route or a mounted ASGI or RSGI application.
 
         Args:
@@ -403,7 +265,7 @@ class SyncTestClient(_BaseTestClient):
         else:
             msg = "Cannot open synchronous WebSocket session inside a running event loop; use AsyncTestClient instead"
             raise RuntimeError(msg)
-        target, scope = self._prepare_websocket_target(
+        async_session = self._build_websocket_session(
             url,
             subprotocols=subprotocols,
             params=params,
@@ -411,6 +273,7 @@ class SyncTestClient(_BaseTestClient):
             cookies=cookies,
             client=client,
             extensions=extensions,
+            handshake_timeout=handshake_timeout,
         )
         temp_runner: asyncio.Runner | None = None
         runner = self._runner
@@ -419,14 +282,6 @@ class SyncTestClient(_BaseTestClient):
             temp_runner.__enter__()
             runner = temp_runner
         try:
-            async_session = AsyncWebSocketTestSession(
-                target,
-                scope,
-                cookie_jar=self._cookies,
-                raise_server_exceptions=self._raise_server_exceptions,
-                handshake_timeout=handshake_timeout,
-                max_unread_frames=_max_unread_frames(target),
-            )
             runner.run(async_session.connect())
             sync_session = SyncWebSocketTestSession(async_session, runner)
             caller_failed = False

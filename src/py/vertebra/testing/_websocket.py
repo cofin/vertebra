@@ -3,7 +3,7 @@
 import asyncio
 import contextlib
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal, NoReturn
 
 import msgspec
 
@@ -13,6 +13,7 @@ from vertebra.framework.routing.router import ParamSpec, _coerce_param
 from vertebra.server.dispatch.websocket import WebSocketRouteMatch, WebSocketRouter
 from vertebra.testing._mounts import (
     CompiledTestMount,
+    _build_mount_router,
     _normalize_request_path,
     _split_matched_prefix,
     parse_server_tuple,
@@ -139,6 +140,8 @@ def _coerce_websocket_params(
 def _resolve_entry_root_prefix(
     root_path_template: str,
     normalized_path: str,
+    *,
+    router: Router | None = None,
 ) -> tuple[str, str, dict[str, str]] | None:
     """Resolve concrete ``(root_path, stripped_path, mount_params)`` for a WebSocket route entry."""
     if not root_path_template:
@@ -146,8 +149,10 @@ def _resolve_entry_root_prefix(
     if "{" not in root_path_template:
         stripped = normalized_path[len(root_path_template) :] or "/"
         return root_path_template, stripped, {}
-    mount_router = Router()
-    mount_router.add_mount(root_path_template, 0)
+    mount_router = router
+    if mount_router is None:
+        mount_router = Router()
+        mount_router.add_mount(root_path_template, 0)
     prefix_match = mount_router.resolve("GET", normalized_path)
     if prefix_match.kind != "found" or not prefix_match.is_mount:
         return None
@@ -160,14 +165,14 @@ def _resolve_websocket_mount_recursive(
     path: str,
     parent_root_path: str,
     parent_params: Mapping[str, str],
+    *,
+    router: Router | None = None,
 ) -> WebSocketMountMatch | None:
     """Walk precompiled mounts via PyO3 ``Router`` to locate a leaf ASGI or RSGI WebSocket target."""
     if not mounts:
         return None
-    router = Router()
-    for mount_idx, mount in enumerate(mounts):
-        router.add_mount(mount.prefix or "/", mount_idx)
-    match = router.resolve("GET", path)
+    active_router = router if router is not None else _build_mount_router(mounts)
+    match = active_router.resolve("GET", path)
     if match.kind != "found" or not match.is_mount or match.mount_index is None:
         return None
     mount = mounts[match.mount_index]
@@ -182,32 +187,44 @@ def _resolve_websocket_mount_recursive(
             stripped_path=stripped,
             path_params=merged_params,
         )
-    if mount.protocol == "vertebra":
-        if not mount.children:
-            return None
-        return _resolve_websocket_mount_recursive(mount.children, stripped, full_root_path, merged_params)
+    if mount.protocol == "vertebra" and mount.children:
+        return _resolve_websocket_mount_recursive(
+            mount.children,
+            stripped,
+            full_root_path,
+            merged_params,
+            router=mount.child_router,
+        )
     return None
 
 
 class WebSocketTestRouter:
     """PyO3 ``Router``-backed WebSocket route and mount resolver for test clients."""
 
-    __slots__ = ("_entries", "_mounts", "_router")
+    __slots__ = ("_entries", "_mount_router", "_mounts", "_root_prefix_routers", "_router")
 
     def __init__(
         self,
         ws_router: WebSocketRouter,
         mounts: Sequence[CompiledTestMount],
     ) -> None:
-        """Compile native WebSocket routes and top-level mounts into one PyO3 ``Router``."""
+        """Compile native WebSocket routes and top-level mounts into cached PyO3 ``Router`` instances."""
         self._entries = ws_router._entries
         self._mounts = tuple(mounts)
         router = Router()
+        root_prefix_routers: dict[str, Router] = {}
         for entry_idx, entry in enumerate(self._entries):
             router.add_route("GET", entry.full_path, entry_idx)
+            root_template = entry.root_path
+            if root_template and "{" in root_template and root_template not in root_prefix_routers:
+                prefix_router = Router()
+                prefix_router.add_mount(root_template, 0)
+                root_prefix_routers[root_template] = prefix_router
         for mount_idx, mount in enumerate(self._mounts):
             router.add_mount(mount.prefix or "/", mount_idx)
         self._router: Router = router
+        self._mount_router: Router | None = _build_mount_router(self._mounts) if self._mounts else None
+        self._root_prefix_routers: dict[str, Router] = root_prefix_routers
 
     def resolve(self, raw_path: str) -> WebSocketResolvedRoute | WebSocketMountMatch | None:
         """Resolve ``raw_path`` against native WebSocket routes and mounted ASGI or RSGI targets."""
@@ -218,7 +235,11 @@ class WebSocketTestRouter:
         if not match.is_mount and match.handler_id is not None:
             entry = self._entries[match.handler_id]
             raw_params = dict(match.params)
-            root_info = _resolve_entry_root_prefix(entry.root_path, normalized)
+            root_info = _resolve_entry_root_prefix(
+                entry.root_path,
+                normalized,
+                router=self._root_prefix_routers.get(entry.root_path),
+            )
             if root_info is not None:
                 concrete_root, stripped, mount_params = root_info
                 typed_params = _coerce_websocket_params(entry.route.segments, raw_params)
@@ -228,7 +249,7 @@ class WebSocketTestRouter:
                         root_path=concrete_root,
                         mount_params=mount_params,
                     )
-            return _resolve_websocket_mount_recursive(self._mounts, raw_path, "", {})
+            return _resolve_websocket_mount_recursive(self._mounts, raw_path, "", {}, router=self._mount_router)
         if match.is_mount and match.mount_index is not None:
             mount = self._mounts[match.mount_index]
             concrete_prefix, stripped = _split_matched_prefix(normalized, match.matched_prefix_len or 0)
@@ -240,10 +261,14 @@ class WebSocketTestRouter:
                     stripped_path=stripped,
                     path_params=mount_params,
                 )
-            if mount.protocol == "vertebra":
-                if not mount.children:
-                    return None
-                return _resolve_websocket_mount_recursive(mount.children, stripped, concrete_prefix, mount_params)
+            if mount.protocol == "vertebra" and mount.children:
+                return _resolve_websocket_mount_recursive(
+                    mount.children,
+                    stripped,
+                    concrete_prefix,
+                    mount_params,
+                    router=mount.child_router,
+                )
         return None
 
 
@@ -469,37 +494,24 @@ class AsyncWebSocketTestSession:
             raise WebSocketDisconnect(code=outcome.close_code, reason=outcome.close_reason)
 
         self._closed = True
-        self._server_exception_raised = True
-        if self._raise_server_exceptions and self._server_exception is not None:
-            raise self._server_exception
-        self._close_code = 1011
-        self._close_reason = "Internal Server Error"
-        if "websocket.http.response" in (self._scope.get("extensions") or {}):
-            raise WebSocketDenialError(
-                500,
-                body=b"Internal Server Error",
-                code=1011,
-                reason="Internal Server Error",
-            )
-        raise WebSocketDisconnect(code=1011, reason="Internal Server Error")
+        self._raise_server_error(allow_http_denial="websocket.http.response" in (self._scope.get("extensions") or {}))
+
+    async def _send_frame(self, payload: dict[str, Any]) -> None:
+        """Validate open state and enqueue one outbound client WebSocket frame."""
+        self._ensure_open_for_send()
+        incoming = self._incoming
+        if incoming is None:
+            msg = "WebSocket session is not connected"
+            raise RuntimeError(msg)
+        await incoming.put(payload)
 
     async def send_text(self, data: str) -> None:
         """Send a UTF-8 text frame to the mounted ASGI WebSocket application."""
-        self._ensure_open_for_send()
-        incoming = self._incoming
-        if incoming is None:
-            msg = "WebSocket session is not connected"
-            raise RuntimeError(msg)
-        await incoming.put({"type": "websocket.receive", "text": data})
+        await self._send_frame({"type": "websocket.receive", "text": data})
 
     async def send_bytes(self, data: bytes) -> None:
         """Send a binary frame to the mounted ASGI WebSocket application."""
-        self._ensure_open_for_send()
-        incoming = self._incoming
-        if incoming is None:
-            msg = "WebSocket session is not connected"
-            raise RuntimeError(msg)
-        await incoming.put({"type": "websocket.receive", "bytes": bytes(data)})
+        await self._send_frame({"type": "websocket.receive", "bytes": bytes(data)})
 
     async def send_json(self, data: Any) -> None:
         """Encode ``data`` via centralized ``encode_json`` and send it as a text frame."""
@@ -563,25 +575,37 @@ class AsyncWebSocketTestSession:
                 await self._incoming.put(disconnect_event)
         await self._finish_task()
 
+    def _raise_server_error(self, *, allow_http_denial: bool = False) -> NoReturn:
+        """Propagate the recorded server exception or raise a 1011 disconnect/denial error."""
+        self._server_exception_raised = True
+        if self._raise_server_exceptions and self._server_exception is not None:
+            raise self._server_exception
+        self._close_code = 1011
+        self._close_reason = "Internal Server Error"
+        if allow_http_denial:
+            raise WebSocketDenialError(500, body=b"Internal Server Error", code=1011, reason="Internal Server Error")
+        raise WebSocketDisconnect(code=1011, reason="Internal Server Error")
+
+    def _http_denial_outcome(self) -> _HandshakeOutcome:
+        """Build an ``http_denial`` handshake outcome from buffered rejection parts."""
+        return _HandshakeOutcome(
+            kind="http_denial",
+            status_code=self._reject_status,
+            headers=self._reject_headers,
+            body=b"".join(self._reject_chunks),
+        )
+
     async def aclose(self, *, suppress_server_error: bool = False) -> None:
         """Close the session cleanly and surface any unraised server exception when appropriate."""
         await self.close(code=1000)
         if not suppress_server_error and self._server_exception is not None and not self._server_exception_raised:
-            self._server_exception_raised = True
-            if self._raise_server_exceptions:
-                raise self._server_exception
-            raise WebSocketDisconnect(code=1011, reason="Internal Server Error")
+            self._raise_server_error()
 
     def _ensure_open_for_send(self) -> None:
         """Verify the session can accept outbound frames or raise the appropriate disconnect/server error."""
         if self._server_exception is not None and not self._server_exception_raised:
-            self._server_exception_raised = True
             self._closed = True
-            if self._raise_server_exceptions:
-                raise self._server_exception
-            self._close_code = 1011
-            self._close_reason = "Internal Server Error"
-            raise WebSocketDisconnect(code=1011, reason="Internal Server Error")
+            self._raise_server_error()
         if self._closed:
             raise WebSocketDisconnect(
                 code=self._close_code if self._close_code is not None else 1000,
@@ -609,12 +633,7 @@ class AsyncWebSocketTestSession:
         if event_type == "_task_done":
             self._closed = True
             if self._server_exception is not None:
-                self._server_exception_raised = True
-                if self._raise_server_exceptions:
-                    raise self._server_exception
-                self._close_code = 1011
-                self._close_reason = "Internal Server Error"
-                raise WebSocketDisconnect(code=1011, reason="Internal Server Error")
+                self._raise_server_error()
             if self._close_code is None:
                 self._close_code = 1000
                 self._close_reason = ""
@@ -692,14 +711,7 @@ class AsyncWebSocketTestSession:
             if not bool(message.get("more_body", False)):
                 self._server_closed = True
                 if handshake is not None and not handshake.done():
-                    handshake.set_result(
-                        _HandshakeOutcome(
-                            kind="http_denial",
-                            status_code=self._reject_status,
-                            headers=self._reject_headers,
-                            body=b"".join(self._reject_chunks),
-                        )
-                    )
+                    handshake.set_result(self._http_denial_outcome())
             return
 
         if msg_type == "websocket.send":
@@ -763,17 +775,11 @@ class AsyncWebSocketTestSession:
         finally:
             self._server_closed = True
             if handshake is not None and not handshake.done():
-                if self._reject_started:
-                    handshake.set_result(
-                        _HandshakeOutcome(
-                            kind="http_denial",
-                            status_code=self._reject_status,
-                            headers=self._reject_headers,
-                            body=b"".join(self._reject_chunks),
-                        )
-                    )
-                else:
-                    handshake.set_result(_HandshakeOutcome(kind="close", close_code=1006, close_reason=""))
+                handshake.set_result(
+                    self._http_denial_outcome()
+                    if self._reject_started
+                    else _HandshakeOutcome(kind="close", close_code=1006, close_reason="")
+                )
             if outgoing is not None:
                 await outgoing.put(_TASK_DONE_EVENT)
 
