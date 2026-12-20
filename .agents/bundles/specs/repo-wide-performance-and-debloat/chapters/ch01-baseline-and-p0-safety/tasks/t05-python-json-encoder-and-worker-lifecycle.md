@@ -5,7 +5,7 @@ chapter_id: ch01-baseline-and-p0-safety
 title: "Fix thread-local JSON encoders, lock-free SIGTERM, and async LameDuck refcounting"
 description: "Isolate custom msgspec.json.Encoder caches per thread for 3.14t safety, remove lock acquisition from Worker.handle_sigterm, and wire async-aware thread-safe refcounting into LameDuckController."
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: regression_tdd
 worksheet_format: compact
@@ -25,7 +25,12 @@ tests:
 estimated_loc: 210
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 87a3da02
+last_verified_at: "2026-12-20T01:32:30Z"
+last_verified_commit: 87a3da02
+verification_evidence: "ruff check/format, mypy 3 files clean, pytest 112 passed"
+claimed_by: null
+claimed_at: null
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:50:00Z"

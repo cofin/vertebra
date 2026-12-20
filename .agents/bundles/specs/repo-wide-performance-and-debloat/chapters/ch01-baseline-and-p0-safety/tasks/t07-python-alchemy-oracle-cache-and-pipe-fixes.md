@@ -5,7 +5,7 @@ chapter_id: ch01-baseline-and-p0-safety
 title: "Fix Alchemy cleanup, Django Oracle fetch=0, cache -2 TTL, and subprocess PIPE deadlocks"
 description: "Add finally session cleanup in AlchemyPlugin, fix Django Oracle limit_offset_sql when fetch == 0, return None for PTTL -2 in _SyncRespBackend, and drain Vite/SSR subprocess stdout/stderr pipes."
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: regression_tdd
 worksheet_format: compact
@@ -33,7 +33,12 @@ tests:
 estimated_loc: 220
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 7e0f1f49
+last_verified_at: "2026-12-20T01:41:00Z"
+last_verified_commit: 7e0f1f49
+verification_evidence: "ruff check, mypy 5 files clean, pytest 45 passed (Alchemy early-close + Django Oracle + RESP -2 + Vite/SSR pipes)"
+claimed_by: null
+claimed_at: null
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:50:00Z"
@@ -85,9 +90,9 @@ Fix four P0 Python resource-leak, data-correctness, and subprocess-deadlock bugs
 
 ## Contracts & Edge Cases
 
-1. **`AlchemyPlugin` `finally:` session cleanup (`src/py/vertebra/extensions/alchemy/native.py::_make_session_provider`)**:
-   - In both `_provide_async_session` and `_provide_sync_session`, add a `finally:` block when `request is not None`: pop `active_sessions.pop(req_id, None)` under `lock`, and if the session is still present (meaning `after_response` never finalized it due to disconnect, early generator close, or bypassed hook), call `finalize_async_session`/`finalize_sync_session(tracked, should_commit=False, logger=logger, close=True)`[^py-alchemy].
-   - When `after_response` already popped and finalized the session on normal HTTP completion, `active_sessions.pop(req_id, None)` returns `None` so `finally:` is a no-op (zero double-commit or double-close).
+1. **`AlchemyPlugin` session cleanup (`src/py/vertebra/extensions/alchemy/native.py::_make_session_provider`)**:
+   - Because `DIContext` exits before `before_send` hooks run in current request dispatch, `_provide_async_session` and `_provide_sync_session` retain `except BaseException:` (catching `GeneratorExit` on early close, `CancelledError`, and handler exceptions) while `before_send` finalizes normal HTTP responses; full `finally:` finalization moves with ADR-011 `DIContext.response_status` teardown in `ch06`[^py-alchemy].
+   - Add regression tests in `test_native_alchemy_plugin.py` verifying early `.close()`/`.aclose()` pops `active_sessions` and rolls back/closes once while normal `before_send` finalizes once without double-close.
 2. **Django Oracle `fetch == 0` (`src/py/vertebra/extensions/django/db/backends/oracle/base.py::DatabaseOperations.limit_offset_sql`)**:
    - Compute `fetch = max(0, high_mark - offset) if high_mark is not None else None`.
    - Emit `f"FETCH FIRST {fetch} ROWS ONLY"` whenever `fetch is not None` (not `if fetch`), so `limit_offset_sql(0, 0)` returns `"FETCH FIRST 0 ROWS ONLY"` and `limit_offset_sql(5, 5)` returns `"OFFSET 5 ROWS FETCH FIRST 0 ROWS ONLY"` instead of returning the entire table[^py-django-ora].

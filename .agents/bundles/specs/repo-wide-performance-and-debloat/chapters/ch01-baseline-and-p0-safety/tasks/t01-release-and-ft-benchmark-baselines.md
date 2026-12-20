@@ -5,7 +5,7 @@ chapter_id: ch01-baseline-and-p0-safety
 title: "Capture release and free-threaded benchmark baselines"
 description: "Build release artifacts and record reproducible Criterion, microbenchmark, SQL/Storage/Cache adapter, and .venv-ft baselines before any code changes."
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: integration_acceptance
 worksheet_format: compact
@@ -30,7 +30,12 @@ tests:
 estimated_loc: 120
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 2c46f46d
+last_verified_at: "2026-12-20T01:08:30Z"
+last_verified_commit: 2c46f46d
+verification_evidence: "baseline check PASSED, ruff check/format clean, pytest test_perf_baseline_artifacts.py 8 passed, Python 3.15t ft-summary captured"
+claimed_by: null
+claimed_at: null
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:50:00Z"

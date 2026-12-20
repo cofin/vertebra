@@ -5,7 +5,7 @@ chapter_id: ch01-baseline-and-p0-safety
 title: "Fix PG driver ContextVar state, RLS cancellation shield, and DatabaseRegistry locks"
 description: "Isolate PostgreSQL driver tx/tenant state in ContextVar, shield AsyncTenantConnectionScope teardown, fix DatabaseRegistry AB-BA deadlock and WeakKeyDictionary loop map, and wire EPERM/:memory: defaults."
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: regression_tdd
 worksheet_format: compact
@@ -29,7 +29,12 @@ tests:
 estimated_loc: 320
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 6c28ee1e
+last_verified_at: "2026-12-20T01:27:30Z"
+last_verified_commit: 6c28ee1e
+verification_evidence: "ruff check, mypy 4 files clean, pytest 177 + 280 passed"
+claimed_by: null
+claimed_at: null
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:50:00Z"

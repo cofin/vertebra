@@ -5,7 +5,7 @@ chapter_id: ch01-baseline-and-p0-safety
 title: "Fix MCP SQLSpec rollback, OAuth refresh burn order, and P0 security flaws"
 description: "Roll back SQLSpec sessions on MCP ToolCallOutput(isError=True) and outputSchema errors, fix OAuthProxy refresh-token burn order, sanitize Mailgun MIME parts, enforce path containment, and enforce address_policy='public'."
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: regression_tdd
 worksheet_format: compact
@@ -41,7 +41,12 @@ tests:
 estimated_loc: 340
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 84abff76
+last_verified_at: "2026-12-20T01:41:30Z"
+last_verified_commit: 84abff76
+verification_evidence: "ruff check 16 files, mypy 8 prod files clean, pytest 339 + 51 passed"
+claimed_by: null
+claimed_at: null
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:50:00Z"

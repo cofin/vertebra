@@ -4,7 +4,7 @@ flow_id: repo-wide-performance-and-debloat
 title: "Repo-Wide Performance, P0 Safety, and Non-Breaking Debloat"
 description: "Coordinated eight-chapter performance optimization (+20% soft target exceeded across Rust, Python, WASM, MCP, and TypeScript), P0 correctness/security/3.14t hardening, and non-breaking code reduction (-63k to -82k prod LOC) across Vertebra."
 status: stable
-state: planned
+state: active
 planning_quality: standard
 planning_degraded_reason: null
 has_chapters: true
@@ -260,7 +260,7 @@ Tracking `[0/31 files documented]` (every chapter-listed OKF knowledge file is o
 
 ## 5. Implementation Plan
 
-- [ ] `ch01-baseline-and-p0-safety` — Capture release & 3.14t baselines and fix all P0 Rust UB/leaks/deadlocks, Python 3.14t/RLS/deadlocks, and security flaws (`chapters/ch01-baseline-and-p0-safety/spec.md`)
+- [~] `ch01-baseline-and-p0-safety` — Capture release & 3.14t baselines and fix all P0 Rust UB/leaks/deadlocks, Python 3.14t/RLS/deadlocks, and security flaws (`chapters/ch01-baseline-and-p0-safety/spec.md`)
 - [ ] `ch02-rust-ipc-http-pyo3` — Optimize and trim `vertebra-core`, `vertebra-http`, and `vertebra-py` hot paths (`chapters/ch02-rust-ipc-http-pyo3/spec.md`)
 - [ ] `ch03-rust-db-resp-storage-bundler` — Optimize and consolidate `vertebra-db` R1–R4, `vertebra-resp`/`redis`/`valkey`, `vertebra-storage`, `vertebra-bundler`, `vertebra-mongodb`, and `vertebra-oracle` (`chapters/ch03-rust-db-resp-storage-bundler/spec.md`)
 - [ ] `ch04-python-core-server-pipeline` — Optimize and trim Python core server, params, coercion, serializers, DI, telemetry, concurrency, and procedures (`chapters/ch04-python-core-server-pipeline/spec.md`)

@@ -5,7 +5,7 @@ chapter_id: ch01-baseline-and-p0-safety
 title: "Fix vertebra-core and vertebra-py UB, GC leaks, ShmMutex, and frozen pyclasses"
 description: "Serialize SPSC control-ring drains, use PEP 3118 PyBuffer in stable_hash64, fix VectorCache seqlock atomics and CacheLine aarch64 ABI, add 5 cyclic GC hooks, fix ShmMutex/spill/munmap, and freeze 10 vertebra-py pyclasses."
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: regression_tdd
 worksheet_format: compact
@@ -59,7 +59,12 @@ tests:
 estimated_loc: 460
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: b7726817
+last_verified_at: "2026-12-20T01:22:30Z"
+last_verified_commit: b7726817
+verification_evidence: "clippy core/py clean, cargo test core 296 passed + py queue_ring 8 passed, ruff check 4 Python test files clean"
+claimed_by: null
+claimed_at: null
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:50:00Z"

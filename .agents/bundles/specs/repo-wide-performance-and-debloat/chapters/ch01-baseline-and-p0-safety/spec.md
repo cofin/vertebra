@@ -5,7 +5,7 @@ chapter_id: ch01-baseline-and-p0-safety
 title: "Chapter 01: Release/3.14t Baselines and P0 Safety Hardening"
 description: "Capture reproducible release and free-threaded 3.14t/3.15t benchmark baselines, then resolve all P0 Rust UB/leaks/deadlocks, EPERM SHM fallbacks, Python concurrency/integrity bugs, and security flaws before optimization chapters."
 status: stable
-state: planned
+state: active
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -143,7 +143,7 @@ This chapter locks reproducible pre-optimization performance baselines and fixes
   - Wrap `AsyncTenantConnectionScope.__aexit__` reset and eviction in `shield_cleanup`[^py-db-rls].
   - Eliminate the `DatabaseRegistry` AB-BA lock deadlock (`_lock` vs `_key_locks`), replace `id(loop)` keys with `WeakKeyDictionary`, wire `EPERM` broker fallback cleanly, and default `:memory:` SQLSpec configs to `share_pool=False`[^py-db-registry].
 - **C1.7 — Python Alchemy, Oracle, Cache & Subprocess Pipe Integrity (`ch01:t07`)**:
-  - Add `finally:` session cleanup in `AlchemyPlugin` request providers when `active_sessions` still holds the session[^py-alchemy].
+  - Verify `AlchemyPlugin` `except BaseException:` early-close/cancel cleanup and single `before_send` finalization via regression tests (with full `finally:` finalization deferred to `ch06` ADR-011 `DIContext.response_status` teardown)[^py-alchemy].
   - Fix Django Oracle `limit_offset_sql` to emit `FETCH FIRST 0 ROWS ONLY` when `fetch == 0`.
   - Treat Redis/Valkey `PTTL == -2` as a cache miss (`None`) in `_SyncRespBackend.get_with_ttl`.
   - Drain or discard `stdout`/`stderr` pipes continuously in `build/_vite.py` and `framework/frontend/ssr/__init__.py`.
@@ -196,14 +196,14 @@ Tracking `[0/4 files documented]` (applied by the owning `ch08` tasks once `ch01
 
 ## 5. Implementation Plan
 
-- [ ] `ch01:t01` — Capture release (`make build`) and `.venv-ft` benchmark baselines (`tasks/t01-release-and-ft-benchmark-baselines.md`)
-- [ ] `ch01:t02` — Fix `vertebra-core` & `vertebra-py` SPSC drain, `PyByteArray`, `VectorCache`, `CacheLine`, GC hooks, `ShmMutex`, and 10 frozen pyclasses (`tasks/t02-rust-core-and-py-safety-gc-shm-frozen.md`)
-- [ ] `ch01:t03` — Fix `vertebra-http` backpressure cancel guard, `vertebra-bundler` `SSRPool` GIL/cache safety, and 12 frozen pyclasses (`tasks/t03-rust-http-backpressure-and-bundler-safety.md`)
-- [ ] `ch01:t04` — Replace `run_sync_with_completion_queue` with `block_on_db`, freeze `LeaseBroker`, and add in-process `EPERM` SHM fallbacks across `LeaseBroker` and all 12 Arrow DB crates (`tasks/t04-rust-db-sync-bridge-and-eperm-fallbacks.md`)
-- [ ] `ch01:t05` — Fix thread-local JSON custom encoders, lock-free `Worker.handle_sigterm`, and async-aware `LameDuckController` (`tasks/t05-python-json-encoder-and-worker-lifecycle.md`)
-- [ ] `ch01:t06` — Isolate PG driver tx/tenant `ContextVar` state, shield `AsyncTenantConnectionScope`, and fix `DatabaseRegistry` deadlock/loop leak/`EPERM` wiring (`tasks/t06-python-pg-rls-and-registry-concurrency.md`)
-- [ ] `ch01:t07` — Fix `AlchemyPlugin` `finally` cleanup, Django Oracle `fetch == 0`, `_SyncRespBackend` `-2` TTL, and Vite/SSR pipe deadlocks (`tasks/t07-python-alchemy-oracle-cache-and-pipe-fixes.md`)
-- [ ] `ch01:t08` — Fix MCP `isError`/`outputSchema` SQLSpec rollback, `OAuthProxy` refresh-token burn order, and P0 MIME/path-traversal/SSRF flaws (`tasks/t08-python-mcp-oauth-and-p0-security-hardening.md`)
+- [x] [2c46f46d] `ch01:t01` — Capture release (`make build`) and `.venv-ft` benchmark baselines (`tasks/t01-release-and-ft-benchmark-baselines.md`)
+- [x] [b7726817] `ch01:t02` — Fix `vertebra-core` & `vertebra-py` SPSC drain, `PyByteArray`, `VectorCache`, `CacheLine`, GC hooks, `ShmMutex`, and 10 frozen pyclasses (`tasks/t02-rust-core-and-py-safety-gc-shm-frozen.md`)
+- [x] [1310a8a5] `ch01:t03` — Fix `vertebra-http` backpressure cancel guard, `vertebra-bundler` `SSRPool` GIL/cache safety, and 12 frozen pyclasses (`tasks/t03-rust-http-backpressure-and-bundler-safety.md`)
+- [x] [960d35db] `ch01:t04` — Replace `run_sync_with_completion_queue` with `block_on_db`, freeze `LeaseBroker`, and add in-process `EPERM` SHM fallbacks across `LeaseBroker` and all 12 Arrow DB crates (`tasks/t04-rust-db-sync-bridge-and-eperm-fallbacks.md`)
+- [x] [87a3da02] `ch01:t05` — Fix thread-local JSON custom encoders, lock-free `Worker.handle_sigterm`, and async-aware `LameDuckController` (`tasks/t05-python-json-encoder-and-worker-lifecycle.md`)
+- [x] [6c28ee1e] `ch01:t06` — Isolate PG driver tx/tenant `ContextVar` state, shield `AsyncTenantConnectionScope`, and fix `DatabaseRegistry` deadlock/loop leak/`EPERM` wiring (`tasks/t06-python-pg-rls-and-registry-concurrency.md`)
+- [x] [7e0f1f49] `ch01:t07` — Verify `AlchemyPlugin` cleanup (ADR-011 `finally:` in `ch06`), fix Django Oracle `fetch == 0`, `_SyncRespBackend` `-2` TTL, and Vite/SSR pipe deadlocks (`tasks/t07-python-alchemy-oracle-cache-and-pipe-fixes.md`)
+- [x] [84abff76] `ch01:t08` — Fix MCP `isError`/`outputSchema` SQLSpec rollback, `OAuthProxy` refresh-token burn order, and P0 MIME/path-traversal/SSRF flaws (`tasks/t08-python-mcp-oauth-and-p0-security-hardening.md`)
 
 ### Fast Chapter Check (`< 60s`)
 
@@ -216,9 +216,9 @@ uv run --no-sync pytest src/py/tests/unit/test_perf_baseline_artifacts.py src/py
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `planned` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`).
-- **Remaining tasks**: `8/8` pending (`ch01:t01` through `ch01:t08`).
-- **Next step**: Approve chapter plan, execute `ch01:t01` first to record unmodified baselines, then dispatch `ch01:t02`–`ch01:t08`.
+- **State**: `active` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`).
+- **Completed tasks**: `8/8` completed (`ch01:t01` through `ch01:t08`), pending `dev-ext` verification and independent chapter review.
+- **Next step**: Verify rebuilt extensions, fast chapter gate, OKF validation, and independent chapter review over `924529de..HEAD`.
 
 [^repo-audit]: `../../research/repo-wide-performance-and-debloat_20261219.md`
 [^sqlspec-audit]: `../../research/sqlspec-perf-debloat-and-polyglot-surfaces_20261219.md`
