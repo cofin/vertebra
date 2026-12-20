@@ -589,3 +589,120 @@ def test_native_ssr_pool_concurrent_render_invalidate_and_full_key_isolation(tmp
         assert pool.generation >= 2
     finally:
         pool.shutdown()
+
+
+async def test_sidecar_ssr_clients_reuse_pooled_http_client_and_close_on_stop() -> None:
+    """SyncSidecarSSRClient and AsyncSidecarSSRClient reuse pooled native HTTP clients and close them on stop/aclose."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from vertebra.framework.frontend.ssr import AsyncSidecarSSRClient
+
+    request_count = 0
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            nonlocal request_count
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            request_count += 1
+            body = f'{{"head": ["<title>R{request_count}</title>"], "body": "<p>ok-{request_count}</p>"}}'.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            _ = (format, args)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        sync_client = _make_sidecar_client(port=port)
+        sync_client._sync_http = None
+        r1 = sync_client.render({"component": "Home"})
+        pool_ref = sync_client._sync_http
+        assert pool_ref is not None
+        r2 = sync_client.render({"component": "About"})
+        assert sync_client._sync_http is pool_ref
+        assert r1.body == "<p>ok-1</p>"
+        assert r2.body == "<p>ok-2</p>"
+        sync_client.stop()
+        assert pool_ref.closed is True
+        assert sync_client._sync_http is None
+
+        async_client = AsyncSidecarSSRClient.__new__(AsyncSidecarSSRClient)
+        async_client._port = port
+        async_client._process = None
+        async_client._entry = "ssr.js"
+        async_client._sync_http = None
+        async_client._async_http = None
+        ar1 = await async_client.render({"component": "Async1"})
+        async_pool_ref = async_client._async_http
+        assert async_pool_ref is not None
+        ar2 = await async_client.render({"component": "Async2"})
+        assert async_client._async_http is async_pool_ref
+        assert ar1.body == "<p>ok-3</p>"
+        assert ar2.body == "<p>ok-4</p>"
+        await async_client.aclose()
+        assert async_pool_ref.closed is True
+        assert async_client._async_http is None
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+async def test_stdio_ipc_transport_resets_worker_on_drain_timeout_and_preserves_on_lock_cancel(
+    tmp_path: Path,
+) -> None:
+    """StdioIPCTransport keeps the worker alive on pre-write cancel, and restarts cleanly on mid-drain timeout."""
+    worker_script = tmp_path / "echo_worker.py"
+    worker_script.write_text(
+        "import json, os, sys\n"
+        "for raw in sys.stdin:\n"
+        "    msg = json.loads(raw)\n"
+        "    resp = {'id': msg['id'], 'result': {'pid': os.getpid(), 'tag': msg.get('tag', '')}}\n"
+        "    sys.stdout.write(json.dumps(resp) + '\\n')\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    transport = StdioIPCTransport([sys.executable, str(worker_script)], default_timeout=2.0, max_restarts=3)
+    try:
+        first = await transport.send_request({"tag": "init"})
+        first_pid = first["pid"]
+        assert transport.is_running is True
+
+        write_lock = transport._get_write_lock()
+        await write_lock.acquire()
+        try:
+            blocked_task = asyncio.create_task(transport.send_request({"tag": "blocked"}, timeout=2.0))
+            await asyncio.sleep(0.02)
+            blocked_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await blocked_task
+        finally:
+            write_lock.release()
+
+        still_same = await transport.send_request({"tag": "after-lock-cancel"})
+        assert still_same["pid"] == first_pid
+
+        proc = transport._process
+        assert proc is not None and proc.stdin is not None
+
+        async def _stalled_drain() -> None:
+            await asyncio.sleep(5.0)
+
+        proc.stdin.drain = _stalled_drain
+        with pytest.raises(IPCTimeoutError):
+            await transport.send_request({"tag": "stall"}, timeout=0.05)
+
+        assert transport.is_running is False
+        recovered = await transport.send_request({"tag": "recovered"})
+        assert recovered["tag"] == "recovered"
+        assert recovered["pid"] != first_pid
+        assert transport.restart_count == 1
+    finally:
+        await transport.close()

@@ -3,6 +3,7 @@
 import asyncio
 import threading
 from collections.abc import AsyncIterator, Callable
+from pathlib import Path
 from typing import Annotated, Any, cast
 
 import msgspec
@@ -1330,3 +1331,93 @@ def test_inertia_sync_middleware_async_client_and_base_exception_do_not_wedge_ha
     assert ok_resp.status == 200
     assert b"SSR Content" in ok_resp.body
     assert _state(breaker) is CircuitState.CLOSED
+
+
+def test_inertia_manifest_version_caches_by_mtime_and_size_and_invalidates_on_edit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """get_version() hashes the disk manifest once per (mtime_ns, size) and recomputes on modification."""
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text('{"src/app.ts": {"file": "assets/app-1.js"}}', encoding="utf-8")
+
+    read_count = 0
+    real_read_bytes = Path.read_bytes
+
+    def _counting_read_bytes(self: Path) -> bytes:
+        nonlocal read_count
+        if self == manifest:
+            read_count += 1
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _counting_read_bytes)
+
+    mw = SyncInertiaMiddleware(InertiaConfig(manifest_path=str(manifest)))
+    v1 = mw.get_version()
+    v2 = mw.get_version()
+    assert v1 == v2
+    assert v1 != "dev"
+    assert read_count == 1
+
+    manifest.write_text('{"src/app.ts": {"file": "assets/app-222222.js"}}', encoding="utf-8")
+    v3 = mw.get_version()
+    assert v3 != v1
+    assert read_count == 2
+
+
+async def test_inertia_aresolve_props_gathers_concurrently_preserving_order_and_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """aresolve_props runs multiple awaitable props concurrently, preserves key order, and skips gather for <=1."""
+    import time
+
+    mw = AsyncInertiaMiddleware(InertiaConfig(version="v1"))
+
+    async def _slow(label: str) -> str:
+        await asyncio.sleep(0.025)
+        return label
+
+    start = time.monotonic()
+    resolved, _ = await mw.aresolve_props(
+        _make_request(),
+        {
+            "static_first": 1,
+            "a": lambda: _slow("A"),
+            "b": lambda: _slow("B"),
+            "c": lambda: _slow("C"),
+            "static_last": 2,
+        },
+        "Pages/Home",
+    )
+    elapsed = time.monotonic() - start
+    assert list(resolved.keys()) == ["static_first", "a", "b", "c", "static_last"]
+    assert resolved == {"static_first": 1, "a": "A", "b": "B", "c": "C", "static_last": 2}
+    assert elapsed < 0.065
+
+    async def _failing() -> str:
+        await asyncio.sleep(0.005)
+        raise ValueError("prop boom")
+
+    with pytest.raises(ValueError, match="prop boom"):
+        await mw.aresolve_props(
+            _make_request(),
+            {"ok": lambda: _slow("ok"), "bad": _failing},
+            "Pages/Home",
+        )
+
+    gather_calls = 0
+    real_gather = asyncio.gather
+
+    def _spy_gather(*args: Any, **kwargs: Any) -> Any:
+        nonlocal gather_calls
+        gather_calls += 1
+        return real_gather(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "gather", _spy_gather)
+    single_resolved, _ = await mw.aresolve_props(
+        _make_request(),
+        {"plain": 10, "one_async": lambda: _slow("only")},
+        "Pages/Home",
+    )
+    assert single_resolved == {"plain": 10, "one_async": "only"}
+    assert gather_calls == 0

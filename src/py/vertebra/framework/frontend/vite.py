@@ -1,5 +1,6 @@
 """Framework-neutral Vite asset manifest resolution, HMR tags, and client path helpers."""
 
+import contextvars
 import html
 import threading
 from collections.abc import Mapping
@@ -71,7 +72,7 @@ class ViteConfig(msgspec.Struct, frozen=True, gc=False):
 class ViteBridge:
     """Resolve Vite manifest assets, HMR tags, and component fragments independently of the web framework."""
 
-    __slots__ = ("_config", "_early_hints", "_fragment_engine", "_manifest")
+    __slots__ = ("_config", "_early_hints", "_early_hints_var", "_fragment_engine", "_manifest")
 
     def __init__(
         self,
@@ -90,6 +91,10 @@ class ViteBridge:
         else:
             self._manifest = None
         self._early_hints = EarlyHintsSpec()
+        self._early_hints_var: contextvars.ContextVar[EarlyHintsSpec | None] = contextvars.ContextVar(
+            f"vite_early_hints_{id(self)}",
+            default=None,
+        )
         self._fragment_engine: FragmentEngine | None = fragment_engine
 
     @property
@@ -104,8 +109,9 @@ class ViteBridge:
 
     @property
     def early_hints(self) -> EarlyHintsSpec:
-        """Most recently resolved ``EarlyHintsSpec`` for 103 Early Hints emission."""
-        return self._early_hints
+        """Most recently resolved ``EarlyHintsSpec`` for the current task/context, falling back to the bridge default."""
+        scoped = self._early_hints_var.get()
+        return scoped if scoped is not None else self._early_hints
 
     @property
     def fragment_engine(self) -> FragmentEngine:
@@ -160,6 +166,7 @@ class ViteBridge:
                 csp_nonce=nonce,
                 preload_dynamic=use_preload_dynamic,
             )
+            self._early_hints_var.set(resolved.early_hints)
             self._early_hints = resolved.early_hints
             return resolved.to_html()
 
@@ -264,18 +271,12 @@ class VitePlugin(InitPlugin):
         app_config.state[engine_state_key] = self._bridge.fragment_engine
         if self._name == "default":
             app_config.state["vite_config"] = self._bridge.config
-            app_config.dependencies.setdefault(
-                ViteBridge,
-                Provider.value(self._bridge, key=ViteBridge, scope="app"),
-            )
-            app_config.dependencies.setdefault(
-                ViteConfig,
-                Provider.value(self._bridge.config, key=ViteConfig, scope="app"),
-            )
-            app_config.dependencies.setdefault(
-                FragmentEngine,
-                Provider.value(self._bridge.fragment_engine, key=FragmentEngine, scope="app"),
-            )
+            for dep_key, dep_val in (
+                (ViteBridge, self._bridge),
+                (ViteConfig, self._bridge.config),
+                (FragmentEngine, self._bridge.fragment_engine),
+            ):
+                app_config.dependencies.setdefault(dep_key, Provider.value(dep_val, key=dep_key, scope="app"))
         app_config.dependencies.setdefault(
             self._dependency_key,
             Provider.value(self._bridge, key=self._dependency_key, scope="app"),

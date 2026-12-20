@@ -1693,3 +1693,51 @@ def test_static_eager_open_turns_vanished_file_into_404_and_closes_abandoned_han
     assert not getattr(opened_handles[0], "closed", False)
     unstarted_gen.close()
     assert getattr(opened_handles[0], "closed", False)
+
+
+def test_spa_disk_shell_cache_reuses_bytes_and_invalidates_on_edit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Disk SPA fallback caches non-nonce shell bytes/ETag by (path, mtime_ns, size) and invalidates on edit."""
+    spa_dir = tmp_path / "spa"
+    spa_dir.mkdir()
+    index_file = spa_dir / "index.html"
+    index_file.write_bytes(b"<!doctype html><div id='app'>v1</div>")
+
+    read_count = 0
+    real_read_bytes = Path.read_bytes
+
+    def _counting_read(self: Path) -> bytes:
+        nonlocal read_count
+        if self == index_file.resolve():
+            read_count += 1
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _counting_read)
+    monkeypatch.setenv("VERTEBRA_RUST_OFFLOAD", "0")
+
+    app = Vertebra(plugins=[SPAPlugin(SPAConfig(directory=spa_dir, path="/"))])
+    with SyncTestClient(app) as client:
+        r1 = client.get("/dashboard", headers={"Accept": "text/html"})
+        r2 = client.get("/settings", headers={"Accept": "text/html"})
+        assert r1.status_code == 200
+        assert r2.status_code == 200
+        assert r1.content == b"<!doctype html><div id='app'>v1</div>"
+        assert r2.content == r1.content
+        assert r1.headers["etag"] == r2.headers["etag"]
+        assert read_count == 1
+
+        not_modified = client.get(
+            "/profile",
+            headers={"Accept": "text/html", "If-None-Match": r1.headers["etag"]},
+        )
+        assert not_modified.status_code == 304
+        assert read_count == 1
+
+        index_file.write_bytes(b"<!doctype html><div id='app'>version-2</div>")
+        r3 = client.get("/dashboard", headers={"Accept": "text/html"})
+        assert r3.status_code == 200
+        assert r3.content == b"<!doctype html><div id='app'>version-2</div>"
+        assert r3.headers["etag"] != r1.headers["etag"]
+        assert read_count == 2

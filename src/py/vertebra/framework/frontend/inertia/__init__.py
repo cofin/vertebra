@@ -7,6 +7,7 @@ enforcement, page object construction, circuit-broken SSR integration with CSR
 fallback, and struct alias preservation.
 """
 
+import asyncio
 import hashlib
 import inspect
 import logging
@@ -161,11 +162,7 @@ class InertiaConfig(msgspec.Struct, frozen=True, kw_only=True):
             if secret is None:
                 msg = "InertiaConfig.flash_secret is required when sessionless=True"
                 raise ValueError(msg)
-            if isinstance(secret, bytes):
-                if not secret.strip():
-                    msg = "InertiaConfig.flash_secret must be non-empty when sessionless=True"
-                    raise ValueError(msg)
-            elif not secret.strip():
+            if not secret.strip():
                 msg = "InertiaConfig.flash_secret must be non-empty when sessionless=True"
                 raise ValueError(msg)
 
@@ -186,15 +183,10 @@ class InertiaConfig(msgspec.Struct, frozen=True, kw_only=True):
         """Return a developer representation with ``flash_secret`` redacted."""
         secret_display = "<redacted>" if self.flash_secret is not None else "None"
         return (
-            f"InertiaConfig(enabled={self.enabled!r}, "
-            f"root_template={self.root_template!r}, "
-            f"version={self.version!r}, "
-            f"ssr={self.ssr!r}, "
-            f"encrypt_history={self.encrypt_history!r}, "
-            f"extra_session_page_props={self.extra_session_page_props!r}, "
-            f"sessionless={self.sessionless!r}, "
-            f"flash_cookie_name={self.flash_cookie_name!r}, "
-            f"flash_secret={secret_display}, "
+            f"InertiaConfig(enabled={self.enabled!r}, root_template={self.root_template!r}, "
+            f"version={self.version!r}, ssr={self.ssr!r}, encrypt_history={self.encrypt_history!r}, "
+            f"extra_session_page_props={self.extra_session_page_props!r}, sessionless={self.sessionless!r}, "
+            f"flash_cookie_name={self.flash_cookie_name!r}, flash_secret={secret_display}, "
             f"allow_insecure_flash_cookie={self.allow_insecure_flash_cookie!r})"
         )
 
@@ -357,15 +349,7 @@ class InertiaPlugin(InitPlugin):
         self._async_ssr_client: AsyncSSRClient | None = None
         self._sync_ssr_client: SyncSSRClient | None = None
 
-        if circuit_breaker is not None:
-            self._circuit_breaker: SSRCircuitBreaker | None = circuit_breaker
-        elif self._config.ssr is not None and self._config.ssr.circuit_breaker_enabled:
-            self._circuit_breaker = SSRCircuitBreaker(
-                failure_threshold=self._config.ssr.circuit_breaker_failure_threshold,
-                reset_timeout=self._config.ssr.circuit_breaker_reset_timeout,
-            )
-        else:
-            self._circuit_breaker = None
+        self._circuit_breaker: SSRCircuitBreaker | None = _resolve_circuit_breaker(self._config.ssr, circuit_breaker)
 
         if ssr_client is not None:
             if inspect.iscoroutinefunction(ssr_client.render):
@@ -467,26 +451,14 @@ class InertiaPlugin(InitPlugin):
         if not any(isinstance(mw, InertiaRedirectMiddleware) for mw in app_config.middleware):
             app_config.middleware.append(redirect_mw)
 
-        app_config.dependencies.setdefault(
-            InertiaConfig,
-            Provider.value(self._config, key=InertiaConfig, scope="app"),
-        )
-        app_config.dependencies.setdefault(
-            AsyncInertiaMiddleware,
-            Provider.value(async_mw, key=AsyncInertiaMiddleware, scope="app"),
-        )
-        app_config.dependencies.setdefault(
-            SyncInertiaMiddleware,
-            Provider.value(sync_mw, key=SyncInertiaMiddleware, scope="app"),
-        )
-        app_config.dependencies.setdefault(
-            "inertia_middleware",
-            Provider.value(async_mw, key="inertia_middleware", scope="app"),
-        )
-        app_config.dependencies.setdefault(
-            "sync_inertia_middleware",
-            Provider.value(sync_mw, key="sync_inertia_middleware", scope="app"),
-        )
+        for dep_key, dep_val in (
+            (InertiaConfig, self._config),
+            (AsyncInertiaMiddleware, async_mw),
+            (SyncInertiaMiddleware, sync_mw),
+            ("inertia_middleware", async_mw),
+            ("sync_inertia_middleware", sync_mw),
+        ):
+            app_config.dependencies.setdefault(dep_key, Provider.value(dep_val, key=dep_key, scope="app"))
 
         if self._adopt_ssr_client not in app_config.on_app_ready:
             app_config.on_app_ready.append(self._adopt_ssr_client)
@@ -538,18 +510,21 @@ class InertiaPlugin(InitPlugin):
 
     def _make_ssr_shutdown_hook(self) -> Callable[[], Any]:
         released = False
+
+        def _claim_release() -> bool:
+            nonlocal released
+            if released:
+                return False
+            released = True
+            with self._ssr_lock:
+                self._ssr_refcount -= 1
+                return self._ssr_refcount <= 0
+
         aclose = getattr(self._async_ssr_client, "aclose", None)
         if inspect.iscoroutinefunction(aclose):
 
             async def _release_ssr_async() -> None:
-                nonlocal released
-                if released:
-                    return
-                released = True
-                with self._ssr_lock:
-                    self._ssr_refcount -= 1
-                    should_close = self._ssr_refcount <= 0
-                if should_close and self._async_ssr_client is not None:
+                if _claim_release() and self._async_ssr_client is not None:
                     aclose_fn = getattr(self._async_ssr_client, "aclose", None)
                     if inspect.iscoroutinefunction(aclose_fn):
                         await aclose_fn()
@@ -557,14 +532,7 @@ class InertiaPlugin(InitPlugin):
             return _release_ssr_async
 
         def _release_ssr_sync() -> None:
-            nonlocal released
-            if released:
-                return
-            released = True
-            with self._ssr_lock:
-                self._ssr_refcount -= 1
-                should_close = self._ssr_refcount <= 0
-            if should_close:
+            if _claim_release():
                 self._stop_ssr()
 
         return _release_ssr_sync
@@ -589,15 +557,7 @@ class _BaseInertiaMiddleware:
         self._config = config or InertiaConfig()
         self._csp_nonce_managed = False
         self._ssr = ssr_client
-        if circuit_breaker is not None:
-            self._circuit_breaker: SSRCircuitBreaker | None = circuit_breaker
-        elif self._config.ssr is not None and self._config.ssr.circuit_breaker_enabled:
-            self._circuit_breaker = SSRCircuitBreaker(
-                failure_threshold=self._config.ssr.circuit_breaker_failure_threshold,
-                reset_timeout=self._config.ssr.circuit_breaker_reset_timeout,
-            )
-        else:
-            self._circuit_breaker = None
+        self._circuit_breaker: SSRCircuitBreaker | None = _resolve_circuit_breaker(self._config.ssr, circuit_breaker)
         self._version: str | None = self._config.version
 
     @property
@@ -664,25 +624,42 @@ class _BaseInertiaMiddleware:
         *,
         shared_keys: frozenset[str] = frozenset(),
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Resolve sync/async props and async iterables and build Inertia v3 metadata."""
+        """Resolve sync/async props and async iterables concurrently while preserving key order."""
         to_resolve, metadata = self._plan_props(request, props, component, shared_keys=shared_keys)
         resolved: dict[str, Any] = {}
-        for key, value, _ in to_resolve:
-            resolved[key] = await _resolve_async_value(value)
+        pending: list[tuple[str, Any]] = []
+        try:
+            for key, raw_value, _ in to_resolve:
+                val = raw_value() if callable(raw_value) else raw_value
+                if inspect.isawaitable(val) or (
+                    isinstance(val, AsyncIterable) and not isinstance(val, (str, bytes, bytearray))
+                ):
+                    resolved[key] = None
+                    pending.append((key, val))
+                else:
+                    resolved[key] = val
+        except BaseException:
+            for _, val in pending:
+                if inspect.iscoroutine(val):
+                    val.close()
+            raise
+        if len(pending) == 1:
+            key, val = pending[0]
+            resolved[key] = await _finish_async_value(val)
+        elif pending:
+            values = await asyncio.gather(*(_finish_async_value(val) for _, val in pending))
+            for (key, _), resolved_val in zip(pending, values, strict=True):
+                resolved[key] = resolved_val
         return resolved, metadata
 
     def build_page_object(self, request: Any, response: InertiaResponse) -> dict[str, Any]:
         """Construct the full Inertia v3 page object synchronously."""
         consumed_shared, consumed_flash, consumed_errors, consumed_clear = consume_inertia_state(
-            request,
-            config=self._config,
+            request, config=self._config
         )
         merged_props, shared_keys = self._merge_props(request, response, consumed_shared)
         resolved_props, metadata = self.resolve_props(
-            request,
-            merged_props,
-            response.component,
-            shared_keys=shared_keys,
+            request, merged_props, response.component, shared_keys=shared_keys
         )
         return self._assemble_page_object(
             request,
@@ -697,15 +674,11 @@ class _BaseInertiaMiddleware:
     async def abuild_page_object(self, request: Any, response: InertiaResponse) -> dict[str, Any]:
         """Construct the full Inertia v3 page object asynchronously."""
         consumed_shared, consumed_flash, consumed_errors, consumed_clear = consume_inertia_state(
-            request,
-            config=self._config,
+            request, config=self._config
         )
         merged_props, shared_keys = self._merge_props(request, response, consumed_shared)
         resolved_props, metadata = await self.aresolve_props(
-            request,
-            merged_props,
-            response.component,
-            shared_keys=shared_keys,
+            request, merged_props, response.component, shared_keys=shared_keys
         )
         return self._assemble_page_object(
             request,
@@ -746,7 +719,7 @@ class _BaseInertiaMiddleware:
             if is_partial and exclude_fields and key in exclude_fields:
                 continue
 
-            is_shared = key in shared_keys
+            skip_partial = is_partial and bool(include_fields) and key not in include_fields and key not in shared_keys
 
             if isinstance(value, DeferredProp):
                 if value.once and key in except_once and key not in reset_set:
@@ -760,30 +733,25 @@ class _BaseInertiaMiddleware:
                 if value.once and key not in reset_set:
                     once_props[key] = _build_once_meta(key, value.expires_in)
             elif isinstance(value, MergeProp):
-                if is_partial and include_fields and key not in include_fields and not is_shared:
+                if skip_partial:
                     continue
                 to_resolve.append((key, value.resolver, True))
                 if key not in reset_set:
-                    if value.prepend:
-                        prepend_props.append(key)
-                    else:
-                        merge_props.append(key)
+                    (prepend_props if value.prepend else merge_props).append(key)
             elif isinstance(value, DeepMergeProp):
-                if is_partial and include_fields and key not in include_fields and not is_shared:
+                if skip_partial:
                     continue
                 to_resolve.append((key, value.resolver, True))
                 if key not in reset_set:
                     deep_merge_props.append(key)
             elif isinstance(value, OnceProp):
-                if key in except_once and key not in reset_set:
-                    continue
-                if is_partial and include_fields and key not in include_fields and not is_shared:
+                if (key in except_once and key not in reset_set) or skip_partial:
                     continue
                 to_resolve.append((key, value.resolver, True))
                 if key not in reset_set:
                     once_props[key] = _build_once_meta(key, value.expires_in)
             elif isinstance(value, ScrollProp):
-                if is_partial and include_fields and key not in include_fields and not is_shared:
+                if skip_partial:
                     continue
                 to_resolve.append((key, value.resolver, True))
                 scroll_props[key] = {
@@ -795,9 +763,7 @@ class _BaseInertiaMiddleware:
             elif isinstance(value, OptionalProp):
                 if is_partial and (not include_fields or key in include_fields):
                     to_resolve.append((key, value.resolver, True))
-            else:
-                if is_partial and include_fields and key not in include_fields and not is_shared:
-                    continue
+            elif not skip_partial:
                 to_resolve.append((key, value, callable(value)))
 
         metadata: dict[str, Any] = {}
@@ -956,11 +922,25 @@ class _BaseInertiaMiddleware:
         )
 
     def _compute_manifest_version(self) -> str:
-        manifest_path = Path(self._config.manifest_path)
-        if manifest_path.exists():
-            content = manifest_path.read_bytes()
-            return hashlib.blake2b(content, digest_size=4).hexdigest()
-        return "dev"
+        manifest_path = self._config.manifest_path
+        path = Path(manifest_path)
+        try:
+            stat_res = path.stat()
+        except OSError:
+            return "dev"
+        sig = (stat_res.st_mtime_ns, stat_res.st_size)
+        with _MANIFEST_VERSION_LOCK:
+            cached = _MANIFEST_VERSION_CACHE.get(manifest_path)
+            if cached is not None and cached[0] == sig[0] and cached[1] == sig[1]:
+                return cached[2]
+        try:
+            content = path.read_bytes()
+        except OSError:
+            return "dev"
+        version = hashlib.blake2b(content, digest_size=4).hexdigest()
+        with _MANIFEST_VERSION_LOCK:
+            _MANIFEST_VERSION_CACHE[manifest_path] = (sig[0], sig[1], version)
+        return version
 
     def _parse_partial(self, request: Any) -> tuple[str | None, list[str], list[str]]:
         """Extract (component, include_fields, exclude_fields) for partial reloads."""
@@ -1015,6 +995,16 @@ class _BaseInertiaMiddleware:
     def _fallback_to_csr(self) -> bool:
         return self._config.ssr.fallback_to_csr if self._config.ssr is not None else True
 
+    def _allow_ssr_render(self) -> bool:
+        """Check the circuit breaker before SSR render, raising or logging per ``fallback_to_csr``."""
+        breaker = self._circuit_breaker
+        if breaker is None or breaker.allow_request():
+            return True
+        if self._fallback_to_csr:
+            logger.warning("SSR circuit breaker is open, falling back to CSR")
+            return False
+        raise CircuitBreakerOpenError("SSR circuit breaker is open")
+
 
 class SyncInertiaMiddleware(_BaseInertiaMiddleware):
     """Synchronous Inertia.js v3 protocol handler for Vertebra native handlers."""
@@ -1032,14 +1022,11 @@ class SyncInertiaMiddleware(_BaseInertiaMiddleware):
     def process(self, request: Any, response: InertiaResponse) -> InertiaHttpResponse:
         """Process an Inertia response into a full HTTP response synchronously."""
         is_inertia = self.is_inertia_request(request)
-        if is_inertia:
-            conflict = self._check_version_conflict(request)
-            if conflict is not None:
-                return conflict
+        if is_inertia and (conflict := self._check_version_conflict(request)) is not None:
+            return conflict
 
         page = self.build_page_object(request, response)
         clear_cookie = _pop_clear_flash_cookie(request)
-
         if is_inertia:
             return self._build_json_response(page, clear_flash_cookie=clear_cookie)
 
@@ -1048,35 +1035,26 @@ class SyncInertiaMiddleware(_BaseInertiaMiddleware):
             render_fn = self._ssr.render
             if inspect.iscoroutinefunction(render_fn):
                 logger.warning("AsyncSSRClient passed to synchronous process(); falling back to CSR")
-            else:
+            elif self._allow_ssr_render():
                 breaker = self._circuit_breaker
-                fallback = self._fallback_to_csr
-                if breaker is not None and not breaker.allow_request():
-                    if fallback:
-                        logger.warning("SSR circuit breaker is open, falling back to CSR")
-                    else:
-                        raise CircuitBreakerOpenError("SSR circuit breaker is open")
-                else:
-                    recorded = False
-                    try:
-                        res = render_fn(page)
-                        if isinstance(res, SSRResult):
-                            ssr_result = res
-                        if breaker is not None:
-                            breaker.record_success()
-                            recorded = True
-                    except Exception:
-                        if breaker is not None:
-                            breaker.record_failure()
-                            recorded = True
-                        if fallback:
-                            logger.warning("SSR render failed, falling back to CSR", exc_info=True)
-                            ssr_result = None
-                        else:
-                            raise
-                    finally:
-                        if breaker is not None and not recorded:
-                            breaker.record_failure()
+                recorded = False
+                try:
+                    res = render_fn(page)
+                    if isinstance(res, SSRResult):
+                        ssr_result = res
+                    if breaker is not None:
+                        breaker.record_success()
+                        recorded = True
+                except Exception:
+                    if breaker is not None:
+                        breaker.record_failure()
+                        recorded = True
+                    if not self._fallback_to_csr:
+                        raise
+                    logger.warning("SSR render failed, falling back to CSR", exc_info=True)
+                finally:
+                    if breaker is not None and not recorded:
+                        breaker.record_failure()
 
         return self._render_html_response(request, page, ssr_result, clear_flash_cookie=clear_cookie)
 
@@ -1097,53 +1075,35 @@ class AsyncInertiaMiddleware(_BaseInertiaMiddleware):
     async def process(self, request: Any, response: InertiaResponse) -> InertiaHttpResponse:
         """Process an Inertia response into a full HTTP response asynchronously."""
         is_inertia = self.is_inertia_request(request)
-        if is_inertia:
-            conflict = self._check_version_conflict(request)
-            if conflict is not None:
-                return conflict
+        if is_inertia and (conflict := self._check_version_conflict(request)) is not None:
+            return conflict
 
         page = await self.abuild_page_object(request, response)
         clear_cookie = _pop_clear_flash_cookie(request)
-
         if is_inertia:
             return self._build_json_response(page, clear_flash_cookie=clear_cookie)
 
         ssr_result: SSRResult | None = None
-        if self._config.ssr_enabled and self._ssr is not None:
+        if self._config.ssr_enabled and self._ssr is not None and self._allow_ssr_render():
             breaker = self._circuit_breaker
-            fallback = self._fallback_to_csr
-            if breaker is not None and not breaker.allow_request():
-                if fallback:
-                    logger.warning("SSR circuit breaker is open, falling back to CSR")
-                else:
-                    raise CircuitBreakerOpenError("SSR circuit breaker is open")
-            else:
-                recorded = False
-                try:
-                    render_fn = self._ssr.render
-                    if inspect.iscoroutinefunction(render_fn):
-                        ssr_result = await render_fn(page)
-                    else:
-                        res = render_fn(page)
-                        if inspect.isawaitable(res):
-                            ssr_result = await res
-                        else:
-                            ssr_result = res
-                    if breaker is not None:
-                        breaker.record_success()
-                        recorded = True
-                except Exception:
-                    if breaker is not None:
-                        breaker.record_failure()
-                        recorded = True
-                    if fallback:
-                        logger.warning("SSR render failed, falling back to CSR", exc_info=True)
-                        ssr_result = None
-                    else:
-                        raise
-                finally:
-                    if breaker is not None and not recorded:
-                        breaker.record_failure()
+            recorded = False
+            try:
+                render_fn = self._ssr.render
+                res = render_fn(page)
+                ssr_result = await res if inspect.isawaitable(res) else res
+                if breaker is not None:
+                    breaker.record_success()
+                    recorded = True
+            except Exception:
+                if breaker is not None:
+                    breaker.record_failure()
+                    recorded = True
+                if not self._fallback_to_csr:
+                    raise
+                logger.warning("SSR render failed, falling back to CSR", exc_info=True)
+            finally:
+                if breaker is not None and not recorded:
+                    breaker.record_failure()
 
         return self._render_html_response(request, page, ssr_result, clear_flash_cookie=clear_cookie)
 
@@ -1222,15 +1182,8 @@ def _build_request_url(request: Any) -> str:
         return path
     query_val = getattr(request, "query_string", None)
     if query_val is None:
-        query_val = getattr(request, "query", None)
-    if query_val is None:
-        query_val = getattr(request, "raw_query", None)
-    if isinstance(query_val, bytes):
-        query_str = query_val.decode("utf-8", errors="replace")
-    elif query_val:
-        query_str = str(query_val)
-    else:
-        query_str = ""
+        query_val = getattr(request, "query", None) or getattr(request, "raw_query", None)
+    query_str = query_val.decode("utf-8", errors="replace") if isinstance(query_val, bytes) else str(query_val or "")
     query_str = query_str.removeprefix("?")
     return f"{path}?{query_str}" if query_str else path
 
@@ -1243,10 +1196,27 @@ def _build_once_meta(key: str, expires_in: int | None) -> dict[str, Any]:
     return meta
 
 
-async def _resolve_async_value(value: Any) -> Any:
-    """Resolve sync/async callables, awaitables, and async iterables."""
-    if callable(value):
-        value = value()
+_MANIFEST_VERSION_LOCK = threading.Lock()
+_MANIFEST_VERSION_CACHE: dict[str, tuple[int, int, str]] = {}
+
+
+def _resolve_circuit_breaker(
+    ssr_config: SSRConfig | None,
+    circuit_breaker: SSRCircuitBreaker | None,
+) -> SSRCircuitBreaker | None:
+    """Return an explicit circuit breaker or build one from ``ssr_config`` when enabled."""
+    if circuit_breaker is not None:
+        return circuit_breaker
+    if ssr_config is not None and ssr_config.circuit_breaker_enabled:
+        return SSRCircuitBreaker(
+            failure_threshold=ssr_config.circuit_breaker_failure_threshold,
+            reset_timeout=ssr_config.circuit_breaker_reset_timeout,
+        )
+    return None
+
+
+async def _finish_async_value(value: Any) -> Any:
+    """Await an awaitable and materialize any resulting async iterable."""
     if inspect.isawaitable(value):
         value = await value
     if isinstance(value, AsyncIterable) and not isinstance(value, (str, bytes, bytearray)):

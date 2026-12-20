@@ -188,7 +188,10 @@ class StdioIPCTransport:
         effective_timeout = self._default_timeout if timeout is None else float(timeout)
         deadline = loop.time() + effective_timeout
 
+        write_started = False
+
         async def _write_frame() -> None:
+            nonlocal write_started
             write_lock = self._get_write_lock()
             async with write_lock:
                 if process.stdin is None or process.stdin.is_closing():
@@ -198,6 +201,7 @@ class StdioIPCTransport:
                         stderr_tail=tuple(self._stderr_lines),
                     )
                 try:
+                    write_started = True
                     process.stdin.write(frame_bytes)
                     await process.stdin.drain()
                 except OSError as exc:
@@ -206,11 +210,17 @@ class StdioIPCTransport:
                         returncode=process.returncode,
                         stderr_tail=tuple(self._stderr_lines),
                     ) from exc
+                except BaseException:
+                    self._abort_desynced_process(process)
+                    raise
 
         try:
             try:
                 await asyncio.wait_for(_write_frame(), timeout=max(0.0, deadline - loop.time()))
             except TimeoutError as exc:
+                if write_started:
+                    await self._terminate_process_if_alive(process)
+                    await self._cancel_reader_tasks()
                 msg = f"SSR IPC request {req_id} timed out after {effective_timeout:.3f}s"
                 raise IPCTimeoutError(msg) from exc
             remaining = deadline - loop.time()
@@ -232,22 +242,7 @@ class StdioIPCTransport:
         self._process = None
 
         self._fail_all_pending(IPCError("StdioIPCTransport closed"))
-
-        if process is not None:
-            if process.stdin is not None and not process.stdin.is_closing():
-                with contextlib.suppress(OSError, ProcessLookupError, asyncio.CancelledError, RuntimeError):
-                    process.stdin.close()
-            if process.returncode is None:
-                with contextlib.suppress(ProcessLookupError, OSError):
-                    process.terminate()
-                try:
-                    await asyncio.wait_for(process.wait(), timeout=2.0)
-                except TimeoutError:
-                    with contextlib.suppress(ProcessLookupError, OSError):
-                        process.kill()
-                    with contextlib.suppress(OSError, ProcessLookupError, asyncio.CancelledError, RuntimeError):
-                        await process.wait()
-
+        await self._terminate_process_if_alive(process)
         await self._cancel_reader_tasks()
         start_lock = self._start_lock
         if start_lock is not None:
@@ -275,6 +270,20 @@ class StdioIPCTransport:
         if self._write_lock is None:
             self._write_lock = asyncio.Lock()
         return self._write_lock
+
+    def _abort_desynced_process(self, process: asyncio.subprocess.Process) -> None:
+        """Immediately detach and terminate a subprocess whose stdin framing was interrupted mid-write."""
+        if self._process is process:
+            self._process = None
+        if process.stdin is not None and not process.stdin.is_closing():
+            with contextlib.suppress(OSError, ProcessLookupError, RuntimeError):
+                process.stdin.close()
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                process.terminate()
+        for task in (self._stdout_task, self._stderr_task):
+            if task is not None and not task.done():
+                task.cancel()
 
     def _is_process_healthy(self) -> bool:
         return (

@@ -1,7 +1,9 @@
 """Cycle-safe Vite/Rolldown asset manifest resolution, client subpath loading, SRI/CSP tags, and 103 Early Hints."""
 
+import collections
 import html
 import re
+import threading
 from pathlib import Path
 from typing import Any, Literal
 
@@ -264,15 +266,50 @@ class AssetManifest(msgspec.Struct, frozen=True):
         if root is None:
             raise KeyError(f"Asset manifest entry not found: {entry_name!r}")
 
+        cache_key = (id(self.entries), entry_name, asset_url, preload_dynamic)
+        with _RESOLVE_CACHE_LOCK:
+            hit = _RESOLVE_CACHE.get(cache_key)
+            if hit is not None and hit[0] is self.entries:
+                _RESOLVE_CACHE.move_to_end(cache_key)
+                cached = hit[1]
+            else:
+                cached = None
+
+        if cached is None:
+            cached = self._build_entry_resolution(entry_name, root, asset_url, preload_dynamic)
+            with _RESOLVE_CACHE_LOCK:
+                _RESOLVE_CACHE[cache_key] = (self.entries, cached)
+                _RESOLVE_CACHE.move_to_end(cache_key)
+                if len(_RESOLVE_CACHE) > _RESOLVE_CACHE_MAX:
+                    _RESOLVE_CACHE.popitem(last=False)
+
+        if not csp_nonce:
+            return cached.no_nonce_result
+        nonce_attr = f' nonce="{html.escape(csp_nonce, quote=True)}"'
+        return ResolvedAssetTags(
+            entry_file=cached.entry_file,
+            css_files=cached.css_files,
+            preload_files=cached.preload_files,
+            dynamic_preload_files=cached.dynamic_preload_files,
+            tags=tuple(f"{head}{nonce_attr}{tail}" for head, tail in cached.tag_parts),
+            early_hints=cached.early_hints,
+            asset_files=cached.asset_files,
+        )
+
+    def _build_entry_resolution(
+        self,
+        entry_name: str,
+        root: ManifestEntry,
+        asset_url: str,
+        preload_dynamic: bool,
+    ) -> "_CachedEntryResolution":
         prefix = asset_url.rstrip("/")
         visited_imports: set[str] = {entry_name}
-        css_seen: dict[str, str | None] = {}
+        visited_dynamic: set[str] = set()
+        css_seen: dict[str, None] = dict.fromkeys(root.css)
         preload_seen: dict[str, str | None] = {}
         dynamic_seen: dict[str, str | None] = {}
-        asset_seen = dict.fromkeys(root.assets)
-
-        for css_path in root.css:
-            css_seen.setdefault(css_path, None)
+        asset_seen: dict[str, None] = dict.fromkeys(root.assets)
 
         def _walk_static(chunk_key: str) -> None:
             if chunk_key in visited_imports:
@@ -282,16 +319,13 @@ class AssetManifest(msgspec.Struct, frozen=True):
             if chunk is None:
                 return
             preload_seen.setdefault(chunk.file, chunk.integrity)
-            for css_path in chunk.css:
-                css_seen.setdefault(css_path, None)
+            css_seen.update(dict.fromkeys(chunk.css))
             asset_seen.update(dict.fromkeys(chunk.assets))
             for sub_key in chunk.imports:
                 _walk_static(sub_key)
             if preload_dynamic:
                 for dyn_key in chunk.dynamic_imports:
                     _walk_dynamic(dyn_key)
-
-        visited_dynamic: set[str] = set()
 
         def _walk_dynamic(chunk_key: str) -> None:
             if chunk_key in visited_dynamic or chunk_key in visited_imports:
@@ -301,8 +335,7 @@ class AssetManifest(msgspec.Struct, frozen=True):
             if chunk is None:
                 return
             dynamic_seen.setdefault(chunk.file, chunk.integrity)
-            for css_path in chunk.css:
-                css_seen.setdefault(css_path, None)
+            css_seen.update(dict.fromkeys(chunk.css))
             asset_seen.update(dict.fromkeys(chunk.assets))
             for sub_key in chunk.imports:
                 _walk_dynamic(sub_key)
@@ -313,47 +346,80 @@ class AssetManifest(msgspec.Struct, frozen=True):
             for dyn_key in root.dynamic_imports:
                 _walk_dynamic(dyn_key)
 
-        nonce_attr = f' nonce="{html.escape(csp_nonce, quote=True)}"' if csp_nonce else ""
-        tags: list[str] = []
-        links: list[str] = []
-
+        tag_parts: list[tuple[str, str]] = []
         entry_href = f"{prefix}/{root.file.lstrip('/')}"
-        links.append(f"<{entry_href}>; rel=modulepreload; as=script")
+        links: list[str] = [f"<{entry_href}>; rel=modulepreload; as=script"]
 
         for css_file in css_seen:
             href = f"{prefix}/{css_file.lstrip('/')}"
-            tags.append(f'<link rel="stylesheet" href="{html.escape(href, quote=True)}"{nonce_attr}>')
+            tag_parts.append((f'<link rel="stylesheet" href="{html.escape(href, quote=True)}"', ">"))
             links.append(f"<{href}>; rel=preload; as=style")
 
         for preload_file, preload_sri in preload_seen.items():
             href = f"{prefix}/{preload_file.lstrip('/')}"
-            sri_attr = (
-                f' integrity="{html.escape(preload_sri, quote=True)}" crossorigin="anonymous"' if preload_sri else ""
-            )
-            tags.append(f'<link rel="modulepreload" href="{html.escape(href, quote=True)}"{sri_attr}{nonce_attr}>')
+            sri_attr = _format_sri_attr(preload_sri)
+            tag_parts.append((f'<link rel="modulepreload" href="{html.escape(href, quote=True)}"{sri_attr}', ">"))
             links.append(f"<{href}>; rel=modulepreload; as=script")
 
         for dyn_file, dyn_sri in dynamic_seen.items():
             href = f"{prefix}/{dyn_file.lstrip('/')}"
-            sri_attr = f' integrity="{html.escape(dyn_sri, quote=True)}" crossorigin="anonymous"' if dyn_sri else ""
-            tags.append(f'<link rel="modulepreload" href="{html.escape(href, quote=True)}"{sri_attr}{nonce_attr}>')
+            sri_attr = _format_sri_attr(dyn_sri)
+            tag_parts.append((f'<link rel="modulepreload" href="{html.escape(href, quote=True)}"{sri_attr}', ">"))
 
-        root_sri = (
-            f' integrity="{html.escape(root.integrity, quote=True)}" crossorigin="anonymous"' if root.integrity else ""
-        )
-        tags.append(
-            f'<script type="module" src="{html.escape(entry_href, quote=True)}"{root_sri}{nonce_attr}></script>'
-        )
+        root_sri = _format_sri_attr(root.integrity)
+        tag_parts.append((f'<script type="module" src="{html.escape(entry_href, quote=True)}"{root_sri}', "></script>"))
 
-        return ResolvedAssetTags(
+        css_files = tuple(f"{prefix}/{c.lstrip('/')}" for c in css_seen)
+        preload_files = tuple(f"{prefix}/{p.lstrip('/')}" for p in preload_seen)
+        dynamic_preload_files = tuple(f"{prefix}/{d.lstrip('/')}" for d in dynamic_seen)
+        asset_files = tuple(f"{prefix}/{path.lstrip('/')}" for path in asset_seen)
+        early_hints = EarlyHintsSpec(links=tuple(links))
+        parts_tuple = tuple(tag_parts)
+        no_nonce_result = ResolvedAssetTags(
             entry_file=entry_href,
-            css_files=tuple(f"{prefix}/{c.lstrip('/')}" for c in css_seen),
-            preload_files=tuple(f"{prefix}/{p.lstrip('/')}" for p in preload_seen),
-            dynamic_preload_files=tuple(f"{prefix}/{d.lstrip('/')}" for d in dynamic_seen),
-            tags=tuple(tags),
-            early_hints=EarlyHintsSpec(links=tuple(links)),
-            asset_files=tuple(f"{prefix}/{path.lstrip('/')}" for path in asset_seen),
+            css_files=css_files,
+            preload_files=preload_files,
+            dynamic_preload_files=dynamic_preload_files,
+            tags=tuple(f"{head}{tail}" for head, tail in parts_tuple),
+            early_hints=early_hints,
+            asset_files=asset_files,
         )
+        return _CachedEntryResolution(
+            entry_file=entry_href,
+            css_files=css_files,
+            preload_files=preload_files,
+            dynamic_preload_files=dynamic_preload_files,
+            early_hints=early_hints,
+            asset_files=asset_files,
+            tag_parts=parts_tuple,
+            no_nonce_result=no_nonce_result,
+        )
+
+
+class _CachedEntryResolution(msgspec.Struct, frozen=True, gc=False):
+    """Cached manifest entry traversal and nonce-parameterized HTML tag templates."""
+
+    entry_file: str
+    css_files: tuple[str, ...]
+    preload_files: tuple[str, ...]
+    dynamic_preload_files: tuple[str, ...]
+    early_hints: EarlyHintsSpec
+    asset_files: tuple[str, ...]
+    tag_parts: tuple[tuple[str, str], ...]
+    no_nonce_result: ResolvedAssetTags
+
+
+_RESOLVE_CACHE_LOCK = threading.Lock()
+_RESOLVE_CACHE_MAX = 256
+_RESOLVE_CACHE: collections.OrderedDict[
+    tuple[int, str, str, bool],
+    tuple[dict[str, ManifestEntry], _CachedEntryResolution],
+] = collections.OrderedDict()
+
+
+def _format_sri_attr(sri: str | None) -> str:
+    """Format an optional SRI integrity and crossorigin attribute pair."""
+    return f' integrity="{html.escape(sri, quote=True)}" crossorigin="anonymous"' if sri else ""
 
 
 def _client_package_json_candidates() -> tuple[Path, ...]:

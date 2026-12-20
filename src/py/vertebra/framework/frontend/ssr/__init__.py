@@ -17,13 +17,13 @@ import socket
 import subprocess
 import threading
 import time
-import urllib.request
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, Literal, Protocol
 
 import msgspec
 
+from vertebra._vertebra import AsyncHttpClient, SyncHttpClient
 from vertebra.framework.di import Provider
 from vertebra.framework.frontend.assets import ResolvedAssetTags, escape_html_json
 from vertebra.framework.frontend.ssr._circuit_breaker import (
@@ -430,37 +430,43 @@ class SSRPlugin(InitPlugin):
             Provider.value(self._config, key=SSRConfig, scope="app"),
         )
         if self._circuit_breaker is not None:
-            app_config.dependencies.setdefault(
-                SSRCircuitBreaker,
-                Provider.value(self._circuit_breaker, key=SSRCircuitBreaker, scope="app"),
-            )
-            app_config.dependencies.setdefault(
-                "ssr_circuit_breaker",
-                Provider.value(self._circuit_breaker, key="ssr_circuit_breaker", scope="app"),
-            )
+            for dep_key in (SSRCircuitBreaker, "ssr_circuit_breaker"):
+                app_config.dependencies.setdefault(dep_key, Provider.value(self._circuit_breaker, key=dep_key, scope="app"))
         if self._client is not None:
             app_config.state[self._state_key] = self._client
-            app_config.dependencies.setdefault(
-                self._state_key,
-                Provider.value(self._client, key=self._state_key, scope="app"),
+            proto_key: type[Any] = (
+                AsyncSSRClient if inspect.iscoroutinefunction(getattr(self._client, "render", None)) else SyncSSRClient
             )
-            if inspect.iscoroutinefunction(getattr(self._client, "render", None)):
-                app_config.dependencies.setdefault(
-                    AsyncSSRClient,
-                    Provider.value(self._client, key=AsyncSSRClient, scope="app"),
-                )
-            else:
-                app_config.dependencies.setdefault(
-                    SyncSSRClient,
-                    Provider.value(self._client, key=SyncSSRClient, scope="app"),
-                )
+            for dep_key in (self._state_key, proto_key):
+                app_config.dependencies.setdefault(dep_key, Provider.value(self._client, key=dep_key, scope="app"))
             if self._owns_client:
                 aclose = getattr(self._client, "aclose", None)
-                if inspect.iscoroutinefunction(aclose):
-                    app_config.on_shutdown.append(aclose)
-                else:
-                    app_config.on_shutdown.append(self._client.stop)
+                app_config.on_shutdown.append(aclose if inspect.iscoroutinefunction(aclose) else self._client.stop)
         return app_config
+
+
+def _create_native_or_sidecar[E, S](
+    *,
+    mode: str,
+    entry: str | None,
+    pool_size: int,
+    timeout_ms: int,
+    sidecar_port: int,
+    embedded_cls: Callable[..., E],
+    sidecar_cls: Callable[..., S],
+) -> E | S | None:
+    if not entry:
+        return None
+    if mode == "native":
+        try:
+            client = embedded_cls(entry, pool_size, timeout_ms=timeout_ms)
+        except ImportError:
+            logger.warning("Native SSR (vertebra.build._native) unavailable. Falling back to sidecar mode.")
+        except Exception:
+            logger.exception("Native SSR init failed, falling back to sidecar")
+        else:
+            return client
+    return sidecar_cls(entry, sidecar_port)
 
 
 def create_sync_ssr_client(
@@ -472,20 +478,15 @@ def create_sync_ssr_client(
     sidecar_port: int = 13714,
 ) -> SyncSSRClient | None:
     """Create the appropriate synchronous SSR client based on mode."""
-    if not entry:
-        return None
-
-    if mode == "native":
-        try:
-            return SyncEmbeddedSSRClient(entry, pool_size, timeout_ms=timeout_ms)
-        except ImportError:
-            logger.warning("Native SSR (vertebra.build._native) unavailable. Falling back to sidecar mode.")
-            return SyncSidecarSSRClient(entry, sidecar_port)
-        except Exception:
-            logger.exception("Native SSR init failed, falling back to sidecar")
-            return SyncSidecarSSRClient(entry, sidecar_port)
-
-    return SyncSidecarSSRClient(entry, sidecar_port)
+    return _create_native_or_sidecar(
+        mode=mode,
+        entry=entry,
+        pool_size=pool_size,
+        timeout_ms=timeout_ms,
+        sidecar_port=sidecar_port,
+        embedded_cls=SyncEmbeddedSSRClient,
+        sidecar_cls=SyncSidecarSSRClient,
+    )
 
 
 def create_async_ssr_client(
@@ -503,21 +504,15 @@ def create_async_ssr_client(
         if not sidecar_command and not entry:
             return None
         return AsyncStdioSSRClient(command=sidecar_command or None, entry=entry, timeout=timeout)
-
-    if not entry:
-        return None
-
-    if mode == "native":
-        try:
-            return AsyncEmbeddedSSRClient(entry, pool_size, timeout_ms=timeout_ms)
-        except ImportError:
-            logger.warning("Native SSR (vertebra.build._native) unavailable. Falling back to sidecar mode.")
-            return AsyncSidecarSSRClient(entry, sidecar_port)
-        except Exception:
-            logger.exception("Native SSR init failed, falling back to sidecar")
-            return AsyncSidecarSSRClient(entry, sidecar_port)
-
-    return AsyncSidecarSSRClient(entry, sidecar_port)
+    return _create_native_or_sidecar(
+        mode=mode,
+        entry=entry,
+        pool_size=pool_size,
+        timeout_ms=timeout_ms,
+        sidecar_port=sidecar_port,
+        embedded_cls=AsyncEmbeddedSSRClient,
+        sidecar_cls=AsyncSidecarSSRClient,
+    )
 
 
 def create_ssr_client(
@@ -684,7 +679,16 @@ def prerender_routes(
 class _BaseSidecarSSRClient:
     """Base class for Inertia SSR server managed as an external Node.js or Bun subprocess."""
 
-    __slots__ = ("_entry", "_port", "_process", "_stderr_ring", "_stderr_thread", "_stdout_ring", "_stdout_thread")
+    __slots__ = (
+        "_entry",
+        "_port",
+        "_process",
+        "_stderr_ring",
+        "_stderr_thread",
+        "_stdout_ring",
+        "_stdout_thread",
+        "_sync_http",
+    )
 
     _STARTUP_TIMEOUT: float = 30.0
     _SHUTDOWN_TIMEOUT: float = 5.0
@@ -698,6 +702,7 @@ class _BaseSidecarSSRClient:
         self._stderr_ring: collections.deque[str] = collections.deque(maxlen=self._PIPE_RING_LIMIT)
         self._stdout_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
+        self._sync_http: SyncHttpClient | None = None
         self._start()
 
     @property
@@ -718,45 +723,58 @@ class _BaseSidecarSSRClient:
         """Invalidate cached modules in sidecar mode."""
         _ = paths
 
+    def _get_sync_http(self) -> SyncHttpClient:
+        client: SyncHttpClient | None = getattr(self, "_sync_http", None)
+        if client is None or client.closed:
+            client = SyncHttpClient(timeout_s=5.0, follow_redirects=False, trust_env=False)
+            self._sync_http = client
+        return client
+
+    def _close_sync_http(self) -> None:
+        client: SyncHttpClient | None = getattr(self, "_sync_http", None)
+        if client is not None:
+            self._sync_http = None
+            if not client.closed:
+                with contextlib.suppress(Exception):
+                    client.close()
+
     def stop(self) -> None:
-        """Gracefully terminate the sidecar subprocess, close its pipes, and join drain threads."""
+        """Gracefully terminate the sidecar subprocess, close its HTTP pool and pipes, and join drain threads."""
         process = self._process
         self._process = None
         if process is None:
             self._join_drain_threads()
+            self._close_sync_http()
             return
 
         if process.poll() is None:
             with contextlib.suppress(Exception):
-                req = urllib.request.Request(
-                    f"{self._base_url}/shutdown",
-                    data=b"",
-                    method="POST",
-                )
-                urllib.request.urlopen(req, timeout=1)
+                self._get_sync_http().request("POST", f"{self._base_url}/shutdown", body=b"", timeout_s=1.0)
 
-        if process.poll() is None:
+        if process.poll() is None and self._signal_process(process, signal.SIGTERM):
             try:
-                if hasattr(os, "killpg"):
-                    os.killpg(os.getpgid(process.pid), signal.SIGTERM)
-                else:
-                    process.terminate()
-            except (OSError, ProcessLookupError):
-                pass
-            else:
-                try:
-                    process.wait(timeout=self._SHUTDOWN_TIMEOUT)
-                except subprocess.TimeoutExpired:
-                    with contextlib.suppress(OSError, ProcessLookupError):
-                        if hasattr(os, "killpg"):
-                            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-                        else:
-                            process.kill()
-                    with contextlib.suppress(subprocess.TimeoutExpired):
-                        process.wait(timeout=2)
+                process.wait(timeout=self._SHUTDOWN_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                self._signal_process(process, signal.SIGKILL)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=2)
 
         self._close_pipes(process)
         self._join_drain_threads()
+        self._close_sync_http()
+
+    @staticmethod
+    def _signal_process(process: subprocess.Popen[bytes], sig: signal.Signals) -> bool:
+        try:
+            if hasattr(os, "killpg"):
+                os.killpg(os.getpgid(process.pid), sig)
+            elif sig == signal.SIGKILL:
+                process.kill()
+            else:
+                process.terminate()
+        except (OSError, ProcessLookupError):
+            return False
+        return True
 
     @staticmethod
     def _drain_pipe(stream: IO[bytes], ring: collections.deque[str]) -> None:
@@ -768,10 +786,11 @@ class _BaseSidecarSSRClient:
 
     def _join_drain_threads(self) -> None:
         for attr in ("_stdout_thread", "_stderr_thread"):
-            thread: threading.Thread | None = getattr(self, attr)
-            setattr(self, attr, None)
-            if thread is not None and thread.is_alive():
-                thread.join(timeout=1.0)
+            thread: threading.Thread | None = getattr(self, attr, None)
+            if thread is not None:
+                setattr(self, attr, None)
+                if thread.is_alive():
+                    thread.join(timeout=1.0)
 
     @staticmethod
     def _close_pipes(process: subprocess.Popen[bytes]) -> None:
@@ -780,26 +799,31 @@ class _BaseSidecarSSRClient:
                 with contextlib.suppress(OSError, ValueError):
                     stream.close()
 
-    def _render_sync(self, page: dict[str, Any]) -> SSRResult:
-        """Render an Inertia page object synchronously via HTTP POST to the sidecar."""
-        data = encode_json(page, as_bytes=True)
-        req = urllib.request.Request(
-            f"{self._base_url}/render",
-            data=data,
-            headers={"Content-Type": "application/json"},
-            method="POST",
+    @staticmethod
+    def _parse_sidecar_response(content: bytes) -> SSRResult:
+        result = decode_json(content)
+        body_content = result.get("body", "")
+        return SSRResult(
+            html=body_content,
+            head=result.get("head", []),
+            body=body_content,
+            status=200,
+            fallback_csr=False,
         )
+
+    def _render_sync(self, page: dict[str, Any]) -> SSRResult:
+        """Render an Inertia page object synchronously via pooled HTTP POST to the sidecar."""
+        data = encode_json(page, as_bytes=True)
         try:
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                result = decode_json(resp.read())
-                body_content = result.get("body", "")
-                return SSRResult(
-                    html=body_content,
-                    head=result.get("head", []),
-                    body=body_content,
-                    status=200,
-                    fallback_csr=False,
-                )
+            resp = self._get_sync_http().request(
+                "POST",
+                f"{self._base_url}/render",
+                headers={"Content-Type": "application/json"},
+                body=data,
+                timeout_s=5.0,
+            )
+            resp.raise_for_status()
+            return self._parse_sidecar_response(resp.content)
         except Exception as exc:
             msg = f"SSR sidecar render failed: {exc}"
             raise RuntimeError(msg) from exc
@@ -822,23 +846,19 @@ class _BaseSidecarSSRClient:
             start_new_session=True,
         )
 
-        if self._process.stdout is not None:
-            self._stdout_thread = threading.Thread(
-                target=self._drain_pipe,
-                args=(self._process.stdout, self._stdout_ring),
-                name="vertebra-ssr-stdout",
-                daemon=True,
-            )
-            self._stdout_thread.start()
-
-        if self._process.stderr is not None:
-            self._stderr_thread = threading.Thread(
-                target=self._drain_pipe,
-                args=(self._process.stderr, self._stderr_ring),
-                name="vertebra-ssr-stderr",
-                daemon=True,
-            )
-            self._stderr_thread.start()
+        for stream, ring, attr, label in (
+            (self._process.stdout, self._stdout_ring, "_stdout_thread", "stdout"),
+            (self._process.stderr, self._stderr_ring, "_stderr_thread", "stderr"),
+        ):
+            if stream is not None:
+                thread = threading.Thread(
+                    target=self._drain_pipe,
+                    args=(stream, ring),
+                    name=f"vertebra-ssr-{label}",
+                    daemon=True,
+                )
+                setattr(self, attr, thread)
+                thread.start()
 
         if not self._wait_for_health():
             self.stop()
@@ -890,6 +910,12 @@ class SyncSidecarSSRClient(_BaseSidecarSSRClient):
 class AsyncSidecarSSRClient(_BaseSidecarSSRClient):
     """Inertia SSR server managed as an external Node.js or Bun subprocess (async)."""
 
+    __slots__ = ("_async_http",)
+
+    def __init__(self, entry: str, port: int = 13714) -> None:
+        self._async_http: AsyncHttpClient | None = None
+        super().__init__(entry, port=port)
+
     @staticmethod
     def from_config(config: SSRConfig) -> "AsyncSidecarSSRClient | None":
         """Instantiate an AsyncSidecarSSRClient from an SSRConfig."""
@@ -898,9 +924,46 @@ class AsyncSidecarSSRClient(_BaseSidecarSSRClient):
             return None
         return AsyncSidecarSSRClient(entry, port=config.sidecar_port)
 
+    def _get_async_http(self) -> AsyncHttpClient:
+        client: AsyncHttpClient | None = getattr(self, "_async_http", None)
+        if client is None or client.closed:
+            client = AsyncHttpClient(timeout_s=5.0, follow_redirects=False, trust_env=False)
+            self._async_http = client
+        return client
+
+    def _close_async_http(self) -> None:
+        client: AsyncHttpClient | None = getattr(self, "_async_http", None)
+        if client is not None:
+            self._async_http = None
+            if not client.closed:
+                with contextlib.suppress(Exception):
+                    client.close()
+
     async def render(self, page: dict[str, Any]) -> SSRResult:
-        """Render an Inertia page object asynchronously via HTTP POST to the sidecar."""
-        return await SyncPool.default().submit_async(self._render_sync, page)
+        """Render an Inertia page object asynchronously via pooled HTTP POST to the sidecar."""
+        data = encode_json(page, as_bytes=True)
+        try:
+            resp = await self._get_async_http().request(
+                "POST",
+                f"{self._base_url}/render",
+                headers={"Content-Type": "application/json"},
+                body=data,
+                timeout_s=5.0,
+            )
+            resp.raise_for_status()
+            return self._parse_sidecar_response(resp.content)
+        except Exception as exc:
+            msg = f"SSR sidecar render failed: {exc}"
+            raise RuntimeError(msg) from exc
+
+    def stop(self) -> None:
+        """Close the pooled async HTTP client and stop the sidecar subprocess."""
+        self._close_async_http()
+        super().stop()
+
+    async def aclose(self) -> None:
+        """Close the pooled async HTTP client and terminate the sidecar subprocess."""
+        self.stop()
 
 
 _bundler = import_optional("vertebra.build._native")

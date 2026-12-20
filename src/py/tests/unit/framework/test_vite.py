@@ -7,6 +7,7 @@ import sys
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -448,3 +449,77 @@ def test_vite_dev_server_drains_large_stdout_and_stderr_without_deadlock(
     assert len(server.stderr_lines) <= 100
     assert any(line.startswith("stdout-line-159:") for line in server.stdout_lines)
     assert any(line.startswith("stderr-line-159:") for line in server.stderr_lines)
+
+
+def test_asset_manifest_resolve_entry_caches_graph_and_substitutes_nonces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AssetManifest.resolve_entry walks the dependency graph once and substitutes distinct CSP nonces."""
+    manifest = AssetManifest(
+        entries={
+            "src/main.ts": ManifestEntry(
+                file="assets/main-11111111.js",
+                is_entry=True,
+                imports=("_shared.js",),
+                css=("assets/main.css",),
+                integrity="sha384-main",
+            ),
+            "_shared.js": ManifestEntry(
+                file="assets/shared-22222222.js",
+                css=("assets/shared.css",),
+                integrity="sha384-shared",
+            ),
+        }
+    )
+
+    walk_count = 0
+    real_build = AssetManifest._build_entry_resolution
+
+    def _counting_build(self: AssetManifest, *args: Any, **kwargs: Any) -> Any:
+        nonlocal walk_count
+        walk_count += 1
+        return real_build(self, *args, **kwargs)
+
+    monkeypatch.setattr(AssetManifest, "_build_entry_resolution", _counting_build)
+
+    plain = manifest.resolve_entry("src/main.ts", asset_url="/static/")
+    plain_again = manifest.resolve_entry("src/main.ts", asset_url="/static/")
+    nonce_a = manifest.resolve_entry("src/main.ts", asset_url="/static/", csp_nonce="alpha&1")
+    nonce_b = manifest.resolve_entry("src/main.ts", asset_url="/static/", csp_nonce='beta"2')
+
+    assert walk_count == 1
+    assert plain is plain_again
+    assert 'nonce="alpha&amp;1"' in nonce_a.to_html()
+    assert 'nonce="beta&quot;2"' in nonce_b.to_html()
+    assert "nonce=" not in plain.to_html()
+
+    with pytest.raises(KeyError):
+        manifest.resolve_entry("missing.ts")
+
+
+async def test_vite_bridge_early_hints_isolated_per_concurrent_task() -> None:
+    """Concurrent tasks calling ViteBridge.asset_tags read isolated early_hints via ContextVar."""
+    manifest = AssetManifest(
+        entries={
+            "a.ts": ManifestEntry(file="assets/a-11111111.js", is_entry=True, css=("assets/a.css",)),
+            "b.ts": ManifestEntry(file="assets/b-22222222.js", is_entry=True, css=("assets/b.css",)),
+        }
+    )
+    bridge = ViteBridge(ViteConfig(asset_url="/static/", dev_mode=False), manifest=manifest)
+    both_resolved = asyncio.Event()
+    ready_count = 0
+
+    async def _worker(entry: str) -> tuple[str, ...]:
+        nonlocal ready_count
+        bridge.asset_tags(entry)
+        ready_count += 1
+        if ready_count == 2:
+            both_resolved.set()
+        await both_resolved.wait()
+        return bridge.early_hints.links
+
+    links_a, links_b = await asyncio.gather(_worker("a.ts"), _worker("b.ts"))
+    assert any("a-11111111.js" in link for link in links_a)
+    assert not any("b-22222222.js" in link for link in links_a)
+    assert any("b-22222222.js" in link for link in links_b)
+    assert not any("a-11111111.js" in link for link in links_b)
