@@ -15,7 +15,6 @@ use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::PyCapsule;
-use vertebra_core::notify::SyncCompletionQueue;
 pub use vertebra_core::py_async::{
     CompletedTask as CompletedDbTask, CompletionDrainer as DbCompletionDrainer,
     OutcomeProducer as DbOutcomeProducer, ReadyAwaitable, TaskAwaitable,
@@ -27,22 +26,13 @@ pub use vertebra_core::py_async::{
 };
 use vertebra_core::shm::{ShmCapsule, ShmRegion};
 
-/// Drive a Rust future synchronously while releasing the Python GIL and signaling completion
-/// through a [`SyncCompletionQueue`].
+/// Drive a Rust future synchronously while releasing the Python GIL via [`block_on_db`].
 pub fn run_sync_with_completion_queue<F, T>(py: Python<'_>, fut: F) -> T
 where
     F: std::future::Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
-    py.detach(|| {
-        let queue = Arc::new(SyncCompletionQueue::<T>::new());
-        let q_producer = Arc::clone(&queue);
-        db_runtime_handle().spawn(async move {
-            let out = fut.await;
-            q_producer.push(out);
-        });
-        queue.pop_blocking()
-    })
+    py.detach(|| block_on_db(fut))
 }
 
 /// Cross-wheel transfer of immutable response bytes.
@@ -499,7 +489,7 @@ mod tests {
     #[test]
     fn unconsumed_shm_capsule_releases_arc_on_drop() {
         Python::initialize();
-        let region = Arc::new(ShmRegion::create(4096).unwrap());
+        let region = Arc::new(ShmRegion::create_in_process(4096).unwrap());
         let weak = Arc::downgrade(&region);
         Python::attach(|py| {
             let cap = wrap_shm_region_capsule(py, region).unwrap();
@@ -912,5 +902,30 @@ mod tests {
 
         assert_eq!(value, 42);
         assert!(gil_acquired_on_worker.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn run_sync_with_completion_queue_propagates_panic_without_deadlock() {
+        Python::initialize();
+        let outcome = std::panic::catch_unwind(|| {
+            Python::attach(|py| {
+                run_sync_with_completion_queue(py, async {
+                    if std::hint::black_box(true) {
+                        panic!("sync bridge future panicked");
+                    }
+                    0_u8
+                })
+            })
+        });
+        let err = outcome.expect_err("panicking future must unwind instead of hanging");
+        let msg = err
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| err.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or_default();
+        assert!(
+            msg.contains("sync bridge future panicked"),
+            "unexpected panic payload: {msg}"
+        );
     }
 }

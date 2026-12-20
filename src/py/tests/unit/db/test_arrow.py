@@ -723,3 +723,43 @@ def test_native_arrow_shm_writes_contiguous_buffers() -> None:
             assert bytes(result.to_json_buffer()) == b'[{"id":7}]'
     with pytest.raises(BufferError):
         NativeArrowCursor.write_ipc_to_shm(unique_shm_name("strided"), memoryview(data)[::2])
+
+
+def test_duckdb_arrow_eperm_fallback_in_process_zero_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Simulated SHM EPERM falls back to in-process memory for 5,000-row and threshold_rows=0 DuckDB queries."""
+    pytest.importorskip("vertebra.db.adapters.duckdb._native", reason=_DUCKDB_SKIP_REASON)
+    monkeypatch.setenv("VERTEBRA_SHM_FORCE_EPERM", "1")
+    driver = SyncDuckDBDriver()
+    try:
+        large = driver.select_to_arrow(
+            "SELECT i AS id, 'row-' || CAST(i AS VARCHAR) AS label FROM range(5000) AS t(i)",
+            batch_size=1024,
+        )
+        try:
+            assert large.used_shm is True
+            assert len(large) == 5000
+            table = large.to_pyarrow()
+            assert table.column_names == ["id", "label"]
+            assert table.num_rows == 5000
+            assert table.column("id")[0].as_py() == 0
+            assert table.column("id")[4999].as_py() == 4999
+            assert table.column("label")[4999].as_py() == "row-4999"
+            if large.shm_name:
+                assert not shm_exists(large.shm_name)
+        finally:
+            large.close()
+
+        forced_shm = driver.select_to_arrow(
+            "SELECT 42 AS id, 'forced' AS label",
+            threshold_rows=0,
+        )
+        try:
+            assert forced_shm.used_shm is True
+            assert len(forced_shm) == 1
+            assert forced_shm.to_pylist() == [{"id": 42, "label": "forced"}]
+            if forced_shm.shm_name:
+                assert not shm_exists(forced_shm.shm_name)
+        finally:
+            forced_shm.close()
+    finally:
+        driver.close()

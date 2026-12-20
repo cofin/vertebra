@@ -8,7 +8,7 @@ use vertebra_core::broker::{
     BrokerError, LeaseGrant as RsLeaseGrant, LeaseTableStats, MAX_CONFIGURABLE_PARTITIONS,
     PartitionStats as RsPartitionStats, PoolPartitionSpec, ShmLeaseTable,
 };
-use vertebra_core::shm::ShmRegion;
+use vertebra_core::shm::{ShmError, ShmRegion};
 
 use super::cache::StatementCache;
 use super::{
@@ -191,7 +191,27 @@ fn lease_quarantined_error(py: Python<'_>, slot_index: u32, generation: u64, msg
     pyo3::exceptions::PyRuntimeError::new_err(msg)
 }
 
-#[pyclass(immutable_type)]
+fn is_shm_permission_fallback(err: &ShmError) -> bool {
+    let ShmError::Sys(io_err) = err else {
+        return false;
+    };
+    if io_err.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        matches!(
+            io_err.raw_os_error(),
+            Some(libc::EPERM | libc::EACCES | libc::EROFS | libc::ENOSYS)
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+#[pyclass(frozen, immutable_type)]
 #[derive(Clone)]
 pub struct LeaseBroker {
     table: Arc<ShmLeaseTable>,
@@ -229,8 +249,12 @@ impl LeaseBroker {
             eff_stmt,
             max_partitions,
         );
-        let region = ShmRegion::create(req_size)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        let region = match ShmRegion::create(req_size) {
+            Ok(region) => region,
+            Err(err) if is_shm_permission_fallback(&err) => ShmRegion::create_in_process(req_size)
+                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?,
+            Err(e) => return Err(pyo3::exceptions::PyRuntimeError::new_err(e.to_string())),
+        };
         let table = ShmLeaseTable::init_in_region_with_partitions(
             region,
             pool_size,
@@ -872,5 +896,86 @@ impl LeaseBroker {
         {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::sync::{Arc, Barrier};
+
+    use super::*;
+
+    #[test]
+    fn shm_permission_fallback_classifier_matches_sandbox_errors() {
+        assert!(is_shm_permission_fallback(&ShmError::Sys(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "denied",
+        ))));
+        #[cfg(unix)]
+        {
+            for code in [libc::EPERM, libc::EACCES, libc::EROFS, libc::ENOSYS] {
+                assert!(is_shm_permission_fallback(&ShmError::Sys(
+                    io::Error::from_raw_os_error(code)
+                )));
+            }
+            assert!(!is_shm_permission_fallback(&ShmError::Sys(
+                io::Error::from_raw_os_error(libc::ENOMEM)
+            )));
+        }
+        assert!(!is_shm_permission_fallback(&ShmError::InvalidSize));
+    }
+
+    #[test]
+    fn frozen_lease_broker_with_in_process_region_supports_concurrent_acquire_release() {
+        Python::initialize();
+        let req_size = ShmLeaseTable::required_size_with_partitions(8, 4, 64, 4);
+        let region = ShmRegion::create_in_process(req_size).expect("in-process region");
+        let table = ShmLeaseTable::init_in_region_with_partitions(region, 8, 4, 64, 4)
+            .expect("init lease table");
+        let py_broker: Py<LeaseBroker> = Python::attach(|py| {
+            Py::new(
+                py,
+                LeaseBroker {
+                    table: Arc::new(table),
+                },
+            )
+            .expect("construct frozen LeaseBroker")
+        });
+
+        let threads = 4usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let broker_ref = Python::attach(|py| py_broker.clone_ref(py));
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for iter in 0..25u32 {
+                    Python::attach(|py| {
+                        let bound = broker_ref.bind(py);
+                        let broker = bound.get();
+                        let grant = broker
+                            .acquire(py, 1000 + tid as u32, 0, 1000, u64::from(iter))
+                            .expect("acquire must not raise BorrowMutError")
+                            .expect("lease grant");
+                        assert!(
+                            broker
+                                .release(py, grant.slot_index, grant.generation)
+                                .expect("release")
+                        );
+                    });
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("worker thread join");
+        }
+        Python::attach(|py| {
+            let stats = py_broker.bind(py).get().stats();
+            assert_eq!(stats.active_leases, 0);
+            assert_eq!(stats.total_acquired, (threads * 25) as u64);
+            assert_eq!(stats.total_released, (threads * 25) as u64);
+        });
     }
 }

@@ -8,7 +8,7 @@
 use std::sync::{Arc, LazyLock};
 
 use dashmap::DashMap;
-use vertebra_core::shm::{ShmRegion, os_page_size};
+use vertebra_core::shm::{ShmError, ShmRegion, os_page_size};
 
 /// 8-byte magic header prefixing every `VTBARROW` shared-memory frame.
 pub const SHM_ARROW_MAGIC: &[u8; 8] = b"VTBARROW";
@@ -83,23 +83,88 @@ fn page_align(size: usize) -> Result<usize, String> {
         .ok_or_else(|| "SHM Arrow page alignment overflow".to_string())
 }
 
+/// Return `true` when an error message indicates OS shared-memory creation failed due to
+/// permission or sandbox restrictions (`EPERM`, `EACCES`, `EROFS`, `ENOSYS`, or `PermissionDenied`).
+#[must_use]
+pub fn is_shm_permission_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("operation not permitted")
+        || lower.contains("permission denied")
+        || lower.contains("access is denied")
+        || lower.contains("read-only file system")
+        || lower.contains("function not implemented")
+        || lower.contains("eperm")
+        || lower.contains("eacces")
+        || lower.contains("erofs")
+        || lower.contains("enosys")
+        || lower.contains("os error 1)")
+        || lower.contains("os error 5)")
+        || lower.contains("os error 13)")
+        || lower.contains("os error 30)")
+        || lower.contains("os error 38)")
+}
+
+fn is_shm_permission_shm_error(err: &ShmError) -> bool {
+    let ShmError::Sys(io_err) = err else {
+        return false;
+    };
+    matches!(
+        io_err.kind(),
+        std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::ReadOnlyFilesystem
+            | std::io::ErrorKind::Unsupported
+    ) || is_shm_permission_error(&io_err.to_string())
+}
+
 #[inline]
-fn allocate_shm_region(norm_name: &str, alloc_size: usize) -> Result<ShmRegion, String> {
+fn force_shm_eperm_enabled() -> bool {
+    std::env::var_os("VERTEBRA_SHM_FORCE_EPERM")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn allocate_shm_region_with<F>(
+    norm_name: &str,
+    alloc_size: usize,
+    create_named: F,
+) -> Result<ShmRegion, String>
+where
+    F: FnOnce(&str, usize) -> Result<ShmRegion, ShmError>,
+{
     let Some(rest) = norm_name.strip_prefix('/') else {
         return Err(format!("invalid Arrow ShmRegion name `{norm_name}`"));
     };
     if rest.is_empty() || rest.contains('/') || rest.contains('\0') || norm_name.len() > 255 {
         return Err(format!("invalid Arrow ShmRegion name `{norm_name}`"));
     }
+    match create_named(norm_name, alloc_size) {
+        Ok(region) => Ok(region),
+        Err(err) if is_shm_permission_shm_error(&err) => ShmRegion::create_in_process(alloc_size)
+            .map_err(|fallback_err| {
+                format!("failed to create in-process Arrow ShmRegion `{norm_name}`: {fallback_err}")
+            }),
+        Err(err) => Err(format!(
+            "failed to create Arrow ShmRegion `{norm_name}`: {err}"
+        )),
+    }
+}
+
+#[inline]
+fn allocate_shm_region(norm_name: &str, alloc_size: usize) -> Result<ShmRegion, String> {
     #[cfg(any(unix, windows))]
     {
-        ShmRegion::create_named(norm_name, alloc_size)
-            .map_err(|e| format!("failed to create Arrow ShmRegion `{norm_name}`: {e}"))
+        allocate_shm_region_with(norm_name, alloc_size, |name, size| {
+            if force_shm_eperm_enabled() {
+                return Err(ShmError::Sys(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Operation not permitted (simulated EPERM)",
+                )));
+            }
+            ShmRegion::create_named(name, size)
+        })
     }
     #[cfg(not(any(unix, windows)))]
     {
-        ShmRegion::create(alloc_size)
-            .map_err(|e| format!("failed to create Arrow ShmRegion `{norm_name}`: {e}"))
+        allocate_shm_region_with(norm_name, alloc_size, |_, size| ShmRegion::create(size))
     }
 }
 
@@ -478,7 +543,7 @@ mod tests {
     fn u64_max_byte_len_header_returns_error_without_overflow() {
         let page = os_page_size().unwrap();
         let name = format!("/vtb-arrow-overflow-{}", std::process::id());
-        let mut region = ShmRegion::create(page).unwrap();
+        let mut region = ShmRegion::create_in_process(page).unwrap();
         let corrupt = ShmArrowFrameHeader {
             magic: *SHM_ARROW_MAGIC,
             byte_len: u64::MAX,
@@ -536,5 +601,50 @@ mod tests {
         writer2.append_ipc_frame(&batch, 5).expect("batch");
         let (norm2, _, _region2) = writer2.finish().expect("finish");
         assert!(release_shm_arrow_frame(&norm2));
+    }
+
+    #[test]
+    fn is_shm_permission_error_classifies_sandbox_and_permission_failures() {
+        assert!(is_shm_permission_error(
+            "failed to create Arrow ShmRegion `/vtb-a`: system call failed: Operation not permitted (os error 1)"
+        ));
+        assert!(is_shm_permission_error("Permission denied (os error 13)"));
+        assert!(is_shm_permission_error(
+            "Read-only file system (os error 30)"
+        ));
+        assert!(is_shm_permission_error(
+            "Function not implemented (os error 38)"
+        ));
+        assert!(is_shm_permission_error("Access is denied. (os error 5)"));
+        assert!(!is_shm_permission_error("invalid Arrow ShmRegion name `/`"));
+        assert!(!is_shm_permission_error(
+            "No space left on device (os error 28)"
+        ));
+    }
+
+    #[test]
+    fn allocate_shm_region_with_falls_back_to_in_process_on_eperm_and_rejects_invalid_names() {
+        let page = os_page_size().expect("page size");
+        let mut region = allocate_shm_region_with("/vtb-eperm-test", page, |_, _| {
+            Err(ShmError::Sys(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated EPERM",
+            )))
+        })
+        .expect("EPERM must fall back to in-process ShmRegion");
+        assert_eq!(region.len(), page);
+        #[cfg(unix)]
+        assert!(region.handle().is_none());
+        // SAFETY: `region` is exclusively owned by this test.
+        unsafe {
+            region.as_mut_slice()[..8].copy_from_slice(SHM_ARROW_MAGIC);
+            assert_eq!(&region.as_slice()[..8], SHM_ARROW_MAGIC);
+        }
+
+        let invalid = allocate_shm_region_with("/bad/nested", page, |_, _| {
+            unreachable!("invalid names must fail before allocation")
+        })
+        .expect_err("invalid name must still fail");
+        assert!(invalid.contains("/bad/nested"));
     }
 }

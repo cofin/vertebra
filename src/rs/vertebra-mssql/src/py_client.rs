@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
-use vertebra_core::notify::SyncCompletionQueue;
 use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
+pub(crate) use vertebra_db::py_async::run_sync_with_completion_queue;
 use vertebra_db::py_async::{
-    TaskAwaitable, construct_py_arrow_cursor, db_runtime_handle, spawn_rust_db_task_with_attr,
+    TaskAwaitable, construct_py_arrow_cursor, spawn_rust_db_task_with_attr,
 };
 use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
 use vertebra_db::{AuthType, CloudSqlInstanceUri, IpType, LeaseGuard, TlsProfile};
@@ -23,24 +23,6 @@ use crate::config::{
 use crate::cursor;
 use crate::errors::{MssqlError, mssql_error_to_py};
 use crate::params::{prepare_many_sql_and_params, prepare_sql_and_params};
-
-/// Drive a Rust future synchronously while releasing the Python GIL and signaling completion
-/// through a [`SyncCompletionQueue`].
-pub(crate) fn run_sync_with_completion_queue<F, T>(py: Python<'_>, fut: F) -> T
-where
-    F: std::future::Future<Output = T> + Send + 'static,
-    T: Send + 'static,
-{
-    py.detach(|| {
-        let queue = Arc::new(SyncCompletionQueue::<T>::new());
-        let q_producer = Arc::clone(&queue);
-        db_runtime_handle().spawn(async move {
-            let out = fut.await;
-            q_producer.push(out);
-        });
-        queue.pop_blocking()
-    })
-}
 
 enum ArrowIngestSource {
     FfiStream(ArrowFfiInput),

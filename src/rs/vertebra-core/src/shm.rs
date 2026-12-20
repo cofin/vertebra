@@ -248,6 +248,57 @@ impl ShmRegion {
         Err(ShmError::InvalidSize)
     }
 
+    /// Create an anonymous process-local memory region mapped into the current process without
+    /// touching `/dev/shm` or POSIX `shm_open`.
+    ///
+    /// On Unix this allocates page-aligned anonymous memory via `MAP_PRIVATE | MAP_ANONYMOUS`.
+    /// On Windows it delegates to `create_windows_region` (anonymous pagefile-backed section).
+    pub fn create_in_process(size: usize) -> Result<Self, ShmError> {
+        if size == 0 {
+            return Err(ShmError::InvalidSize);
+        }
+        let size = align_to_page(size)?;
+        #[cfg(unix)]
+        {
+            // SAFETY: Anonymous private mapping takes `fd = -1` and `offset = 0`; the result is
+            // checked against `MAP_FAILED` and `NonNull::new` before constructing `ShmRegion`.
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    size,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error().into());
+            }
+            let nn_ptr = NonNull::new(ptr.cast::<u8>()).ok_or(ShmError::MapFailed)?;
+            return Ok(Self {
+                ptr: nn_ptr,
+                len: size,
+                map_ptr: nn_ptr,
+                map_len: size,
+                owner_header_offset: None,
+                handle: INVALID_HANDLE,
+                owns_handle: false,
+                owns_mapping: true,
+                unlink_name: Mutex::new(None),
+            });
+        }
+        #[cfg(windows)]
+        {
+            return windows::create_windows_region(size);
+        }
+        #[allow(
+            unreachable_code,
+            reason = "fallback return for targets that are neither unix nor windows"
+        )]
+        Err(ShmError::InvalidSize)
+    }
+
     /// Map an existing shared memory handle into this process.
     ///
     /// # Safety
@@ -612,4 +663,48 @@ fn notify_magic_wait_hook() {
             cvar.notify_all();
         }
     });
+}
+
+#[cfg(test)]
+mod in_process_tests {
+    use super::*;
+
+    #[test]
+    fn create_in_process_allocates_page_aligned_zeroed_region_and_supports_capsule() {
+        assert!(matches!(
+            ShmRegion::create_in_process(0),
+            Err(ShmError::InvalidSize)
+        ));
+
+        let page = os_page_size().expect("page size");
+        let mut region = ShmRegion::create_in_process(128).expect("create in-process region");
+        assert_eq!(region.len(), page);
+        assert_eq!((region.as_ptr() as usize) % page, 0);
+        #[cfg(unix)]
+        assert!(region.handle().is_none());
+
+        // SAFETY: `region` is exclusively owned in this unit test.
+        let slice = unsafe { region.as_mut_slice() };
+        assert!(slice.iter().all(|&b| b == 0));
+        slice[..8].copy_from_slice(b"VTBARROW");
+
+        #[cfg(any(unix, windows))]
+        assert!(!region.unlink_now());
+
+        let arc = Arc::new(region);
+        let weak = Arc::downgrade(&arc);
+        let capsule = ShmCapsule::from_arc(arc);
+        assert_eq!(capsule.len, page);
+        let ctx = capsule.ctx.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        assert!(!ctx.is_null());
+        if let Some(unlink_fn) = capsule.unlink_fn {
+            // SAFETY: `ctx` points to a live `Arc<ShmRegion>` owned by this test until `drop_fn`.
+            assert!(!unsafe { unlink_fn(ctx) });
+        }
+        // SAFETY: `ctx` was claimed once above and is dropped once here.
+        unsafe {
+            (capsule.drop_fn)(ctx);
+        }
+        assert!(weak.upgrade().is_none());
+    }
 }
