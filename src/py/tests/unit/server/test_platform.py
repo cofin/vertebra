@@ -72,8 +72,12 @@ def test_worker_sigterm_enters_lame_duck_and_validates_shm_policy() -> None:
     assert code_before == 200
 
     worker.handle_sigterm()
-    assert validated_calls == [True]
     assert lame_duck.is_lame_duck is True
+    assert validated_calls == []
+    assert stop_event.is_set() is False
+
+    worker._process_pending_sigterm()
+    assert validated_calls == [True]
     assert stop_event.is_set() is True
     code_after, body_after = zpages.handle_zpage("/healthz")
     assert code_after == 503
