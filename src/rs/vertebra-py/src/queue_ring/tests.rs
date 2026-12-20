@@ -205,6 +205,17 @@ fn ring_spill_shm_and_file_roundtrip_and_cleanup() {
 
     assert_eq!(file_ring.push_inner(&big_a).expect("spilled push"), 1);
     assert_eq!(std::fs::read_dir(&spill_root).expect("dir").count(), 1);
+    let spill_path = std::fs::read_dir(&spill_root)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::write(&spill_path, b"short").unwrap();
+    assert!(file_ring.pop_inner().is_err());
+    assert_eq!(file_ring.pending_len().unwrap(), 1);
+    assert!(spill_path.exists());
+    std::fs::write(&spill_path, &big_a).unwrap();
     assert_eq!(
         file_ring.pop_inner().expect("spilled pop"),
         Some(big_a.clone())
@@ -212,12 +223,25 @@ fn ring_spill_shm_and_file_roundtrip_and_cleanup() {
     assert_eq!(std::fs::read_dir(&spill_root).expect("dir").count(), 0);
 
     assert!(file_ring.put_record_inner("r1", &big_a).expect("put big_a"));
+    let pinned = {
+        let ring = file_ring.ring().unwrap();
+        let _guard = ShmMutex(&ring.header().record_lock).lock();
+        let slot = ring
+            .find_record_slot(b"r1", vertebra_core::broker::stable_hash64(b"r1"), 1)
+            .unwrap();
+        let DecodedPayload::Spilled(spill) = file_ring.decode_record_payload(&ring, slot).unwrap()
+        else {
+            panic!("expected spilled record")
+        };
+        spill
+    };
     assert_eq!(std::fs::read_dir(&spill_root).expect("dir").count(), 1);
     assert!(
         file_ring
             .put_record_inner("r1", small)
             .expect("overwrite inline")
     );
+    assert_eq!(pinned.read().unwrap(), big_a);
     assert_eq!(std::fs::read_dir(&spill_root).expect("dir").count(), 0);
 
     assert!(

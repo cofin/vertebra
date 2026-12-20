@@ -854,8 +854,12 @@ impl<D: BrokerDialect> GenericBrokerEngine<D> {
                 columns,
                 shm_name,
                 region,
-            } => Ok(self
-                .publish_prewritten_arrow_shm(pool_id, req, rowcount, columns, shm_name, region)),
+            } => {
+                crate::arrow_shm::require_named_arrow_region(&region)?;
+                Ok(self.publish_prewritten_arrow_shm(
+                    pool_id, req, rowcount, columns, shm_name, region,
+                ))
+            }
         }
     }
 

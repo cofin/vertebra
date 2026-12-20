@@ -328,7 +328,13 @@ impl ArrowCursor {
     ) -> PyResult<Self> {
         let (norm_name, len, region) = py
             .detach(|| write_shm_arrow_region(shm_name, payload))
-            .map_err(PyRuntimeError::new_err)?;
+            .map_err(|err| {
+                if vertebra_db::arrow_shm::is_shm_permission_error(&err) {
+                    pyo3::exceptions::PyPermissionError::new_err(err)
+                } else {
+                    PyRuntimeError::new_err(err)
+                }
+            })?;
         let cleanup = Arc::new(ArrowCursorReleaseGuard::owned(
             norm_name.clone(),
             ArrowBacking::Region(region),

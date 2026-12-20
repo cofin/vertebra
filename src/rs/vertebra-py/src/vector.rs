@@ -607,53 +607,40 @@ impl VectorBatchView {
         shm: bool,
     ) -> PyResult<Self> {
         if let Ok(buf) = PyBuffer::<f32>::get(values) {
-            if buf.is_c_contiguous() {
-                let byte_len = buf.len_bytes();
-                if buf.readonly() {
-                    let raw = if byte_len == 0 {
-                        &[]
-                    } else {
-                        // SAFETY: `buf` is a C-contiguous read-only PEP 3118 `f32` buffer pinned
-                        // on the stack for the duration of this call; `byte_len > 0` ensures
-                        // `buf.buf_ptr()` is non-null.
-                        unsafe { std::slice::from_raw_parts(buf.buf_ptr().cast::<u8>(), byte_len) }
-                    };
-                    let slab = py
-                        .detach(|| {
-                            build_f32_slab_from_native_bytes(raw, count, dimensions, normalize, shm)
-                        })
-                        .map_err(PyValueError::new_err)?;
-                    return Ok(Self::from_slab(Arc::new(slab)));
-                }
-                #[cfg(not(Py_GIL_DISABLED))]
-                {
-                    let raw = if byte_len == 0 {
-                        &[]
-                    } else {
-                        // SAFETY: Under GIL-enabled builds, `py` holds the GIL so no other Python
-                        // thread can mutate `buf` while we copy out of it without detaching;
-                        // `byte_len > 0` ensures `buf.buf_ptr()` is non-null.
-                        unsafe { std::slice::from_raw_parts(buf.buf_ptr().cast::<u8>(), byte_len) }
-                    };
-                    let mut slab =
-                        build_f32_slab_from_native_bytes(raw, count, dimensions, false, shm)
-                            .map_err(PyValueError::new_err)?;
-                    if normalize {
-                        py.detach(|| -> Result<(), String> {
-                            for i in 0..count {
-                                l2_normalize_in_place(slab.row_f32_mut(i)?);
-                            }
-                            Ok(())
-                        })
-                        .map_err(PyValueError::new_err)?;
-                    }
-                    return Ok(Self::from_slab(Arc::new(slab)));
-                }
+            let expected = count
+                .checked_mul(dimensions)
+                .ok_or_else(|| PyValueError::new_err("vector dimensions overflow"))?;
+            if buf.item_count() != expected {
+                return Err(PyValueError::new_err(format!(
+                    "expected {expected} f32 values for ({count}, {dimensions}), got {}",
+                    buf.item_count()
+                )));
             }
-            let vec = buf.to_vec(py)?;
-            let slab = py
-                .detach(|| build_f32_slab_from_slice(&vec, count, dimensions, normalize, shm))
+            let mut slab = py
+                .detach(|| {
+                    if shm {
+                        VectorSlab::create_shm(None, count, dimensions, VectorDtype::Float32, false)
+                    } else {
+                        VectorSlab::new_in_memory(count, dimensions, VectorDtype::Float32, false)
+                    }
+                })
                 .map_err(PyValueError::new_err)?;
+            // Snapshot directly into the final allocation. Even read-only views
+            // can alias a writable exporter, so never borrow its data as &[f32].
+            // SAFETY: This exclusive, zeroed Float32 slab has unpadded rows.
+            // compute_layout checked the byte length and aligned the data pointer.
+            let target = unsafe {
+                std::slice::from_raw_parts_mut(slab.data_mut_ptr().cast::<f32>(), expected)
+            };
+            buf.copy_to_slice(py, target)?;
+            drop(buf);
+            if normalize {
+                py.detach(|| {
+                    for row in target.chunks_exact_mut(dimensions) {
+                        l2_normalize_in_place(row);
+                    }
+                });
+            }
             return Ok(Self::from_slab(Arc::new(slab)));
         }
         let vec: Vec<f32> = values.extract()?;
@@ -1428,11 +1415,13 @@ arr = array.array('f', vals)
 raw = struct.pack('<4f', *vals)
 ro_mv = memoryview(raw).cast('f')
 
-for src in (arr, ro_mv, vals):
+for src in (arr, ro_mv, memoryview(arr).toreadonly(), vals):
     b = VectorBatchView.from_flat_f32(src, 2, 2)
     assert b.count == 2 and b.dimensions == 2
     assert b.to_list() == [[3.0, 4.0], [0.0, 5.0]]
 
+strided = memoryview(array.array('f', [v for x in vals for v in (x, -1.0)]))[::2]
+assert VectorBatchView.from_flat_f32(strided, 2, 2).to_list() == b.to_list()
 b_norm = VectorBatchView.from_flat_f32(arr, 2, 2, normalize=True)
 assert math.isclose(b_norm[0].norm(), 1.0, rel_tol=1e-5)
 

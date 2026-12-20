@@ -201,6 +201,15 @@ pub fn write_shm_arrow_region_unregistered(
     Ok((name, ipc_bytes.len(), Arc::new(region)))
 }
 
+/// A capsule can carry an anonymous mapping, but a remote consumer needs
+/// the owner trailer installed by named shared memory creation.
+pub fn require_named_arrow_region(region: &ShmRegion) -> Result<(), String> {
+    if region.owner_pid().is_none() {
+        return Err("permission denied creating named Arrow shared memory".to_owned());
+    }
+    Ok(())
+}
+
 /// Write an Arrow IPC byte stream into a shared-memory `ShmRegion`, returning
 /// `(normalized_shm_name, payload_len, Arc<ShmRegion>)`.
 pub fn write_shm_arrow_region(
@@ -208,6 +217,7 @@ pub fn write_shm_arrow_region(
     ipc_bytes: &[u8],
 ) -> Result<(String, usize, Arc<ShmRegion>), String> {
     let (name, len, arc_region) = write_shm_arrow_region_unregistered(shm_name, ipc_bytes)?;
+    require_named_arrow_region(&arc_region)?;
     ACTIVE_ARROW_SHM_REGIONS.insert(name.clone(), Arc::clone(&arc_region));
     Ok((name, len, arc_region))
 }
@@ -579,6 +589,7 @@ impl ShmArrowStreamWriter {
     /// [`ACTIVE_ARROW_SHM_REGIONS`].
     pub fn finish(self) -> Result<(String, usize, Arc<ShmRegion>), String> {
         let (shm_name, byte_len, arc_region) = self.finish_unregistered()?;
+        require_named_arrow_region(&arc_region)?;
         ACTIVE_ARROW_SHM_REGIONS.insert(shm_name.clone(), Arc::clone(&arc_region));
         Ok((shm_name, byte_len, arc_region))
     }

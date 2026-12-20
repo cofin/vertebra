@@ -109,6 +109,8 @@ fn shm_arrow_writer_and_unregistered_region_fall_back_to_in_process_on_simulated
     if std::env::var_os("VERTEBRA_SHM_FORCE_EPERM").is_some() {
         let shm_name = format!("test-vtb-arrow-eperm-{}", std::process::id());
         let schema_frame = vec![0xA5u8; 40];
+        let named = ShmArrowStreamWriter::create(&shm_name, 4096, &schema_frame).unwrap();
+        assert!(is_shm_permission_error(&named.finish().unwrap_err()));
         let mut writer = ShmArrowStreamWriter::create(&shm_name, 4096, &schema_frame)
             .expect("create writer under simulated EPERM");
         let batch_frame = vec![0x5Au8; 6000];
@@ -155,7 +157,7 @@ fn shm_arrow_writer_and_unregistered_region_fall_back_to_in_process_on_simulated
     let exe = std::env::current_exe().expect("current test executable");
     let status = std::process::Command::new(exe)
         .arg("--exact")
-        .arg("shm_arrow_writer_and_unregistered_region_fall_back_to_in_process_on_simulated_eperm")
+        .arg("arrow_shm_stream::shm_arrow_writer_and_unregistered_region_fall_back_to_in_process_on_simulated_eperm")
         .arg("--nocapture")
         .env("VERTEBRA_SHM_FORCE_EPERM", "1")
         .status()
@@ -184,6 +186,10 @@ fn write_batches_to_shm_ipc_handles_inline_threshold_and_eperm_in_process_fallba
 
     if std::env::var_os("VERTEBRA_SHM_FORCE_EPERM").as_deref() == Some(std::ffi::OsStr::new("1")) {
         let shm_name = format!("test-vtb-batches-eperm-{}", std::process::id());
+        let err = vertebra_db::arrow_shm::write_shm_arrow_frame(&shm_name, b"ipc")
+            .expect_err("a name-only consumer cannot attach an anonymous mapping");
+        assert!(is_shm_permission_error(&err));
+        assert!(!ACTIVE_ARROW_SHM_REGIONS.contains_key(&format!("/{shm_name}")));
         let delivery = write_batches_to_shm_ipc(&shm_name, &schema, &[batch], 0)
             .expect("write_batches_to_shm_ipc under EPERM must use in-process ShmRegion");
         match delivery {

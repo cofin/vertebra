@@ -250,8 +250,37 @@ fn bench_spsc_recv_hybrid_pure_wakeup(c: &mut Criterion) {
     }
 }
 
+/// Measure publication and the wake syscall without scheduling a peer thread.
+/// A registered waiter with no parked thread exercises the wake-before-park race.
+fn bench_spsc_waiter_cost(c: &mut Criterion) {
+    use std::sync::atomic::Ordering;
+    use vertebra_core::buffer::ShmHeader;
+
+    let mut group = c.benchmark_group("spsc_waiter_cost");
+    for waiters in [0, 1] {
+        let layout = RingLayout::new(256, 64, ChannelMode::Spsc);
+        let region = Arc::new(ShmRegion::create(layout.total_size).unwrap());
+        // SAFETY: The page-aligned region is fresh and sized for this layout.
+        let ring = unsafe { SpscRing::initialize(Arc::clone(&region), layout, 0, 0).unwrap() };
+        // SAFETY: initialize installed an aligned ShmHeader at the base of the
+        // mapping, which stays live throughout the benchmark. Only atomics change.
+        let header = unsafe { &*region.as_ptr().cast::<ShmHeader>() };
+        header.recv_waiters.0.store(waiters, Ordering::SeqCst);
+        let mut output = [0u8; 64];
+        group.bench_function(BenchmarkId::from_parameter(waiters), |b| {
+            b.iter(|| {
+                ring.try_send(&[42; 64], 0).unwrap();
+                ring.try_recv(&mut output).unwrap();
+                std::hint::black_box(&output);
+            });
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
+    bench_spsc_waiter_cost,
     bench_spsc_ping_pong,
     bench_spsc_throughput,
     bench_spsc_recv_hybrid_immediate,

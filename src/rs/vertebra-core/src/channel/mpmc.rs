@@ -348,7 +348,7 @@ impl MpmcRing {
     pub fn should_notify_and_clear(&self) -> bool {
         std::sync::atomic::fence(Ordering::SeqCst);
         let sleeping = self.consumer_sleeping();
-        if sleeping.load(Ordering::Relaxed) == 0 {
+        if sleeping.load(Ordering::SeqCst) == 0 {
             return false;
         }
         sleeping.swap(0, Ordering::SeqCst) != 0

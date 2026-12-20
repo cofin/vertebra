@@ -47,26 +47,7 @@ pub fn stable_hash64(data: &Bound<'_, PyAny>) -> PyResult<u64> {
     }
     if let Ok(buf) = PyBuffer::<u8>::get(data) {
         let py = data.py();
-        if buf.is_c_contiguous() {
-            let len = buf.len_bytes();
-            if len == 0 {
-                return Ok(vertebra_core::broker::stable_hash64(&[]));
-            }
-            if buf.readonly() {
-                // SAFETY: `buf` is a C-contiguous read-only PEP 3118 buffer pinned for the
-                // lifetime of `buf`, and `len > 0` ensures `buf.buf_ptr()` is non-null.
-                let bytes = unsafe { std::slice::from_raw_parts(buf.buf_ptr().cast::<u8>(), len) };
-                return Ok(vertebra_core::broker::stable_hash64(bytes));
-            }
-            #[cfg(not(Py_GIL_DISABLED))]
-            {
-                // SAFETY: Under GIL-enabled builds, `py` holds the GIL so no other Python thread
-                // can mutate the buffer while `buf` pins its allocation; `len > 0` ensures
-                // `buf.buf_ptr()` is non-null.
-                let bytes = unsafe { std::slice::from_raw_parts(buf.buf_ptr().cast::<u8>(), len) };
-                return Ok(vertebra_core::broker::stable_hash64(bytes));
-            }
-        }
+        // Snapshot because a read-only memoryview can still alias a mutable exporter.
         if let Ok(vec) = buf.to_vec(py) {
             return Ok(vertebra_core::broker::stable_hash64(&vec));
         }
@@ -445,6 +426,26 @@ fn configure_max_tracked_segments(limit: Option<usize>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hash_readonly_alias_tracks_mutable_exporter() {
+        Python::attach(|py| {
+            let data = pyo3::types::PyByteArray::new(py, b"abc");
+            let view = pyo3::types::PyMemoryView::from(&data)
+                .unwrap()
+                .call_method0("toreadonly")
+                .unwrap();
+            assert_eq!(
+                stable_hash64(&view).unwrap(),
+                vertebra_core::broker::stable_hash64(b"abc")
+            );
+            data.set_item(0, b'x').unwrap();
+            assert_eq!(
+                stable_hash64(&view).unwrap(),
+                vertebra_core::broker::stable_hash64(b"xbc")
+            );
+        });
+    }
 
     #[test]
     fn shm_pubsub_message_over_reader_limit_raises_value_error() {

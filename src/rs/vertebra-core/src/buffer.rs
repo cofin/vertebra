@@ -2,7 +2,14 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64};
 
-pub use crate::layout::{CACHELINE_BYTES, CacheLine};
+/// Cache line size used to isolate hot atomics.
+///
+/// ABI v3 uses 128 bytes only on Apple ARM64. Broker alignment is independent.
+/// Keep this in sync with `CacheLine<T>` alignment below.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub const CACHELINE_BYTES: usize = 128;
+#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+pub const CACHELINE_BYTES: usize = 64;
 
 /// ABI version for shared memory layouts.
 pub const ABI_VERSION: u32 = 3;
@@ -19,6 +26,16 @@ pub const SLOT_ALIGN: usize = 64;
 pub enum RegionState {
     Ready = 1,
 }
+
+/// Cache-line aligned wrapper to avoid false sharing.
+#[cfg_attr(all(target_arch = "aarch64", target_os = "macos"), repr(align(128)))]
+#[cfg_attr(
+    not(all(target_arch = "aarch64", target_os = "macos")),
+    repr(align(64))
+)]
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct CacheLine<T>(pub T);
 
 /// Fixed header layout for all shared-memory regions.
 ///
@@ -56,9 +73,9 @@ pub struct ShmHeader {
 const _: () = {
     assert!(core::mem::offset_of!(ShmHeader, reserved1) + 32 == 96);
     assert!(core::mem::align_of::<ShmHeader>() == core::mem::align_of::<CacheLine<AtomicU64>>());
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     assert!(core::mem::size_of::<ShmHeader>() == 1152);
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
     assert!(core::mem::size_of::<ShmHeader>() == 640);
 };
 
@@ -163,10 +180,6 @@ mod tests {
     #[test]
     fn header_alignment_matches_cacheline() {
         assert_eq!(core::mem::align_of::<CacheLine<u8>>(), CACHELINE_BYTES);
-        assert_eq!(
-            core::mem::align_of::<CacheLine<u64>>(),
-            crate::layout::CACHELINE_BYTES
-        );
     }
 
     #[test]

@@ -796,7 +796,7 @@ pub fn dot_product_f32(a: &[f32], b: &[f32]) -> f32 {
 /// Cosine similarity between two `f32` slices given a precomputed L2 norm for `a`.
 #[inline]
 pub fn cosine_similarity_with_norm_f32(a: &[f32], norm_a: f32, b: &[f32]) -> f32 {
-    if norm_a <= 1e-12 || norm_a.is_nan() {
+    if norm_a <= 0.0 || norm_a.is_nan() {
         return 0.0;
     }
     let n = a.len().min(b.len());
@@ -2226,6 +2226,17 @@ mod tests {
             .similarity_search(&vec![1.0f32; dims], 1, SimilarityMetric::Cosine)
             .expect("similarity search");
         assert_eq!(matches.len(), 1);
+    }
+
+    #[test]
+    fn cosine_threshold_applies_to_the_product_of_norms() {
+        let tiny = [1e-13_f32, 0.0];
+        let large = [-100.0, 0.0];
+        for (a, b) in [(&tiny, &large), (&large, &tiny)] {
+            assert!((cosine_similarity_f32(a, b) + 1.0).abs() < 1e-6);
+            assert!((cosine_similarity_with_norm_f32(a, l2_norm_f32(a), b) + 1.0).abs() < 1e-6);
+        }
+        assert_eq!(cosine_similarity_f32(&tiny, &tiny), 0.0);
     }
 
     #[test]

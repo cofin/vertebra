@@ -44,7 +44,13 @@ struct DuckDBPoolEntry {
 }
 
 impl DuckDBPoolEntry {
-    fn register_active_shm(&self, shm_name: &str, region: Arc<ShmRegion>) {
+    fn register_active_shm(
+        &self,
+        shm_name: &str,
+        region: Arc<ShmRegion>,
+    ) -> Result<(), DuckDBClientError> {
+        vertebra_db::arrow_shm::require_named_arrow_region(&region)
+            .map_err(DuckDBClientError::ShmArrow)?;
         let key = shm_name.to_string();
         ACTIVE_ARROW_SHM_REGIONS.insert(key.clone(), region);
         let evicted = {
@@ -62,6 +68,7 @@ impl DuckDBPoolEntry {
         if let Some(old_name) = evicted {
             let _ = release_shm_arrow_frame(&old_name);
         }
+        Ok(())
     }
 
     fn arm_pinned_cancel(&self, ctx: BrokerRequestContext) -> PinnedCancelGuard<'_> {
@@ -188,7 +195,7 @@ fn execute_on_target(
                     region,
                     ..
                 } => {
-                    entry.register_active_shm(&shm_name, Arc::clone(&region));
+                    entry.register_active_shm(&shm_name, Arc::clone(&region))?;
                     Ok(BrokerExecOutcome::ArrowShm {
                         rowcount: i64::try_from(row_count).unwrap_or(i64::MAX),
                         columns: Vec::new(),
@@ -205,7 +212,7 @@ fn execute_on_target(
         if res.rows.len() > DUCKDB_BROKER_ARROW_SPILL_ROWS {
             let row_count = res.rows.len();
             let (shm_name, region) = encode_rows_to_arrow_shm(&res.columns, &res.rows)?;
-            entry.register_active_shm(&shm_name, Arc::clone(&region));
+            entry.register_active_shm(&shm_name, Arc::clone(&region))?;
             return Ok(BrokerExecOutcome::ArrowShm {
                 rowcount: i64::try_from(row_count).unwrap_or(i64::MAX),
                 columns: res.columns,

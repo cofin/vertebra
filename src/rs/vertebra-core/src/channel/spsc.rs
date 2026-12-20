@@ -87,9 +87,8 @@ impl SlotView {
 
         // Advance read head to release the slot
         let next = self.slot_index.wrapping_add(1) & self.ring.mask;
-        self.ring.read_head().store(next, Ordering::Release);
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if self.ring.send_waiters().load(Ordering::Relaxed) > 0 {
+        self.ring.read_head().store(next, Ordering::SeqCst);
+        if self.ring.send_waiters().load(Ordering::SeqCst) > 0 {
             self.ring.wait_read_ptr().fetch_add(1, Ordering::SeqCst);
             let _ = self.ring.wake_senders(false);
         }
@@ -387,7 +386,7 @@ impl SpscRing {
     pub fn should_notify_and_clear(&self) -> bool {
         std::sync::atomic::fence(Ordering::SeqCst);
         let sleeping = self.consumer_sleeping();
-        if sleeping.load(Ordering::Relaxed) == 0 {
+        if sleeping.load(Ordering::SeqCst) == 0 {
             return false;
         }
         sleeping.swap(0, Ordering::SeqCst) != 0
@@ -501,10 +500,11 @@ impl SpscRing {
     }
 
     #[inline]
+    // The SC cursor store and waiter load pair with waiter registration followed
+    // by the SC cursor recheck. Only a registered waiter needs a wait-word RMW.
     fn publish_write(&self, next: u64) -> Result<(), ChannelError> {
-        self.write_head().store(next, Ordering::Release);
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if self.recv_waiters().load(Ordering::Relaxed) > 0 {
+        self.write_head().store(next, Ordering::SeqCst);
+        if self.recv_waiters().load(Ordering::SeqCst) > 0 {
             self.wait_write_ptr().fetch_add(1, Ordering::SeqCst);
             self.wake_receivers()?;
         }
@@ -513,9 +513,8 @@ impl SpscRing {
 
     #[inline]
     fn publish_read(&self, next: u64) -> Result<(), ChannelError> {
-        self.read_head().store(next, Ordering::Release);
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if self.send_waiters().load(Ordering::Relaxed) > 0 {
+        self.read_head().store(next, Ordering::SeqCst);
+        if self.send_waiters().load(Ordering::SeqCst) > 0 {
             self.wait_read_ptr().fetch_add(1, Ordering::SeqCst);
             self.wake_senders(false)?;
         }
@@ -968,11 +967,10 @@ impl SpscRing {
 
         if count > 0 {
             // Single atomic store for all reads
-            self.read_head().store(head, Ordering::Release);
-            std::sync::atomic::fence(Ordering::SeqCst);
+            self.read_head().store(head, Ordering::SeqCst);
 
             // PERF: Single conditional wake for entire batch
-            if self.send_waiters().load(Ordering::Relaxed) > 0 {
+            if self.send_waiters().load(Ordering::SeqCst) > 0 {
                 self.wait_read_ptr()
                     .fetch_add(count as u32, Ordering::SeqCst);
                 // Wake all waiting senders since we freed multiple slots
@@ -1022,9 +1020,8 @@ impl SpscRing {
         impl Drop for DrainCommitGuard<'_> {
             fn drop(&mut self) {
                 if self.count > 0 {
-                    self.ring.read_head().store(self.head, Ordering::Release);
-                    std::sync::atomic::fence(Ordering::SeqCst);
-                    if self.ring.send_waiters().load(Ordering::Relaxed) > 0 {
+                    self.ring.read_head().store(self.head, Ordering::SeqCst);
+                    if self.ring.send_waiters().load(Ordering::SeqCst) > 0 {
                         self.ring
                             .wait_read_ptr()
                             .fetch_add(self.count as u32, Ordering::SeqCst);

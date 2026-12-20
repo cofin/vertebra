@@ -9,6 +9,7 @@ use core::ops::Deref;
 use core::sync::atomic::Ordering;
 #[cfg(unix)]
 use std::ffi::CString;
+use std::io::Read;
 use std::path::Path;
 use std::sync::{RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
@@ -69,12 +70,42 @@ impl RingReadGuard<'_> {
 
 enum DecodedPayload {
     Inline(Vec<u8>),
-    Spilled(SpillPointer),
+    Spilled(PinnedSpill),
+}
+
+enum PinnedSpill {
+    Shm(ShmRegion, usize),
+    File(std::fs::File, usize),
+}
+
+impl PinnedSpill {
+    fn read(self) -> PyResult<Vec<u8>> {
+        match self {
+            Self::Shm(region, len) => {
+                // SAFETY: pin_spill checks the length. The mapping remains live and
+                // immutable after a concurrent replacement unlinks its name.
+                Ok(unsafe { region.as_slice()[..len].to_vec() })
+            }
+            Self::File(file, len) => {
+                let mut bytes = Vec::new();
+                file.take((len as u64).saturating_add(1))
+                    .read_to_end(&mut bytes)
+                    .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
+                if bytes.len() != len {
+                    return Err(PyRuntimeError::new_err(format!(
+                        "SharedQueue spill file length {} != expected {len}",
+                        bytes.len()
+                    )));
+                }
+                Ok(bytes)
+            }
+        }
+    }
 }
 
 enum CasAction {
     Done(bool, Option<SpillPointer>),
-    VerifySpill(SpillPointer),
+    VerifySpill(SpillPointer, PinnedSpill),
 }
 
 /// Cross-process named shared-memory queue ring and record table with futex wakeups.
@@ -160,7 +191,7 @@ impl SharedQueue {
         finalize_spill_guard(None, ptr, slot_bytes)
     }
 
-    fn read_spill(&self, ptr: &SpillPointer) -> PyResult<Vec<u8>> {
+    fn pin_spill(&self, ptr: &SpillPointer) -> PyResult<PinnedSpill> {
         match &ptr.location {
             SpillLocation::Shm(name) => {
                 let resolved = resolve_shm_spill_name(name)?;
@@ -174,8 +205,7 @@ impl SharedQueue {
                         "SharedQueue spill SHM region smaller than payload_len",
                     ));
                 }
-                // SAFETY: `region` holds immutable spilled bytes published under queue/record lock.
-                Ok(unsafe { region.as_slice()[..ptr.payload_len].to_vec() })
+                Ok(PinnedSpill::Shm(region, ptr.payload_len))
             }
             SpillLocation::File(filename) => {
                 let dir = self.spill_dir.as_deref().ok_or_else(|| {
@@ -184,21 +214,13 @@ impl SharedQueue {
                     )
                 })?;
                 let path = Path::new(dir).join(filename);
-                let bytes = std::fs::read(&path).map_err(|err| {
+                let file = std::fs::File::open(&path).map_err(|err| {
                     PyRuntimeError::new_err(format!(
                         "Failed to read SharedQueue spill file {}: {err}",
                         path.display()
                     ))
                 })?;
-                if bytes.len() != ptr.payload_len {
-                    return Err(PyRuntimeError::new_err(format!(
-                        "SharedQueue spill file {} length {} != expected {}",
-                        path.display(),
-                        bytes.len(),
-                        ptr.payload_len
-                    )));
-                }
-                Ok(bytes)
+                Ok(PinnedSpill::File(file, ptr.payload_len))
             }
         }
     }
@@ -222,7 +244,7 @@ impl SharedQueue {
         let len = (meta.data_len as usize).min(ring.layout.slot_bytes);
         if meta.flags == SLOT_FLAG_SPILLED {
             let ptr = SpillPointer::decode(&ring.record_payload(idx)[..len])?;
-            return Ok(DecodedPayload::Spilled(ptr));
+            return Ok(DecodedPayload::Spilled(self.pin_spill(&ptr)?));
         }
         Ok(DecodedPayload::Inline(
             ring.record_payload(idx)[..len].to_vec(),
@@ -395,35 +417,38 @@ impl SharedQueue {
     }
 
     fn pop_inner(&self) -> PyResult<Option<Vec<u8>>> {
-        let decoded = {
-            let ring = self.ring()?;
-            let hdr = ring.header();
-            let _guard = ShmMutex(&hdr.ring_lock).lock();
+        let ring = self.ring()?;
+        let hdr = ring.header();
+        loop {
+            let guard = ShmMutex(&hdr.ring_lock).lock();
             let head = hdr.head.load(Ordering::Acquire);
-            let tail = hdr.tail.load(Ordering::Acquire);
-            if head >= tail {
+            if head >= hdr.tail.load(Ordering::Acquire) {
                 return Ok(None);
             }
             let idx = (head as usize) % ring.layout.capacity;
             let meta = ring.ring_meta(idx);
             let len = (meta.len as usize).min(ring.layout.slot_bytes);
-            let flags = meta.flags;
-            let decoded = if flags == RING_FLAG_SPILLED {
-                let ptr = SpillPointer::decode(&ring.ring_payload(idx)[..len])?;
-                DecodedPayload::Spilled(ptr)
-            } else {
-                DecodedPayload::Inline(ring.ring_payload(idx)[..len].to_vec())
-            };
-            hdr.head.store(head + 1, Ordering::Release);
-            decoded
-        };
-        match decoded {
-            DecodedPayload::Inline(bytes) => Ok(Some(bytes)),
-            DecodedPayload::Spilled(ptr) => {
-                let res = self.read_spill(&ptr);
-                self.cleanup_spill(&ptr);
-                res.map(Some)
+            let payload = &ring.ring_payload(idx)[..len];
+            if meta.flags != RING_FLAG_SPILLED {
+                let bytes = payload.to_vec();
+                hdr.head.store(head + 1, Ordering::Release);
+                return Ok(Some(bytes));
             }
+
+            let ptr = SpillPointer::decode(payload)?;
+            let spill = self.pin_spill(&ptr)?;
+            drop(guard);
+            let bytes = spill.read()?;
+            // Commit only after a successful read. Another consumer may have
+            // claimed this same head while we copied the pinned payload.
+            let guard = ShmMutex(&hdr.ring_lock).lock();
+            if hdr.head.load(Ordering::Acquire) != head {
+                continue;
+            }
+            hdr.head.store(head + 1, Ordering::Release);
+            drop(guard);
+            self.cleanup_spill(&ptr);
+            return Ok(Some(bytes));
         }
     }
 
@@ -544,7 +569,8 @@ impl SharedQueue {
                         if ptr.payload_len != exp.len() {
                             CasAction::Done(false, None)
                         } else {
-                            CasAction::VerifySpill(ptr)
+                            let spill = self.pin_spill(&ptr)?;
+                            CasAction::VerifySpill(ptr, spill)
                         }
                     } else if &ring.record_payload(idx)[..cur_len] != exp {
                         CasAction::Done(false, None)
@@ -580,9 +606,9 @@ impl SharedQueue {
         };
         let (updated, old_spill) = match action {
             CasAction::Done(updated, old_spill) => (updated, old_spill),
-            CasAction::VerifySpill(ptr) => {
+            CasAction::VerifySpill(ptr, spill) => {
                 let exp = expected.expect("VerifySpill only produced when expected is Some");
-                let cur_bytes = self.read_spill(&ptr)?;
+                let cur_bytes = spill.read()?;
                 if cur_bytes.as_slice() != exp {
                     (false, None)
                 } else {
@@ -649,7 +675,7 @@ impl SharedQueue {
         };
         match decoded {
             DecodedPayload::Inline(bytes) => Ok(Some(bytes)),
-            DecodedPayload::Spilled(ptr) => self.read_spill(&ptr).map(Some),
+            DecodedPayload::Spilled(spill) => spill.read().map(Some),
         }
     }
 
@@ -709,7 +735,7 @@ impl SharedQueue {
         for (key, payload) in entries {
             let bytes = match payload {
                 DecodedPayload::Inline(b) => b,
-                DecodedPayload::Spilled(ptr) => self.read_spill(&ptr)?,
+                DecodedPayload::Spilled(spill) => spill.read()?,
             };
             out.push((key, bytes));
         }
