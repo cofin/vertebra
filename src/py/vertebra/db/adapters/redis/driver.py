@@ -83,12 +83,16 @@ class SyncRedisDriver(_SyncRESPDriverBase[RedisConfig, "SyncRedisClient"]):
     def delete(self, key: "str | Sequence[str]") -> bool:
         """Delete key from Redis, returning True if key was removed."""
         keys_arg = [key] if isinstance(key, str) else list(key)
-        return bool(self._run_with_client(lambda client: client.delete(keys_arg)))
+        if self._token_provider is None:
+            return bool(self._client.delete(keys_arg))
+        return bool(self._call_with_retry("delete", keys_arg))
 
     def unlink(self, *keys: str) -> int:
         """Asynchronously unlink keys from Redis in background threads."""
         keys_list = list(keys)
-        return self._run_with_client(lambda client: client.unlink(keys_list))
+        if self._token_provider is None:
+            return self._client.unlink(keys_list)
+        return cast("int", self._call_with_retry("unlink", keys_list))
 
     def eval_script(
         self,
@@ -99,20 +103,30 @@ class SyncRedisDriver(_SyncRESPDriverBase[RedisConfig, "SyncRedisClient"]):
         """Execute a Lua script via EVALSHA with automatic EVAL fallback."""
         keys_list = list(keys)
         args_list = list(args)
-        return self._run_with_client(lambda client: client.eval_script(script, keys_list, args_list))
+        if self._token_provider is None:
+            return self._client.eval_script(script, keys_list, args_list)
+        return self._call_with_retry("eval_script", script, keys_list, args_list)
 
     def execute_command(self, *parts: str | bytes | int) -> Any:
         """Execute a raw Redis command."""
         parts_list = list(parts)
-        return self._run_with_client(lambda client: client.execute_command(parts_list))
+        if self._token_provider is None:
+            return self._client.execute_command(parts_list)
+        return self._call_with_retry("execute_command", parts_list)
 
     def pipeline(self, atomic: bool = False) -> "SyncRedisPipeline":
         """Create a new command pipeline."""
-        self._ensure_token()
+        if self._token_provider is not None:
+            self._ensure_token()
         return self._client.pipeline(atomic=atomic)
 
     def execute_pipeline(self, commands: "Sequence[Sequence[bytes | str | int]]") -> list[Any]:
         """Execute a batch of commands in a single pipeline."""
+        if self._token_provider is None:
+            pipe = self._client.pipeline(atomic=False)
+            for cmd in commands:
+                pipe.execute_command(list(cmd))
+            return pipe.results()
 
         def _op(client: "SyncRedisClient") -> list[Any]:
             pipe = client.pipeline(atomic=False)
@@ -124,7 +138,9 @@ class SyncRedisDriver(_SyncRESPDriverBase[RedisConfig, "SyncRedisClient"]):
 
     def spublish(self, shard_channel: str, message: bytes | str) -> int:
         """Publish a message to a sharded pub/sub channel."""
-        return self._run_with_client(lambda client: client.spublish(shard_channel, message))
+        if self._token_provider is None:
+            return self._client.spublish(shard_channel, message)
+        return cast("int", self._call_with_retry("spublish", shard_channel, message))
 
     def drain_messages(self) -> list[PubSubMessage]:
         """Drain received pub/sub messages from the active listener."""
@@ -247,12 +263,16 @@ class AsyncRedisDriver(_AsyncRESPDriverBase[RedisConfig, "AsyncRedisClient"]):
     async def delete(self, key: "str | Sequence[str]") -> bool:
         """Delete key from Redis, returning True if key was removed."""
         keys_arg = [key] if isinstance(key, str) else list(key)
-        return bool(await self._run_with_client(lambda client: client.delete(keys_arg)))
+        if self._token_provider is None:
+            return bool(await self._client.delete(keys_arg))
+        return bool(await self._call_with_retry("delete", keys_arg))
 
     async def unlink(self, *keys: str) -> int:
         """Asynchronously unlink keys from Redis in background threads."""
         keys_list = list(keys)
-        return await self._run_with_client(lambda client: client.unlink(keys_list))
+        if self._token_provider is None:
+            return await self._client.unlink(keys_list)
+        return cast("int", await self._call_with_retry("unlink", keys_list))
 
     async def eval_script(
         self,
@@ -263,12 +283,16 @@ class AsyncRedisDriver(_AsyncRESPDriverBase[RedisConfig, "AsyncRedisClient"]):
         """Execute a Lua script via EVALSHA with automatic EVAL fallback."""
         keys_list = list(keys)
         args_list = list(args)
-        return await self._run_with_client(lambda client: client.eval_script(script, keys_list, args_list))
+        if self._token_provider is None:
+            return await self._client.eval_script(script, keys_list, args_list)
+        return await self._call_with_retry("eval_script", script, keys_list, args_list)
 
     async def execute_command(self, *parts: str | bytes | int) -> Any:
         """Execute a raw Redis command."""
         parts_list = list(parts)
-        return await self._run_with_client(lambda client: client.execute_command(parts_list))
+        if self._token_provider is None:
+            return await self._client.execute_command(parts_list)
+        return await self._call_with_retry("execute_command", parts_list)
 
     def pipeline(self, atomic: bool = False) -> "AsyncRedisPipeline":
         """Create a new asynchronous command pipeline."""
@@ -276,6 +300,11 @@ class AsyncRedisDriver(_AsyncRESPDriverBase[RedisConfig, "AsyncRedisClient"]):
 
     async def execute_pipeline(self, commands: "Sequence[Sequence[bytes | str | int]]") -> list[Any]:
         """Execute a batch of commands in a single asynchronous pipeline."""
+        if self._token_provider is None:
+            pipe = self._client.pipeline(atomic=False)
+            for cmd in commands:
+                pipe.execute_command(list(cmd))
+            return await pipe.results()
 
         async def _op(client: "AsyncRedisClient") -> list[Any]:
             pipe = client.pipeline(atomic=False)
@@ -287,7 +316,9 @@ class AsyncRedisDriver(_AsyncRESPDriverBase[RedisConfig, "AsyncRedisClient"]):
 
     async def spublish(self, shard_channel: str, message: bytes | str) -> int:
         """Publish a message to a sharded pub/sub channel."""
-        return await self._run_with_client(lambda client: client.spublish(shard_channel, message))
+        if self._token_provider is None:
+            return await self._client.spublish(shard_channel, message)
+        return cast("int", await self._call_with_retry("spublish", shard_channel, message))
 
     async def reconnect(self, password: str | None = None) -> None:
         """Reconnect to Redis with an optional updated password."""

@@ -9,7 +9,7 @@ import socket
 import sys
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import msgspec
 import pytest
@@ -1734,3 +1734,50 @@ async def test_resp_shared_pubsub_socket_interleaved_commands_and_push(
             finally:
                 await source.aclose()
                 await async_driver.close()
+
+
+def test_resolve_resp_native_caches_and_respects_monkeypatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_resolve_resp_native caches valid native modules and invalidates when sys.modules or import_optional changes."""
+    shared_resp_mod._RESP_NATIVE_CACHE.clear()
+    resolved_name, resolved_mod = shared_resp_mod._resolve_resp_native(None)
+    assert resolved_name == "vertebra.db.adapters.valkey._native"
+    assert resolved_mod is native_valkey
+    assert shared_resp_mod._RESP_NATIVE_CACHE[None] == (resolved_name, native_valkey)
+
+    assert hash_slot("user:{42}:profile") == native_valkey.valkey_hash_slot(b"user:{42}:profile")
+    assert parse_cluster_redirect("MOVED 3999 127.0.0.1:6381") == ClusterRedirect(
+        kind="MOVED",
+        slot=3999,
+        host="127.0.0.1",
+        port=6381,
+    )
+
+    class _FakeNative:
+        @staticmethod
+        def valkey_hash_slot(_raw: bytes) -> int:
+            return 777
+
+        @staticmethod
+        def parse_cluster_redirect(_msg: str) -> tuple[str, int, str, int]:
+            return ("ASK", 777, "10.0.0.9", 6399)
+
+    fake_valkey = _FakeNative()
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.valkey._native", cast("Any", fake_valkey))
+    assert shared_resp_mod._resolve_resp_native("vertebra.db.adapters.valkey._native") == (
+        "vertebra.db.adapters.valkey._native",
+        fake_valkey,
+    )
+    assert shared_resp_mod._resolve_resp_native(None) == ("vertebra.db.adapters.valkey._native", fake_valkey)
+    assert shared_resp_mod.hash_slot("any") == 777
+    assert shared_resp_mod.parse_cluster_redirect("anything") == ClusterRedirect(
+        kind="ASK", slot=777, host="10.0.0.9", port=6399
+    )
+
+    monkeypatch.setattr(shared_resp_mod, "import_optional", lambda _name: None)
+    with pytest.raises(MissingDependencyError):
+        shared_resp_mod._resolve_resp_native("vertebra.db.adapters.redis._native")
+
+    shared_resp_mod._RESP_NATIVE_CACHE.clear()
+    with pytest.raises(MissingDependencyError):
+        shared_resp_mod._resolve_resp_native("vertebra.db.adapters.redis._native")
+    assert "vertebra.db.adapters.redis._native" not in shared_resp_mod._RESP_NATIVE_CACHE

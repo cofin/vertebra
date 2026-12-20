@@ -1,8 +1,11 @@
 """Shared RESP3 cluster structs, exception types, CRC16-XMODEM hash slots, redirect parsers, and driver bases."""
 
+import asyncio
 import collections
 import contextlib
 import logging
+import sys
+import threading
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol, Self, cast
 from urllib.parse import urlparse
@@ -10,7 +13,7 @@ from urllib.parse import urlparse
 import msgspec
 
 from vertebra._vertebra import DatabaseError
-from vertebra.db.cloud import AZURE_REDIS_SCOPE, AzureEntraTokenProvider, DatabaseTokenProvider
+from vertebra.db.cloud import AZURE_REDIS_SCOPE, AzureEntraTokenProvider
 from vertebra.db.driver import CommonDriverMixin, OperationalError
 from vertebra.db.driver._common import BaseDatabaseConfig
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError, MissingDependencyError
@@ -18,6 +21,8 @@ from vertebra.utils.module_loader import import_optional
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Sequence
+
+    from vertebra.db.cloud import DatabaseTokenProvider
 
 __all__ = (
     "HASH_SLOT_COUNT",
@@ -221,7 +226,7 @@ class BaseRESPConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
         gcp_iam_flag = bool(
             getattr(self, "enable_gcp_memorystore_iam", False) or self.iam_auth_enabled or self.enable_gcp_iam_auth
         )
-        if gcp_iam_flag and isinstance(provider, DatabaseTokenProvider):
+        if gcp_iam_flag and _is_database_token_provider(provider):
             raise ImproperConfigurationError(
                 f"Cannot combine GCP IAM authentication (enable_gcp_iam_auth=True) with a "
                 f"DatabaseTokenProvider on {cls_name}; configure one credential mechanism"
@@ -282,10 +287,12 @@ class BaseRESPConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
         return provider if callable(provider) else None
 
     @property
-    def effective_database_token_provider(self) -> DatabaseTokenProvider | None:
+    def effective_database_token_provider(self) -> "DatabaseTokenProvider | None":
         """Return the configured `DatabaseTokenProvider` instance when present."""
         provider = self.token_provider if self.token_provider is not None else self.iam_token_provider
-        return provider if isinstance(provider, DatabaseTokenProvider) else None
+        if _is_database_token_provider(provider):
+            return cast("DatabaseTokenProvider", provider)
+        return None
 
     @property
     def effective_tracking_enabled(self) -> bool:
@@ -413,16 +420,38 @@ class BaseRESPConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
         return effective_user, effective_password
 
 
+def _is_database_token_provider(provider: object) -> bool:
+    """Return True when `provider` exposes synchronous and asynchronous token resolution methods."""
+    return (
+        provider is not None
+        and callable(getattr(provider, "resolve_sync", None))
+        and callable(getattr(provider, "resolve_async", None))
+    )
+
+
 type _RespNativeModuleName = Literal["vertebra.db.adapters.redis._native", "vertebra.db.adapters.valkey._native"]
 
 _RESP_NATIVE_MODULES: Final[tuple[_RespNativeModuleName, ...]] = (
     "vertebra.db.adapters.valkey._native",
     "vertebra.db.adapters.redis._native",
 )
+_RESP_NATIVE_CACHE: dict[str | None, tuple[_RespNativeModuleName, Any]] = {}
+_DEFAULT_IMPORT_OPTIONAL: Final[Callable[[str], Any]] = import_optional
 
 
 def _resolve_resp_native(native_module: str | None) -> tuple[_RespNativeModuleName, Any]:
     """Return `(module_name, module)` for the requested or installed RESP companion extension."""
+    use_cache = import_optional is _DEFAULT_IMPORT_OPTIONAL
+    if use_cache:
+        cached = _RESP_NATIVE_CACHE.get(native_module)
+        if cached is not None:
+            cached_name, cached_mod = cached
+            if sys.modules.get(cached_name) is cached_mod and (
+                native_module is not None
+                or cached_name == _RESP_NATIVE_MODULES[0]
+                or sys.modules.get(_RESP_NATIVE_MODULES[0]) is None
+            ):
+                return cached
     if native_module is not None:
         resolved_module: _RespNativeModuleName
         if native_module == "vertebra.db.adapters.redis._native":
@@ -441,11 +470,15 @@ def _resolve_resp_native(native_module: str | None) -> tuple[_RespNativeModuleNa
                 install_package=f"vertebra-core[{extra}]",
                 extra=extra,
             )
+        if use_cache and sys.modules.get(resolved_module) is native:
+            _RESP_NATIVE_CACHE[native_module] = (resolved_module, native)
         return resolved_module, native
 
     for candidate in _RESP_NATIVE_MODULES:
         native = import_optional(candidate)
         if native is not None:
+            if use_cache and sys.modules.get(candidate) is native:
+                _RESP_NATIVE_CACHE[None] = (candidate, native)
             return candidate, native
     raise MissingDependencyError(
         "vertebra-core[valkey]",
@@ -611,6 +644,7 @@ class _RESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _RESPClientShape](Common
         "_invalidation_listeners",
         "_master_address",
         "_pubsub_queue",
+        "_token_provider",
     )
 
     _config_cls: ClassVar[type[Any]]
@@ -625,6 +659,7 @@ class _RESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _RESPClientShape](Common
     _invalidation_listeners: "list[Callable[[Sequence[str]], None]]"
     _master_address: tuple[str, int] | None
     _pubsub_queue: collections.deque[PubSubMessage]
+    _token_provider: "DatabaseTokenProvider | None"
 
     def __init__(
         self,
@@ -640,6 +675,7 @@ class _RESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _RESPClientShape](Common
         self._pubsub_queue = collections.deque()
         self._active_listener = None
         self._client_token = None
+        self._token_provider = resolved.effective_database_token_provider
 
     @property
     def slot_map(self) -> dict[int, tuple[str, int]]:
@@ -647,8 +683,10 @@ class _RESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _RESPClientShape](Common
         return self._client.slot_map()
 
     def attach_broker(self, broker: Any) -> None:
-        """Attach a broker for push event forwarding."""
+        """Attach a broker for push event forwarding and classify its lease interface."""
+        broker_kind = self._classify_driver_broker(broker)
         self._broker = broker
+        self._broker_kind = broker_kind
 
     def add_invalidation_listener(self, listener: "Callable[[Sequence[str]], None]") -> None:
         """Register an invalidation callback for client-side caching invalidation notifications."""
@@ -742,7 +780,9 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
 ):
     """Shared synchronous RESP driver operations for Redis and Valkey."""
 
-    __slots__ = ()
+    __slots__ = ("_token_lock",)
+
+    _token_lock: threading.Lock
 
     def __init__(
         self,
@@ -752,9 +792,10 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
     ) -> None:
         """Initialize synchronous RESP driver and resolve any initial database token."""
         super().__init__(config, broker=broker)
+        self._token_lock = threading.Lock()
         initial_token: str | None = None
-        if (provider := self.config.effective_database_token_provider) is not None:
-            initial_token = str(provider.resolve_sync())
+        if self._token_provider is not None:
+            initial_token = str(self._token_provider.resolve_sync())
         self._client_token = initial_token
         self._client = self._create_client(self.config, resolved_password=initial_token)
 
@@ -797,6 +838,7 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
         new_client = self._create_client(client_config, resolved_password=resolved_password)
         self._master_address = (m_host, m_port)
         self.config = updated_config
+        self._token_provider = updated_config.effective_database_token_provider
         self._client_token = resolved_password
         self._client.close()
         self._client = new_client
@@ -804,7 +846,9 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
 
     def get(self, key: str) -> bytes | None:
         """Fetch the value associated with key."""
-        return self._run_with_client(lambda client: client.get(key))
+        if self._token_provider is None:
+            return self._client.get(key)
+        return cast("bytes | None", self._call_with_retry("get", key))
 
     def set(
         self,
@@ -817,15 +861,23 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
         xx: bool = False,
     ) -> None:
         """Store key and value with optional expiration or conditional flags."""
-        self._run_with_client(lambda client: client.set(key, value, ex=ex, px=px, nx=nx, xx=xx))
+        if self._token_provider is None:
+            self._client.set(key, value, ex=ex, px=px, nx=nx, xx=xx)
+            return
+        self._call_with_retry("set", key, value, ex=ex, px=px, nx=nx, xx=xx)
 
     def pttl(self, key: str) -> int:
         """Return the remaining time to live of key in milliseconds."""
-        return self._run_with_client(lambda client: client.pttl(key))
+        if self._token_provider is None:
+            return self._client.pttl(key)
+        return cast("int", self._call_with_retry("pttl", key))
 
     def flushdb(self) -> None:
         """Remove all keys from the current database."""
-        self._run_with_client(lambda client: client.flushdb())
+        if self._token_provider is None:
+            self._client.flushdb()
+            return
+        self._call_with_retry("flushdb")
 
     def scan(
         self,
@@ -835,21 +887,25 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
         count: int = 500,
     ) -> tuple[int, list[str]]:
         """Incrementally iterate over matching keys."""
-        next_cursor, raw_keys = self._run_with_client(
-            lambda client: client.scan(cursor=cursor, match_pattern=match, count=count)
-        )
+        if self._token_provider is None:
+            next_cursor, raw_keys = self._client.scan(cursor=cursor, match_pattern=match, count=count)
+        else:
+            next_cursor, raw_keys = self._call_with_retry("scan", cursor=cursor, match_pattern=match, count=count)
         str_keys = [k.decode("utf-8", errors="replace") if isinstance(k, bytes) else str(k) for k in raw_keys]
         return next_cursor, str_keys
 
     def publish(self, channel: str, message: bytes | str) -> int:
         """Publish a message to channel."""
-        return self._run_with_client(lambda client: client.publish(channel, message))
+        if self._token_provider is None:
+            return self._client.publish(channel, message)
+        return cast("int", self._call_with_retry("publish", channel, message))
 
     def subscribe(self, *channels: str) -> None:
         """Subscribe to channels."""
         listener = self._active_listener
         if listener is None:
-            self._ensure_token()
+            if self._token_provider is not None:
+                self._ensure_token()
             listener = self._client.listener()
             self._active_listener = listener
         listener.subscribe(list(channels))
@@ -858,7 +914,8 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
         """Subscribe to channel patterns."""
         listener = self._active_listener
         if listener is None:
-            self._ensure_token()
+            if self._token_provider is not None:
+                self._ensure_token()
             listener = self._client.listener()
             self._active_listener = listener
         listener.psubscribe(list(patterns))
@@ -867,7 +924,8 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
         """Subscribe to cluster shard channels."""
         listener = self._active_listener
         if listener is None:
-            self._ensure_token()
+            if self._token_provider is not None:
+                self._ensure_token()
             listener = self._client.listener()
             self._active_listener = listener
         listener.ssubscribe(list(shard_channels))
@@ -894,8 +952,10 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
             self._active_listener = None
         self._client.close()
 
-    def _apply_token(self, token: str) -> None:
-        """Apply a refreshed bearer token via reconnect when supported or by rebuilding the client."""
+    def _apply_token_locked(self, token: str) -> None:
+        """Apply a refreshed bearer token while holding `_token_lock`."""
+        if token == self._client_token:
+            return
         reconnect_fn = getattr(self._client, "reconnect", None)
         if self._client_token is not None and callable(reconnect_fn):
             reconnect_fn(password=token)
@@ -905,32 +965,59 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
             self._client = self._create_client(self.config, resolved_password=token)
         self._client_token = token
 
-    def _ensure_token(self, *, force_refresh: bool = False) -> None:
+    def _apply_token(self, token: str) -> None:
+        """Apply a refreshed bearer token via reconnect when supported or by rebuilding the client."""
+        with self._token_lock:
+            self._apply_token_locked(token)
+
+    def _ensure_token(self, *, force_refresh: bool = False, failed_token: str | None = None) -> None:
         """Ensure the active synchronous client holds a current bearer token when configured."""
-        provider = self.config.effective_database_token_provider
+        provider = self._token_provider
         if provider is None:
             return
-        if force_refresh:
+        if not force_refresh:
+            token = str(provider.resolve_sync(force_refresh=False))
+            if token == self._client_token:
+                return
+            with self._token_lock:
+                self._apply_token_locked(token)
+            return
+        with self._token_lock:
+            if failed_token is not None and self._client_token != failed_token:
+                return
             invalidate_fn = getattr(provider, "invalidate", None)
             if callable(invalidate_fn):
                 invalidate_fn()
-        token = str(provider.resolve_sync(force_refresh=force_refresh))
-        if not force_refresh and token == self._client_token:
-            return
-        self._apply_token(token)
+            token = str(provider.resolve_sync(force_refresh=True))
+            self._apply_token_locked(token)
+
+    def _call_with_retry(self, method_name: str, /, *args: Any, **kwargs: Any) -> Any:
+        """Invoke a synchronous client method by name with single-retry token refresh on auth rejection."""
+        for attempt in (0, 1):
+            self._ensure_token()
+            observed_token = self._client_token
+            try:
+                return getattr(self._client, method_name)(*args, **kwargs)
+            except Exception as exc:
+                if attempt == 0 and self._is_auth_rejection(exc):
+                    self._ensure_token(force_refresh=True, failed_token=observed_token)
+                    continue
+                raise
+        msg = f"{self._engine_label} authentication retry exhausted"
+        raise OperationalError(msg)
 
     def _run_with_client[T](self, op: "Callable[[ClientT], T]") -> T:
         """Execute a synchronous client operation with single-retry token refresh on auth rejection."""
-        provider = self.config.effective_database_token_provider
-        if provider is None:
+        if self._token_provider is None:
             return op(self._client)
         for attempt in (0, 1):
             self._ensure_token()
+            observed_token = self._client_token
             try:
                 return op(self._client)
             except Exception as exc:
                 if attempt == 0 and self._is_auth_rejection(exc):
-                    self._ensure_token(force_refresh=True)
+                    self._ensure_token(force_refresh=True, failed_token=observed_token)
                     continue
                 raise
         msg = f"{self._engine_label} authentication retry exhausted"
@@ -948,7 +1035,10 @@ class _AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientSha
 ):
     """Shared asynchronous RESP driver operations for Redis and Valkey."""
 
-    __slots__ = ()
+    __slots__ = ("_token_lock", "_token_lock_loop")
+
+    _token_lock: asyncio.Lock | None
+    _token_lock_loop: asyncio.AbstractEventLoop | None
 
     def __init__(
         self,
@@ -958,6 +1048,8 @@ class _AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientSha
     ) -> None:
         """Initialize asynchronous RESP driver and construct its native client."""
         super().__init__(config, broker=broker)
+        self._token_lock = None
+        self._token_lock_loop = None
         self._client = self._create_client(self.config)
 
     async def discover_sentinel_master(self) -> tuple[str, int]:
@@ -999,6 +1091,7 @@ class _AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientSha
         new_client = self._create_client(client_config, resolved_password=resolved_password)
         self._master_address = (m_host, m_port)
         self.config = updated_config
+        self._token_provider = updated_config.effective_database_token_provider
         self._client_token = resolved_password
         await self._close_client(self._client)
         self._client = new_client
@@ -1006,7 +1099,9 @@ class _AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientSha
 
     async def get(self, key: str) -> bytes | None:
         """Fetch the value associated with key."""
-        return await self._run_with_client(lambda client: client.get(key))
+        if self._token_provider is None:
+            return await self._client.get(key)
+        return cast("bytes | None", await self._call_with_retry("get", key))
 
     async def set(
         self,
@@ -1019,15 +1114,23 @@ class _AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientSha
         xx: bool = False,
     ) -> None:
         """Store key and value with optional expiration or conditional flags."""
-        await self._run_with_client(lambda client: client.set(key, value, ex=ex, px=px, nx=nx, xx=xx))
+        if self._token_provider is None:
+            await self._client.set(key, value, ex=ex, px=px, nx=nx, xx=xx)
+            return
+        await self._call_with_retry("set", key, value, ex=ex, px=px, nx=nx, xx=xx)
 
     async def pttl(self, key: str) -> int:
         """Return the remaining time to live of key in milliseconds."""
-        return await self._run_with_client(lambda client: client.pttl(key))
+        if self._token_provider is None:
+            return await self._client.pttl(key)
+        return cast("int", await self._call_with_retry("pttl", key))
 
     async def flushdb(self) -> None:
         """Remove all keys from the current database."""
-        await self._run_with_client(lambda client: client.flushdb())
+        if self._token_provider is None:
+            await self._client.flushdb()
+            return
+        await self._call_with_retry("flushdb")
 
     async def scan(
         self,
@@ -1037,15 +1140,18 @@ class _AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientSha
         count: int = 500,
     ) -> tuple[int, list[str]]:
         """Incrementally iterate over matching keys."""
-        next_cursor, raw_keys = await self._run_with_client(
-            lambda client: client.scan(cursor=cursor, match_pattern=match, count=count)
-        )
+        if self._token_provider is None:
+            next_cursor, raw_keys = await self._client.scan(cursor=cursor, match_pattern=match, count=count)
+        else:
+            next_cursor, raw_keys = await self._call_with_retry("scan", cursor=cursor, match_pattern=match, count=count)
         str_keys = [k.decode("utf-8", errors="replace") if isinstance(k, bytes) else str(k) for k in raw_keys]
         return next_cursor, str_keys
 
     async def publish(self, channel: str, message: bytes | str) -> int:
         """Publish a message to channel."""
-        return await self._run_with_client(lambda client: client.publish(channel, message))
+        if self._token_provider is None:
+            return await self._client.publish(channel, message)
+        return cast("int", await self._call_with_retry("publish", channel, message))
 
     async def close(self) -> None:
         """Close connections and release client resources asynchronously."""
@@ -1056,8 +1162,18 @@ class _AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientSha
         """Close connections and release client resources asynchronously (delegates to ``close()``)."""
         await self.close()
 
-    async def _apply_token(self, token: str) -> None:
-        """Apply a refreshed bearer token via reconnect when supported or by rebuilding the client."""
+    def _get_token_lock(self) -> asyncio.Lock:
+        """Return the per-loop `asyncio.Lock` guarding token application, creating it lazily."""
+        loop = asyncio.get_running_loop()
+        if self._token_lock is None or self._token_lock_loop is not loop:
+            self._token_lock = asyncio.Lock()
+            self._token_lock_loop = loop
+        return self._token_lock
+
+    async def _apply_token_locked(self, token: str) -> None:
+        """Apply a refreshed bearer token while holding the per-loop token lock."""
+        if token == self._client_token:
+            return
         reconnect_fn: Callable[..., Awaitable[None]] | None = getattr(self._client, "reconnect", None)
         if self._client_token is not None and callable(reconnect_fn):
             await reconnect_fn(password=token)
@@ -1067,32 +1183,59 @@ class _AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientSha
             self._client = self._create_client(self.config, resolved_password=token)
         self._client_token = token
 
-    async def _ensure_token(self, *, force_refresh: bool = False) -> None:
+    async def _apply_token(self, token: str) -> None:
+        """Apply a refreshed bearer token via reconnect when supported or by rebuilding the client."""
+        async with self._get_token_lock():
+            await self._apply_token_locked(token)
+
+    async def _ensure_token(self, *, force_refresh: bool = False, failed_token: str | None = None) -> None:
         """Ensure the active asynchronous client holds a current bearer token when configured."""
-        provider = self.config.effective_database_token_provider
+        provider = self._token_provider
         if provider is None:
             return
-        if force_refresh:
+        if not force_refresh:
+            token = str(await provider.resolve_async(force_refresh=False))
+            if token == self._client_token:
+                return
+            async with self._get_token_lock():
+                await self._apply_token_locked(token)
+            return
+        async with self._get_token_lock():
+            if failed_token is not None and self._client_token != failed_token:
+                return
             invalidate_fn = getattr(provider, "invalidate", None)
             if callable(invalidate_fn):
                 invalidate_fn()
-        token = str(await provider.resolve_async(force_refresh=force_refresh))
-        if not force_refresh and token == self._client_token:
-            return
-        await self._apply_token(token)
+            token = str(await provider.resolve_async(force_refresh=True))
+            await self._apply_token_locked(token)
+
+    async def _call_with_retry(self, method_name: str, /, *args: Any, **kwargs: Any) -> Any:
+        """Invoke an asynchronous client method by name with single-retry token refresh on auth rejection."""
+        for attempt in (0, 1):
+            await self._ensure_token()
+            observed_token = self._client_token
+            try:
+                return await getattr(self._client, method_name)(*args, **kwargs)
+            except Exception as exc:
+                if attempt == 0 and self._is_auth_rejection(exc):
+                    await self._ensure_token(force_refresh=True, failed_token=observed_token)
+                    continue
+                raise
+        msg = f"{self._engine_label} authentication retry exhausted"
+        raise OperationalError(msg)
 
     async def _run_with_client[T](self, op: "Callable[[ClientT], Awaitable[T]]") -> T:
         """Execute an asynchronous client operation with single-retry token refresh on auth rejection."""
-        provider = self.config.effective_database_token_provider
-        if provider is None:
+        if self._token_provider is None:
             return await op(self._client)
         for attempt in (0, 1):
             await self._ensure_token()
+            observed_token = self._client_token
             try:
                 return await op(self._client)
             except Exception as exc:
                 if attempt == 0 and self._is_auth_rejection(exc):
-                    await self._ensure_token(force_refresh=True)
+                    await self._ensure_token(force_refresh=True, failed_token=observed_token)
                     continue
                 raise
         msg = f"{self._engine_label} authentication retry exhausted"

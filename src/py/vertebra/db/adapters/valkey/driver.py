@@ -94,11 +94,15 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
 
     def delete(self, key: str) -> bool:
         """Delete key from Valkey, returning True if key was removed."""
-        return bool(self._run_with_client(lambda client: client.delete(key)))
+        if self._token_provider is None:
+            return bool(self._client.delete(key))
+        return bool(self._call_with_retry("delete", key))
 
     def unlink(self, *keys: str) -> int:
         """Asynchronously unlink keys from Valkey in background threads."""
-        return self._run_with_client(lambda client: client.unlink(*keys))
+        if self._token_provider is None:
+            return self._client.unlink(*keys)
+        return cast("int", self._call_with_retry("unlink", *keys))
 
     def eval_script(
         self,
@@ -109,21 +113,32 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
         """Execute a Lua script via EVALSHA with automatic EVAL fallback."""
         key_seq = [k.encode("utf-8") if isinstance(k, str) else k for k in keys]
         arg_seq = [a if isinstance(a, bytes) else str(a).encode("utf-8") for a in args]
-        return self._run_with_client(lambda client: client.eval(script, key_seq, arg_seq))
+        if self._token_provider is None:
+            return self._client.eval(script, key_seq, arg_seq)
+        return self._call_with_retry("eval", script, key_seq, arg_seq)
 
     def execute_command(self, *parts: str | bytes | int) -> Any:
         """Execute a raw Valkey command."""
-        res = self._run_with_client(lambda client: client.execute_command(*parts))
+        if self._token_provider is None:
+            res = self._client.execute_command(*parts)
+        else:
+            res = self._call_with_retry("execute_command", *parts)
         self._dispatch_invalidations()
         return res
 
     def pipeline(self, atomic: bool = False) -> "SyncValkeyPipeline":
         """Create a new command pipeline."""
-        self._ensure_token()
+        if self._token_provider is not None:
+            self._ensure_token()
         return self._client.pipeline(transaction=atomic)
 
     def execute_pipeline(self, commands: "Sequence[Sequence[bytes | str | int]]") -> list[Any]:
         """Execute a batch of commands in a single pipeline."""
+        if self._token_provider is None:
+            pipe = self._client.pipeline(transaction=False)
+            for cmd in commands:
+                pipe.execute_command(*cmd)
+            return pipe.execute()
 
         def _op(client: "SyncValkeyClient") -> list[Any]:
             pipe = client.pipeline(transaction=False)
@@ -141,7 +156,9 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
         condition: str | None = None,
     ) -> list[int]:
         """Set relative expiration in seconds for specific hash fields."""
-        return self._run_with_client(lambda client: client.hexpire(key, ttl_seconds, *fields, condition=condition))
+        if self._token_provider is None:
+            return self._client.hexpire(key, ttl_seconds, *fields, condition=condition)
+        return cast("list[int]", self._call_with_retry("hexpire", key, ttl_seconds, *fields, condition=condition))
 
     def hpexpire(
         self,
@@ -151,7 +168,9 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
         condition: str | None = None,
     ) -> list[int]:
         """Set relative expiration in milliseconds for specific hash fields."""
-        return self._run_with_client(lambda client: client.hpexpire(key, ttl_ms, *fields, condition=condition))
+        if self._token_provider is None:
+            return self._client.hpexpire(key, ttl_ms, *fields, condition=condition)
+        return cast("list[int]", self._call_with_retry("hpexpire", key, ttl_ms, *fields, condition=condition))
 
     def hexpireat(
         self,
@@ -161,8 +180,10 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
         condition: str | None = None,
     ) -> list[int]:
         """Set absolute expiration at Unix timestamp in seconds for specific hash fields."""
-        return self._run_with_client(
-            lambda client: client.hexpireat(key, unix_time_seconds, *fields, condition=condition)
+        if self._token_provider is None:
+            return self._client.hexpireat(key, unix_time_seconds, *fields, condition=condition)
+        return cast(
+            "list[int]", self._call_with_retry("hexpireat", key, unix_time_seconds, *fields, condition=condition)
         )
 
     def hpexpireat(
@@ -173,7 +194,9 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
         condition: str | None = None,
     ) -> list[int]:
         """Set absolute expiration at Unix timestamp in milliseconds for specific hash fields."""
-        return self._run_with_client(lambda client: client.hpexpireat(key, unix_time_ms, *fields, condition=condition))
+        if self._token_provider is None:
+            return self._client.hpexpireat(key, unix_time_ms, *fields, condition=condition)
+        return cast("list[int]", self._call_with_retry("hpexpireat", key, unix_time_ms, *fields, condition=condition))
 
     def httl(
         self,
@@ -181,7 +204,9 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
         *fields: "str | bytes | Sequence[str | bytes]",
     ) -> list[int]:
         """Return remaining time to live in seconds for specific hash fields."""
-        return self._run_with_client(lambda client: client.httl(key, *fields))
+        if self._token_provider is None:
+            return self._client.httl(key, *fields)
+        return cast("list[int]", self._call_with_retry("httl", key, *fields))
 
     def hpttl(
         self,
@@ -189,7 +214,9 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
         *fields: "str | bytes | Sequence[str | bytes]",
     ) -> list[int]:
         """Return remaining time to live in milliseconds for specific hash fields."""
-        return self._run_with_client(lambda client: client.hpttl(key, *fields))
+        if self._token_provider is None:
+            return self._client.hpttl(key, *fields)
+        return cast("list[int]", self._call_with_retry("hpttl", key, *fields))
 
     def hpersist(
         self,
@@ -197,11 +224,15 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
         *fields: "str | bytes | Sequence[str | bytes]",
     ) -> list[int]:
         """Remove expiration on specific hash fields."""
-        return self._run_with_client(lambda client: client.hpersist(key, *fields))
+        if self._token_provider is None:
+            return self._client.hpersist(key, *fields)
+        return cast("list[int]", self._call_with_retry("hpersist", key, *fields))
 
     def spublish(self, shard_channel: str, message: bytes | str) -> int:
         """Publish a message to a sharded pub/sub channel."""
-        return int(self._run_with_client(lambda client: client.execute_command("SPUBLISH", shard_channel, message)))
+        if self._token_provider is None:
+            return int(self._client.execute_command("SPUBLISH", shard_channel, message))
+        return int(self._call_with_retry("execute_command", "SPUBLISH", shard_channel, message))
 
     def drain_messages(self) -> list[PubSubMessage]:
         """Drain received pub/sub messages from the active listener."""
@@ -352,11 +383,15 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
 
     async def delete(self, key: str) -> bool:
         """Delete key from Valkey, returning True if key was removed."""
-        return bool(await self._run_with_client(lambda client: client.delete(key)))
+        if self._token_provider is None:
+            return bool(await self._client.delete(key))
+        return bool(await self._call_with_retry("delete", key))
 
     async def unlink(self, *keys: str) -> int:
         """Asynchronously unlink keys from Valkey in background threads."""
-        return await self._run_with_client(lambda client: client.unlink(*keys))
+        if self._token_provider is None:
+            return await self._client.unlink(*keys)
+        return cast("int", await self._call_with_retry("unlink", *keys))
 
     async def eval_script(
         self,
@@ -367,11 +402,16 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
         """Execute a Lua script via EVALSHA with automatic EVAL fallback."""
         key_seq = [k.encode("utf-8") if isinstance(k, str) else k for k in keys]
         arg_seq = [a if isinstance(a, bytes) else str(a).encode("utf-8") for a in args]
-        return await self._run_with_client(lambda client: client.eval(script, key_seq, arg_seq))
+        if self._token_provider is None:
+            return await self._client.eval(script, key_seq, arg_seq)
+        return await self._call_with_retry("eval", script, key_seq, arg_seq)
 
     async def execute_command(self, *parts: str | bytes | int) -> Any:
         """Execute a raw Valkey command."""
-        res = await self._run_with_client(lambda client: client.execute_command(*parts))
+        if self._token_provider is None:
+            res = await self._client.execute_command(*parts)
+        else:
+            res = await self._call_with_retry("execute_command", *parts)
         self._dispatch_invalidations()
         return res
 
@@ -381,6 +421,11 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
 
     async def execute_pipeline(self, commands: "Sequence[Sequence[bytes | str | int]]") -> list[Any]:
         """Execute a batch of commands in a single asynchronous pipeline."""
+        if self._token_provider is None:
+            pipe = self._client.pipeline(transaction=False)
+            for cmd in commands:
+                pipe.execute_command(*cmd)
+            return await pipe.execute()
 
         async def _op(client: "AsyncValkeyClient") -> list[Any]:
             pipe = client.pipeline(transaction=False)
@@ -398,9 +443,9 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
         condition: str | None = None,
     ) -> list[int]:
         """Set relative expiration in seconds for specific hash fields asynchronously."""
-        return await self._run_with_client(
-            lambda client: client.hexpire(key, ttl_seconds, *fields, condition=condition)
-        )
+        if self._token_provider is None:
+            return await self._client.hexpire(key, ttl_seconds, *fields, condition=condition)
+        return cast("list[int]", await self._call_with_retry("hexpire", key, ttl_seconds, *fields, condition=condition))
 
     async def hpexpire(
         self,
@@ -410,7 +455,9 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
         condition: str | None = None,
     ) -> list[int]:
         """Set relative expiration in milliseconds for specific hash fields asynchronously."""
-        return await self._run_with_client(lambda client: client.hpexpire(key, ttl_ms, *fields, condition=condition))
+        if self._token_provider is None:
+            return await self._client.hpexpire(key, ttl_ms, *fields, condition=condition)
+        return cast("list[int]", await self._call_with_retry("hpexpire", key, ttl_ms, *fields, condition=condition))
 
     async def hexpireat(
         self,
@@ -420,8 +467,11 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
         condition: str | None = None,
     ) -> list[int]:
         """Set absolute expiration at Unix timestamp in seconds for specific hash fields asynchronously."""
-        return await self._run_with_client(
-            lambda client: client.hexpireat(key, unix_time_seconds, *fields, condition=condition)
+        if self._token_provider is None:
+            return await self._client.hexpireat(key, unix_time_seconds, *fields, condition=condition)
+        return cast(
+            "list[int]",
+            await self._call_with_retry("hexpireat", key, unix_time_seconds, *fields, condition=condition),
         )
 
     async def hpexpireat(
@@ -432,8 +482,10 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
         condition: str | None = None,
     ) -> list[int]:
         """Set absolute expiration at Unix timestamp in milliseconds for specific hash fields asynchronously."""
-        return await self._run_with_client(
-            lambda client: client.hpexpireat(key, unix_time_ms, *fields, condition=condition)
+        if self._token_provider is None:
+            return await self._client.hpexpireat(key, unix_time_ms, *fields, condition=condition)
+        return cast(
+            "list[int]", await self._call_with_retry("hpexpireat", key, unix_time_ms, *fields, condition=condition)
         )
 
     async def httl(
@@ -442,7 +494,9 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
         *fields: "str | bytes | Sequence[str | bytes]",
     ) -> list[int]:
         """Return remaining time to live in seconds for specific hash fields asynchronously."""
-        return await self._run_with_client(lambda client: client.httl(key, *fields))
+        if self._token_provider is None:
+            return await self._client.httl(key, *fields)
+        return cast("list[int]", await self._call_with_retry("httl", key, *fields))
 
     async def hpttl(
         self,
@@ -450,7 +504,9 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
         *fields: "str | bytes | Sequence[str | bytes]",
     ) -> list[int]:
         """Return remaining time to live in milliseconds for specific hash fields asynchronously."""
-        return await self._run_with_client(lambda client: client.hpttl(key, *fields))
+        if self._token_provider is None:
+            return await self._client.hpttl(key, *fields)
+        return cast("list[int]", await self._call_with_retry("hpttl", key, *fields))
 
     async def hpersist(
         self,
@@ -458,13 +514,15 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
         *fields: "str | bytes | Sequence[str | bytes]",
     ) -> list[int]:
         """Remove expiration on specific hash fields asynchronously."""
-        return await self._run_with_client(lambda client: client.hpersist(key, *fields))
+        if self._token_provider is None:
+            return await self._client.hpersist(key, *fields)
+        return cast("list[int]", await self._call_with_retry("hpersist", key, *fields))
 
     async def spublish(self, shard_channel: str, message: bytes | str) -> int:
         """Publish a message to a sharded pub/sub channel."""
-        return int(
-            await self._run_with_client(lambda client: client.execute_command("SPUBLISH", shard_channel, message))
-        )
+        if self._token_provider is None:
+            return int(await self._client.execute_command("SPUBLISH", shard_channel, message))
+        return int(await self._call_with_retry("execute_command", "SPUBLISH", shard_channel, message))
 
     def subscribe(self, *channels: str) -> "_AsyncValkeySubscriptionStream":
         """Subscribe to channels asynchronously."""
@@ -622,7 +680,8 @@ class _AsyncValkeySubscriptionStream:
 
     async def _execute_subscribe(self) -> "_AsyncValkeySubscriptionStream":
         if self._driver._active_listener is None:
-            await self._driver._ensure_token()
+            if self._driver._token_provider is not None:
+                await self._driver._ensure_token()
             self._driver._active_listener = self._driver._client.listener()
         if self._channels:
             if self._command == "SUBSCRIBE":
