@@ -2297,6 +2297,7 @@ async def test_proxy_stmt_cache_fast_paths_and_closed_guard(
 
             arrow_res = await settle(mode, active.select_to_arrow("SELECT id, name FROM items WHERE id = ?", 2))
             assert arrow_res.to_dict() == [{"id": 2, "name": "beta"}]
+            assert tuple(arrow_res.statement.parameters) == (2,)
             assert prepare_calls == after_first
 
             raw_rows = await settle(mode, active.select("SELECT id, name FROM items WHERE id = ?", 1))

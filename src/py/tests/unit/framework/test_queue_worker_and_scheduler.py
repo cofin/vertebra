@@ -1369,7 +1369,8 @@ async def test_worker_runner_prefers_store_renew_claims_over_heartbeat() -> None
         await backend.close()
 
 
-async def test_worker_runner_batched_heartbeat_and_selective_cancellation() -> None:
+@pytest.mark.parametrize("count_only", [False, True])
+async def test_worker_runner_batched_heartbeat_and_selective_cancellation(count_only: bool) -> None:
     """Verify WorkerRunner batches heartbeats across 4 concurrent tasks and cancels only the targeted task."""
     renew_calls: list[frozenset[str]] = []
     cancel_target_id: list[str] = []
@@ -1386,10 +1387,12 @@ async def test_worker_runner_batched_heartbeat_and_selective_cancellation() -> N
             *,
             worker_id: str,
             lease_seconds: float,
-        ) -> QueueHeartbeatResult:
+        ) -> Any:
             batch = frozenset(job_ids)
             renew_calls.append(batch)
             cancelled = frozenset(tid for tid in batch if tid in cancel_target_id)
+            if count_only:
+                return len(batch - cancelled)
             return QueueHeartbeatResult(
                 touched_job_ids=batch,
                 cancel_requested_job_ids=cancelled,

@@ -502,8 +502,6 @@ type _ScalarCoercer = Callable[[Any, str, str], Any]
 _MISSING: Final[object] = object()
 _RAW_BUFFER_TYPES: Final[frozenset[type[Any]]] = frozenset({bytes, bytearray, memoryview})
 _PLAIN_SCALAR_TYPES: Final[frozenset[type[Any]]] = frozenset({str, int, float, bool})
-_SPECIAL_FLOAT_STRINGS: Final[frozenset[str]] = frozenset({"nan", "inf", "-inf", "infinity", "-infinity"})
-_JSON_FLOAT_RE: Final[re.Pattern[str]] = re.compile(r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\Z")
 _SYNTHETIC_FIELD_RE: Final[re.Pattern[str]] = re.compile(r"^([A-Za-z0-9_]+)(.*)$")
 
 
@@ -645,24 +643,27 @@ def _coerce_scalar_int(val: Any, location: str, wire_name: str) -> int:
     """Validate and coerce an integer parameter value matching msgspec lax semantics."""
     if type(val) is int:
         return val
-    if isinstance(val, str) and val.isascii():
-        if val.isdigit():
-            if len(val) == 1 or val[0] != "0":
-                return int(val)
-        elif len(val) > 1 and val[0] == "-" and val[1:].isdigit() and (len(val) == 2 or val[1] != "0"):
-            return int(val)
-    raise _scalar_type_error("int", val, location, wire_name)
+    if type(val) is str and 0 < len(val) <= 18 and val.isascii() and val.isdigit() and (len(val) == 1 or val[0] != "0"):
+        return int(val)
+    return _convert_numeric(val, int, location, wire_name)
 
 
 def _coerce_scalar_float(val: Any, location: str, wire_name: str) -> float:
-    """Validate and coerce a float parameter value matching msgspec lax semantics."""
+    """Use the same numeric grammar and range checks as structured extraction."""
     if type(val) is float:
         return val
-    if type(val) is int:
-        return float(val)
-    if isinstance(val, str) and (_JSON_FLOAT_RE.match(val) is not None or val.lower() in _SPECIAL_FLOAT_STRINGS):
-        return float(val)
-    raise _scalar_type_error("float", val, location, wire_name)
+    return _convert_numeric(val, float, location, wire_name)
+
+
+def _convert_numeric[T: (int, float)](val: Any, target: type[T], location: str, wire_name: str) -> T:
+    """Preserve msgspec diagnostics for uncommon numbers and invalid inputs."""
+    try:
+        return msgspec.convert(val, type=target, strict=False)
+    except (ValueError, OverflowError) as exc:
+        message = str(exc)
+        raise ParamValidationError(
+            message, errors=({"key": wire_name, "message": message, "source": location},), status_code=400
+        ) from exc
 
 
 def _coerce_scalar_bool(val: Any, location: str, wire_name: str) -> bool:

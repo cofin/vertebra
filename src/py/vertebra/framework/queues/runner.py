@@ -802,24 +802,30 @@ class WorkerRunner:
             return
         lease_seconds = self._heartbeat_interval_seconds * 3
         task_ids = [task_id for task_id, _ in snapshot]
-        if store_hb is not None:
-            with contextlib.suppress(Exception):
-                res = store_hb(task_ids, worker_id=worker_id, lease_seconds=lease_seconds)
+        heartbeat = store_hb if store_hb is not None else backend_hb
+        assert heartbeat is not None
+        if store_hb is not None or _resolve_heartbeat_mode(heartbeat) == "task_ids":
+            try:
+                res = heartbeat(task_ids, worker_id=worker_id, lease_seconds=lease_seconds)
                 if inspect.isawaitable(res):
                     res = await res
-                for task_id, (_env, exec_task) in snapshot:
-                    self._apply_heartbeat_result(res, task_id, exec_task)
+            except Exception:
+                log.exception("Batched claim renewal failed")
+                return
+            partial = type(res) is int and 0 < res < len(task_ids)
+            for task_id, (_env, exec_task) in snapshot:
+                outcome = res
+                if partial:
+                    try:
+                        outcome = heartbeat([task_id], worker_id=worker_id, lease_seconds=lease_seconds)
+                        if inspect.isawaitable(outcome):
+                            outcome = await outcome
+                    except Exception:
+                        log.exception("Individual claim renewal failed")
+                        continue
+                self._apply_heartbeat_result(outcome, task_id, exec_task)
             return
         assert backend_hb is not None
-        mode = _resolve_heartbeat_mode(backend_hb)
-        if mode == "task_ids":
-            with contextlib.suppress(Exception):
-                res = backend_hb(task_ids, worker_id=worker_id, lease_seconds=lease_seconds)
-                if inspect.isawaitable(res):
-                    res = await res
-                for task_id, (_env, exec_task) in snapshot:
-                    self._apply_heartbeat_result(res, task_id, exec_task)
-            return
         for task_id, (env, exec_task) in snapshot:
             with contextlib.suppress(Exception):
                 res = _invoke_backend_heartbeat(

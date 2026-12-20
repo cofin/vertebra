@@ -78,7 +78,10 @@ class CronExpression(msgspec.Struct, frozen=True, kw_only=True, cache_hash=True)
 
     def matches(self, dt: datetime, tz_name: str = "UTC") -> bool:
         """Evaluate if the provided datetime matches this cron expression in the target timezone."""
-        localized = dt.astimezone(_get_zoneinfo(tz_name)) if dt.tzinfo else dt.replace(tzinfo=_UTC_ZONEINFO)
+        instant = dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+        localized = (
+            instant if tz_name == "UTC" and instant.tzinfo is UTC else instant.astimezone(_get_zoneinfo(tz_name))
+        )
         dow = localized.isoweekday() % 7
         return (
             localized.minute in self.minutes
@@ -444,9 +447,6 @@ class _RegisteredSchedule(msgspec.Struct, frozen=True, kw_only=True):
 @functools.lru_cache(maxsize=128)
 def _get_zoneinfo(tz_name: str) -> ZoneInfo:
     return ZoneInfo(tz_name)
-
-
-_UTC_ZONEINFO: Final[ZoneInfo] = _get_zoneinfo("UTC")
 
 
 @functools.lru_cache(maxsize=512)

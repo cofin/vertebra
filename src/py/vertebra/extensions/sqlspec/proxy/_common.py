@@ -425,6 +425,7 @@ class _BaseProxyDriverMixin:
         kwargs: dict[str, Any],
         *,
         require_returns_rows: bool,
+        bind_statement: bool = False,
     ) -> tuple[str, list[Any] | dict[str, Any], Any, bool]:
         """Resolve SQL, RPC parameters, prepared object, and returns_rows via guarded _stmt_cache."""
         driver = cast("Any", self)
@@ -437,7 +438,11 @@ class _BaseProxyDriverMixin:
             return (
                 sql,
                 self._coerce_rpc_params(_unwrap_typed_value(seq_params)),
-                statement,
+                driver._cached_statement(
+                    statement, seq_params, cached, seq_params, params_are_simple=True, compiled_sql=sql
+                )
+                if bind_statement
+                else statement,
                 bool(cached.operation_profile.returns_rows),
             )
         sql, params, prepared = self._compile_statement(
@@ -485,7 +490,7 @@ class _BaseProxyDriverMixin:
         """Check guarded _stmt_cache and build a select_to_arrow RPC request under an active lease."""
         effective_cfg = statement_config or cast("Any", self).statement_config
         compiled_sql, compiled_params, prepared, _ = self._resolve_cached_or_compiled(
-            statement, parameters, statement_config, kwargs, require_returns_rows=True
+            statement, parameters, statement_config, kwargs, require_returns_rows=True, bind_statement=True
         )
         request = self._build_rpc_request("select_to_arrow", sql=compiled_sql, params=compiled_params)
         return request, prepared, compiled_sql, effective_cfg
