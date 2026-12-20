@@ -5,7 +5,7 @@ chapter_id: ch01-baseline-and-p0-safety
 title: "Chapter 01: Release/3.14t Baselines and P0 Safety Hardening"
 description: "Capture reproducible release and free-threaded 3.14t/3.15t benchmark baselines, then resolve all P0 Rust UB/leaks/deadlocks, EPERM SHM fallbacks, Python concurrency/integrity bugs, and security flaws before optimization chapters."
 status: stable
-state: active
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -14,8 +14,8 @@ replan_trigger: null
 plan_revision: 3
 plan_commit: f9db7db3
 current_task: null
-last_verified_checkpoint: null
-last_reviewed_commit: null
+last_verified_checkpoint: c1ef0838
+last_reviewed_commit: c1ef0838
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:50:00Z"
@@ -23,6 +23,9 @@ verified:
   - by: agent:spec-reviewer
     at: "2026-12-19T21:55:00Z"
     commit: f9db7db3
+  - by: agent:chapter-reviewer
+    at: "2026-12-20T01:44:00Z"
+    commit: c1ef0838
 sources:
   - id: repo-audit
     resource: ../../research/repo-wide-performance-and-debloat_20261219.md
@@ -216,9 +219,9 @@ uv run --no-sync pytest src/py/tests/unit/test_perf_baseline_artifacts.py src/py
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `active` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`).
-- **Completed tasks**: `8/8` completed (`ch01:t01` through `ch01:t08`), pending `dev-ext` verification and independent chapter review.
-- **Next step**: Verify rebuilt extensions, fast chapter gate, OKF validation, and independent chapter review over `924529de..HEAD`.
+- **State**: `completed` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`, `last_reviewed_commit: c1ef0838`).
+- **Completed tasks**: `8/8` completed and independently reviewed (`ch01:t01` through `ch01:t08`).
+- **Next step**: Proceed to `ch02-rust-ipc-http-pyo3` and `ch03-rust-db-resp-storage-bundler` (after `polyglot-test-suite-overhaul` rebase for `ch03`+).
 
 [^repo-audit]: `../../research/repo-wide-performance-and-debloat_20261219.md`
 [^sqlspec-audit]: `../../research/sqlspec-perf-debloat-and-polyglot-surfaces_20261219.md`

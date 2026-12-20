@@ -1,6 +1,6 @@
 # Chapters: Repo-Wide Performance, P0 Safety, and Non-Breaking Debloat
 
-* [ch01 — Baseline Capture and P0 Safety, Security, and 3.14t Hardening](ch01-baseline-and-p0-safety/spec.md) — [planned] Capture release and 3.14t baselines and resolve P0 Rust UB/leaks/deadlocks, EPERM SHM crashes, Python 3.14t/RLS bugs, and security flaws.
+* [ch01 — Baseline Capture and P0 Safety, Security, and 3.14t Hardening](ch01-baseline-and-p0-safety/spec.md) — [completed] Capture release and 3.14t baselines and resolve P0 Rust UB/leaks/deadlocks, EPERM SHM crashes, Python 3.14t/RLS bugs, and security flaws.
 * [ch02 — Rust Core IPC, HTTP Ingress, and PyO3 Bridge Hot Paths](ch02-rust-ipc-http-pyo3/spec.md) — [planned] Eliminate SHM ring, SharedCache, VectorCache, JWKS, PATH_PARAM_NAMES, Arrow, and async FFI bottlenecks plus trim Rust core/HTTP/PyO3 boilerplate.
 * [ch03 — Rust DB R1-R4, RESP3, Storage, Bundler, and MongoDB](ch03-rust-db-resp-storage-bundler/spec.md) — [planned] Cache StructHydrationPlan, monomorphize wire codecs, consolidate R1-R4 broker/cursor code, fix RESP3 cluster/L1 bottlenecks, cache storage RSA keys, and accelerate Oxc/SSR.
 * [ch04 — Python Core Server, Params, Serialization, DI, and Telemetry](ch04-python-core-server-pipeline/spec.md) — [planned] Eliminate per-request reflection, StructMeta cache bypass, encoder lookups, observation hook overhead, DI cell locking, and core runtime duplication.

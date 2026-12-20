@@ -17,7 +17,7 @@ chapters:
   - ch06-python-extensions-cli-build
   - ch07-subdomains-storage-cache-embeddings
   - ch08-agent-mcp-wasm-typescript
-current_chapter: ch01-baseline-and-p0-safety
+current_chapter: ch02-rust-ipc-http-pyo3
 current_task: null
 parent_flow: null
 chapter_id: null
@@ -26,9 +26,9 @@ depends_on_chapters: []
 replan_trigger: null
 plan_revision: 3
 plan_commit: f9db7db3
-last_verified_checkpoint: null
-last_reviewed_chapter: null
-last_reviewed_commit: null
+last_verified_checkpoint: c1ef0838
+last_reviewed_chapter: ch01-baseline-and-p0-safety
+last_reviewed_commit: c1ef0838
 research:
   - research/repo-wide-performance-and-debloat_20261219.md
   - research/sqlspec-perf-debloat-and-polyglot-surfaces_20261219.md
@@ -260,7 +260,7 @@ Tracking `[0/31 files documented]` (every chapter-listed OKF knowledge file is o
 
 ## 5. Implementation Plan
 
-- [~] `ch01-baseline-and-p0-safety` — Capture release & 3.14t baselines and fix all P0 Rust UB/leaks/deadlocks, Python 3.14t/RLS/deadlocks, and security flaws (`chapters/ch01-baseline-and-p0-safety/spec.md`)
+- [x] [c1ef0838] `ch01-baseline-and-p0-safety` — Capture release & 3.14t baselines and fix all P0 Rust UB/leaks/deadlocks, Python 3.14t/RLS/deadlocks, and security flaws (`chapters/ch01-baseline-and-p0-safety/spec.md`)
 - [ ] `ch02-rust-ipc-http-pyo3` — Optimize and trim `vertebra-core`, `vertebra-http`, and `vertebra-py` hot paths (`chapters/ch02-rust-ipc-http-pyo3/spec.md`)
 - [ ] `ch03-rust-db-resp-storage-bundler` — Optimize and consolidate `vertebra-db` R1–R4, `vertebra-resp`/`redis`/`valkey`, `vertebra-storage`, `vertebra-bundler`, `vertebra-mongodb`, and `vertebra-oracle` (`chapters/ch03-rust-db-resp-storage-bundler/spec.md`)
 - [ ] `ch04-python-core-server-pipeline` — Optimize and trim Python core server, params, coercion, serializers, DI, telemetry, concurrency, and procedures (`chapters/ch04-python-core-server-pipeline/spec.md`)
@@ -278,8 +278,9 @@ Each chapter validates with scoped commands under 60 seconds:
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `planned` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`).
-- **Next step**: Begin chapter execution with `/flow:implement` on `ch01-baseline-and-p0-safety` once `flow okf validate --strict --json` and `flow spec preflight` pass on `feat/repo-wide-performance-and-debloat`.
+- **State**: `active` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`, `last_reviewed_chapter: ch01-baseline-and-p0-safety`, `last_reviewed_commit: c1ef0838`).
+- **Completed chapters**: `1/8` (`ch01-baseline-and-p0-safety`).
+- **Next step**: Execute `ch02-rust-ipc-http-pyo3`, rebase onto completed `feat/polyglot-test-suite-overhaul`, and proceed through `ch03`–`ch08`.
 
 [^repo-audit]: `research/repo-wide-performance-and-debloat_20261219.md`
 [^sqlspec-audit]: `research/sqlspec-perf-debloat-and-polyglot-surfaces_20261219.md`
