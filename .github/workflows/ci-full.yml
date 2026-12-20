@@ -329,11 +329,12 @@ jobs:
       - name: Install Python test and build dependencies
         if: steps.py-venv.outputs.cache-hit != 'true'
         run: uv sync --frozen --no-install-local --group dev
-      - name: Build vertebra-core and vertebra-server
+      - name: Build core, SQLite broker engine and server
         run: |
           PY_BIN="$(uv run --no-sync python -c 'import sys; print(sys.executable)' | tr -d '\r')"
           export PYO3_PYTHON="$PY_BIN"
           uv run --no-sync maturin develop --uv
+          uv run --no-sync maturin develop --uv -m src/rs/vertebra-sqlite/Cargo.toml
           cargo build --manifest-path src/rs/Cargo.toml -p vertebra-http --bin vertebra-server --features python,tls,compression
       - name: Run Windows Rust SHM and HTTP tests
         run: |
