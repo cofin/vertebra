@@ -430,50 +430,30 @@ impl WsgiEnviron {
 
     fn scan_header_in_place(&self, cgi_key: &str) -> Option<String> {
         let raw = self.batch.headers_raw(self.index);
-        let mut combined: Option<String> = None;
-        match cgi_key {
-            "CONTENT_TYPE" => {
-                for (name, value) in iter_raw_headers(raw) {
-                    if name.eq_ignore_ascii_case(b"content-type") {
-                        let val_str = decode_latin1(value);
-                        if let Some(ref mut existing) = combined {
-                            existing.push_str(", ");
-                            existing.push_str(&val_str);
-                        } else {
-                            combined = Some(val_str.into_owned());
-                        }
-                    }
-                }
-            }
-            "CONTENT_LENGTH" => {
-                for (name, value) in iter_raw_headers(raw) {
-                    if name.eq_ignore_ascii_case(b"content-length") {
-                        let val_str = decode_latin1(value);
-                        if let Some(ref mut existing) = combined {
-                            existing.push_str(", ");
-                            existing.push_str(&val_str);
-                        } else {
-                            combined = Some(val_str.into_owned());
-                        }
-                    }
-                }
-            }
+        let (sep, rest): (&str, Option<&[u8]>) = match cgi_key {
+            "CONTENT_TYPE" | "CONTENT_LENGTH" => (", ", None),
             _ if cgi_key.starts_with("HTTP_") => {
                 let rest = &cgi_key.as_bytes()[5..];
-                let sep = if rest == b"COOKIE" { "; " } else { ", " };
-                for (name, value) in iter_raw_headers(raw) {
-                    if Self::matches_cgi_header(name, rest) {
-                        let val_str = decode_latin1(value);
-                        if let Some(ref mut existing) = combined {
-                            existing.push_str(sep);
-                            existing.push_str(&val_str);
-                        } else {
-                            combined = Some(val_str.into_owned());
-                        }
-                    }
+                (if rest == b"COOKIE" { "; " } else { ", " }, Some(rest))
+            }
+            _ => return None,
+        };
+        let mut combined: Option<String> = None;
+        for (name, value) in iter_raw_headers(raw) {
+            let matched = match rest {
+                Some(r) => Self::matches_cgi_header(name, r),
+                None if cgi_key == "CONTENT_TYPE" => name.eq_ignore_ascii_case(b"content-type"),
+                None => name.eq_ignore_ascii_case(b"content-length"),
+            };
+            if matched {
+                let val_str = decode_latin1(value);
+                if let Some(ref mut existing) = combined {
+                    existing.push_str(sep);
+                    existing.push_str(&val_str);
+                } else {
+                    combined = Some(val_str.into_owned());
                 }
             }
-            _ => {}
         }
         combined
     }

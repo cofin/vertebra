@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex as StdMutex, PoisonError, RwLock};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex, RwLock};
 
 use bytes::Bytes;
 use pyo3::prelude::*;
@@ -27,6 +27,7 @@ use crate::transport::{
     ResponseSubmitter, StreamFramePart, shm_transport_initialized,
     submit_shm_stream_frames_detached,
 };
+use crate::webtransport::{lock_unpoison, take_channel_slot};
 
 const WT_OUT_CHUNK_BYTES: usize = 32 * 1024;
 const DATAGRAM_CHANNEL_CAPACITY: usize = 256;
@@ -142,8 +143,7 @@ impl InboundBuffer {
 
     fn push_data(&self, data: &[u8], fin: bool) {
         if !data.is_empty() {
-            let mut guard = self.inbound.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.extend(data);
+            lock_unpoison(&self.inbound).extend(data);
         }
         if fin {
             self.inbound_eof.store(true, Ordering::Release);
@@ -152,10 +152,7 @@ impl InboundBuffer {
     }
 
     fn push_reset(&self, error_code: u64) {
-        let mut guard = self
-            .inbound_err
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut guard = lock_unpoison(&self.inbound_err);
         if guard.is_none() {
             *guard = Some(format!("stream reset by peer ({error_code})"));
         }
@@ -168,17 +165,13 @@ impl InboundBuffer {
         }
         loop {
             {
-                let mut guard = self.inbound.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut guard = lock_unpoison(&self.inbound);
                 if !guard.is_empty() {
                     let count = max_bytes.min(guard.len());
                     let out: Vec<u8> = guard.drain(..count).collect();
                     return Ok(Bytes::from(out));
                 }
-                if let Some(ref msg) = *self
-                    .inbound_err
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                {
+                if let Some(ref msg) = *lock_unpoison(&self.inbound_err) {
                     return Err(WebTransportBridgeError::Stream(msg.clone()));
                 }
                 if self.inbound_eof.load(Ordering::Acquire) {
@@ -406,66 +399,54 @@ impl ShmWebTransportSession {
         if peer_initiated {
             self.close_sent.store(true, Ordering::Release);
         }
-        drop(
-            self.bidi_in_tx
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take(),
-        );
-        drop(
-            self.uni_in_tx
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take(),
-        );
-        drop(
-            self.dgram_in_tx
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take(),
-        );
-        for (_, tx) in self
-            .pending_open_bi
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .drain()
-        {
+        take_channel_slot(&self.bidi_in_tx);
+        take_channel_slot(&self.uni_in_tx);
+        take_channel_slot(&self.dgram_in_tx);
+        for (_, tx) in lock_unpoison(&self.pending_open_bi).drain() {
             let _ = tx.send(Err(WebTransportBridgeError::SessionClosed(self.session_id)));
         }
-        for (_, tx) in self
-            .pending_open_uni
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .drain()
-        {
+        for (_, tx) in lock_unpoison(&self.pending_open_uni).drain() {
             let _ = tx.send(Err(WebTransportBridgeError::SessionClosed(self.session_id)));
         }
-        for stream in self
-            .streams
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-        {
+        for stream in lock_unpoison(&self.streams).values() {
             stream.inner.inbound_notify.notify_waiters();
         }
-        for stream in self
-            .recv_streams
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-        {
+        for stream in lock_unpoison(&self.recv_streams).values() {
             stream.inner.inbound_notify.notify_waiters();
         }
+    }
+
+    async fn open_server_stream<T>(
+        &self,
+        pending_map: &StdMutex<HashMap<u64, oneshot::Sender<Result<T, WebTransportBridgeError>>>>,
+        op_code: u8,
+    ) -> Result<T, WebTransportBridgeError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(WebTransportBridgeError::SessionClosed(self.session_id));
+        }
+        let req_seq_id = self.next_req_seq.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut pending = lock_unpoison(pending_map);
+            if self.closed.load(Ordering::Acquire) {
+                return Err(WebTransportBridgeError::SessionClosed(self.session_id));
+            }
+            pending.insert(req_seq_id, tx);
+        }
+        let record = encode_wt_out_open_stream(op_code, req_seq_id);
+        if let Err(err) = send_wt_out_record(self.open_request_id, record, false).await {
+            lock_unpoison(pending_map).remove(&req_seq_id);
+            return Err(err);
+        }
+        rx.await
+            .unwrap_or_else(|_| Err(WebTransportBridgeError::SessionClosed(self.session_id)))
     }
 }
 
 impl Drop for ShmWebTransportSession {
     fn drop(&mut self) {
         self.mark_closed_locally(false);
-        SHM_WT_SESSIONS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.wt_conn_id);
+        lock_unpoison(&SHM_WT_SESSIONS).remove(&self.wt_conn_id);
         if !self.close_sent.swap(true, Ordering::AcqRel) {
             let open_request_id = self.open_request_id;
             let record = encode_wt_out_close(0, "");
@@ -505,33 +486,8 @@ impl WebTransportSessionOps for ShmWebTransportSession {
         self: Arc<Self>,
     ) -> WebTransportFuture<Result<WebTransportStreamHandle, WebTransportBridgeError>> {
         Box::pin(async move {
-            if self.closed.load(Ordering::Acquire) {
-                return Err(WebTransportBridgeError::SessionClosed(self.session_id));
-            }
-            let req_seq_id = self.next_req_seq.fetch_add(1, Ordering::Relaxed);
-            let (tx, rx) = oneshot::channel();
-            {
-                let mut pending = self
-                    .pending_open_bi
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if self.closed.load(Ordering::Acquire) {
-                    return Err(WebTransportBridgeError::SessionClosed(self.session_id));
-                }
-                pending.insert(req_seq_id, tx);
-            }
-            let record = encode_wt_out_open_stream(WT_OUT_OPEN_BI, req_seq_id);
-            if let Err(err) = send_wt_out_record(self.open_request_id, record, false).await {
-                self.pending_open_bi
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&req_seq_id);
-                return Err(err);
-            }
-            match rx.await {
-                Ok(res) => res,
-                Err(_) => Err(WebTransportBridgeError::SessionClosed(self.session_id)),
-            }
+            self.open_server_stream(&self.pending_open_bi, WT_OUT_OPEN_BI)
+                .await
         })
     }
 
@@ -551,33 +507,8 @@ impl WebTransportSessionOps for ShmWebTransportSession {
         self: Arc<Self>,
     ) -> WebTransportFuture<Result<WebTransportSendStreamHandle, WebTransportBridgeError>> {
         Box::pin(async move {
-            if self.closed.load(Ordering::Acquire) {
-                return Err(WebTransportBridgeError::SessionClosed(self.session_id));
-            }
-            let req_seq_id = self.next_req_seq.fetch_add(1, Ordering::Relaxed);
-            let (tx, rx) = oneshot::channel();
-            {
-                let mut pending = self
-                    .pending_open_uni
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if self.closed.load(Ordering::Acquire) {
-                    return Err(WebTransportBridgeError::SessionClosed(self.session_id));
-                }
-                pending.insert(req_seq_id, tx);
-            }
-            let record = encode_wt_out_open_stream(WT_OUT_OPEN_UNI, req_seq_id);
-            if let Err(err) = send_wt_out_record(self.open_request_id, record, false).await {
-                self.pending_open_uni
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&req_seq_id);
-                return Err(err);
-            }
-            match rx.await {
-                Ok(res) => res,
-                Err(_) => Err(WebTransportBridgeError::SessionClosed(self.session_id)),
-            }
+            self.open_server_stream(&self.pending_open_uni, WT_OUT_OPEN_UNI)
+                .await
         })
     }
 
@@ -614,10 +545,7 @@ impl WebTransportSessionOps for ShmWebTransportSession {
     ) -> WebTransportFuture<Result<(), WebTransportBridgeError>> {
         Box::pin(async move {
             self.mark_closed_locally(false);
-            SHM_WT_SESSIONS
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&self.wt_conn_id);
+            lock_unpoison(&SHM_WT_SESSIONS).remove(&self.wt_conn_id);
             if !self.close_sent.swap(true, Ordering::AcqRel) {
                 let record = encode_wt_out_close(error_code, &reason);
                 let _ = send_wt_out_record(self.open_request_id, record, true).await;
@@ -628,12 +556,10 @@ impl WebTransportSessionOps for ShmWebTransportSession {
 }
 
 pub(crate) fn close_all_shm_sessions() {
-    let sessions: Vec<Arc<ShmWebTransportSession>> = {
-        let mut guard = SHM_WT_SESSIONS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        guard.drain().map(|(_, s)| s).collect()
-    };
+    let sessions: Vec<Arc<ShmWebTransportSession>> = lock_unpoison(&SHM_WT_SESSIONS)
+        .drain()
+        .map(|(_, s)| s)
+        .collect();
     for session in sessions {
         session.mark_closed_locally(false);
         if !session.close_sent.swap(true, Ordering::AcqRel) {
@@ -644,11 +570,32 @@ pub(crate) fn close_all_shm_sessions() {
 }
 
 fn get_shm_session(wt_conn_id: u64) -> Option<Arc<ShmWebTransportSession>> {
-    SHM_WT_SESSIONS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&wt_conn_id)
+    lock_unpoison(&SHM_WT_SESSIONS).get(&wt_conn_id).cloned()
+}
+
+#[inline]
+fn submit_wt_status(py: Python<'_>, request_id: u64, status: u16) -> PyResult<()> {
+    ResponseSubmitter::submit_raw_inner(py, request_id, status, b"", b"")
+}
+
+#[inline]
+fn with_session_stream(
+    session: &ShmWebTransportSession,
+    stream_id: u64,
+    f: impl FnOnce(&InboundBuffer),
+) -> bool {
+    if let Some(stream) = lock_unpoison(&session.streams).get(&stream_id).cloned() {
+        f(&stream.inner);
+        return true;
+    }
+    if let Some(stream) = lock_unpoison(&session.recv_streams)
+        .get(&stream_id)
         .cloned()
+    {
+        f(&stream.inner);
+        return true;
+    }
+    false
 }
 
 pub(crate) fn handle_webtransport_request(
@@ -684,10 +631,7 @@ pub(crate) fn handle_webtransport_request(
                 .collect();
             let session =
                 ShmWebTransportSession::new(wt_conn_id, request_id, session_id, path, headers);
-            SHM_WT_SESSIONS
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(wt_conn_id, Arc::clone(&session));
+            lock_unpoison(&SHM_WT_SESSIONS).insert(wt_conn_id, Arc::clone(&session));
             if let Err(err) = ResponseSubmitter::submit_stream_frame_inner(
                 py,
                 request_id,
@@ -696,10 +640,7 @@ pub(crate) fn handle_webtransport_request(
                 b"",
                 b"",
             ) {
-                SHM_WT_SESSIONS
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&wt_conn_id);
+                lock_unpoison(&SHM_WT_SESSIONS).remove(&wt_conn_id);
                 return Err(err);
             }
             sink(session as WebTransportSessionHandle);
@@ -710,7 +651,7 @@ pub(crate) fn handle_webtransport_request(
             stream_id,
         }) => {
             let Some(session) = get_shm_session(wt_conn_id) else {
-                return ResponseSubmitter::submit_raw_inner(py, request_id, 410, b"", b"");
+                return submit_wt_status(py, request_id, 410);
             };
             let stream = Arc::new(ShmWebTransportStream {
                 inner: InboundBuffer::new(
@@ -720,26 +661,18 @@ pub(crate) fn handle_webtransport_request(
                     Arc::clone(&session.closed),
                 ),
             });
-            session
-                .streams
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(stream_id, Arc::clone(&stream));
-            let sent = session
-                .bidi_in_tx
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
+            lock_unpoison(&session.streams).insert(stream_id, Arc::clone(&stream));
+            let sent = lock_unpoison(&session.bidi_in_tx)
                 .as_ref()
                 .is_some_and(|tx| tx.send(stream as WebTransportStreamHandle).is_ok());
-            let status = if sent { 204 } else { 410 };
-            ResponseSubmitter::submit_raw_inner(py, request_id, status, b"", b"")
+            submit_wt_status(py, request_id, if sent { 204 } else { 410 })
         }
         Some(WtInboundOp::UniOpen {
             wt_conn_id,
             stream_id,
         }) => {
             let Some(session) = get_shm_session(wt_conn_id) else {
-                return ResponseSubmitter::submit_raw_inner(py, request_id, 410, b"", b"");
+                return submit_wt_status(py, request_id, 410);
             };
             let stream = Arc::new(ShmWebTransportRecvStream {
                 inner: InboundBuffer::new(
@@ -749,19 +682,11 @@ pub(crate) fn handle_webtransport_request(
                     Arc::clone(&session.closed),
                 ),
             });
-            session
-                .recv_streams
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(stream_id, Arc::clone(&stream));
-            let sent = session
-                .uni_in_tx
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
+            lock_unpoison(&session.recv_streams).insert(stream_id, Arc::clone(&stream));
+            let sent = lock_unpoison(&session.uni_in_tx)
                 .as_ref()
                 .is_some_and(|tx| tx.send(stream as WebTransportRecvStreamHandle).is_ok());
-            let status = if sent { 204 } else { 410 };
-            ResponseSubmitter::submit_raw_inner(py, request_id, status, b"", b"")
+            submit_wt_status(py, request_id, if sent { 204 } else { 410 })
         }
         Some(WtInboundOp::StreamData {
             wt_conn_id,
@@ -770,29 +695,10 @@ pub(crate) fn handle_webtransport_request(
             data,
         }) => {
             let Some(session) = get_shm_session(wt_conn_id) else {
-                return ResponseSubmitter::submit_raw_inner(py, request_id, 410, b"", b"");
+                return submit_wt_status(py, request_id, 410);
             };
-            let bidi = session
-                .streams
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&stream_id)
-                .cloned();
-            if let Some(stream) = bidi {
-                stream.inner.push_data(data, fin);
-                return ResponseSubmitter::submit_raw_inner(py, request_id, 204, b"", b"");
-            }
-            let uni = session
-                .recv_streams
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&stream_id)
-                .cloned();
-            if let Some(stream) = uni {
-                stream.inner.push_data(data, fin);
-                return ResponseSubmitter::submit_raw_inner(py, request_id, 204, b"", b"");
-            }
-            ResponseSubmitter::submit_raw_inner(py, request_id, 410, b"", b"")
+            let found = with_session_stream(&session, stream_id, |buf| buf.push_data(data, fin));
+            submit_wt_status(py, request_id, if found { 204 } else { 410 })
         }
         Some(WtInboundOp::StreamReset {
             wt_conn_id,
@@ -800,26 +706,10 @@ pub(crate) fn handle_webtransport_request(
             error_code,
         }) => {
             let Some(session) = get_shm_session(wt_conn_id) else {
-                return ResponseSubmitter::submit_raw_inner(py, request_id, 410, b"", b"");
+                return submit_wt_status(py, request_id, 410);
             };
-            if let Some(stream) = session
-                .streams
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&stream_id)
-                .cloned()
-            {
-                stream.inner.push_reset(error_code);
-            } else if let Some(stream) = session
-                .recv_streams
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&stream_id)
-                .cloned()
-            {
-                stream.inner.push_reset(error_code);
-            }
-            ResponseSubmitter::submit_raw_inner(py, request_id, 204, b"", b"")
+            let _ = with_session_stream(&session, stream_id, |buf| buf.push_reset(error_code));
+            submit_wt_status(py, request_id, 204)
         }
         Some(WtInboundOp::ServerBiOpened {
             wt_conn_id,
@@ -829,15 +719,10 @@ pub(crate) fn handle_webtransport_request(
             error,
         }) => {
             let Some(session) = get_shm_session(wt_conn_id) else {
-                return ResponseSubmitter::submit_raw_inner(py, request_id, 410, b"", b"");
+                return submit_wt_status(py, request_id, 410);
             };
-            let waiter = session
-                .pending_open_bi
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&req_seq_id);
-            if let Some(tx) = waiter {
-                if ok {
+            if let Some(tx) = lock_unpoison(&session.pending_open_bi).remove(&req_seq_id) {
+                let res = if ok {
                     let stream = Arc::new(ShmWebTransportStream {
                         inner: InboundBuffer::new(
                             stream_id,
@@ -846,18 +731,16 @@ pub(crate) fn handle_webtransport_request(
                             Arc::clone(&session.closed),
                         ),
                     });
-                    session
-                        .streams
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .insert(stream_id, Arc::clone(&stream));
-                    let _ = tx.send(Ok(stream as WebTransportStreamHandle));
+                    lock_unpoison(&session.streams).insert(stream_id, Arc::clone(&stream));
+                    Ok(stream as WebTransportStreamHandle)
                 } else {
-                    let msg = String::from_utf8_lossy(error).into_owned();
-                    let _ = tx.send(Err(WebTransportBridgeError::Stream(msg)));
-                }
+                    Err(WebTransportBridgeError::Stream(
+                        String::from_utf8_lossy(error).into_owned(),
+                    ))
+                };
+                let _ = tx.send(res);
             }
-            ResponseSubmitter::submit_raw_inner(py, request_id, 204, b"", b"")
+            submit_wt_status(py, request_id, 204)
         }
         Some(WtInboundOp::ServerUniOpened {
             wt_conn_id,
@@ -867,15 +750,10 @@ pub(crate) fn handle_webtransport_request(
             error,
         }) => {
             let Some(session) = get_shm_session(wt_conn_id) else {
-                return ResponseSubmitter::submit_raw_inner(py, request_id, 410, b"", b"");
+                return submit_wt_status(py, request_id, 410);
             };
-            let waiter = session
-                .pending_open_uni
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&req_seq_id);
-            if let Some(tx) = waiter {
-                if ok {
+            if let Some(tx) = lock_unpoison(&session.pending_open_uni).remove(&req_seq_id) {
+                let res = if ok {
                     let stream = Arc::new(ShmWebTransportSendStream {
                         inner: InboundBuffer::new(
                             stream_id,
@@ -884,40 +762,33 @@ pub(crate) fn handle_webtransport_request(
                             Arc::clone(&session.closed),
                         ),
                     });
-                    let _ = tx.send(Ok(stream as WebTransportSendStreamHandle));
+                    Ok(stream as WebTransportSendStreamHandle)
                 } else {
-                    let msg = String::from_utf8_lossy(error).into_owned();
-                    let _ = tx.send(Err(WebTransportBridgeError::Stream(msg)));
-                }
+                    Err(WebTransportBridgeError::Stream(
+                        String::from_utf8_lossy(error).into_owned(),
+                    ))
+                };
+                let _ = tx.send(res);
             }
-            ResponseSubmitter::submit_raw_inner(py, request_id, 204, b"", b"")
+            submit_wt_status(py, request_id, 204)
         }
         Some(WtInboundOp::Datagram {
             wt_conn_id,
             payload,
         }) => {
             let Some(session) = get_shm_session(wt_conn_id) else {
-                return ResponseSubmitter::submit_raw_inner(py, request_id, 410, b"", b"");
+                return submit_wt_status(py, request_id, 410);
             };
-            if let Some(tx) = session
-                .dgram_in_tx
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_ref()
-            {
+            if let Some(tx) = lock_unpoison(&session.dgram_in_tx).as_ref() {
                 let _ = tx.try_send(Bytes::copy_from_slice(payload));
             }
-            ResponseSubmitter::submit_raw_inner(py, request_id, 204, b"", b"")
+            submit_wt_status(py, request_id, 204)
         }
         Some(WtInboundOp::Close { wt_conn_id, .. }) => {
-            if let Some(session) = SHM_WT_SESSIONS
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&wt_conn_id)
-            {
+            if let Some(session) = lock_unpoison(&SHM_WT_SESSIONS).remove(&wt_conn_id) {
                 session.mark_closed_locally(true);
             }
-            ResponseSubmitter::submit_raw_inner(py, request_id, 204, b"", b"")
+            submit_wt_status(py, request_id, 204)
         }
         None => ResponseSubmitter::submit_raw_inner(
             py,

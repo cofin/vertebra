@@ -1,25 +1,27 @@
 //! RSGI v1.6 HTTP protocol implementation (`RsgiHttpProtocol`, `RsgiTransport`, `drive_rsgi_batch`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::Bytes;
 use pyo3::exceptions::{
     PyConnectionResetError, PyIOError, PyRuntimeError, PyStopIteration, PyValueError,
 };
-use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
-use pyo3::types::{PyBytes, PyTuple};
+use pyo3::types::PyBytes;
 
 use vertebra_core::ipc::{FLAG_ERROR, FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_STREAMING};
 use vertebra_core::transport::{BatchSnapshot, decode_headers_raw, push_compact_pair};
 
+use crate::asgi::batch::{CoroStep, flush_and_gather_inline, resolve_inline_loop, step_coro_once};
+use crate::asgi::finalize::log_snapshot_exception;
+use crate::asgi::protocol::{AsgiBodySource, create_loop_future};
 use crate::asgi::{
-    AppExceptionContext, BatchTargets, ERROR_500_BODY, ERROR_500_HEADERS_RAW,
-    FlushedProtocolResponse, LoopExecutionMode, PreparedRawBody, ProtocolFinalizer,
-    classify_loop_mode, collect_batch_targets, encode_py_headers_into, log_app_exception,
-    mark_immortal_if_supported, spawn_stepped_coroutine,
+    BatchTargets, ERROR_500_BODY, ERROR_500_HEADERS_RAW, FlushedProtocolResponse,
+    LoopExecutionMode, PreparedRawBody, ProtocolFinalizer, classify_loop_mode,
+    collect_batch_targets, encode_py_headers_into, mark_immortal_if_supported,
+    spawn_stepped_coroutine,
 };
 use crate::file_io::read_file_range_sync;
 use crate::response::Response;
@@ -134,6 +136,20 @@ pub struct RsgiTransport {
     stream: Arc<RsgiStreamState>,
 }
 
+#[inline]
+fn resolve_running_loop_opt<'py>(
+    py: Python<'py>,
+    cached: Option<Py<PyAny>>,
+) -> Option<Bound<'py, PyAny>> {
+    if let Some(lp) = cached {
+        Some(lp.into_bound(py))
+    } else {
+        py.import(pyo3::intern!(py, "asyncio"))
+            .and_then(|m| m.call_method0(pyo3::intern!(py, "get_running_loop")))
+            .ok()
+    }
+}
+
 impl RsgiTransport {
     pub fn new(chunks: Arc<Mutex<Vec<u8>>>) -> Self {
         Self {
@@ -215,14 +231,7 @@ impl RsgiTransport {
                         .lock()
                         .ok()
                         .and_then(|g| g.as_ref().map(|l| l.clone_ref(py)));
-                    let loop_bound = if let Some(lp) = cached_loop {
-                        Some(lp.into_bound(py))
-                    } else {
-                        py.import(pyo3::intern!(py, "asyncio"))
-                            .and_then(|m| m.call_method0(pyo3::intern!(py, "get_running_loop")))
-                            .ok()
-                    };
-                    if let Some(lp) = loop_bound
+                    if let Some(lp) = resolve_running_loop_opt(py, cached_loop)
                         && let Some(fut) =
                             closed_streams::wait_credit_future(py, self.stream.request_id, &lp)?
                     {
@@ -255,24 +264,6 @@ impl RsgiTransport {
     }
 }
 
-enum RsgiBodySource {
-    Snapshot {
-        batch: Arc<BatchSnapshot>,
-        index: usize,
-    },
-    Owned(Bytes),
-}
-
-impl RsgiBodySource {
-    #[inline]
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Snapshot { batch, index } => batch.body(*index),
-            Self::Owned(b) => b.as_ref(),
-        }
-    }
-}
-
 #[derive(Default)]
 struct HttpProtocolState {
     started: bool,
@@ -293,7 +284,7 @@ struct HttpProtocolState {
 /// RSGI v1.6 HTTP protocol handler supporting single-call unary, file, file-range, and streaming responses.
 #[pyclass(name = "RsgiHttpProtocol", frozen, immutable_type)]
 pub struct RsgiHttpProtocol {
-    body_source: RsgiBodySource,
+    body_source: AsgiBodySource,
     request_id: u64,
     direct_submit: bool,
     disconnected: AtomicBool,
@@ -301,21 +292,81 @@ pub struct RsgiHttpProtocol {
 }
 
 impl RsgiHttpProtocol {
+    #[inline]
+    fn lock_state(&self) -> PyResult<MutexGuard<'_, HttpProtocolState>> {
+        self.state
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("protocol state lock poisoned"))
+    }
+
+    #[inline]
+    fn prepare_unary_head_locked(
+        py: Python<'_>,
+        st: &mut HttpProtocolState,
+        status: u16,
+        headers: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        st.started = true;
+        st.status = status;
+        st.headers_raw.clear();
+        st.has_content_length = false;
+        st.single_body_py = None;
+        st.body.clear();
+        let mut has_cl = false;
+        encode_py_headers_into(py, headers, &mut st.headers_raw, &mut has_cl)?;
+        st.has_content_length = has_cl;
+        Ok(())
+    }
+
+    fn response_file_common(
+        &self,
+        py: Python<'_>,
+        status: u16,
+        headers: &Bound<'_, PyAny>,
+        file: String,
+        range: Option<(u64, u64)>,
+    ) -> PyResult<()> {
+        let (start, end, err_prefix) = match range {
+            Some((s, e)) => (Some(s), Some(e), "failed to read range from"),
+            None => (None, None, "failed to read file"),
+        };
+        let path_owned = file.clone();
+        let body_bytes = py
+            .detach(|| read_file_range_sync(&path_owned, start, end))
+            .map_err(|e| PyIOError::new_err(format!("{err_prefix} {file}: {e}")))?;
+
+        let immediate_headers = {
+            let mut st = self.lock_state()?;
+            Self::prepare_unary_head_locked(py, &mut st, status, headers)?;
+            if !st.has_content_length {
+                let cl_str = body_bytes.len().to_string();
+                push_compact_pair(&mut st.headers_raw, b"content-length", cl_str.as_bytes());
+                st.has_content_length = true;
+            }
+            st.file_path = Some(file);
+            st.file_range = range;
+            if self.direct_submit && st.immediate_submit && !st.submitted {
+                st.submitted = true;
+                Some(std::mem::take(&mut st.headers_raw))
+            } else {
+                st.body = body_bytes.to_vec();
+                None
+            }
+        };
+        if let Some(hdrs) = immediate_headers {
+            ResponseSubmitter::submit_raw_inner(py, self.request_id, status, &hdrs, &body_bytes)?;
+        }
+        Ok(())
+    }
+
     /// Borrow method, path, and request id for error logging without allocating.
     pub(crate) fn error_context(&self) -> (Option<&str>, Option<&str>, u64) {
-        match &self.body_source {
-            RsgiBodySource::Snapshot { batch, index } => (
-                Some(batch.method(*index)),
-                Some(batch.path(*index)),
-                self.request_id,
-            ),
-            RsgiBodySource::Owned(_) => (None, None, self.request_id),
-        }
+        self.body_source.error_context(self.request_id)
     }
 
     pub fn new(request_body: Bytes, request_id: u64) -> Self {
         Self {
-            body_source: RsgiBodySource::Owned(request_body),
+            body_source: AsgiBodySource::Owned(request_body),
             request_id,
             direct_submit: false,
             disconnected: AtomicBool::new(false),
@@ -336,7 +387,7 @@ impl RsgiHttpProtocol {
     ) -> Self {
         let request_id = batch.node(index).correlation_id;
         Self {
-            body_source: RsgiBodySource::Snapshot { batch, index },
+            body_source: AsgiBodySource::Snapshot { batch, index },
             request_id,
             direct_submit,
             disconnected: AtomicBool::new(false),
@@ -501,12 +552,7 @@ impl RsgiHttpProtocol {
                     None
                 } else if !st.started {
                     st.submitted = true;
-                    Some(FlushedProtocolResponse {
-                        request_id: self.request_id,
-                        status: 500,
-                        headers_raw: Bytes::from_static(ERROR_500_HEADERS_RAW),
-                        body: PreparedRawBody::Owned(ERROR_500_BODY.to_vec()),
-                    })
+                    Some(FlushedProtocolResponse::error_500(self.request_id))
                 } else {
                     Some(Self::extract_prepared(self.request_id, &mut st))
                 }
@@ -562,31 +608,23 @@ impl RsgiHttpProtocol {
         if self.direct_submit
             && shm_transport_initialized()
             && let Some(slf) = slf
+            && let Some(lp) = resolve_running_loop_opt(py, loop_for_reg)
         {
-            let loop_bound = if let Some(lp) = loop_for_reg {
-                Some(lp.into_bound(py))
-            } else {
-                py.import(pyo3::intern!(py, "asyncio"))
-                    .and_then(|m| m.call_method0(pyo3::intern!(py, "get_running_loop")))
-                    .ok()
-            };
-            if let Some(lp) = loop_bound {
-                if let Ok(mut guard) = stream.loop_obj.lock()
-                    && guard.is_none()
-                {
-                    *guard = Some(lp.clone().unbind());
-                }
-                if let Ok(cb) = slf.getattr(pyo3::intern!(py, "notify_disconnect"))
-                    && let Err(err) = closed_streams::register_disconnect_callback(
-                        py,
-                        self.request_id,
-                        &lp,
-                        cb.unbind(),
-                    )
-                    && err.is_instance_of::<PyConnectionResetError>(py)
-                {
-                    stream.disconnected.store(true, Ordering::Release);
-                }
+            if let Ok(mut guard) = stream.loop_obj.lock()
+                && guard.is_none()
+            {
+                *guard = Some(lp.clone().unbind());
+            }
+            if let Ok(cb) = slf.getattr(pyo3::intern!(py, "notify_disconnect"))
+                && let Err(err) = closed_streams::register_disconnect_callback(
+                    py,
+                    self.request_id,
+                    &lp,
+                    cb.unbind(),
+                )
+                && err.is_instance_of::<PyConnectionResetError>(py)
+            {
+                stream.disconnected.store(true, Ordering::Release);
             }
         }
         Ok(RsgiTransport::from_stream(stream))
@@ -605,12 +643,7 @@ impl RsgiHttpProtocol {
                 None
             } else {
                 st.submitted = true;
-                Some(FlushedProtocolResponse {
-                    request_id: self.request_id,
-                    status: 500,
-                    headers_raw: Bytes::from_static(ERROR_500_HEADERS_RAW),
-                    body: PreparedRawBody::Owned(ERROR_500_BODY.to_vec()),
-                })
+                Some(FlushedProtocolResponse::error_500(self.request_id))
             }
         };
         if let Some(stream) = direct_stream {
@@ -618,12 +651,7 @@ impl RsgiHttpProtocol {
                 .finish_direct_stream_error(py, &stream)
                 .ok()
                 .filter(|&send_500| send_500)
-                .map(|_| FlushedProtocolResponse {
-                    request_id: self.request_id,
-                    status: 500,
-                    headers_raw: Bytes::from_static(ERROR_500_HEADERS_RAW),
-                    body: PreparedRawBody::Owned(ERROR_500_BODY.to_vec()),
-                });
+                .map(|_| FlushedProtocolResponse::error_500(self.request_id));
         }
         maybe_unary
     }
@@ -633,13 +661,7 @@ impl RsgiHttpProtocol {
             return Ok(());
         }
         if let Some(flushed) = self.take_completed_for_batch(py, true)? {
-            ResponseSubmitter::submit_raw_inner(
-                py,
-                flushed.request_id,
-                flushed.status,
-                &flushed.headers_raw,
-                flushed.body.as_slice(py),
-            )?;
+            flushed.submit_raw(py)?;
         }
         Ok(())
     }
@@ -703,7 +725,7 @@ impl RsgiHttpProtocol {
             _ => Bytes::new(),
         };
         Ok(Self {
-            body_source: RsgiBodySource::Owned(owned),
+            body_source: AsgiBodySource::Owned(owned),
             request_id,
             direct_submit,
             disconnected: AtomicBool::new(false),
@@ -807,15 +829,7 @@ impl RsgiHttpProtocol {
             }
         }
 
-        let fut = if let Some(lp) = maybe_loop {
-            lp.bind(py)
-                .call_method0(pyo3::intern!(py, "create_future"))?
-        } else {
-            let asyncio = py.import(pyo3::intern!(py, "asyncio"))?;
-            let loop_obj = asyncio.call_method0(pyo3::intern!(py, "get_running_loop"))?;
-            loop_obj.call_method0(pyo3::intern!(py, "create_future"))?
-        };
-        let fut_py = fut.unbind();
+        let fut_py = create_loop_future(py, maybe_loop.as_ref())?.unbind();
 
         let attach_to_stream =
             |stream: Arc<RsgiStreamState>, fut_py: Py<PyAny>| -> PyResult<Py<PyAny>> {
@@ -894,19 +908,8 @@ impl RsgiHttpProtocol {
         headers: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         let immediate_headers = {
-            let mut st = self
-                .state
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("protocol state lock poisoned"))?;
-            st.started = true;
-            st.status = status;
-            st.headers_raw.clear();
-            st.has_content_length = false;
-            st.single_body_py = None;
-            st.body.clear();
-            let mut has_cl = false;
-            encode_py_headers_into(py, headers, &mut st.headers_raw, &mut has_cl)?;
-            st.has_content_length = has_cl;
+            let mut st = self.lock_state()?;
+            Self::prepare_unary_head_locked(py, &mut st, status, headers)?;
             if self.direct_submit && st.immediate_submit && !st.submitted {
                 st.submitted = true;
                 Some(std::mem::take(&mut st.headers_raw))
@@ -929,24 +932,12 @@ impl RsgiHttpProtocol {
         body: &str,
     ) -> PyResult<()> {
         let immediate_headers = {
-            let mut st = self
-                .state
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("protocol state lock poisoned"))?;
-            st.started = true;
-            st.status = status;
-            st.headers_raw.clear();
-            st.has_content_length = false;
-            st.single_body_py = None;
-            let mut has_cl = false;
-            encode_py_headers_into(py, headers, &mut st.headers_raw, &mut has_cl)?;
-            st.has_content_length = has_cl;
+            let mut st = self.lock_state()?;
+            Self::prepare_unary_head_locked(py, &mut st, status, headers)?;
             if self.direct_submit && st.immediate_submit && !st.submitted {
                 st.submitted = true;
-                st.body.clear();
                 Some(std::mem::take(&mut st.headers_raw))
             } else {
-                st.body.clear();
                 st.body.extend_from_slice(body.as_bytes());
                 None
             }
@@ -972,19 +963,8 @@ impl RsgiHttpProtocol {
         body: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         let immediate_headers = {
-            let mut st = self
-                .state
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("protocol state lock poisoned"))?;
-            st.started = true;
-            st.status = status;
-            st.headers_raw.clear();
-            st.has_content_length = false;
-            st.single_body_py = None;
-            st.body.clear();
-            let mut has_cl = false;
-            encode_py_headers_into(py, headers, &mut st.headers_raw, &mut has_cl)?;
-            st.has_content_length = has_cl;
+            let mut st = self.lock_state()?;
+            Self::prepare_unary_head_locked(py, &mut st, status, headers)?;
             if self.direct_submit && st.immediate_submit && !st.submitted {
                 st.submitted = true;
                 Some(std::mem::take(&mut st.headers_raw))
@@ -1020,43 +1000,7 @@ impl RsgiHttpProtocol {
         headers: &Bound<'_, PyAny>,
         file: String,
     ) -> PyResult<()> {
-        let path_owned = file.clone();
-        let body_bytes = py
-            .detach(|| read_file_range_sync(&path_owned, None, None))
-            .map_err(|e| PyIOError::new_err(format!("failed to read file {file}: {e}")))?;
-
-        let immediate_headers = {
-            let mut st = self
-                .state
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("protocol state lock poisoned"))?;
-            st.started = true;
-            st.status = status;
-            st.headers_raw.clear();
-            st.single_body_py = None;
-            let mut has_cl = false;
-            encode_py_headers_into(py, headers, &mut st.headers_raw, &mut has_cl)?;
-            if !has_cl {
-                let cl_str = body_bytes.len().to_string();
-                push_compact_pair(&mut st.headers_raw, b"content-length", cl_str.as_bytes());
-                has_cl = true;
-            }
-            st.has_content_length = has_cl;
-            st.file_path = Some(file);
-            st.file_range = None;
-            if self.direct_submit && st.immediate_submit && !st.submitted {
-                st.submitted = true;
-                st.body.clear();
-                Some(std::mem::take(&mut st.headers_raw))
-            } else {
-                st.body = body_bytes.to_vec();
-                None
-            }
-        };
-        if let Some(hdrs) = immediate_headers {
-            ResponseSubmitter::submit_raw_inner(py, self.request_id, status, &hdrs, &body_bytes)?;
-        }
-        Ok(())
+        self.response_file_common(py, status, headers, file, None)
     }
 
     /// RSGI v1.6 partial-file response for `[start, end)` byte ranges.
@@ -1074,43 +1018,7 @@ impl RsgiHttpProtocol {
                 "Invalid file range: start must be less than end",
             ));
         }
-        let path_owned = file.clone();
-        let body_bytes = py
-            .detach(|| read_file_range_sync(&path_owned, Some(start), Some(end)))
-            .map_err(|e| PyIOError::new_err(format!("failed to read range from {file}: {e}")))?;
-
-        let immediate_headers = {
-            let mut st = self
-                .state
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("protocol state lock poisoned"))?;
-            st.started = true;
-            st.status = status;
-            st.headers_raw.clear();
-            st.single_body_py = None;
-            let mut has_cl = false;
-            encode_py_headers_into(py, headers, &mut st.headers_raw, &mut has_cl)?;
-            if !has_cl {
-                let cl_str = body_bytes.len().to_string();
-                push_compact_pair(&mut st.headers_raw, b"content-length", cl_str.as_bytes());
-                has_cl = true;
-            }
-            st.has_content_length = has_cl;
-            st.file_path = Some(file);
-            st.file_range = Some((start, end));
-            if self.direct_submit && st.immediate_submit && !st.submitted {
-                st.submitted = true;
-                st.body.clear();
-                Some(std::mem::take(&mut st.headers_raw))
-            } else {
-                st.body = body_bytes.to_vec();
-                None
-            }
-        };
-        if let Some(hdrs) = immediate_headers {
-            ResponseSubmitter::submit_raw_inner(py, self.request_id, status, &hdrs, &body_bytes)?;
-        }
-        Ok(())
+        self.response_file_common(py, status, headers, file, Some((start, end)))
     }
 
     /// Start a streaming response and return an `RsgiTransport`.
@@ -1254,20 +1162,10 @@ fn drive_rsgi_targets_inline(
         let proto_py = Py::new(py, proto)?;
         let proto_bound = proto_py.bind(py);
 
-        let call_res = target_callable.call1((scope_py.bind(py), proto_bound));
-        let coro = match call_res {
+        let coro = match target_callable.call1((scope_py.bind(py), proto_bound)) {
             Ok(c) => c,
             Err(err) => {
-                log_app_exception(
-                    py,
-                    "RSGI",
-                    &err,
-                    AppExceptionContext {
-                        method: Some(snap.method(idx)),
-                        path: Some(snap.path(idx)),
-                        request_id: Some(snap.node(idx).correlation_id),
-                    },
-                );
+                log_snapshot_exception(py, "RSGI", &err, snap, idx);
                 if let Some(err_resp) = proto_bound.get().take_error_for_batch(py) {
                     ready_responses.push(err_resp);
                 }
@@ -1284,54 +1182,25 @@ fn drive_rsgi_targets_inline(
             return Ok(());
         }
 
-        let mut yielded: *mut ffi::PyObject = std::ptr::null_mut();
-        // SAFETY: GIL is attached (`py`); `coro.as_ptr()` and `Py_None()` stay borrowed for
-        // `PyIter_Send`, which writes a fresh owned `PyObject*` into `yielded` on `PYGEN_NEXT`/`PYGEN_RETURN`.
-        let send_res = unsafe { ffi::PyIter_Send(coro.as_ptr(), ffi::Py_None(), &mut yielded) };
-        match send_res {
-            ffi::PySendResult::PYGEN_RETURN => {
-                if !yielded.is_null() {
-                    // SAFETY: `PYGEN_RETURN` with non-null `yielded` transfers a fresh owned
-                    // `PyObject*`; adopting and dropping it prevents a refcount leak.
-                    unsafe {
-                        let _ = Bound::from_owned_ptr(py, yielded);
-                    }
-                }
+        match step_coro_once(py, &coro) {
+            CoroStep::Return(_) => {
                 if let Some(resp) = proto_bound.get().take_completed_for_batch(py, true)? {
                     ready_responses.push(resp);
                 }
                 completed_inline += 1;
             }
-            ffi::PySendResult::PYGEN_ERROR => {
-                let err = PyErr::fetch(py);
-                log_app_exception(
-                    py,
-                    "RSGI",
-                    &err,
-                    AppExceptionContext {
-                        method: Some(snap.method(idx)),
-                        path: Some(snap.path(idx)),
-                        request_id: Some(snap.node(idx).correlation_id),
-                    },
-                );
+            CoroStep::Error(err) => {
+                log_snapshot_exception(py, "RSGI", &err, snap, idx);
                 if let Some(err_resp) = proto_bound.get().take_error_for_batch(py) {
                     ready_responses.push(err_resp);
                 }
                 completed_inline += 1;
             }
-            ffi::PySendResult::PYGEN_NEXT => {
-                // SAFETY: `PYGEN_NEXT` guarantees `yielded` is a non-null freshly owned `PyObject*`
-                // produced by `PyIter_Send` while the GIL is attached.
-                let first_yielded = unsafe { Bound::from_owned_ptr(py, yielded) }.unbind();
+            CoroStep::Yielded(first_yielded) => {
                 if let Some(resp) = proto_bound.get().take_completed_for_batch(py, false)? {
                     ready_responses.push(resp);
                 }
-                let lp = match active_loop {
-                    Some(l) => l.clone(),
-                    None => py
-                        .import(pyo3::intern!(py, "asyncio"))?
-                        .call_method0(pyo3::intern!(py, "get_running_loop"))?,
-                };
+                let lp = resolve_inline_loop(py, active_loop)?;
                 let task = spawn_stepped_coroutine(
                     py,
                     &lp,
@@ -1348,20 +1217,13 @@ fn drive_rsgi_targets_inline(
         Ok(())
     })?;
 
-    if !ready_responses.is_empty() {
-        ResponseSubmitter::submit_batch_flushed(py, ready_responses)?;
-    }
-
-    if drive_until_complete
-        && !spawned_tasks.is_empty()
-        && let Some(lp) = active_loop
-    {
-        let asyncio = py.import(pyo3::intern!(py, "asyncio"))?;
-        let gather = asyncio.getattr(pyo3::intern!(py, "gather"))?;
-        let args = PyTuple::new(py, &spawned_tasks)?;
-        let gathered = gather.call1(args)?;
-        lp.call_method1(pyo3::intern!(py, "run_until_complete"), (gathered,))?;
-    }
+    flush_and_gather_inline(
+        py,
+        ready_responses,
+        &spawned_tasks,
+        active_loop,
+        drive_until_complete,
+    )?;
 
     Ok(completed_inline)
 }
@@ -1450,7 +1312,7 @@ mod tests {
 
         Python::attach(|py| {
             let proto = RsgiHttpProtocol {
-                body_source: RsgiBodySource::Owned(Bytes::new()),
+                body_source: AsgiBodySource::Owned(Bytes::new()),
                 request_id: 980,
                 direct_submit: true,
                 disconnected: AtomicBool::new(false),

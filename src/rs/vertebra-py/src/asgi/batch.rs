@@ -17,7 +17,7 @@ use crate::transport::ResponseSubmitter;
 
 use super::finalize::{
     AppExceptionContext, FlushedProtocolResponse, ProtocolFinalizer, SpecialOutcome,
-    is_payload_too_large, log_app_exception, prepare_native_error_response,
+    is_payload_too_large, log_app_exception, log_snapshot_exception, prepare_native_error_response,
     prepare_native_error_response_logged, prepare_native_flushed_response,
     try_submit_native_special,
 };
@@ -201,13 +201,13 @@ impl AsgiBatchLoopCallback {
     }
 }
 
-enum CoroStep<'py> {
+pub(crate) enum CoroStep<'py> {
     Return(Bound<'py, PyAny>),
     Error(PyErr),
     Yielded(Py<PyAny>),
 }
 
-fn step_coro_once<'py>(py: Python<'py>, coro: &Bound<'py, PyAny>) -> CoroStep<'py> {
+pub(crate) fn step_coro_once<'py>(py: Python<'py>, coro: &Bound<'py, PyAny>) -> CoroStep<'py> {
     let mut yielded: *mut ffi::PyObject = std::ptr::null_mut();
     // SAFETY: GIL is attached (`py`); `coro.as_ptr()` and `Py_None()` stay borrowed for
     // `PyIter_Send`, which writes a fresh owned `PyObject*` into `yielded` on `PYGEN_NEXT`/`PYGEN_RETURN`.
@@ -229,7 +229,7 @@ fn step_coro_once<'py>(py: Python<'py>, coro: &Bound<'py, PyAny>) -> CoroStep<'p
     }
 }
 
-fn resolve_inline_loop<'py>(
+pub(crate) fn resolve_inline_loop<'py>(
     py: Python<'py>,
     active_loop: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
@@ -241,7 +241,7 @@ fn resolve_inline_loop<'py>(
     }
 }
 
-fn flush_and_gather_inline(
+pub(crate) fn flush_and_gather_inline(
     py: Python<'_>,
     ready_responses: Vec<FlushedProtocolResponse>,
     spawned_tasks: &[Bound<'_, PyAny>],
@@ -312,16 +312,7 @@ fn drive_asgi_targets_inline(
             Ok(c) => c,
             Err(err) => {
                 if !is_payload_too_large(py, &err) {
-                    log_app_exception(
-                        py,
-                        "ASGI",
-                        &err,
-                        AppExceptionContext {
-                            method: Some(snap.method(idx)),
-                            path: Some(snap.path(idx)),
-                            request_id: Some(snap.node(idx).correlation_id),
-                        },
-                    );
+                    log_snapshot_exception(py, "ASGI", &err, snap, idx);
                 }
                 if let Some(err_resp) = proto_bound.get().take_error_for_batch(py, &err) {
                     ready_responses.push(err_resp);
@@ -340,16 +331,7 @@ fn drive_asgi_targets_inline(
             }
             CoroStep::Error(err) => {
                 if !is_payload_too_large(py, &err) {
-                    log_app_exception(
-                        py,
-                        "ASGI",
-                        &err,
-                        AppExceptionContext {
-                            method: Some(snap.method(idx)),
-                            path: Some(snap.path(idx)),
-                            request_id: Some(snap.node(idx).correlation_id),
-                        },
-                    );
+                    log_snapshot_exception(py, "ASGI", &err, snap, idx);
                 }
                 if let Some(err_resp) = proto_bound.get().take_error_for_batch(py, &err) {
                     ready_responses.push(err_resp);

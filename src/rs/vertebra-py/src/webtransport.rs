@@ -1,11 +1,11 @@
 //! PyO3 bindings for embedded HTTP/3 WebTransport sessions and bidirectional streams.
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 
 use bytes::Bytes;
-use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyConnectionResetError, PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList, PyWeakref, PyWeakrefMethods, PyWeakrefReference};
@@ -45,34 +45,46 @@ fn map_wt_err(_py: Python<'_>, err: WebTransportBridgeError) -> PyErr {
     }
 }
 
+#[inline]
+pub(crate) fn lock_unpoison<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[inline]
+pub(crate) fn take_channel_slot<T>(slot: &StdMutex<Option<T>>) {
+    drop(lock_unpoison(slot).take());
+}
+
 fn extract_buffer_bytes(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Bytes> {
     if let Ok(py_bytes) = data.cast::<PyBytes>() {
         return Ok(Bytes::copy_from_slice(py_bytes.as_bytes()));
     }
-    let py_buf = PyBuffer::<u8>::get(data)?;
-    let len = py_buf.item_count();
-    if len == 0 {
-        drop(py_buf);
-        return Ok(Bytes::new());
-    }
-    if py_buf.is_c_contiguous() {
-        // SAFETY: The GIL is held (`py`), `py_buf` is a valid C-contiguous `PyBuffer<u8>`
-        // with `len > 0` whose underlying buffer view pins the memory via its exporter
-        // refcount, so `buf_ptr()` is non-null and valid for `len` bytes while `py_buf`
-        // remains alive. We copy into owned `Bytes` and drop `py_buf` before detaching.
-        let owned = unsafe {
-            Bytes::copy_from_slice(std::slice::from_raw_parts(
-                py_buf.buf_ptr() as *const u8,
-                len,
-            ))
-        };
-        drop(py_buf);
-        Ok(owned)
-    } else {
-        let owned = py_buf.to_vec(py)?;
-        drop(py_buf);
-        Ok(Bytes::from(owned))
-    }
+    crate::response::extract_byte_buffer(py, data)
+}
+
+fn spawn_wt_task<T, F, M>(py: Python<'_>, fut: F, map_ok: M) -> PyResult<TaskAwaitable>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T, WebTransportBridgeError>> + Send + 'static,
+    M: FnOnce(Python<'_>, T) -> PyResult<Py<PyAny>> + Send + 'static,
+{
+    spawn_rust_task_with_attr(py, fut, map_ok, map_wt_err, CORE_COMPLETION_DRAINER_ATTR)
+}
+
+fn spawn_wt_unit_task<F>(py: Python<'_>, fut: F) -> PyResult<TaskAwaitable>
+where
+    F: Future<Output = Result<(), WebTransportBridgeError>> + Send + 'static,
+{
+    spawn_wt_task(py, fut, |py, ()| Ok(py.None()))
+}
+
+fn spawn_wt_bytes_task<F>(py: Python<'_>, fut: F) -> PyResult<TaskAwaitable>
+where
+    F: Future<Output = Result<Bytes, WebTransportBridgeError>> + Send + 'static,
+{
+    spawn_wt_task(py, fut, |py, bytes| {
+        Ok(PyBytes::new(py, &bytes).into_any().unbind())
+    })
 }
 
 /// Bidirectional WebTransport stream exposed to Python `asyncio` handlers.
@@ -96,36 +108,18 @@ impl WebTransportStream {
     #[pyo3(signature = (max_bytes=65536))]
     fn recv<'py>(&self, py: Python<'py>, max_bytes: usize) -> PyResult<TaskAwaitable> {
         let stream = Arc::clone(&self.inner);
-        spawn_rust_task_with_attr(
-            py,
-            async move { stream.recv(max_bytes).await },
-            |py, bytes| Ok(PyBytes::new(py, &bytes).into_any().unbind()),
-            map_wt_err,
-            CORE_COMPLETION_DRAINER_ATTR,
-        )
+        spawn_wt_bytes_task(py, async move { stream.recv(max_bytes).await })
     }
 
     fn send<'py>(&self, py: Python<'py>, data: &Bound<'_, PyAny>) -> PyResult<TaskAwaitable> {
         let payload = extract_buffer_bytes(py, data)?;
         let stream = Arc::clone(&self.inner);
-        spawn_rust_task_with_attr(
-            py,
-            async move { stream.send(payload).await },
-            |py, ()| Ok(py.None()),
-            map_wt_err,
-            CORE_COMPLETION_DRAINER_ATTR,
-        )
+        spawn_wt_unit_task(py, async move { stream.send(payload).await })
     }
 
     fn finish<'py>(&self, py: Python<'py>) -> PyResult<TaskAwaitable> {
         let stream = Arc::clone(&self.inner);
-        spawn_rust_task_with_attr(
-            py,
-            async move { stream.finish().await },
-            |py, ()| Ok(py.None()),
-            map_wt_err,
-            CORE_COMPLETION_DRAINER_ATTR,
-        )
+        spawn_wt_unit_task(py, async move { stream.finish().await })
     }
 }
 
@@ -150,25 +144,13 @@ impl WebTransportRecvStream {
     #[pyo3(signature = (max_bytes=65536))]
     fn recv<'py>(&self, py: Python<'py>, max_bytes: usize) -> PyResult<TaskAwaitable> {
         let stream = Arc::clone(&self.inner);
-        spawn_rust_task_with_attr(
-            py,
-            async move { stream.recv(max_bytes).await },
-            |py, bytes| Ok(PyBytes::new(py, &bytes).into_any().unbind()),
-            map_wt_err,
-            CORE_COMPLETION_DRAINER_ATTR,
-        )
+        spawn_wt_bytes_task(py, async move { stream.recv(max_bytes).await })
     }
 
     #[pyo3(signature = (error_code=0))]
     fn stop_sending<'py>(&self, py: Python<'py>, error_code: u64) -> PyResult<TaskAwaitable> {
         let stream = Arc::clone(&self.inner);
-        spawn_rust_task_with_attr(
-            py,
-            async move { stream.stop_sending(error_code).await },
-            |py, ()| Ok(py.None()),
-            map_wt_err,
-            CORE_COMPLETION_DRAINER_ATTR,
-        )
+        spawn_wt_unit_task(py, async move { stream.stop_sending(error_code).await })
     }
 }
 
@@ -193,36 +175,18 @@ impl WebTransportSendStream {
     fn send<'py>(&self, py: Python<'py>, data: &Bound<'_, PyAny>) -> PyResult<TaskAwaitable> {
         let payload = extract_buffer_bytes(py, data)?;
         let stream = Arc::clone(&self.inner);
-        spawn_rust_task_with_attr(
-            py,
-            async move { stream.send(payload).await },
-            |py, ()| Ok(py.None()),
-            map_wt_err,
-            CORE_COMPLETION_DRAINER_ATTR,
-        )
+        spawn_wt_unit_task(py, async move { stream.send(payload).await })
     }
 
     fn finish<'py>(&self, py: Python<'py>) -> PyResult<TaskAwaitable> {
         let stream = Arc::clone(&self.inner);
-        spawn_rust_task_with_attr(
-            py,
-            async move { stream.finish().await },
-            |py, ()| Ok(py.None()),
-            map_wt_err,
-            CORE_COMPLETION_DRAINER_ATTR,
-        )
+        spawn_wt_unit_task(py, async move { stream.finish().await })
     }
 
     #[pyo3(signature = (error_code=0))]
     fn reset<'py>(&self, py: Python<'py>, error_code: u64) -> PyResult<TaskAwaitable> {
         let stream = Arc::clone(&self.inner);
-        spawn_rust_task_with_attr(
-            py,
-            async move { stream.reset(error_code).await },
-            |py, ()| Ok(py.None()),
-            map_wt_err,
-            CORE_COMPLETION_DRAINER_ATTR,
-        )
+        spawn_wt_unit_task(py, async move { stream.reset(error_code).await })
     }
 }
 
@@ -262,69 +226,37 @@ impl WebTransportSession {
 
     fn accept_bi<'py>(&self, py: Python<'py>) -> PyResult<TaskAwaitable> {
         let session = Arc::clone(&self.inner);
-        spawn_rust_task_with_attr(
-            py,
-            async move { session.accept_bi().await },
-            |py, stream| {
-                let obj = Py::new(py, WebTransportStream { inner: stream })?;
-                Ok(obj.into_any())
-            },
-            map_wt_err,
-            CORE_COMPLETION_DRAINER_ATTR,
-        )
+        spawn_wt_task(py, async move { session.accept_bi().await }, |py, inner| {
+            Ok(Py::new(py, WebTransportStream { inner })?.into_any())
+        })
     }
 
     fn open_bi<'py>(&self, py: Python<'py>) -> PyResult<TaskAwaitable> {
         let session = Arc::clone(&self.inner);
-        spawn_rust_task_with_attr(
-            py,
-            async move { session.open_bi().await },
-            |py, stream| {
-                let obj = Py::new(py, WebTransportStream { inner: stream })?;
-                Ok(obj.into_any())
-            },
-            map_wt_err,
-            CORE_COMPLETION_DRAINER_ATTR,
-        )
+        spawn_wt_task(py, async move { session.open_bi().await }, |py, inner| {
+            Ok(Py::new(py, WebTransportStream { inner })?.into_any())
+        })
     }
 
     fn accept_uni<'py>(&self, py: Python<'py>) -> PyResult<TaskAwaitable> {
         let session = Arc::clone(&self.inner);
-        spawn_rust_task_with_attr(
+        spawn_wt_task(
             py,
             async move { session.accept_uni().await },
-            |py, stream| {
-                let obj = Py::new(py, WebTransportRecvStream { inner: stream })?;
-                Ok(obj.into_any())
-            },
-            map_wt_err,
-            CORE_COMPLETION_DRAINER_ATTR,
+            |py, inner| Ok(Py::new(py, WebTransportRecvStream { inner })?.into_any()),
         )
     }
 
     fn open_uni<'py>(&self, py: Python<'py>) -> PyResult<TaskAwaitable> {
         let session = Arc::clone(&self.inner);
-        spawn_rust_task_with_attr(
-            py,
-            async move { session.open_uni().await },
-            |py, stream| {
-                let obj = Py::new(py, WebTransportSendStream { inner: stream })?;
-                Ok(obj.into_any())
-            },
-            map_wt_err,
-            CORE_COMPLETION_DRAINER_ATTR,
-        )
+        spawn_wt_task(py, async move { session.open_uni().await }, |py, inner| {
+            Ok(Py::new(py, WebTransportSendStream { inner })?.into_any())
+        })
     }
 
     fn recv_datagram<'py>(&self, py: Python<'py>) -> PyResult<TaskAwaitable> {
         let session = Arc::clone(&self.inner);
-        spawn_rust_task_with_attr(
-            py,
-            async move { session.recv_datagram().await },
-            |py, payload| Ok(PyBytes::new(py, &payload).into_any().unbind()),
-            map_wt_err,
-            CORE_COMPLETION_DRAINER_ATTR,
-        )
+        spawn_wt_bytes_task(py, async move { session.recv_datagram().await })
     }
 
     fn send_datagram(&self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -343,12 +275,9 @@ impl WebTransportSession {
     ) -> PyResult<TaskAwaitable> {
         let session = Arc::clone(&self.inner);
         let owned_reason = reason.to_string();
-        spawn_rust_task_with_attr(
+        spawn_wt_unit_task(
             py,
             async move { session.close(error_code, owned_reason).await },
-            |py, ()| Ok(py.None()),
-            map_wt_err,
-            CORE_COMPLETION_DRAINER_ATTR,
         )
     }
 }
@@ -695,40 +624,37 @@ impl SyntheticSessionState {
 
     fn mark_closed(&self) {
         self.closed.store(true, Ordering::Release);
-        drop(
-            self.bidi_in_tx
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take(),
-        );
-        drop(
-            self.bidi_out_tx
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take(),
-        );
-        drop(
-            self.uni_in_tx
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take(),
-        );
-        drop(
-            self.uni_out_tx
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take(),
-        );
-        drop(
-            self.dgram_in_tx
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take(),
-        );
-        let streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
-        for stream in streams.iter() {
+        take_channel_slot(&self.bidi_in_tx);
+        take_channel_slot(&self.bidi_out_tx);
+        take_channel_slot(&self.uni_in_tx);
+        take_channel_slot(&self.uni_out_tx);
+        take_channel_slot(&self.dgram_in_tx);
+        for stream in lock_unpoison(&self.streams).iter() {
             stream.inbound_notify.notify_waiters();
         }
+    }
+
+    fn open_server_stream(
+        &self,
+        next_id: &AtomicU64,
+        tx_slot: &StdMutex<Option<mpsc::UnboundedSender<Arc<SyntheticStreamState>>>>,
+    ) -> Result<Arc<SyntheticStreamState>, WebTransportBridgeError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(WebTransportBridgeError::SessionClosed(self.session_id));
+        }
+        let stream_id = next_id.fetch_add(4, Ordering::Relaxed);
+        let stream = Arc::new(SyntheticStreamState::new(
+            stream_id,
+            Arc::clone(&self.closed),
+        ));
+        lock_unpoison(&self.streams).push(Arc::clone(&stream));
+        let sent = lock_unpoison(tx_slot)
+            .as_ref()
+            .is_some_and(|tx| tx.send(Arc::clone(&stream)).is_ok());
+        if !sent {
+            return Err(WebTransportBridgeError::SessionClosed(self.session_id));
+        }
+        Ok(stream)
     }
 }
 
@@ -761,28 +687,8 @@ impl WebTransportSessionOps for SyntheticSessionState {
         self: Arc<Self>,
     ) -> WebTransportFuture<Result<WebTransportStreamHandle, WebTransportBridgeError>> {
         Box::pin(async move {
-            if self.closed.load(Ordering::Acquire) {
-                return Err(WebTransportBridgeError::SessionClosed(self.session_id));
-            }
-            let stream_id = self.next_server_stream_id.fetch_add(4, Ordering::Relaxed);
-            let stream = Arc::new(SyntheticStreamState::new(
-                stream_id,
-                Arc::clone(&self.closed),
-            ));
-            self.streams
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(Arc::clone(&stream));
-            let sent = {
-                let guard = self.bidi_out_tx.lock().unwrap_or_else(|e| e.into_inner());
-                guard
-                    .as_ref()
-                    .is_some_and(|tx| tx.send(Arc::clone(&stream)).is_ok())
-            };
-            if !sent {
-                return Err(WebTransportBridgeError::SessionClosed(self.session_id));
-            }
-            Ok(stream as WebTransportStreamHandle)
+            self.open_server_stream(&self.next_server_stream_id, &self.bidi_out_tx)
+                .map(|s| s as WebTransportStreamHandle)
         })
     }
 
@@ -802,30 +708,8 @@ impl WebTransportSessionOps for SyntheticSessionState {
         self: Arc<Self>,
     ) -> WebTransportFuture<Result<WebTransportSendStreamHandle, WebTransportBridgeError>> {
         Box::pin(async move {
-            if self.closed.load(Ordering::Acquire) {
-                return Err(WebTransportBridgeError::SessionClosed(self.session_id));
-            }
-            let stream_id = self
-                .next_server_uni_stream_id
-                .fetch_add(4, Ordering::Relaxed);
-            let stream = Arc::new(SyntheticStreamState::new(
-                stream_id,
-                Arc::clone(&self.closed),
-            ));
-            self.streams
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(Arc::clone(&stream));
-            let sent = {
-                let guard = self.uni_out_tx.lock().unwrap_or_else(|e| e.into_inner());
-                guard
-                    .as_ref()
-                    .is_some_and(|tx| tx.send(Arc::clone(&stream)).is_ok())
-            };
-            if !sent {
-                return Err(WebTransportBridgeError::SessionClosed(self.session_id));
-            }
-            Ok(stream as WebTransportSendStreamHandle)
+            self.open_server_stream(&self.next_server_uni_stream_id, &self.uni_out_tx)
+                .map(|s| s as WebTransportSendStreamHandle)
         })
     }
 

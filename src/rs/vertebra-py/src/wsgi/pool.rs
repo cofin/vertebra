@@ -398,13 +398,8 @@ impl WsgiExecutor {
                             server_config,
                             request_id,
                         ) {
-                            if let Err(err) = ResponseSubmitter::submit_raw_inner(
-                                py,
-                                flushed.request_id,
-                                flushed.status,
-                                flushed.headers_raw.as_ref(),
-                                flushed.body.as_slice(py),
-                            ) {
+                            let flushed_id = flushed.request_id;
+                            if let Err(err) = flushed.submit_raw(py) {
                                 log_app_exception(
                                     py,
                                     "WSGI",
@@ -412,11 +407,10 @@ impl WsgiExecutor {
                                     AppExceptionContext {
                                         method: Some(error_snapshot.method(index)),
                                         path: Some(error_snapshot.path(index)),
-                                        request_id: Some(flushed.request_id),
+                                        request_id: Some(flushed_id),
                                     },
                                 );
                             }
-                            drop(flushed);
                         }
                         drop(app);
                     });
@@ -432,10 +426,38 @@ impl WsgiExecutor {
         handoff: &Arc<InlineBatchHandoff>,
         range: Range<usize>,
     ) {
-        if range.is_empty() {
+        let count = range.len();
+        if count == 0 {
             return;
         }
-        let count = range.len();
+        if count == 1 {
+            let idx = range.start;
+            let task = match &handoff.payload {
+                HandoffPayload::Wsgi {
+                    app,
+                    items,
+                    server_config,
+                } => items.get(idx).map(|(snapshot, snap_idx)| {
+                    let request_id = snapshot.node(snap_idx).correlation_id;
+                    PoolTask::Wsgi {
+                        app: Arc::clone(app),
+                        snapshot,
+                        index: snap_idx,
+                        server_config: Arc::clone(server_config),
+                        request_id,
+                    }
+                }),
+                #[cfg(test)]
+                HandoffPayload::Test(func) => {
+                    let f = Arc::clone(func);
+                    Some(PoolTask::Test(Box::new(move || f(idx))))
+                }
+            };
+            if let Some(task) = task {
+                let _ = self.enqueue_single_task(task);
+            }
+            return;
+        }
         let mut batch_tasks = Vec::with_capacity(count);
         match &handoff.payload {
             HandoffPayload::Wsgi {
@@ -467,6 +489,24 @@ impl WsgiExecutor {
         let _ = self.enqueue_tasks(batch_tasks);
     }
 
+    fn enqueue_single_task(self: &Arc<Self>, task: PoolTask) -> bool {
+        self.ensure_workers_spawned();
+        {
+            let mut guard = self
+                .queue_mu
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.shutdown {
+                drop(guard);
+                drop(task);
+                return false;
+            }
+            guard.tasks.push_back(task);
+        }
+        self.queue_cv.notify_one();
+        true
+    }
+
     fn enqueue_tasks(self: &Arc<Self>, tasks: Vec<PoolTask>) -> bool {
         if tasks.is_empty() {
             return true;
@@ -483,6 +523,7 @@ impl WsgiExecutor {
                 drop(tasks);
                 return false;
             }
+            guard.tasks.reserve(count);
             guard.tasks.extend(tasks);
         }
         if count == 1 {
@@ -497,6 +538,9 @@ impl WsgiExecutor {
         let poll_interval =
             Duration::from_nanos((self.stall_threshold_ns / 2).clamp(25_000, 100_000));
         let mut idle_since: Option<u64> = None;
+        let mut active_scratch: Vec<Arc<InlineBatchHandoff>> = Vec::new();
+        let mut handed_off_refs: Vec<Arc<InlineBatchHandoff>> = Vec::new();
+        let mut removed_scratch: Vec<Arc<InlineBatchHandoff>> = Vec::new();
         {
             let mut guard = self
                 .watchdog_mu
@@ -506,16 +550,19 @@ impl WsgiExecutor {
         }
 
         loop {
-            let (snapshot, shutdown) = {
+            active_scratch.clear();
+            let shutdown = {
                 let guard = self
                     .watchdog_mu
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                (guard.active.clone(), guard.shutdown)
+                if !guard.shutdown {
+                    active_scratch.extend(guard.active.iter().cloned());
+                }
+                guard.shutdown
             };
 
             if shutdown {
-                drop(snapshot);
                 let mut guard = self
                     .watchdog_mu
                     .lock()
@@ -524,11 +571,11 @@ impl WsgiExecutor {
                 return;
             }
 
-            if !snapshot.is_empty() {
+            if !active_scratch.is_empty() {
                 idle_since = None;
                 let now = now_ns();
-                let mut handed_off_refs: Vec<Arc<InlineBatchHandoff>> = Vec::new();
-                for handoff in &snapshot {
+                handed_off_refs.clear();
+                for handoff in &active_scratch {
                     if handoff.state.is_stalled(now, self.stall_threshold_ns) {
                         self.mark_concurrent_window(now);
                         if let Some(range) = handoff.state.try_handoff() {
@@ -538,26 +585,25 @@ impl WsgiExecutor {
                     }
                 }
                 if !handed_off_refs.is_empty() {
-                    let removed = {
+                    removed_scratch.clear();
+                    {
                         let mut guard = self
                             .watchdog_mu
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        let mut extracted = Vec::with_capacity(handed_off_refs.len());
                         guard.active.retain(|cur| {
                             if handed_off_refs.iter().any(|h| Arc::ptr_eq(cur, h)) {
-                                extracted.push(Arc::clone(cur));
+                                removed_scratch.push(Arc::clone(cur));
                                 false
                             } else {
                                 true
                             }
                         });
-                        extracted
-                    };
-                    drop(removed);
+                    }
+                    removed_scratch.clear();
+                    handed_off_refs.clear();
                 }
-                drop(handed_off_refs);
-                drop(snapshot);
+                active_scratch.clear();
 
                 let guard = self
                     .watchdog_mu
@@ -567,7 +613,6 @@ impl WsgiExecutor {
                     let _ = self.watchdog_cv.wait_timeout(guard, poll_interval);
                 }
             } else {
-                drop(snapshot);
                 let now = now_ns();
                 let start_idle = *idle_since.get_or_insert(now);
                 if now.saturating_sub(start_idle) < WATCHDOG_IDLE_GRACE_NS {
@@ -1076,5 +1121,27 @@ mod tests {
         exec.shutdown();
         assert_eq!(completed.load(Ordering::Acquire), 24);
         assert!(!exec.enqueue_tasks(vec![PoolTask::Test(Box::new(|| {}))]));
+        assert!(!exec.enqueue_single_task(PoolTask::Test(Box::new(|| {}))));
+    }
+
+    #[test]
+    fn single_task_handoff_executes_via_direct_enqueue() {
+        let exec = Arc::new(WsgiExecutor::new(WsgiPoolConfig {
+            mode: WsgiExecutionMode::Auto,
+            threads: 2,
+            stall_threshold_us: 250,
+            hysteresis_us: 2_000_000,
+        }));
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_clone = Arc::clone(&seen);
+        let handoff = Arc::new(InlineBatchHandoff {
+            state: InlineHandoffState::new(1),
+            payload: HandoffPayload::Test(Arc::new(move |idx| {
+                seen_clone.fetch_add(idx + 1, Ordering::AcqRel);
+            })),
+        });
+        exec.enqueue_handoff_range(&handoff, 0..1);
+        exec.shutdown();
+        assert_eq!(seen.load(Ordering::Acquire), 1);
     }
 }
