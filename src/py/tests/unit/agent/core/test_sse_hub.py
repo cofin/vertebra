@@ -457,26 +457,24 @@ async def test_hub_broker_outbox_bounds_overflow_and_increments_dropped(shared_r
 
 
 async def test_hub_broker_burst_writes_flush_via_pipelined_batch(shared_relay_reset: Any) -> None:
-    """Burst publishes on one topic flush concurrently in a single pipelined batch turn."""
+    """Burst publishes on one topic flush in one atomic batch when ``append_capped_batch`` is supported."""
     from vertebra.agent.core.sse_hub import HubStreamBroker
 
-    class _PipelinedStore(FakeSharedStore):
+    class _BatchStore(FakeSharedStore):
         def __init__(self) -> None:
             super().__init__()
-            self.in_flight = 0
-            self.max_in_flight = 0
+            self.batch_sizes: list[int] = []
 
-        async def append_capped(
-            self, key: str, value: bytes, *, maxlen: int, ttl: float | None = None, channel: str | None = None
-        ) -> int:
-            self.in_flight += 1
-            self.max_in_flight = max(self.max_in_flight, self.in_flight)
-            seq = await super().append_capped(key, value, maxlen=maxlen, ttl=ttl, channel=channel)
-            await asyncio.sleep(0.01)
-            self.in_flight -= 1
-            return seq
+        async def append_capped_batch(
+            self, key: str, values: list[bytes], *, maxlen: int, ttl: float | None = None, channel: str | None = None
+        ) -> list[int]:
+            self.batch_sizes.append(len(values))
+            return [
+                await self.append_capped(key, value, maxlen=maxlen, ttl=ttl, channel=channel)
+                for value in values
+            ]
 
-    store = _PipelinedStore()
+    store = _BatchStore()
     with HubCapture() as hub:
         broker = HubStreamBroker(
             namespace="pipe",
@@ -487,5 +485,5 @@ async def test_hub_broker_burst_writes_flush_via_pipelined_batch(shared_relay_re
             broker.publish("s", SseFrame(id=f"e{index}", data=b"x"))
         frames = [f for f in await _settle(hub, 8) if f["op"] == "event"]
         await broker.aclose()
-    assert store.max_in_flight == 8
+    assert store.batch_sizes == [8]
     assert [(f["id"], f["seq"]) for f in frames[:8]] == [(f"e{i}", i + 1) for i in range(8)]

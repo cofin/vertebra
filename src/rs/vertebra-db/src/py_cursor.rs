@@ -651,14 +651,17 @@ macro_rules! impl_async_buffered_cursor_methods {
                 &self,
                 py: ::pyo3::Python<'_>,
             ) -> ::pyo3::PyResult<::pyo3::Py<$crate::py_async::ReadyAwaitable>> {
-                let row = {
+                let res = {
                     let $slf = self;
-                    $crate::py_cursor::lock_state($state_expr).fetchone(py)?
+                    $crate::py_cursor::lock_state($state_expr).fetchone(py)
                 };
-                $crate::py_async::ready_ok(
-                    py,
-                    row.map_or_else(|| py.None(), ::pyo3::Py::into_any),
-                )
+                match res {
+                    Ok(row) => $crate::py_async::ready_ok(
+                        py,
+                        row.map_or_else(|| py.None(), ::pyo3::Py::into_any),
+                    ),
+                    Err(err) => $crate::py_async::ready_err(py, err),
+                }
             }
 
             #[pyo3(signature = (size = None))]
@@ -667,22 +670,28 @@ macro_rules! impl_async_buffered_cursor_methods {
                 py: ::pyo3::Python<'_>,
                 size: Option<i64>,
             ) -> ::pyo3::PyResult<::pyo3::Py<$crate::py_async::ReadyAwaitable>> {
-                let rows = {
+                let res = {
                     let $slf = self;
-                    $crate::py_cursor::lock_state($state_expr).fetchmany(py, size)?
+                    $crate::py_cursor::lock_state($state_expr).fetchmany(py, size)
                 };
-                $crate::py_async::ready_ok(py, rows.into_any())
+                match res {
+                    Ok(rows) => $crate::py_async::ready_ok(py, rows.into_any()),
+                    Err(err) => $crate::py_async::ready_err(py, err),
+                }
             }
 
             pub fn fetchall(
                 &self,
                 py: ::pyo3::Python<'_>,
             ) -> ::pyo3::PyResult<::pyo3::Py<$crate::py_async::ReadyAwaitable>> {
-                let rows = {
+                let res = {
                     let $slf = self;
-                    $crate::py_cursor::lock_state($state_expr).fetchall(py)?
+                    $crate::py_cursor::lock_state($state_expr).fetchall(py)
                 };
-                $crate::py_async::ready_ok(py, rows.into_any())
+                match res {
+                    Ok(rows) => $crate::py_async::ready_ok(py, rows.into_any()),
+                    Err(err) => $crate::py_async::ready_err(py, err),
+                }
             }
 
             pub fn close(

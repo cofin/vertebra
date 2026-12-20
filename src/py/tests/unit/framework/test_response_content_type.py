@@ -322,7 +322,10 @@ def test_worker_async_dispatch_returns_route_content_type(
     assert req_id == 12
     assert status_code == 200
     assert driven_req is request
-    assert coro.__qualname__ == handler.__qualname__
+    if via_worker:
+        assert coro.__qualname__.endswith("._tracked")
+    else:
+        assert coro.__qualname__ == handler.__qualname__
     assert asyncio.run(coro) == value
     assert raw_header == _encode_content_type_header(expected_type)
     assert content_type == compiled[hid].content_type
@@ -739,14 +742,19 @@ def test_worker_async_msgpack_with_type_encoders_via_await_async_item(
 ) -> None:
     """Async MsgPack routes with ``type_encoders`` bypass ``drive_native_batch`` and encode via ``_await_async_item``."""
     submitted: list[Response] = []
+    submitted_raw: list[tuple[int, int, bytes, bytes | None]] = []
 
     def forbid_drive(*_args: Any, **_kwargs: Any) -> int:
         msg = "type_encoders routes must not use drive_native_batch"
         raise AssertionError(msg)
 
+    def capture_raw(req_id: int, status: int, body: bytes, headers: bytes | None = None) -> None:
+        submitted_raw.append((req_id, status, body, headers))
+
     for module in (_dispatch, worker_mod.runner):
         monkeypatch.setattr(module, "drive_native_batch", forbid_drive)
         monkeypatch.setattr(module, "submit_response", submitted.append)
+        monkeypatch.setattr(module, "submit_response_raw", capture_raw)
 
     @vertebra.get("/", media_type=MediaType.MESSAGEPACK, type_encoders={_CustomId: str})
     async def handler() -> dict[str, _CustomId]:
@@ -767,11 +775,13 @@ def test_worker_async_msgpack_with_type_encoders_via_await_async_item(
     finally:
         loop_pool.stop()
 
-    assert len(submitted) == 1
-    assert submitted[0].request_id == 15
-    assert submitted[0].status == 200
-    assert [(k.decode(), v.decode()) for k, v in submitted[0].headers] == [("content-type", "application/x-msgpack")]
-    assert decode_msgpack(submitted[0].body) == {"id": "cid:88"}
+    assert len(submitted) == 0
+    assert len(submitted_raw) == 1
+    raw_req_id, raw_status, raw_body, raw_headers = submitted_raw[0]
+    assert raw_req_id == 15
+    assert raw_status == 200
+    assert raw_headers == _encode_content_type_header("application/x-msgpack")
+    assert decode_msgpack(raw_body) == {"id": "cid:88"}
 
 
 @pytest.mark.parametrize(

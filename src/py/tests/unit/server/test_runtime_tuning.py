@@ -458,7 +458,8 @@ def test_cli_loop_option_enforces_loop_backend_choices(
         target_group = cli
         subcommand = command_name
 
-    cmd = target_group.commands[subcommand]
+    cmd = target_group.get_command(click.Context(target_group), subcommand)
+    assert cmd is not None
     loop_option = next(param for param in cmd.params if param.name == "loop")
     assert isinstance(loop_option.type, click.Choice)
     assert tuple(loop_option.type.choices) == LOOP_BACKEND_CHOICES

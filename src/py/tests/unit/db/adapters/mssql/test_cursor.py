@@ -397,8 +397,8 @@ def test_async_cursor_close_takes_effect_at_call() -> None:
     asyncio.run(_run())
 
 
-def test_async_cursor_fetchmany_errors_raise_at_call() -> None:
-    """Verify `AsyncMSSQLCursor.fetchmany` raises negative-size and closed-cursor errors at call time."""
+def test_async_cursor_fetchmany_errors_raise_on_await() -> None:
+    """Verify `AsyncMSSQLCursor.fetchmany` raises negative-size and closed-cursor errors when awaited."""
 
     async def _run() -> None:
         server = LoopbackTdsServer()
@@ -406,10 +406,10 @@ def test_async_cursor_fetchmany_errors_raise_at_call() -> None:
         try:
             cur = client.cursor()
             with pytest.raises(ProgrammingError):
-                cur.fetchmany(-1)
-            cur.close()
+                await cur.fetchmany(-1)
+            await cur.close()
             with pytest.raises(InterfaceError):
-                cur.fetchmany()
+                await cur.fetchmany()
         finally:
             await client.close()
             server.close()

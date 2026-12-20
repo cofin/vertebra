@@ -51,9 +51,15 @@ def test_discovery_publish_without_server_returns_false(monkeypatch: pytest.Monk
 
 
 def test_discovery_publish_shared_memory_without_lease_table_returns_false(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vertebra._vertebra import _reset_transport_mode
+
+    _reset_transport_mode()
     monkeypatch.setenv("VERTEBRA_TRANSPORT_MODE", "shm")
     monkeypatch.delenv("VERTEBRA_BROKER_SHM_FD", raising=False)
-    assert discovery_publish("/.well-known/x.json", b"{}", "application/json", '"e"') is False
+    try:
+        assert discovery_publish("/.well-known/x.json", b"{}", "application/json", '"e"') is False
+    finally:
+        _reset_transport_mode()
 
 
 @pytest.mark.parametrize(

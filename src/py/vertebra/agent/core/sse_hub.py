@@ -589,36 +589,26 @@ class HubStreamBroker(SseStreamBroker):
                     _apply_entry(topic, entry, seq)
                 continue
 
-            results = await asyncio.gather(
-                *(
-                    store.append_capped(
-                        log_key,
-                        _encode_entry(entry),
-                        maxlen=self.replay_capacity,
-                        ttl=self.ttl_seconds,
-                        channel=channel,
+            for entry in segment:
+                try:
+                    seq = int(
+                        await store.append_capped(
+                            log_key,
+                            _encode_entry(entry),
+                            maxlen=self.replay_capacity,
+                            ttl=self.ttl_seconds,
+                            channel=channel,
+                        )
                     )
-                    for entry in segment
-                ),
-                return_exceptions=True,
-            )
-            for entry, result in zip(segment, results, strict=True):
-                if isinstance(result, asyncio.CancelledError):
-                    raise result
-                if isinstance(result, BaseException):
+                    if entry.flags & _FLAG_CLOSE:
+                        await store.delete_capped(log_key)
+                except Exception:
                     logger.warning(
                         "SSE shared log append failed for %r; publishing on this process only",
                         topic,
-                        exc_info=result,
+                        exc_info=True,
                     )
                     seq = 0
-                else:
-                    seq = int(result)
-                if entry.flags & _FLAG_CLOSE:
-                    try:
-                        await store.delete_capped(log_key)
-                    except Exception:
-                        logger.warning("SSE shared log delete failed for %r", topic, exc_info=True)
                 _apply_entry(topic, entry, seq)
 
     def _detached(self, stream_id: str) -> None:

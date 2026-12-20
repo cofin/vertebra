@@ -139,6 +139,14 @@ pub(crate) fn set_transport_mode_for_test(mode: u8) -> u8 {
     TRANSPORT_MODE.swap(mode, Ordering::AcqRel)
 }
 
+/// Reset the cached transport mode back to unset so tests can exercise `VERTEBRA_TRANSPORT_MODE`
+/// after an earlier test called `init_transport("inprocess")`.
+#[pyfunction]
+#[pyo3(name = "_reset_transport_mode")]
+pub fn reset_transport_mode() {
+    TRANSPORT_MODE.store(TRANSPORT_MODE_UNSET, Ordering::Release);
+}
+
 /// Initialize the transport channel. Called once during worker startup.
 ///
 /// # Modes

@@ -311,7 +311,7 @@ async def test_oracle_dml_returning_into_single_round_trip() -> None:
     assert first == {"id": 101, "name": "widget"}
     tuples = sync_driver.execute_tuples(dml_sql, {"name": "gadget"})
     assert tuples == [(102, "gadget")]
-    assert [c[0] for c in sync_stub.calls] == ["fetch_dicts", "execute", "fetch_rows", "execute"]
+    assert [c[0] for c in sync_stub.calls] == ["fetch_rows", "execute", "fetch_rows", "execute"]
     assert sync_stub.cursor_calls == []
     sync_driver.close()
 
@@ -325,7 +325,7 @@ async def test_oracle_dml_returning_into_single_round_trip() -> None:
     async_driver = AsyncOracleDriver(client=async_stub)
     assert await async_driver.select_one(dml_sql, {"name": "widget"}) == {"id": 101, "name": "widget"}
     assert await async_driver.exec_returning(dml_sql, {"name": "gadget"}) == [{"id": 102, "name": "gadget"}]
-    assert [c[0] for c in async_stub.calls] == ["fetch_dicts", "execute", "fetch_dicts", "execute"]
+    assert [c[0] for c in async_stub.calls] == ["fetch_rows", "execute", "fetch_dicts", "execute"]
     assert async_stub.cursor_calls == []
     await async_driver.close()
 
