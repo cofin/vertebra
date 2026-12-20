@@ -3,7 +3,7 @@
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, NotRequired, Self, TypedDict, final, type_check_only
 
-from vertebra._vertebra import ArrowCursor
+from vertebra._vertebra import ArrowCursor, RawJsonResponse, RawMsgPackResponse
 
 @type_check_only
 class BigQueryFieldSchema(TypedDict):
@@ -153,6 +153,27 @@ class SyncBigQueryClient:
         labels: dict[str, str] | None = None,
     ) -> BigQueryQueryResult:
         """Execute a GoogleSQL query via `jobs.query` and paginate through `jobs.getQueryResults`."""
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        params_json: str | None = None,
+        *,
+        status: int = 200,
+    ) -> RawJsonResponse: ...
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        params_json: str | None = None,
+        *,
+        status: int = 200,
+    ) -> RawMsgPackResponse: ...
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        params_json: str | None = None,
+        *,
+        status: int = 200,
+    ) -> RawJsonResponse | None: ...
     def dry_run(
         self,
         sql: str,
@@ -320,6 +341,27 @@ class AsyncBigQueryClient:
         labels: dict[str, str] | None = None,
     ) -> Awaitable[BigQueryQueryResult]:
         """Execute a GoogleSQL query asynchronously on the shared Tokio runtime."""
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        params_json: str | None = None,
+        *,
+        status: int = 200,
+    ) -> Awaitable[RawJsonResponse]: ...
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        params_json: str | None = None,
+        *,
+        status: int = 200,
+    ) -> Awaitable[RawMsgPackResponse]: ...
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        params_json: str | None = None,
+        *,
+        status: int = 200,
+    ) -> Awaitable[RawJsonResponse | None]: ...
     def dry_run(
         self,
         sql: str,

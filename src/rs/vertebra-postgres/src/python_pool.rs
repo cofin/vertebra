@@ -346,8 +346,8 @@ impl SyncPostgresPool {
 
     /// Run one statement and return its rows and column names.
     #[pyo3(
-        signature = (sql, params = None, *, parameter_oids = None, json_decode_mode = Some("decode"), timeout = None),
-        text_signature = "($self, sql, params=(), *, parameter_oids=None, json_decode_mode='decode', timeout=None)"
+        signature = (sql, params = None, *, parameter_oids = None, json_decode_mode = Some("decode"), timeout = None, list_names = false),
+        text_signature = "($self, sql, params=(), *, parameter_oids=None, json_decode_mode='decode', timeout=None, list_names=False)"
     )]
     pub fn fetch_rows(
         &self,
@@ -357,7 +357,13 @@ impl SyncPostgresPool {
         parameter_oids: Option<&Bound<'_, PyAny>>,
         json_decode_mode: Option<&str>,
         timeout: Option<&Bound<'_, PyAny>>,
+        list_names: bool,
     ) -> PyResult<Py<PyAny>> {
+        let builder = if list_names {
+            crate::cursor::rows_builder_with_options(json_decode_mode, true)?
+        } else {
+            crate::cursor::rows_builder(json_decode_mode)?
+        };
         crate::cursor::run_single_call(
             py,
             crate::cursor::CursorSource::Pool(Arc::clone(self.pool())),
@@ -366,7 +372,7 @@ impl SyncPostgresPool {
             params,
             parameter_oids,
             timeout,
-            crate::cursor::rows_builder(json_decode_mode)?,
+            builder,
         )
     }
 
@@ -878,8 +884,8 @@ impl AsyncPostgresPool {
 
     /// Run one statement asynchronously and return its rows and column names.
     #[pyo3(
-        signature = (sql, params = None, *, parameter_oids = None, json_decode_mode = Some("decode"), timeout = None),
-        text_signature = "($self, sql, params=(), *, parameter_oids=None, json_decode_mode='decode', timeout=None)"
+        signature = (sql, params = None, *, parameter_oids = None, json_decode_mode = Some("decode"), timeout = None, list_names = false),
+        text_signature = "($self, sql, params=(), *, parameter_oids=None, json_decode_mode='decode', timeout=None, list_names=False)"
     )]
     pub fn fetch_rows<'py>(
         &self,
@@ -889,7 +895,13 @@ impl AsyncPostgresPool {
         parameter_oids: Option<&Bound<'py, PyAny>>,
         json_decode_mode: Option<&str>,
         timeout: Option<&Bound<'py, PyAny>>,
+        list_names: bool,
     ) -> PyResult<Py<PyAny>> {
+        let builder = if list_names {
+            crate::cursor::rows_builder_with_options(json_decode_mode, true)?
+        } else {
+            crate::cursor::rows_builder(json_decode_mode)?
+        };
         crate::cursor::spawn_pool_single_call(
             py,
             Arc::clone(self.pool()),
@@ -898,7 +910,7 @@ impl AsyncPostgresPool {
             params,
             parameter_oids,
             timeout,
-            crate::cursor::rows_builder(json_decode_mode)?,
+            builder,
         )
     }
 

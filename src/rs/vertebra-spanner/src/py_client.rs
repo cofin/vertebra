@@ -11,8 +11,14 @@ use vertebra_core::TlsProfile;
 use vertebra_core::gcp_auth::SharedGcpTokenCacheHandle;
 use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
 use vertebra_db::gcp::extract_token_cache_handle;
-use vertebra_db::py_async::{TaskAwaitable, block_on_db, spawn_rust_db_task_with_attr};
+use vertebra_db::py_async::{
+    TaskAwaitable, WireResult, block_on_db, raw_status, spawn_rust_db_task_with_attr,
+};
 use vertebra_db::py_bytes::copy_contiguous_buffer;
+use vertebra_db::wire_encode::{
+    RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, WireQuery, encode_rows,
+    validate_json, write_json_cell,
+};
 
 use crate::SPANNER_COMPLETION_DRAINER_ATTR;
 use crate::arrow_ipc::decode_arrow_ipc_to_ffi_input;
@@ -444,6 +450,175 @@ pub struct SyncSpannerClient {
     inner: Arc<NativeSpannerClient>,
 }
 
+struct SpannerResultWireEncoder<'a> {
+    result: &'a SpannerQueryResult,
+}
+
+impl SpannerResultWireEncoder<'_> {
+    fn encode_row_with<S: WireCellSink + ?Sized>(
+        &self,
+        row_idx: usize,
+        sink: &mut S,
+    ) -> Result<(), String> {
+        for (idx, cell) in self.result.rows[row_idx].iter().enumerate() {
+            emit_spanner_cell(cell, |wc| sink.write_cell(idx, wc))?;
+        }
+        Ok(())
+    }
+}
+
+impl RowWireEncoder for SpannerResultWireEncoder<'_> {
+    fn column_names(&self) -> &[String] {
+        &self.result.columns
+    }
+
+    fn row_count(&self) -> usize {
+        self.result.rows.len()
+    }
+
+    fn encode_row(&self, row_idx: usize, sink: &mut dyn WireCellSink) -> Result<(), String> {
+        self.encode_row_with(row_idx, sink)
+    }
+
+    fn encode_row_into<S: WireCellSink>(&self, row_idx: usize, sink: &mut S) -> Result<(), String> {
+        self.encode_row_with(row_idx, sink)
+    }
+}
+
+fn write_spanner_nested(out: &mut Vec<u8>, cell: &SpannerValue) -> Result<(), String> {
+    match cell {
+        SpannerValue::Array(items) => {
+            out.push(b'[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx != 0 {
+                    out.push(b',');
+                }
+                write_spanner_nested(out, item)?;
+            }
+            out.push(b']');
+            Ok(())
+        }
+        SpannerValue::Struct(fields) => {
+            out.push(b'{');
+            for (idx, (name, value)) in fields.iter().enumerate() {
+                if idx != 0 {
+                    out.push(b',');
+                }
+                write_json_cell(out, WireCell::Str(name))?;
+                out.push(b':');
+                write_spanner_nested(out, value)?;
+            }
+            out.push(b'}');
+            Ok(())
+        }
+        other => emit_spanner_cell(other, |wc| write_json_cell(out, wc)),
+    }
+}
+
+fn emit_spanner_cell(
+    cell: &SpannerValue,
+    write: impl FnOnce(WireCell<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    let nested;
+    let wc = match cell {
+        SpannerValue::Null => WireCell::Null,
+        SpannerValue::Bool(b) => WireCell::Bool(*b),
+        SpannerValue::Int64(v) => WireCell::I64(*v),
+        SpannerValue::Float64(v) => WireCell::F64(*v),
+        SpannerValue::String(s) | SpannerValue::Uuid(s) => WireCell::Str(s),
+        SpannerValue::Bytes(b) => WireCell::Bytes(b),
+        SpannerValue::Json(s) => WireCell::JsonText(s.as_bytes()),
+        SpannerValue::Numeric(s) => WireCell::DecimalStr(s),
+        SpannerValue::Timestamp(s) | SpannerValue::Date(s) => WireCell::DateIso(s),
+        SpannerValue::Array(_) | SpannerValue::Struct(_) => {
+            let mut buf = Vec::new();
+            write_spanner_nested(&mut buf, cell)?;
+            nested = buf;
+            WireCell::RawJson(&nested)
+        }
+    };
+    write(wc)
+}
+
+fn extract_spanner_raw_json_value(result: &SpannerQueryResult) -> Result<Option<Vec<u8>>, String> {
+    if result.rows.is_empty() {
+        return Ok(None);
+    }
+    if result.columns.len() != 1 || result.rows.len() > 1 {
+        return Err("Expected one column and at most one row for a JSON value".to_owned());
+    }
+    let Some(cell) = result.rows[0].first() else {
+        return Err("Expected one JSON column".to_owned());
+    };
+    let data = match cell {
+        SpannerValue::Json(s) | SpannerValue::String(s) => {
+            validate_json(s.as_bytes())?;
+            s.as_bytes().to_vec()
+        }
+        other => {
+            let mut out = Vec::new();
+            emit_spanner_cell(other, |c| write_json_cell(&mut out, c))?;
+            out
+        }
+    };
+    Ok(Some(data))
+}
+
+fn encode_spanner_wire(result: &SpannerQueryResult, query: WireQuery) -> WireResult {
+    let row_count = if result.columns.is_empty() {
+        result
+            .row_count_exact
+            .or(result.row_count_lower_bound)
+            .map(|n| n.max(0) as u64)
+            .unwrap_or(0)
+    } else {
+        result.rows.len() as u64
+    };
+    let encoder = SpannerResultWireEncoder { result };
+    let (format, payload) = match query {
+        WireQuery::Rows(format) => (format, encode_rows(&encoder, format).map(Some)),
+        WireQuery::JsonValue => (
+            WireOutputFormat::JsonBytes,
+            extract_spanner_raw_json_value(result),
+        ),
+    };
+    WireResult {
+        payload,
+        format,
+        row_count,
+    }
+}
+
+impl SyncSpannerClient {
+    fn fetch_wire(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params_json: Option<&str>,
+        staleness_mode: &str,
+        staleness_ms: i64,
+        status: i64,
+        query: WireQuery,
+    ) -> PyResult<Py<PyAny>> {
+        let status = raw_status(status)?;
+        self.inner
+            .ensure_open()
+            .map_err(|e| spanner_error_to_py(py, e))?;
+        let params =
+            parse_spanner_parameters_json(params_json).map_err(|e| spanner_error_to_py(py, e))?;
+        let staleness = parse_staleness(staleness_mode, staleness_ms);
+        let encoded = py
+            .detach(|| {
+                block_on_db(async {
+                    let res = self.inner.query_owned(sql, params, staleness).await?;
+                    Ok(encode_spanner_wire(&res, query))
+                })
+            })
+            .map_err(|e| spanner_error_to_py(py, e))?;
+        encoded.into_response(py, status)
+    }
+}
+
 impl_spanner_client_pymethods!(
     SyncSpannerClient,
     cursor = SyncSpannerCursor,
@@ -467,6 +642,69 @@ impl_spanner_client_pymethods!(
                 .detach(|| block_on_db(self.inner.query_owned(sql, params, staleness)))
                 .map_err(|e| spanner_error_to_py(py, e))?;
             query_result_to_py(py, res)
+        }
+
+        #[pyo3(signature = (sql, params_json=None, staleness_mode="strong", staleness_ms=0, *, status=200))]
+        fn fetch_json_bytes(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            params_json: Option<&str>,
+            staleness_mode: &str,
+            staleness_ms: i64,
+            status: i64,
+        ) -> PyResult<Py<PyAny>> {
+            self.fetch_wire(
+                py,
+                sql,
+                params_json,
+                staleness_mode,
+                staleness_ms,
+                status,
+                WireQuery::Rows(WireOutputFormat::JsonBytes),
+            )
+        }
+
+        #[pyo3(signature = (sql, params_json=None, staleness_mode="strong", staleness_ms=0, *, status=200))]
+        fn fetch_msgpack_bytes(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            params_json: Option<&str>,
+            staleness_mode: &str,
+            staleness_ms: i64,
+            status: i64,
+        ) -> PyResult<Py<PyAny>> {
+            self.fetch_wire(
+                py,
+                sql,
+                params_json,
+                staleness_mode,
+                staleness_ms,
+                status,
+                WireQuery::Rows(WireOutputFormat::MsgPackBytes),
+            )
+        }
+
+        #[pyo3(signature = (sql, params_json=None, staleness_mode="strong", staleness_ms=0, *, status=200))]
+        fn fetch_raw_json_value(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            params_json: Option<&str>,
+            staleness_mode: &str,
+            staleness_ms: i64,
+            status: i64,
+        ) -> PyResult<Py<PyAny>> {
+            self.fetch_wire(
+                py,
+                sql,
+                params_json,
+                staleness_mode,
+                staleness_ms,
+                status,
+                WireQuery::JsonValue,
+            )
         }
 
         #[pyo3(signature = (sql, params_json=None, request_tag=None, transaction_tag=None))]
@@ -728,6 +966,38 @@ pub struct AsyncSpannerClient {
     inner: Arc<NativeSpannerClient>,
 }
 
+impl AsyncSpannerClient {
+    fn fetch_wire(
+        &self,
+        py: Python<'_>,
+        sql: String,
+        params_json: Option<String>,
+        staleness_mode: &str,
+        staleness_ms: i64,
+        status: i64,
+        query: WireQuery,
+    ) -> PyResult<TaskAwaitable> {
+        let status = raw_status(status)?;
+        self.inner
+            .ensure_open()
+            .map_err(|e| spanner_error_to_py(py, e))?;
+        let params = parse_spanner_parameters_json(params_json.as_deref())
+            .map_err(|e| spanner_error_to_py(py, e))?;
+        let staleness = parse_staleness(staleness_mode, staleness_ms);
+        let client = Arc::clone(&self.inner);
+        spawn_rust_db_task_with_attr(
+            py,
+            async move {
+                let res = client.query_owned(&sql, params, staleness).await?;
+                Ok(encode_spanner_wire(&res, query))
+            },
+            move |py, encoded| encoded.into_response(py, status),
+            spanner_error_to_py,
+            SPANNER_COMPLETION_DRAINER_ATTR,
+        )
+    }
+}
+
 impl_spanner_client_pymethods!(
     AsyncSpannerClient,
     cursor = AsyncSpannerCursor,
@@ -754,6 +1024,69 @@ impl_spanner_client_pymethods!(
                 query_result_to_py,
                 spanner_error_to_py,
                 SPANNER_COMPLETION_DRAINER_ATTR,
+            )
+        }
+
+        #[pyo3(signature = (sql, params_json=None, staleness_mode="strong", staleness_ms=0, *, status=200))]
+        fn fetch_json_bytes(
+            &self,
+            py: Python<'_>,
+            sql: String,
+            params_json: Option<String>,
+            staleness_mode: &str,
+            staleness_ms: i64,
+            status: i64,
+        ) -> PyResult<TaskAwaitable> {
+            self.fetch_wire(
+                py,
+                sql,
+                params_json,
+                staleness_mode,
+                staleness_ms,
+                status,
+                WireQuery::Rows(WireOutputFormat::JsonBytes),
+            )
+        }
+
+        #[pyo3(signature = (sql, params_json=None, staleness_mode="strong", staleness_ms=0, *, status=200))]
+        fn fetch_msgpack_bytes(
+            &self,
+            py: Python<'_>,
+            sql: String,
+            params_json: Option<String>,
+            staleness_mode: &str,
+            staleness_ms: i64,
+            status: i64,
+        ) -> PyResult<TaskAwaitable> {
+            self.fetch_wire(
+                py,
+                sql,
+                params_json,
+                staleness_mode,
+                staleness_ms,
+                status,
+                WireQuery::Rows(WireOutputFormat::MsgPackBytes),
+            )
+        }
+
+        #[pyo3(signature = (sql, params_json=None, staleness_mode="strong", staleness_ms=0, *, status=200))]
+        fn fetch_raw_json_value(
+            &self,
+            py: Python<'_>,
+            sql: String,
+            params_json: Option<String>,
+            staleness_mode: &str,
+            staleness_ms: i64,
+            status: i64,
+        ) -> PyResult<TaskAwaitable> {
+            self.fetch_wire(
+                py,
+                sql,
+                params_json,
+                staleness_mode,
+                staleness_ms,
+                status,
+                WireQuery::JsonValue,
             )
         }
 
@@ -1279,3 +1612,31 @@ impl_spanner_rw_tx_pymethods!(
         }
     }
 );
+
+#[cfg(test)]
+mod wire_encode_tests {
+    use super::*;
+
+    #[test]
+    fn encodes_spanner_rows_json_and_msgpack() {
+        let result = SpannerQueryResult {
+            columns: vec!["id".to_owned(), "amount".to_owned(), "items".to_owned()],
+            schema: vec![],
+            rows: vec![vec![
+                SpannerValue::Int64(5),
+                SpannerValue::Numeric("10.00".to_owned()),
+                SpannerValue::Array(vec![SpannerValue::Bool(true), SpannerValue::Int64(2)]),
+            ]],
+            row_count_exact: None,
+            row_count_lower_bound: None,
+        };
+        let json = encode_spanner_wire(&result, WireQuery::Rows(WireOutputFormat::JsonBytes));
+        assert_eq!(json.row_count, 1);
+        assert_eq!(
+            String::from_utf8(json.payload.unwrap().unwrap()).unwrap(),
+            r#"[{"id":5,"amount":"10.00","items":[true,2]}]"#
+        );
+        let mp = encode_spanner_wire(&result, WireQuery::Rows(WireOutputFormat::MsgPackBytes));
+        assert!(!mp.payload.unwrap().unwrap().is_empty());
+    }
+}

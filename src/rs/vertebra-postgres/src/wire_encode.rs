@@ -19,19 +19,14 @@ use crate::result::{
 
 struct PgResultWireEncoder<'a> {
     result: &'a QueryResult,
-    column_names: Vec<String>,
 }
 
-impl RowWireEncoder for PgResultWireEncoder<'_> {
-    fn column_names(&self) -> &[String] {
-        &self.column_names
-    }
-
-    fn row_count(&self) -> usize {
-        self.result.rows.len()
-    }
-
-    fn encode_row(&self, row_idx: usize, sink: &mut dyn WireCellSink) -> Result<(), String> {
+impl PgResultWireEncoder<'_> {
+    fn encode_row_with<S: WireCellSink + ?Sized>(
+        &self,
+        row_idx: usize,
+        sink: &mut S,
+    ) -> Result<(), String> {
         for (index, value) in self.result.rows[row_idx].iter().enumerate() {
             emit(value, |cell| sink.write_cell(index, cell))?;
         }
@@ -39,18 +34,37 @@ impl RowWireEncoder for PgResultWireEncoder<'_> {
     }
 }
 
+impl RowWireEncoder for PgResultWireEncoder<'_> {
+    fn column_names(&self) -> &[String] {
+        &[]
+    }
+
+    fn column_count(&self) -> usize {
+        self.result.columns.len()
+    }
+
+    fn column_name(&self, idx: usize) -> &str {
+        self.result.columns[idx].name.as_str()
+    }
+
+    fn row_count(&self) -> usize {
+        self.result.rows.len()
+    }
+
+    fn encode_row(&self, row_idx: usize, sink: &mut dyn WireCellSink) -> Result<(), String> {
+        self.encode_row_with(row_idx, sink)
+    }
+
+    fn encode_row_into<S: WireCellSink>(&self, row_idx: usize, sink: &mut S) -> Result<(), String> {
+        self.encode_row_with(row_idx, sink)
+    }
+}
+
 pub(crate) fn encode_pg_result(
     result: &QueryResult,
     format: WireOutputFormat,
 ) -> Result<Vec<u8>, String> {
-    let encoder = PgResultWireEncoder {
-        result,
-        column_names: result
-            .columns
-            .iter()
-            .map(|column| column.name.clone())
-            .collect(),
-    };
+    let encoder = PgResultWireEncoder { result };
     encode_rows(&encoder, format)
 }
 

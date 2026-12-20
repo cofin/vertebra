@@ -6,13 +6,18 @@ use std::time::Duration;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 use vertebra_core::tls::TlsProfile;
-use vertebra_db::py_async::construct_py_arrow_cursor;
+use vertebra_db::py_async::{WireResult, construct_py_arrow_cursor, raw_status};
 use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
+use vertebra_db::py_cursor::names_to_py_list;
+use vertebra_db::wire_encode::{
+    RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, WireQuery, encode_rows,
+    validate_json, write_json_cell,
+};
 
 use crate::arrow_export::ShmArrowBatchPart;
 use crate::client::SybaseClient;
-use crate::codecs::SybaseQueryResult;
 use crate::codecs::temporal::cell_to_py;
+use crate::codecs::{SybaseCellValue, SybaseQueryResult};
 use crate::config::{
     SybaseClientConfig, SybaseIsolationLevel, SybasePasswordEncryption, SybaseTlsMode,
 };
@@ -185,17 +190,146 @@ pub(crate) fn format_client_repr(class_name: &str, cfg: &SybaseClientConfig) -> 
 pub(crate) fn result_to_py_rows_and_cols(
     py: Python<'_>,
     result: &SybaseQueryResult,
-) -> PyResult<(Py<PyList>, Py<PyTuple>)> {
+    list_names: bool,
+) -> PyResult<Py<PyAny>> {
     let rows = materialize_rows(py, result)?;
-    let py_rows = PyList::new(py, rows)?.unbind();
+    let py_rows = PyList::new(py, rows)?;
     let col_names: Vec<String> = result
         .columns
         .iter()
         .enumerate()
         .map(|(idx, c)| display_column_name(c, idx))
         .collect();
-    let py_cols = PyTuple::new(py, col_names)?.unbind();
-    Ok((py_rows, py_cols))
+    let py_cols: Bound<'_, PyAny> = if list_names {
+        names_to_py_list(py, &col_names)?.into_any()
+    } else {
+        PyTuple::new(py, col_names)?.into_any()
+    };
+    Ok((py_rows, py_cols).into_pyobject(py)?.into_any().unbind())
+}
+
+struct SybaseResultWireEncoder<'a> {
+    columns: Vec<String>,
+    rows: &'a [Vec<SybaseCellValue>],
+}
+
+impl SybaseResultWireEncoder<'_> {
+    fn encode_row_with<S: WireCellSink + ?Sized>(
+        &self,
+        row_idx: usize,
+        sink: &mut S,
+    ) -> Result<(), String> {
+        for (idx, cell) in self.rows[row_idx].iter().enumerate() {
+            emit_sybase_cell(cell, |wc| sink.write_cell(idx, wc))?;
+        }
+        Ok(())
+    }
+}
+
+impl RowWireEncoder for SybaseResultWireEncoder<'_> {
+    fn column_names(&self) -> &[String] {
+        &self.columns
+    }
+
+    fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn encode_row(&self, row_idx: usize, sink: &mut dyn WireCellSink) -> Result<(), String> {
+        self.encode_row_with(row_idx, sink)
+    }
+
+    fn encode_row_into<S: WireCellSink>(&self, row_idx: usize, sink: &mut S) -> Result<(), String> {
+        self.encode_row_with(row_idx, sink)
+    }
+}
+
+fn emit_sybase_cell(
+    cell: &SybaseCellValue,
+    write: impl FnOnce(WireCell<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    let text;
+    let wc = match cell {
+        SybaseCellValue::Null => WireCell::Null,
+        SybaseCellValue::Bool(b) => WireCell::Bool(*b),
+        SybaseCellValue::Int64(v) => WireCell::I64(*v),
+        SybaseCellValue::UInt64(v) => WireCell::U64(*v),
+        SybaseCellValue::Float32(v) => WireCell::F64(f64::from(*v)),
+        SybaseCellValue::Float64(v) => WireCell::F64(*v),
+        SybaseCellValue::Decimal(d) => {
+            text = d.format_decimal();
+            WireCell::DecimalStr(&text)
+        }
+        SybaseCellValue::String(s) => WireCell::Str(s),
+        SybaseCellValue::Bytes(b) => WireCell::Bytes(b),
+        SybaseCellValue::Date(d) => {
+            text = d.format("%Y-%m-%d").to_string();
+            WireCell::DateIso(&text)
+        }
+        SybaseCellValue::Time(t) => {
+            text = t.format("%H:%M:%S%.f").to_string();
+            WireCell::DateIso(&text)
+        }
+        SybaseCellValue::DateTime(dt) => {
+            text = dt.format("%Y-%m-%dT%H:%M:%S%.f").to_string();
+            WireCell::DateIso(&text)
+        }
+    };
+    write(wc)
+}
+
+fn extract_sybase_raw_json_value(result: &SybaseQueryResult) -> Result<Option<Vec<u8>>, String> {
+    if result.rows.is_empty() {
+        return Ok(None);
+    }
+    if result.columns.len() != 1 || result.rows.len() > 1 {
+        return Err("Expected one column and at most one row for a JSON value".to_owned());
+    }
+    let Some(cell) = result.rows[0].first() else {
+        return Err("Expected one JSON column".to_owned());
+    };
+    let data = match cell {
+        SybaseCellValue::String(s) => {
+            validate_json(s.as_bytes())?;
+            s.as_bytes().to_vec()
+        }
+        other => {
+            let mut out = Vec::new();
+            emit_sybase_cell(other, |c| write_json_cell(&mut out, c))?;
+            out
+        }
+    };
+    Ok(Some(data))
+}
+
+pub(crate) fn encode_sybase_wire(result: &SybaseQueryResult, query: WireQuery) -> WireResult {
+    let row_count = if result.columns.is_empty() {
+        result.rows_affected.max(0) as u64
+    } else {
+        result.rows.len() as u64
+    };
+    let columns: Vec<String> = result
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| display_column_name(c, idx))
+        .collect();
+    let encoder = SybaseResultWireEncoder {
+        columns,
+        rows: &result.rows,
+    };
+    let (format, payload) = match query {
+        WireQuery::Rows(format) => (format, encode_rows(&encoder, format).map(Some)),
+        WireQuery::JsonValue => (
+            WireOutputFormat::JsonBytes,
+            extract_sybase_raw_json_value(result),
+        ),
+    };
+    WireResult {
+        payload,
+        format,
+        row_count,
+    }
 }
 
 pub(crate) fn result_to_py_dicts(
@@ -293,6 +427,27 @@ pub(crate) fn stmt_cache_stats_to_py(
 )]
 pub struct SyncSybaseClient {
     inner: Arc<SybaseClient>,
+}
+
+impl SyncSybaseClient {
+    fn fetch_wire(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+        query: WireQuery,
+    ) -> PyResult<Py<PyAny>> {
+        let status = raw_status(status)?;
+        let (rewritten, bound) = prepare_sql_and_params_cached(py, sql, params)?;
+        let client = Arc::clone(&self.inner);
+        let encoded = run_sync_with_completion_queue(py, async move {
+            let res = client.execute_statement(&rewritten, &bound).await?;
+            Ok::<WireResult, SybaseError>(encode_sybase_wire(&res, query))
+        })
+        .map_err(|e| sybase_error_to_py(py, e))?;
+        encoded.into_response(py, status)
+    }
 }
 
 #[pymethods]
@@ -522,20 +677,66 @@ impl SyncSybaseClient {
         self.inner.cancel();
     }
 
-    #[pyo3(signature = (sql, parameters = None))]
+    #[pyo3(signature = (sql, parameters = None, *, list_names = false))]
     fn fetch_rows(
         &self,
         py: Python<'_>,
         sql: &str,
         parameters: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<(Py<PyList>, Py<PyTuple>)> {
+        list_names: bool,
+    ) -> PyResult<Py<PyAny>> {
         let (rewritten, bound) = prepare_sql_and_params_cached(py, sql, parameters)?;
         let client = Arc::clone(&self.inner);
         let res = run_sync_with_completion_queue(py, async move {
             client.execute_statement(&rewritten, &bound).await
         })
         .map_err(|e| sybase_error_to_py(py, e))?;
-        result_to_py_rows_and_cols(py, &res)
+        result_to_py_rows_and_cols(py, &res, list_names)
+    }
+
+    #[pyo3(signature = (sql, params = None, *, status = 200))]
+    fn fetch_json_bytes(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<Py<PyAny>> {
+        self.fetch_wire(
+            py,
+            sql,
+            params,
+            status,
+            WireQuery::Rows(WireOutputFormat::JsonBytes),
+        )
+    }
+
+    #[pyo3(signature = (sql, params = None, *, status = 200))]
+    fn fetch_msgpack_bytes(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<Py<PyAny>> {
+        self.fetch_wire(
+            py,
+            sql,
+            params,
+            status,
+            WireQuery::Rows(WireOutputFormat::MsgPackBytes),
+        )
+    }
+
+    #[pyo3(signature = (sql, params = None, *, status = 200))]
+    fn fetch_raw_json_value(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<Py<PyAny>> {
+        self.fetch_wire(py, sql, params, status, WireQuery::JsonValue)
     }
 
     #[pyo3(signature = (sql, parameters = None))]
@@ -819,5 +1020,52 @@ mod tests {
             let err = result_to_py_value(py, &empty).unwrap_err();
             assert!(err.is_instance(py, types.not_found.bind(py)));
         });
+    }
+}
+
+#[cfg(test)]
+mod wire_encode_tests {
+    use super::*;
+    use crate::codecs::{SybaseColumnMeta, SybaseDecimal, SybaseTypeId};
+
+    fn col(name: &str, data_type: SybaseTypeId) -> SybaseColumnMeta {
+        SybaseColumnMeta {
+            name: name.to_owned(),
+            label: String::new(),
+            catalog: String::new(),
+            schema: String::new(),
+            table: String::new(),
+            status: 0,
+            usertype: 0,
+            data_type,
+            max_len: 0,
+            precision: 0,
+            scale: 0,
+            nullable: true,
+        }
+    }
+
+    #[test]
+    fn encodes_sybase_rows_json_and_msgpack() {
+        let col1 = col("id", SybaseTypeId::Int8);
+        let col2 = col("total", SybaseTypeId::DecimalN);
+        let result = SybaseQueryResult {
+            columns: vec![col1, col2],
+            rows: vec![vec![
+                SybaseCellValue::Int64(11),
+                SybaseCellValue::Decimal(SybaseDecimal::new(1234, 10, 2).unwrap()),
+            ]],
+            rows_affected: 1,
+            return_status: None,
+            warnings: vec![],
+        };
+        let json = encode_sybase_wire(&result, WireQuery::Rows(WireOutputFormat::JsonBytes));
+        assert_eq!(json.row_count, 1);
+        assert_eq!(
+            String::from_utf8(json.payload.unwrap().unwrap()).unwrap(),
+            r#"[{"id":11,"total":"12.34"}]"#
+        );
+        let mp = encode_sybase_wire(&result, WireQuery::Rows(WireOutputFormat::MsgPackBytes));
+        assert!(!mp.payload.unwrap().unwrap().is_empty());
     }
 }

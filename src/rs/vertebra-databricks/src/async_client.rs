@@ -5,18 +5,19 @@ use std::sync::Arc;
 use pyo3::prelude::*;
 use pyo3::types::PyList;
 use vertebra_db::py_async::{
-    TaskAwaitable, construct_py_arrow_cursor, db_runtime_handle,
+    TaskAwaitable, WireResult, construct_py_arrow_cursor, db_runtime_handle, raw_status,
     spawn_rust_db_task_with_attr_and_cancel,
 };
+use vertebra_db::wire_encode::{WireOutputFormat, WireQuery};
 
 use crate::DATABRICKS_COMPLETION_DRAINER_ATTR;
 use crate::async_cursor::AsyncDatabricksCursor;
 use crate::client::DatabricksClient;
 use crate::cursor::{query_result_to_py, rows_to_dicts, rows_to_tuples};
-use crate::errors::databricks_error_to_py;
+use crate::errors::{DatabricksError, databricks_error_to_py};
 use crate::sync_client::{
     ClientArgs, attach_client_lease, build_client, build_cursor_options, build_query_options,
-    extract_dml_outcome, extract_first_value,
+    encode_databricks_wire, extract_dml_outcome, extract_first_value,
 };
 
 fn spawn_cancel_active(client: Arc<DatabricksClient>) -> impl FnOnce() + Send + 'static {
@@ -36,6 +37,53 @@ fn spawn_cancel_active(client: Arc<DatabricksClient>) -> impl FnOnce() + Send + 
 )]
 pub struct AsyncDatabricksClient {
     inner: Arc<DatabricksClient>,
+}
+
+impl AsyncDatabricksClient {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors Databricks PyO3 keyword-argument surface"
+    )]
+    fn fetch_wire<'py>(
+        &self,
+        py: Python<'py>,
+        sql: String,
+        parameters_json: Option<&str>,
+        catalog: Option<String>,
+        schema: Option<String>,
+        query_timeout_ms: Option<u64>,
+        status: i64,
+        query: WireQuery,
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
+        let status = raw_status(status)?;
+        self.inner
+            .ensure_open()
+            .map_err(|e| databricks_error_to_py(py, e))?;
+        let opts = build_query_options(
+            py,
+            parameters_json,
+            catalog,
+            schema,
+            None,
+            query_timeout_ms,
+            None,
+            None,
+            None,
+        )?;
+        let client = Arc::clone(&self.inner);
+        let cancel_client = Arc::clone(&self.inner);
+        spawn_rust_db_task_with_attr_and_cancel(
+            py,
+            async move {
+                let result = client.execute_statement(&sql, &opts).await?;
+                Ok::<WireResult, DatabricksError>(encode_databricks_wire(&result, query))
+            },
+            move |py, encoded| encoded.into_response(py, status),
+            databricks_error_to_py,
+            spawn_cancel_active(cancel_client),
+            DATABRICKS_COMPLETION_DRAINER_ATTR,
+        )
+    }
 }
 
 #[pymethods]
@@ -293,6 +341,111 @@ impl AsyncDatabricksClient {
             databricks_error_to_py,
             spawn_cancel_active(cancel_client),
             DATABRICKS_COMPLETION_DRAINER_ATTR,
+        )
+    }
+
+    #[pyo3(signature = (
+        sql,
+        *,
+        parameters_json=None,
+        catalog=None,
+        schema=None,
+        query_timeout_ms=None,
+        status=200
+    ))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors Databricks PyO3 keyword-argument surface"
+    )]
+    fn fetch_json_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        sql: String,
+        parameters_json: Option<&str>,
+        catalog: Option<String>,
+        schema: Option<String>,
+        query_timeout_ms: Option<u64>,
+        status: i64,
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
+        self.fetch_wire(
+            py,
+            sql,
+            parameters_json,
+            catalog,
+            schema,
+            query_timeout_ms,
+            status,
+            WireQuery::Rows(WireOutputFormat::JsonBytes),
+        )
+    }
+
+    #[pyo3(signature = (
+        sql,
+        *,
+        parameters_json=None,
+        catalog=None,
+        schema=None,
+        query_timeout_ms=None,
+        status=200
+    ))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors Databricks PyO3 keyword-argument surface"
+    )]
+    fn fetch_msgpack_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        sql: String,
+        parameters_json: Option<&str>,
+        catalog: Option<String>,
+        schema: Option<String>,
+        query_timeout_ms: Option<u64>,
+        status: i64,
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
+        self.fetch_wire(
+            py,
+            sql,
+            parameters_json,
+            catalog,
+            schema,
+            query_timeout_ms,
+            status,
+            WireQuery::Rows(WireOutputFormat::MsgPackBytes),
+        )
+    }
+
+    #[pyo3(signature = (
+        sql,
+        *,
+        parameters_json=None,
+        catalog=None,
+        schema=None,
+        query_timeout_ms=None,
+        status=200
+    ))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors Databricks PyO3 keyword-argument surface"
+    )]
+    fn fetch_raw_json_value<'py>(
+        &self,
+        py: Python<'py>,
+        sql: String,
+        parameters_json: Option<&str>,
+        catalog: Option<String>,
+        schema: Option<String>,
+        query_timeout_ms: Option<u64>,
+        status: i64,
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
+        self.fetch_wire(
+            py,
+            sql,
+            parameters_json,
+            catalog,
+            schema,
+            query_timeout_ms,
+            status,
+            WireQuery::JsonValue,
         )
     }
 

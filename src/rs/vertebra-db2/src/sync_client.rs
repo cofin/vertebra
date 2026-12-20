@@ -6,16 +6,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
-use vertebra_db::py_async::db_runtime_handle;
+use vertebra_db::py_async::{WireResult, db_runtime_handle};
+use vertebra_db::wire_encode::{WireOutputFormat, WireQuery};
 
 use crate::cursor::SyncDB2Cursor;
 use crate::errors::{Db2Error, db2_error_to_py};
 use crate::py_codecs::{extract_py_param_sets, extract_py_params};
 use crate::py_common::{
     Db2ClientCore, LeaseGuard, arrow_part_to_py_cursor, build_config_from_kwargs, dml_pair_to_py,
-    finish_stream_owner, finish_stream_owner_on_drop, lease_stats_to_py, outcome_to_dicts,
-    outcome_to_first_scalar, outcome_to_rows_and_names, redacted_repr,
-    run_sync_with_completion_queue, stmt_cache_stats_to_py,
+    encode_db2_wire, finish_stream_owner, finish_stream_owner_on_drop, lease_stats_to_py,
+    outcome_to_dicts, outcome_to_first_scalar, outcome_to_rows_and_names, raw_status,
+    redacted_repr, run_sync_with_completion_queue, stmt_cache_stats_to_py,
 };
 use crate::streaming::{Db2ArrowBatchChannel, Db2LobChannel, Db2LobChunkSource};
 
@@ -420,6 +421,29 @@ impl SyncDB2Client {
     pub(crate) fn core(&self) -> &Arc<Db2ClientCore> {
         &self.core
     }
+
+    fn fetch_wire(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+        query: WireQuery,
+    ) -> PyResult<Py<PyAny>> {
+        let status = raw_status(status)?;
+        self.core
+            .check_usable()
+            .map_err(|err| db2_error_to_py(py, err))?;
+        let bound = extract_py_params(py, params).map_err(|err| db2_error_to_py(py, err))?;
+        let core = Arc::clone(&self.core);
+        let sql_owned = sql.to_string();
+        let encoded = run_sync_with_completion_queue(py, async move {
+            let outcome = core.run_statement_async(sql_owned, bound).await?;
+            Ok::<WireResult, Db2Error>(encode_db2_wire(&outcome, query))
+        })
+        .map_err(|err| db2_error_to_py(py, err))?;
+        encoded.into_response(py, status)
+    }
 }
 
 #[pymethods]
@@ -559,12 +583,13 @@ impl SyncDB2Client {
         ))
     }
 
-    #[pyo3(signature = (sql, params = None))]
+    #[pyo3(signature = (sql, params = None, *, list_names = false))]
     fn fetch_rows(
         &self,
         py: Python<'_>,
         sql: &str,
         params: Option<&Bound<'_, PyAny>>,
+        list_names: bool,
     ) -> PyResult<Py<PyAny>> {
         self.core
             .check_usable()
@@ -574,7 +599,52 @@ impl SyncDB2Client {
         let outcome =
             run_sync_with_completion_queue(py, core.run_statement_async(sql.to_string(), bound))
                 .map_err(|err| db2_error_to_py(py, err))?;
-        outcome_to_rows_and_names(py, &outcome)
+        outcome_to_rows_and_names(py, &outcome, list_names)
+    }
+
+    #[pyo3(signature = (sql, params = None, *, status = 200))]
+    fn fetch_json_bytes(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<Py<PyAny>> {
+        self.fetch_wire(
+            py,
+            sql,
+            params,
+            status,
+            WireQuery::Rows(WireOutputFormat::JsonBytes),
+        )
+    }
+
+    #[pyo3(signature = (sql, params = None, *, status = 200))]
+    fn fetch_msgpack_bytes(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<Py<PyAny>> {
+        self.fetch_wire(
+            py,
+            sql,
+            params,
+            status,
+            WireQuery::Rows(WireOutputFormat::MsgPackBytes),
+        )
+    }
+
+    #[pyo3(signature = (sql, params = None, *, status = 200))]
+    fn fetch_raw_json_value(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<Py<PyAny>> {
+        self.fetch_wire(py, sql, params, status, WireQuery::JsonValue)
     }
 
     #[pyo3(signature = (sql, params = None))]

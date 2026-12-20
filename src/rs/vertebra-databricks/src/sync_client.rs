@@ -6,13 +6,19 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString, PyTuple};
 use vertebra_db::LeaseGuard;
-use vertebra_db::py_async::{construct_py_arrow_cursor, run_sync_with_completion_queue};
+use vertebra_db::py_async::{
+    WireResult, construct_py_arrow_cursor, raw_status, run_sync_with_completion_queue,
+};
 use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
+use vertebra_db::wire_encode::{
+    RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, WireQuery, encode_rows,
+    validate_json, write_json_cell,
+};
 
 use crate::client::{DatabricksClient, DatabricksClientConfig, WorkspaceTls};
 use crate::codec::{
-    DatabricksQueryOptions, DatabricksQueryResult, ProtocolMode, ResultDisposition,
-    parse_parameters_json,
+    DatabricksCellValue, DatabricksQueryOptions, DatabricksQueryResult, ProtocolMode,
+    ResultDisposition, parse_parameters_json,
 };
 use crate::cursor::{
     SyncDatabricksCursor, cell_to_py, query_result_to_py, rows_to_dicts, rows_to_tuples,
@@ -284,6 +290,151 @@ pub struct SyncDatabricksClient {
     inner: Arc<DatabricksClient>,
 }
 
+struct DatabricksResultWireEncoder<'a> {
+    result: &'a DatabricksQueryResult,
+}
+
+impl DatabricksResultWireEncoder<'_> {
+    fn encode_row_with<S: WireCellSink + ?Sized>(
+        &self,
+        row_idx: usize,
+        sink: &mut S,
+    ) -> Result<(), String> {
+        for (idx, cell) in self.result.rows[row_idx].iter().enumerate() {
+            emit_databricks_cell(cell, |wc| sink.write_cell(idx, wc))?;
+        }
+        Ok(())
+    }
+}
+
+impl RowWireEncoder for DatabricksResultWireEncoder<'_> {
+    fn column_names(&self) -> &[String] {
+        &self.result.columns
+    }
+
+    fn row_count(&self) -> usize {
+        self.result.rows.len()
+    }
+
+    fn encode_row(&self, row_idx: usize, sink: &mut dyn WireCellSink) -> Result<(), String> {
+        self.encode_row_with(row_idx, sink)
+    }
+
+    fn encode_row_into<S: WireCellSink>(&self, row_idx: usize, sink: &mut S) -> Result<(), String> {
+        self.encode_row_with(row_idx, sink)
+    }
+}
+
+fn emit_databricks_cell(
+    cell: &DatabricksCellValue,
+    write: impl FnOnce(WireCell<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    let wc = match cell {
+        DatabricksCellValue::Null => WireCell::Null,
+        DatabricksCellValue::Bool(b) => WireCell::Bool(*b),
+        DatabricksCellValue::Int64(v) => WireCell::I64(*v),
+        DatabricksCellValue::Float64(v) => WireCell::F64(*v),
+        DatabricksCellValue::String(s) => WireCell::Str(s),
+        DatabricksCellValue::Bytes(b) => WireCell::Bytes(b),
+        DatabricksCellValue::Json(s) => WireCell::JsonText(s.as_bytes()),
+    };
+    write(wc)
+}
+
+fn extract_databricks_raw_json_value(
+    result: &DatabricksQueryResult,
+) -> Result<Option<Vec<u8>>, String> {
+    if result.rows.is_empty() {
+        return Ok(None);
+    }
+    if result.columns.len() != 1 || result.rows.len() > 1 {
+        return Err("Expected one column and at most one row for a JSON value".to_owned());
+    }
+    let Some(cell) = result.rows[0].first() else {
+        return Err("Expected one JSON column".to_owned());
+    };
+    let data = match cell {
+        DatabricksCellValue::Json(s) | DatabricksCellValue::String(s) => {
+            validate_json(s.as_bytes())?;
+            s.as_bytes().to_vec()
+        }
+        other => {
+            let mut out = Vec::new();
+            emit_databricks_cell(other, |c| write_json_cell(&mut out, c))?;
+            out
+        }
+    };
+    Ok(Some(data))
+}
+
+pub(crate) fn encode_databricks_wire(
+    result: &DatabricksQueryResult,
+    query: WireQuery,
+) -> WireResult {
+    let row_count = if result.columns.is_empty() {
+        result
+            .num_dml_affected_rows
+            .map(|n| n.max(0) as u64)
+            .unwrap_or(result.total_rows)
+    } else {
+        result.rows.len() as u64
+    };
+    let encoder = DatabricksResultWireEncoder { result };
+    let (format, payload) = match query {
+        WireQuery::Rows(format) => (format, encode_rows(&encoder, format).map(Some)),
+        WireQuery::JsonValue => (
+            WireOutputFormat::JsonBytes,
+            extract_databricks_raw_json_value(result),
+        ),
+    };
+    WireResult {
+        payload,
+        format,
+        row_count,
+    }
+}
+
+impl SyncDatabricksClient {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors Databricks PyO3 keyword-argument surface"
+    )]
+    fn fetch_wire(
+        &self,
+        py: Python<'_>,
+        sql: String,
+        parameters_json: Option<&str>,
+        catalog: Option<String>,
+        schema: Option<String>,
+        query_timeout_ms: Option<u64>,
+        status: i64,
+        query: WireQuery,
+    ) -> PyResult<Py<PyAny>> {
+        let status = raw_status(status)?;
+        self.inner
+            .ensure_open()
+            .map_err(|e| databricks_error_to_py(py, e))?;
+        let opts = build_query_options(
+            py,
+            parameters_json,
+            catalog,
+            schema,
+            None,
+            query_timeout_ms,
+            None,
+            None,
+            None,
+        )?;
+        let client = Arc::clone(&self.inner);
+        let encoded = run_sync_with_completion_queue(py, async move {
+            let result = client.execute_statement(&sql, &opts).await?;
+            Ok::<WireResult, DatabricksError>(encode_databricks_wire(&result, query))
+        })
+        .map_err(|e| databricks_error_to_py(py, e))?;
+        encoded.into_response(py, status)
+    }
+}
+
 #[pymethods]
 impl SyncDatabricksClient {
     #[new]
@@ -524,6 +675,111 @@ impl SyncDatabricksClient {
         .map_err(|e| databricks_error_to_py(py, e))?;
         let tuples = rows_to_tuples(py, &result)?;
         Ok(PyList::new(py, tuples)?.unbind())
+    }
+
+    #[pyo3(signature = (
+        sql,
+        *,
+        parameters_json=None,
+        catalog=None,
+        schema=None,
+        query_timeout_ms=None,
+        status=200
+    ))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors Databricks PyO3 keyword-argument surface"
+    )]
+    fn fetch_json_bytes(
+        &self,
+        py: Python<'_>,
+        sql: String,
+        parameters_json: Option<&str>,
+        catalog: Option<String>,
+        schema: Option<String>,
+        query_timeout_ms: Option<u64>,
+        status: i64,
+    ) -> PyResult<Py<PyAny>> {
+        self.fetch_wire(
+            py,
+            sql,
+            parameters_json,
+            catalog,
+            schema,
+            query_timeout_ms,
+            status,
+            WireQuery::Rows(WireOutputFormat::JsonBytes),
+        )
+    }
+
+    #[pyo3(signature = (
+        sql,
+        *,
+        parameters_json=None,
+        catalog=None,
+        schema=None,
+        query_timeout_ms=None,
+        status=200
+    ))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors Databricks PyO3 keyword-argument surface"
+    )]
+    fn fetch_msgpack_bytes(
+        &self,
+        py: Python<'_>,
+        sql: String,
+        parameters_json: Option<&str>,
+        catalog: Option<String>,
+        schema: Option<String>,
+        query_timeout_ms: Option<u64>,
+        status: i64,
+    ) -> PyResult<Py<PyAny>> {
+        self.fetch_wire(
+            py,
+            sql,
+            parameters_json,
+            catalog,
+            schema,
+            query_timeout_ms,
+            status,
+            WireQuery::Rows(WireOutputFormat::MsgPackBytes),
+        )
+    }
+
+    #[pyo3(signature = (
+        sql,
+        *,
+        parameters_json=None,
+        catalog=None,
+        schema=None,
+        query_timeout_ms=None,
+        status=200
+    ))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors Databricks PyO3 keyword-argument surface"
+    )]
+    fn fetch_raw_json_value(
+        &self,
+        py: Python<'_>,
+        sql: String,
+        parameters_json: Option<&str>,
+        catalog: Option<String>,
+        schema: Option<String>,
+        query_timeout_ms: Option<u64>,
+        status: i64,
+    ) -> PyResult<Py<PyAny>> {
+        self.fetch_wire(
+            py,
+            sql,
+            parameters_json,
+            catalog,
+            schema,
+            query_timeout_ms,
+            status,
+            WireQuery::JsonValue,
+        )
     }
 
     #[pyo3(signature = (
@@ -916,5 +1172,45 @@ mod tests {
                 .expect("int cert must fail");
             assert!(ty_err.is_instance_of::<PyTypeError>(py));
         });
+    }
+}
+
+#[cfg(test)]
+mod wire_encode_tests {
+    use super::*;
+
+    #[test]
+    fn encodes_databricks_rows_json_msgpack_and_raw_value() {
+        let result = DatabricksQueryResult {
+            columns: vec!["id".to_owned(), "payload".to_owned()],
+            rows: vec![vec![
+                DatabricksCellValue::Int64(19),
+                DatabricksCellValue::Json(r#"{"v":2}"#.to_owned()),
+            ]],
+            total_rows: 1,
+            ..Default::default()
+        };
+        let json = encode_databricks_wire(&result, WireQuery::Rows(WireOutputFormat::JsonBytes));
+        assert_eq!(json.row_count, 1);
+        assert_eq!(
+            String::from_utf8(json.payload.unwrap().unwrap()).unwrap(),
+            r#"[{"id":19,"payload":{"v":2}}]"#
+        );
+        let mp = encode_databricks_wire(&result, WireQuery::Rows(WireOutputFormat::MsgPackBytes));
+        assert!(!mp.payload.unwrap().unwrap().is_empty());
+
+        let dml = DatabricksQueryResult {
+            num_dml_affected_rows: Some(6),
+            ..Default::default()
+        };
+        let dml_res = encode_databricks_wire(&dml, WireQuery::Rows(WireOutputFormat::JsonBytes));
+        assert_eq!(dml_res.row_count, 6);
+        assert_eq!(dml_res.payload.unwrap().unwrap(), b"[]");
+        assert!(
+            encode_databricks_wire(&dml, WireQuery::JsonValue)
+                .payload
+                .unwrap()
+                .is_none()
+        );
     }
 }

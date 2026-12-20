@@ -1,16 +1,24 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyString};
 use vertebra_db::arrow_shm::write_shm_arrow_region_unregistered;
 use vertebra_db::lease_guard::LeaseGuard;
-use vertebra_db::oracle::OracleSessionAttrs;
+use vertebra_db::oracle::{OracleSessionAttrs, decode_oson_payload};
 use vertebra_db::py_async::{
-    TaskAwaitable, construct_py_arrow_cursor, spawn_blocking_completion,
+    TaskAwaitable, WireResult, construct_py_arrow_cursor, raw_status, spawn_blocking_completion,
     spawn_rust_db_task_with_attr,
 };
 use vertebra_db::py_broker::next_shm_name;
+use vertebra_db::py_cursor::names_to_py_list;
+use vertebra_db::wire_encode::{
+    RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, WireQuery, encode_rows,
+    validate_json, write_json_cell,
+};
 
 use super::worker::{normalize_transaction_priority, validate_sessionless_txid};
 use super::{
@@ -28,7 +36,9 @@ use crate::errors::OracleError;
 use crate::notify::{
     AsyncOracleListener, SyncOracleListener, enqueue_notification_sync, validate_aq_identifier,
 };
-use crate::types::{OracleQueryResult, OracleValueOptions, VectorReturnFormat};
+use crate::types::{
+    OracleCellValue, OracleQueryResult, OracleValueOptions, OracleVectorData, VectorReturnFormat,
+};
 
 const ARROW_SHM_THRESHOLD_ROWS: usize = 256;
 
@@ -71,11 +81,18 @@ fn build_py_arrow_cursor(
     row_count: usize,
     force_shm: Option<bool>,
 ) -> PyResult<Py<PyAny>> {
+    static ARROW_CURSOR_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
     let use_shm = force_shm
         .unwrap_or(row_count >= ARROW_SHM_THRESHOLD_ROWS || ipc_bytes.len() >= 65_536)
         && !ipc_bytes.is_empty();
-    let arrow_mod = py.import("vertebra.db.arrow")?;
-    let arrow_cls = arrow_mod.getattr("ArrowCursor")?;
+    let arrow_cls = ARROW_CURSOR_CLS
+        .get_or_try_init(py, || -> PyResult<Py<PyAny>> {
+            Ok(py
+                .import("vertebra.db.arrow")?
+                .getattr("ArrowCursor")?
+                .unbind())
+        })?
+        .bind(py);
     if use_shm {
         let shm_name = next_shm_name("/vtb-ora-arrow", '-');
         let (norm_name, byte_len, region) =
@@ -93,6 +110,241 @@ fn build_py_arrow_cursor(
         kwargs.set_item("used_shm", false)?;
         let cur = arrow_cls.call((py_bytes,), Some(&kwargs))?;
         Ok(cur.unbind())
+    }
+}
+
+pub(crate) fn reply_rows_and_names_list(py: Python<'_>, built: BuiltReply) -> PyResult<Py<PyAny>> {
+    let Some(desc) = built.description else {
+        return Ok((PyList::empty(py), PyList::empty(py))
+            .into_pyobject(py)?
+            .into_any()
+            .unbind());
+    };
+    let desc_bound = desc.bind(py);
+    let mut name_strings = Vec::with_capacity(desc_bound.len());
+    for entry in desc_bound.iter() {
+        name_strings.push(entry.get_item(0)?.extract::<String>()?);
+    }
+    let names = names_to_py_list(py, &name_strings)?;
+    let rows = PyList::new(py, built.rows)?;
+    Ok((rows, names).into_pyobject(py)?.into_any().unbind())
+}
+
+struct OracleRowsWireEncoder<'a> {
+    columns: Vec<Cow<'a, str>>,
+    rows: &'a [Vec<OracleCellValue>],
+}
+
+impl OracleRowsWireEncoder<'_> {
+    fn encode_row_with<S: WireCellSink + ?Sized>(
+        &self,
+        row_idx: usize,
+        sink: &mut S,
+    ) -> Result<(), String> {
+        for (idx, value) in self.rows[row_idx].iter().enumerate() {
+            emit_oracle_cell(value, |cell| sink.write_cell(idx, cell))?;
+        }
+        Ok(())
+    }
+}
+
+impl RowWireEncoder for OracleRowsWireEncoder<'_> {
+    fn column_names(&self) -> &[String] {
+        &[]
+    }
+
+    fn column_count(&self) -> usize {
+        self.columns.len()
+    }
+
+    fn column_name(&self, idx: usize) -> &str {
+        self.columns[idx].as_ref()
+    }
+
+    fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn encode_row(&self, row_idx: usize, sink: &mut dyn WireCellSink) -> Result<(), String> {
+        self.encode_row_with(row_idx, sink)
+    }
+
+    fn encode_row_into<S: WireCellSink>(&self, row_idx: usize, sink: &mut S) -> Result<(), String> {
+        self.encode_row_with(row_idx, sink)
+    }
+}
+
+fn emit_oracle_cell(
+    value: &OracleCellValue,
+    write: impl FnOnce(WireCell<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    let text;
+    let json_bytes;
+    let cell = match value {
+        OracleCellValue::Null => WireCell::Null,
+        OracleCellValue::Bool(b) => WireCell::Bool(*b),
+        OracleCellValue::Int(v) => WireCell::I64(*v),
+        OracleCellValue::Float(f) => WireCell::F64(*f),
+        OracleCellValue::DecimalStr(s) => WireCell::DecimalStr(s),
+        OracleCellValue::Str(s) => WireCell::Str(s),
+        OracleCellValue::Bytes(b) => WireCell::Bytes(b),
+        OracleCellValue::Date { year, month, day } => {
+            text = format!("{year:04}-{month:02}-{day:02}");
+            WireCell::DateIso(&text)
+        }
+        OracleCellValue::Timestamp {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            nanosecond,
+            tz_offset_seconds,
+        } => {
+            let mut buf =
+                format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}");
+            let microsecond = nanosecond / 1000;
+            if microsecond != 0 {
+                let _ = write!(buf, ".{microsecond:06}");
+            }
+            if let Some(offset) = tz_offset_seconds {
+                if *offset == 0 {
+                    buf.push('Z');
+                } else {
+                    let sign = if *offset < 0 { '-' } else { '+' };
+                    let abs = offset.unsigned_abs();
+                    let _ = write!(buf, "{sign}{:02}:{:02}", abs / 3600, (abs % 3600) / 60);
+                }
+            }
+            text = buf;
+            WireCell::DateIso(&text)
+        }
+        OracleCellValue::Oson(oson_bytes) => {
+            if oson_bytes.len() < 8 || oson_bytes[3] != 0x01 {
+                return Err("Invalid or unsupported Oracle OSON header version".to_owned());
+            }
+            let json_slice = decode_oson_payload(oson_bytes)?;
+            WireCell::JsonText(json_slice)
+        }
+        OracleCellValue::Vector(vec_data) => {
+            json_bytes = match vec_data {
+                OracleVectorData::Float32(v) => serde_json::to_vec(v),
+                OracleVectorData::Float64(v) => serde_json::to_vec(v),
+                OracleVectorData::Int8(v) => serde_json::to_vec(v),
+                OracleVectorData::Binary(v) => serde_json::to_vec(v),
+            }
+            .map_err(|e| e.to_string())?;
+            WireCell::RawJson(&json_bytes)
+        }
+    };
+    write(cell)
+}
+
+fn extract_oracle_raw_json_value(
+    columns_len: usize,
+    rows: &[Vec<OracleCellValue>],
+) -> Result<Option<Vec<u8>>, String> {
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    if columns_len != 1 || rows.len() > 1 {
+        return Err("Expected one column and at most one row for a JSON value".to_owned());
+    }
+    let Some(cell) = rows[0].first() else {
+        return Err("Expected one JSON column".to_owned());
+    };
+    let data = match cell {
+        OracleCellValue::Str(s) => {
+            validate_json(s.as_bytes())?;
+            s.as_bytes().to_vec()
+        }
+        OracleCellValue::Oson(oson_bytes) => {
+            if oson_bytes.len() < 8 || oson_bytes[3] != 0x01 {
+                return Err("Invalid or unsupported Oracle OSON header version".to_owned());
+            }
+            let json_slice = decode_oson_payload(oson_bytes)?;
+            validate_json(json_slice)?.to_vec()
+        }
+        other => {
+            let mut out = Vec::new();
+            emit_oracle_cell(other, |c| write_json_cell(&mut out, c))?;
+            out
+        }
+    };
+    Ok(Some(data))
+}
+
+pub(crate) fn encode_oracle_wire_reply(
+    reply: WorkerReply,
+    query: WireQuery,
+    lowercase: bool,
+) -> WireResult {
+    match reply {
+        WorkerReply::QueryOutcome(outcome) => {
+            let row_count = if outcome.columns.is_empty() {
+                outcome.rowcount as u64
+            } else {
+                outcome.rows.len() as u64
+            };
+            let columns: Vec<Cow<'_, str>> = outcome
+                .columns
+                .iter()
+                .map(|c| {
+                    if lowercase {
+                        Cow::Owned(c.name.to_ascii_lowercase())
+                    } else {
+                        Cow::Borrowed(c.name.as_str())
+                    }
+                })
+                .collect();
+            let encoder = OracleRowsWireEncoder {
+                columns,
+                rows: &outcome.rows,
+            };
+            let (format, payload) = match query {
+                WireQuery::Rows(format) => (format, encode_rows(&encoder, format).map(Some)),
+                WireQuery::JsonValue => (
+                    WireOutputFormat::JsonBytes,
+                    extract_oracle_raw_json_value(outcome.columns.len(), &outcome.rows),
+                ),
+            };
+            WireResult {
+                payload,
+                format,
+                row_count,
+            }
+        }
+        WorkerReply::RowCount(n) => {
+            let empty = OracleRowsWireEncoder {
+                columns: Vec::new(),
+                rows: &[],
+            };
+            let (format, payload) = match query {
+                WireQuery::Rows(format) => (format, encode_rows(&empty, format).map(Some)),
+                WireQuery::JsonValue => (WireOutputFormat::JsonBytes, Ok(None)),
+            };
+            WireResult {
+                payload,
+                format,
+                row_count: n as u64,
+            }
+        }
+        _ => {
+            let empty = OracleRowsWireEncoder {
+                columns: Vec::new(),
+                rows: &[],
+            };
+            let (format, payload) = match query {
+                WireQuery::Rows(format) => (format, encode_rows(&empty, format).map(Some)),
+                WireQuery::JsonValue => (WireOutputFormat::JsonBytes, Ok(None)),
+            };
+            WireResult {
+                payload,
+                format,
+                row_count: 0,
+            }
+        }
     }
 }
 
@@ -539,6 +791,107 @@ macro_rules! impl_oracle_client_pymethods {
                 }
             )*
 
+            #[pyo3(
+                signature = (
+                    sql,
+                    params = None,
+                    *,
+                    out_binds = None,
+                    enable_uuid_binary = true,
+                    fetch_decimals = false,
+                    vector_return_format = "list",
+                    enable_lowercase_column_names = true,
+                    list_names = false,
+                ),
+                text_signature = "($self, sql, params=(), *, out_binds=None, enable_uuid_binary=True, fetch_decimals=False, vector_return_format='list', enable_lowercase_column_names=True, list_names=False)"
+            )]
+            pub fn fetch_rows(
+                &self,
+                py: Python<'_>,
+                sql: &str,
+                params: Option<&Bound<'_, PyAny>>,
+                out_binds: Option<&Bound<'_, PyAny>>,
+                enable_uuid_binary: bool,
+                fetch_decimals: bool,
+                vector_return_format: &str,
+                enable_lowercase_column_names: bool,
+                list_names: bool,
+            ) -> PyResult<$single_ret> {
+                let shape = if list_names {
+                    reply_rows_and_names_list
+                } else {
+                    reply_rows_and_names
+                };
+                self.single_call(
+                    py,
+                    sql,
+                    params,
+                    out_binds,
+                    enable_uuid_binary,
+                    fetch_decimals,
+                    vector_return_format,
+                    enable_lowercase_column_names,
+                    shape,
+                )
+            }
+
+            #[pyo3(signature = (sql, params = None, *, status = 200, enable_lowercase_column_names = true))]
+            pub fn fetch_json_bytes(
+                &self,
+                py: Python<'_>,
+                sql: &str,
+                params: Option<&Bound<'_, PyAny>>,
+                status: i64,
+                enable_lowercase_column_names: bool,
+            ) -> PyResult<$single_ret> {
+                self.fetch_wire(
+                    py,
+                    sql,
+                    params,
+                    status,
+                    enable_lowercase_column_names,
+                    WireQuery::Rows(WireOutputFormat::JsonBytes),
+                )
+            }
+
+            #[pyo3(signature = (sql, params = None, *, status = 200, enable_lowercase_column_names = true))]
+            pub fn fetch_msgpack_bytes(
+                &self,
+                py: Python<'_>,
+                sql: &str,
+                params: Option<&Bound<'_, PyAny>>,
+                status: i64,
+                enable_lowercase_column_names: bool,
+            ) -> PyResult<$single_ret> {
+                self.fetch_wire(
+                    py,
+                    sql,
+                    params,
+                    status,
+                    enable_lowercase_column_names,
+                    WireQuery::Rows(WireOutputFormat::MsgPackBytes),
+                )
+            }
+
+            #[pyo3(signature = (sql, params = None, *, status = 200, enable_lowercase_column_names = true))]
+            pub fn fetch_raw_json_value(
+                &self,
+                py: Python<'_>,
+                sql: &str,
+                params: Option<&Bound<'_, PyAny>>,
+                status: i64,
+                enable_lowercase_column_names: bool,
+            ) -> PyResult<$single_ret> {
+                self.fetch_wire(
+                    py,
+                    sql,
+                    params,
+                    status,
+                    enable_lowercase_column_names,
+                    WireQuery::JsonValue,
+                )
+            }
+
             pub fn ping(&self, py: Python<'_>) -> PyResult<$unit_ret> {
                 self.dispatch_unit(py, WorkerCommand::Ping)
             }
@@ -709,6 +1062,40 @@ impl SyncOracleClient {
         )?;
         run_single_call_sync(py, &self.worker, prepared, shape)
     }
+
+    fn fetch_wire(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+        enable_lowercase_column_names: bool,
+        query: WireQuery,
+    ) -> PyResult<Py<PyAny>> {
+        let status = raw_status(status)?;
+        let options = OracleValueOptions {
+            enable_uuid_binary: true,
+            fetch_decimals: false,
+            vector_return_format: VectorReturnFormat::List,
+        };
+        let prepared = prepare_execute(
+            py,
+            sql,
+            params,
+            None,
+            options,
+            enable_lowercase_column_names,
+        )?;
+        let lowercase = prepared.lowercase;
+        let encoded = py
+            .detach(|| {
+                self.worker
+                    .dispatch_sync(prepared.cmd)
+                    .map(|reply| encode_oracle_wire_reply(reply, query, lowercase))
+            })
+            .map_err(|e| e.to_py_err(py))?;
+        encoded.into_response(py, status)
+    }
 }
 
 impl_oracle_client_pymethods!(
@@ -719,7 +1106,6 @@ impl_oracle_client_pymethods!(
     single_ret = Py<PyAny>,
     pipeline_ret = Vec<OraclePipelineOutcome>,
     single_calls = [
-        fetch_rows => reply_rows_and_names,
         fetch_dicts => reply_dicts,
         fetch_value => reply_first_value,
         execute_dml => reply_dml,
@@ -1043,6 +1429,43 @@ impl AsyncOracleClient {
         )?;
         spawn_single_call(py, Arc::clone(&self.worker), prepared, shape)
     }
+
+    fn fetch_wire(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+        enable_lowercase_column_names: bool,
+        query: WireQuery,
+    ) -> PyResult<TaskAwaitable> {
+        let status = raw_status(status)?;
+        let options = OracleValueOptions {
+            enable_uuid_binary: true,
+            fetch_decimals: false,
+            vector_return_format: VectorReturnFormat::List,
+        };
+        let prepared = prepare_execute(
+            py,
+            sql,
+            params,
+            None,
+            options,
+            enable_lowercase_column_names,
+        )?;
+        let lowercase = prepared.lowercase;
+        let worker = Arc::clone(&self.worker);
+        spawn_rust_db_task_with_attr(
+            py,
+            async move {
+                let reply = worker.dispatch_async_raw(prepared.cmd).await?;
+                Ok::<WireResult, OracleError>(encode_oracle_wire_reply(reply, query, lowercase))
+            },
+            move |py, encoded| encoded.into_response(py, status),
+            |py, err| err.to_py_err(py),
+            ORACLE_COMPLETION_DRAINER_ATTR,
+        )
+    }
 }
 
 impl_oracle_client_pymethods!(
@@ -1053,7 +1476,6 @@ impl_oracle_client_pymethods!(
     single_ret = TaskAwaitable,
     pipeline_ret = TaskAwaitable,
     single_calls = [
-        fetch_rows => reply_rows_and_names,
         fetch_dicts => reply_dicts,
         fetch_value => reply_first_value,
         execute_dml => reply_dml,
@@ -1347,3 +1769,104 @@ impl_oracle_client_pymethods!(
         }
     }
 );
+
+#[cfg(test)]
+mod wire_encode_tests {
+    use super::*;
+    use crate::client::{OutBindsPayload, WorkerQueryOutcome};
+    use crate::types::OracleColumn;
+
+    fn col(name: &str) -> OracleColumn {
+        OracleColumn::new(
+            name.to_owned(),
+            "VARCHAR2".to_owned(),
+            1,
+            None,
+            None,
+            None,
+            true,
+        )
+    }
+
+    #[test]
+    fn encodes_oracle_rows_json_msgpack_and_raw_value() {
+        let outcome = WorkerQueryOutcome {
+            columns: vec![
+                col("ID"),
+                col("NAME"),
+                col("AMOUNT"),
+                col("WHEN"),
+                col("RAW"),
+            ],
+            rows: vec![vec![
+                OracleCellValue::Int(42),
+                OracleCellValue::Str("alice".to_owned()),
+                OracleCellValue::DecimalStr("12.50".to_owned()),
+                OracleCellValue::Date {
+                    year: 2026,
+                    month: 12,
+                    day: 20,
+                },
+                OracleCellValue::Null,
+            ]],
+            rowcount: 1,
+            out_binds: OutBindsPayload::None,
+            lastrowid: None,
+            fetch_decimals: false,
+        };
+        let json = encode_oracle_wire_reply(
+            WorkerReply::QueryOutcome(outcome.clone()),
+            WireQuery::Rows(WireOutputFormat::JsonBytes),
+            true,
+        );
+        assert_eq!(json.row_count, 1);
+        let bytes = json.payload.unwrap().unwrap();
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            r#"[{"id":42,"name":"alice","amount":"12.50","when":"2026-12-20","raw":null}]"#
+        );
+
+        let mp = encode_oracle_wire_reply(
+            WorkerReply::QueryOutcome(outcome),
+            WireQuery::Rows(WireOutputFormat::MsgPackBytes),
+            false,
+        );
+        assert_eq!(mp.row_count, 1);
+        assert!(!mp.payload.unwrap().unwrap().is_empty());
+
+        let dml = encode_oracle_wire_reply(
+            WorkerReply::RowCount(3),
+            WireQuery::Rows(WireOutputFormat::JsonBytes),
+            true,
+        );
+        assert_eq!(dml.row_count, 3);
+        assert_eq!(dml.payload.unwrap().unwrap(), b"[]");
+
+        let nan_outcome = WorkerQueryOutcome {
+            columns: vec![col("X")],
+            rows: vec![vec![OracleCellValue::Float(f64::NAN)]],
+            rowcount: 1,
+            out_binds: OutBindsPayload::None,
+            lastrowid: None,
+            fetch_decimals: false,
+        };
+        assert!(
+            encode_oracle_wire_reply(
+                WorkerReply::QueryOutcome(nan_outcome.clone()),
+                WireQuery::Rows(WireOutputFormat::JsonBytes),
+                true,
+            )
+            .payload
+            .is_err()
+        );
+        assert!(
+            encode_oracle_wire_reply(
+                WorkerReply::QueryOutcome(nan_outcome),
+                WireQuery::Rows(WireOutputFormat::MsgPackBytes),
+                true,
+            )
+            .payload
+            .is_ok()
+        );
+    }
+}

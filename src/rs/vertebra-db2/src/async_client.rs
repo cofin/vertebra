@@ -8,17 +8,19 @@ use pyo3::exceptions::PyStopAsyncIteration;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 use vertebra_db::py_async::{
-    ReadyAwaitable, db_runtime_handle, ready_err, ready_ok, spawn_rust_db_task_with_attr,
-    spawn_rust_db_task_with_attr_and_cancel,
+    ReadyAwaitable, WireResult, db_runtime_handle, ready_err, ready_ok,
+    spawn_rust_db_task_with_attr, spawn_rust_db_task_with_attr_and_cancel,
 };
+use vertebra_db::wire_encode::{WireOutputFormat, WireQuery};
 
 use crate::cursor::{AsyncDB2Cursor, DB2_COMPLETION_DRAINER_ATTR};
 use crate::errors::{Db2Error, db2_error_to_py};
 use crate::py_codecs::{extract_py_param_sets, extract_py_params};
 use crate::py_common::{
     Db2ClientCore, LeaseGuard, arrow_part_to_py_cursor, build_config_from_kwargs, dml_pair_to_py,
-    finish_stream_owner, finish_stream_owner_on_drop, lease_stats_to_py, outcome_to_dicts,
-    outcome_to_first_scalar, outcome_to_rows_and_names, redacted_repr, stmt_cache_stats_to_py,
+    encode_db2_wire, finish_stream_owner, finish_stream_owner_on_drop, lease_stats_to_py,
+    outcome_to_dicts, outcome_to_first_scalar, outcome_to_rows_and_names, raw_status,
+    redacted_repr, stmt_cache_stats_to_py,
 };
 use crate::streaming::{Db2ArrowBatchChannel, Db2LobChannel, Db2LobChunkSource};
 
@@ -498,6 +500,38 @@ impl AsyncDB2Client {
     pub(crate) fn core(&self) -> &Arc<Db2ClientCore> {
         &self.core
     }
+
+    fn fetch_wire(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+        query: WireQuery,
+    ) -> PyResult<Py<PyAny>> {
+        let status = raw_status(status)?;
+        if let Err(err) = self.core.check_usable() {
+            return ready_err(py, db2_error_to_py(py, err)).map(Py::into_any);
+        }
+        let bound = match extract_py_params(py, params) {
+            Ok(p) => p,
+            Err(err) => return ready_err(py, db2_error_to_py(py, err)).map(Py::into_any),
+        };
+        let core = Arc::clone(&self.core);
+        let sql_owned = sql.to_string();
+        spawn_rust_db_task_with_attr_and_cancel(
+            py,
+            async move {
+                let outcome = core.run_statement_async(sql_owned, bound).await?;
+                Ok::<WireResult, Db2Error>(encode_db2_wire(&outcome, query))
+            },
+            move |py, encoded| encoded.into_response(py, status),
+            db2_error_to_py,
+            self.core.cancel_callback(),
+            DB2_COMPLETION_DRAINER_ATTR,
+        )
+        .map(|b| b.into_any().unbind())
+    }
 }
 
 #[pymethods]
@@ -666,12 +700,13 @@ impl AsyncDB2Client {
         ))
     }
 
-    #[pyo3(signature = (sql, params = None))]
+    #[pyo3(signature = (sql, params = None, *, list_names = false))]
     fn fetch_rows(
         &self,
         py: Python<'_>,
         sql: &str,
         params: Option<&Bound<'_, PyAny>>,
+        list_names: bool,
     ) -> PyResult<Py<PyAny>> {
         if let Err(err) = self.core.check_usable() {
             return ready_err(py, db2_error_to_py(py, err)).map(Py::into_any);
@@ -684,12 +719,57 @@ impl AsyncDB2Client {
         spawn_rust_db_task_with_attr_and_cancel(
             py,
             core.run_statement_async(sql.to_string(), bound),
-            |py, outcome| outcome_to_rows_and_names(py, &outcome),
+            move |py, outcome| outcome_to_rows_and_names(py, &outcome, list_names),
             db2_error_to_py,
             self.core.cancel_callback(),
             DB2_COMPLETION_DRAINER_ATTR,
         )
         .map(|b| b.into_any().unbind())
+    }
+
+    #[pyo3(signature = (sql, params = None, *, status = 200))]
+    fn fetch_json_bytes(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<Py<PyAny>> {
+        self.fetch_wire(
+            py,
+            sql,
+            params,
+            status,
+            WireQuery::Rows(WireOutputFormat::JsonBytes),
+        )
+    }
+
+    #[pyo3(signature = (sql, params = None, *, status = 200))]
+    fn fetch_msgpack_bytes(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<Py<PyAny>> {
+        self.fetch_wire(
+            py,
+            sql,
+            params,
+            status,
+            WireQuery::Rows(WireOutputFormat::MsgPackBytes),
+        )
+    }
+
+    #[pyo3(signature = (sql, params = None, *, status = 200))]
+    fn fetch_raw_json_value(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<Py<PyAny>> {
+        self.fetch_wire(py, sql, params, status, WireQuery::JsonValue)
     }
 
     #[pyo3(signature = (sql, params = None))]

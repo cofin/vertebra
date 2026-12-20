@@ -2,9 +2,9 @@
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import TracebackType
-from typing import Any, final
+from typing import Any, Literal, final, overload
 
-from vertebra._vertebra import ArrowCursor
+from vertebra._vertebra import ArrowCursor, RawJsonResponse, RawMsgPackResponse
 
 __version__: str
 FREE_THREADED: bool
@@ -301,6 +301,7 @@ class SyncOracleClient:
         enable_lowercase_column_names: bool = True,
         lazy_begin: bool = False,
     ) -> SyncOracleCursor: ...
+    @overload
     def fetch_rows(
         self,
         sql: str,
@@ -311,7 +312,58 @@ class SyncOracleClient:
         fetch_decimals: bool = False,
         vector_return_format: str = "list",
         enable_lowercase_column_names: bool = True,
+        list_names: Literal[False] = False,
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        out_binds: Mapping[str, str] | Sequence[str] | None = None,
+        enable_uuid_binary: bool = True,
+        fetch_decimals: bool = False,
+        vector_return_format: str = "list",
+        enable_lowercase_column_names: bool = True,
+        list_names: Literal[True],
+    ) -> tuple[list[tuple[Any, ...]], list[str]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        out_binds: Mapping[str, str] | Sequence[str] | None = None,
+        enable_uuid_binary: bool = True,
+        fetch_decimals: bool = False,
+        vector_return_format: str = "list",
+        enable_lowercase_column_names: bool = True,
+        list_names: bool = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]: ...
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+        enable_lowercase_column_names: bool = True,
+    ) -> RawJsonResponse: ...
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+        enable_lowercase_column_names: bool = True,
+    ) -> RawMsgPackResponse: ...
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+        enable_lowercase_column_names: bool = True,
+    ) -> RawJsonResponse | None: ...
     def fetch_dicts(
         self,
         sql: str,
@@ -587,6 +639,7 @@ class AsyncOracleClient:
         enable_lowercase_column_names: bool = True,
         lazy_begin: bool = False,
     ) -> AsyncOracleCursor: ...
+    @overload
     def fetch_rows(
         self,
         sql: str,
@@ -597,7 +650,58 @@ class AsyncOracleClient:
         fetch_decimals: bool = False,
         vector_return_format: str = "list",
         enable_lowercase_column_names: bool = True,
+        list_names: Literal[False] = False,
     ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...]]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        out_binds: Mapping[str, str] | Sequence[str] | None = None,
+        enable_uuid_binary: bool = True,
+        fetch_decimals: bool = False,
+        vector_return_format: str = "list",
+        enable_lowercase_column_names: bool = True,
+        list_names: Literal[True],
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], list[str]]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        out_binds: Mapping[str, str] | Sequence[str] | None = None,
+        enable_uuid_binary: bool = True,
+        fetch_decimals: bool = False,
+        vector_return_format: str = "list",
+        enable_lowercase_column_names: bool = True,
+        list_names: bool = False,
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]]: ...
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+        enable_lowercase_column_names: bool = True,
+    ) -> Awaitable[RawJsonResponse]: ...
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+        enable_lowercase_column_names: bool = True,
+    ) -> Awaitable[RawMsgPackResponse]: ...
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+        enable_lowercase_column_names: bool = True,
+    ) -> Awaitable[RawJsonResponse | None]: ...
     def fetch_dicts(
         self,
         sql: str,
@@ -788,6 +892,7 @@ class SyncOraclePool:
     def evict(self, client: SyncOracleClient) -> None: ...
     def stats(self) -> dict[str, int]: ...
     def close(self) -> None: ...
+    @overload
     def fetch_rows(
         self,
         sql: str,
@@ -798,7 +903,58 @@ class SyncOraclePool:
         fetch_decimals: bool = False,
         vector_return_format: str = "list",
         enable_lowercase_column_names: bool = True,
+        list_names: Literal[False] = False,
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        out_binds: Mapping[str, str] | Sequence[str] | None = None,
+        enable_uuid_binary: bool = True,
+        fetch_decimals: bool = False,
+        vector_return_format: str = "list",
+        enable_lowercase_column_names: bool = True,
+        list_names: Literal[True],
+    ) -> tuple[list[tuple[Any, ...]], list[str]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        out_binds: Mapping[str, str] | Sequence[str] | None = None,
+        enable_uuid_binary: bool = True,
+        fetch_decimals: bool = False,
+        vector_return_format: str = "list",
+        enable_lowercase_column_names: bool = True,
+        list_names: bool = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]: ...
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+        enable_lowercase_column_names: bool = True,
+    ) -> RawJsonResponse: ...
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+        enable_lowercase_column_names: bool = True,
+    ) -> RawMsgPackResponse: ...
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+        enable_lowercase_column_names: bool = True,
+    ) -> RawJsonResponse | None: ...
     def fetch_dicts(
         self,
         sql: str,
@@ -933,6 +1089,7 @@ class AsyncOraclePool:
     def evict(self, client: AsyncOracleClient) -> Awaitable[None]: ...
     def stats(self) -> dict[str, int]: ...
     def close(self) -> Awaitable[None]: ...
+    @overload
     def fetch_rows(
         self,
         sql: str,
@@ -943,7 +1100,58 @@ class AsyncOraclePool:
         fetch_decimals: bool = False,
         vector_return_format: str = "list",
         enable_lowercase_column_names: bool = True,
+        list_names: Literal[False] = False,
     ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...]]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        out_binds: Mapping[str, str] | Sequence[str] | None = None,
+        enable_uuid_binary: bool = True,
+        fetch_decimals: bool = False,
+        vector_return_format: str = "list",
+        enable_lowercase_column_names: bool = True,
+        list_names: Literal[True],
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], list[str]]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        out_binds: Mapping[str, str] | Sequence[str] | None = None,
+        enable_uuid_binary: bool = True,
+        fetch_decimals: bool = False,
+        vector_return_format: str = "list",
+        enable_lowercase_column_names: bool = True,
+        list_names: bool = False,
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]]: ...
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+        enable_lowercase_column_names: bool = True,
+    ) -> Awaitable[RawJsonResponse]: ...
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+        enable_lowercase_column_names: bool = True,
+    ) -> Awaitable[RawMsgPackResponse]: ...
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+        enable_lowercase_column_names: bool = True,
+    ) -> Awaitable[RawJsonResponse | None]: ...
     def fetch_dicts(
         self,
         sql: str,

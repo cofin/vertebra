@@ -2,7 +2,7 @@
 
 from collections.abc import Awaitable, Buffer, Callable, Mapping, Sequence
 from types import TracebackType
-from typing import Any, Literal, Self, final
+from typing import Any, Literal, Self, final, overload
 
 from vertebra._vertebra import ArrowCursor as _NativeArrowCursor
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
@@ -61,6 +61,7 @@ class SyncPostgresClient:
     def cursor(self, *, lazy_begin: bool = False) -> SyncPostgresCursor:
         """Create a synchronous PEP 249 cursor bound to this client session without network I/O."""
 
+    @overload
     def fetch_rows(
         self,
         sql: str,
@@ -69,7 +70,30 @@ class SyncPostgresClient:
         parameter_oids: Sequence[int] | None = None,
         json_decode_mode: Literal["decode", "raw"] = "decode",
         timeout: float | None = None,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        list_names: Literal[False] = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        list_names: Literal[True],
+    ) -> tuple[list[tuple[Any, ...]], list[str]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        list_names: bool = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
         """Run one statement and return its rows and column names."""
 
     def fetch_json_bytes(
@@ -413,6 +437,7 @@ class AsyncPostgresClient:
     def cursor(self, *, lazy_begin: bool = False) -> AsyncPostgresCursor:
         """Create an asynchronous PEP 249 cursor bound to this client session without network I/O."""
 
+    @overload
     def fetch_rows(
         self,
         sql: str,
@@ -421,7 +446,30 @@ class AsyncPostgresClient:
         parameter_oids: Sequence[int] | None = None,
         json_decode_mode: Literal["decode", "raw"] = "decode",
         timeout: float | None = None,
-    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...]]]:
+        list_names: Literal[False] = False,
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...]]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        list_names: Literal[True],
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], list[str]]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        list_names: bool = False,
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]]:
         """Run one statement asynchronously and return its rows and column names."""
 
     def fetch_json_bytes(
@@ -787,6 +835,7 @@ class SyncPostgresPool:
     def cursor(self, *, lazy_begin: bool = False) -> SyncPostgresCursor:
         """Create a synchronous PEP 249 cursor backed by this pool's one-shot path without I/O."""
 
+    @overload
     def fetch_rows(
         self,
         sql: str,
@@ -795,7 +844,30 @@ class SyncPostgresPool:
         parameter_oids: Sequence[int] | None = None,
         json_decode_mode: Literal["decode", "raw"] = "decode",
         timeout: float | None = None,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        list_names: Literal[False] = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        list_names: Literal[True],
+    ) -> tuple[list[tuple[Any, ...]], list[str]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        list_names: bool = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
         """Run one statement and return its rows and column names."""
 
     def fetch_json_bytes(
@@ -972,6 +1044,7 @@ class AsyncPostgresPool:
     def cursor(self, *, lazy_begin: bool = False) -> AsyncPostgresCursor:
         """Create an asynchronous PEP 249 cursor backed by this pool's one-shot path without I/O."""
 
+    @overload
     def fetch_rows(
         self,
         sql: str,
@@ -980,7 +1053,30 @@ class AsyncPostgresPool:
         parameter_oids: Sequence[int] | None = None,
         json_decode_mode: Literal["decode", "raw"] = "decode",
         timeout: float | None = None,
-    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...]]]:
+        list_names: Literal[False] = False,
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...]]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        list_names: Literal[True],
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], list[str]]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        list_names: bool = False,
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]]:
         """Run one statement asynchronously and return its rows and column names."""
 
     def fetch_json_bytes(

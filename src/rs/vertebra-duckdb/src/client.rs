@@ -8,12 +8,13 @@ use vertebra_db::py_async::{
     TaskAwaitable, WireResult, raw_status, spawn_blocking_completion,
     spawn_blocking_completion_with_cancel, spawn_rust_db_task_with_attr,
 };
-use vertebra_db::wire_encode::WireOutputFormat;
+use vertebra_db::wire_encode::{WireOutputFormat, WireQuery};
 
 use crate::DUCKDB_COMPLETION_DRAINER_ATTR;
 use crate::cursor::{
-    AsyncDuckDBCursor, JsonDecodeMode, SyncDuckDBCursor, cell_to_py, names_to_py_tuple,
-    outcome_to_dicts, outcome_to_dml, outcome_to_rows, outcome_to_structs, outcome_to_value,
+    AsyncDuckDBCursor, JsonDecodeMode, SyncDuckDBCursor, cell_to_py, names_to_py_list,
+    names_to_py_tuple, outcome_to_dicts, outcome_to_dml, outcome_to_rows,
+    outcome_to_rows_list_names, outcome_to_structs, outcome_to_value,
 };
 use crate::errors::DuckDBClientError;
 use crate::inner::{DuckDBInner, PointColumnMode, PointQueryResult, StatementOutcome};
@@ -45,35 +46,27 @@ fn extract_optional_strict_int(obj: &Bound<'_, PyAny>) -> PyResult<Option<i64>> 
     extract_strict_int(obj).map(Some)
 }
 
-#[derive(Clone, Copy)]
-enum WireQuery {
-    Rows(WireOutputFormat),
-    JsonValue,
-}
-
-impl WireQuery {
-    fn encode(self, outcome: StatementOutcome) -> WireResult {
-        let columns = outcome.columns.as_deref().unwrap_or_default();
-        let row_count = if columns.is_empty() {
-            outcome.rowcount.max(0) as u64
-        } else {
-            outcome.rows.len() as u64
-        };
-        let (format, payload) = match self {
-            Self::Rows(format) => (
-                format,
-                encode_duck_rows(columns, &outcome.rows, &outcome.column_hints, format).map(Some),
-            ),
-            Self::JsonValue => (
-                WireOutputFormat::JsonBytes,
-                extract_raw_json_value(outcome.rows, columns.len()),
-            ),
-        };
-        WireResult {
-            payload,
+fn encode_wire_query(query: WireQuery, outcome: StatementOutcome) -> WireResult {
+    let columns = outcome.columns.as_deref().unwrap_or_default();
+    let row_count = if columns.is_empty() {
+        outcome.rowcount.max(0) as u64
+    } else {
+        outcome.rows.len() as u64
+    };
+    let (format, payload) = match query {
+        WireQuery::Rows(format) => (
             format,
-            row_count,
-        }
+            encode_duck_rows(columns, &outcome.rows, &outcome.column_hints, format).map(Some),
+        ),
+        WireQuery::JsonValue => (
+            WireOutputFormat::JsonBytes,
+            extract_raw_json_value(outcome.rows, columns.len()),
+        ),
+    };
+    WireResult {
+        payload,
+        format,
+        row_count,
     }
 }
 
@@ -91,11 +84,16 @@ fn point_outcome_to_dict(py: Python<'_>, outcome: PointQueryResult) -> PyResult<
     Ok(dict.into_any().unbind())
 }
 
-fn point_outcome_to_row<'py>(
-    py: Python<'py>,
+fn point_outcome_to_row(
+    py: Python<'_>,
     outcome: PointQueryResult,
-) -> PyResult<(Option<Bound<'py, PyTuple>>, Bound<'py, PyTuple>)> {
-    let names = names_to_py_tuple(py, &outcome.columns)?;
+    list_names: bool,
+) -> PyResult<Py<PyAny>> {
+    let names: Py<PyAny> = if list_names {
+        names_to_py_list(py, &outcome.columns)?.into_any().unbind()
+    } else {
+        names_to_py_tuple(py, &outcome.columns)?.into_any().unbind()
+    };
     let row = match outcome.row {
         Some(values) => {
             let cells = values
@@ -109,7 +107,7 @@ fn point_outcome_to_row<'py>(
         }
         None => None,
     };
-    Ok((row, names))
+    Ok((row, names).into_pyobject(py)?.into_any().unbind())
 }
 
 fn point_outcome_to_value(py: Python<'_>, outcome: PointQueryResult) -> PyResult<Py<PyAny>> {
@@ -377,7 +375,7 @@ impl SyncDuckDBClient {
             .detach(move || {
                 self.inner
                     .run_statement(sql.to_owned(), bound, &cancel_flag)
-                    .map(|outcome| query.encode(outcome))
+                    .map(|outcome| encode_wire_query(query, outcome))
             })
             .map_err(|e| e.into_py_err(py))?;
         encoded.into_response(py, status)
@@ -570,17 +568,23 @@ impl_duckdb_client_pymethods!(SyncDuckDBClient, SyncDuckDBCursor, Py<PyAny>, {
         }
     }
 
-    #[pyo3(signature = (sql, params=None, *, json_decode_mode="decode"))]
+    #[pyo3(signature = (sql, params=None, *, json_decode_mode="decode", list_names=false))]
     pub fn fetch_rows<'py>(
         &self,
         py: Python<'py>,
         sql: &str,
         params: Option<&Bound<'py, PyAny>>,
         json_decode_mode: &str,
-    ) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyTuple>)> {
+        list_names: bool,
+    ) -> PyResult<Py<PyAny>> {
         let mode = JsonDecodeMode::parse(json_decode_mode)?;
         let outcome = self.run_once(py, sql, params)?;
-        outcome_to_rows(py, outcome, mode)
+        if list_names {
+            let (rows, names) = outcome_to_rows_list_names(py, outcome, mode)?;
+            return Ok((rows, names).into_pyobject(py)?.into_any().unbind());
+        }
+        let (rows, names) = outcome_to_rows(py, outcome, mode)?;
+        Ok((rows, names).into_pyobject(py)?.into_any().unbind())
     }
 
     #[pyo3(signature = (sql, params, schema_type, *, json_decode_mode="decode"))]
@@ -619,15 +623,16 @@ impl_duckdb_client_pymethods!(SyncDuckDBClient, SyncDuckDBCursor, Py<PyAny>, {
         point_outcome_to_dict(py, outcome)
     }
 
-    #[pyo3(signature = (sql, params = None))]
+    #[pyo3(signature = (sql, params = None, *, list_names = false))]
     pub fn fetch_point_row<'py>(
         &self,
         py: Python<'py>,
         sql: &str,
         params: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<(Option<Bound<'py, PyTuple>>, Bound<'py, PyTuple>)> {
+        list_names: bool,
+    ) -> PyResult<Py<PyAny>> {
         let outcome = self.run_point_once(py, sql, params, PointColumnMode::Always)?;
-        point_outcome_to_row(py, outcome)
+        point_outcome_to_row(py, outcome, list_names)
     }
 
     #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
@@ -690,7 +695,7 @@ impl AsyncDuckDBClient {
             move |inner, cancel_flag| {
                 inner
                     .run_statement(sql, bound, &cancel_flag)
-                    .map(|outcome| query.encode(outcome))
+                    .map(|outcome| encode_wire_query(query, outcome))
             },
             move |py, encoded| encoded.into_response(py, status),
         )
@@ -964,16 +969,21 @@ impl_duckdb_client_pymethods!(AsyncDuckDBClient, AsyncDuckDBCursor, AsyncWire<'p
         }
     }
 
-    #[pyo3(signature = (sql, params=None, *, json_decode_mode="decode"))]
+    #[pyo3(signature = (sql, params=None, *, json_decode_mode="decode", list_names=false))]
     pub fn fetch_rows<'py>(
         &self,
         py: Python<'py>,
         sql: &str,
         params: Option<&Bound<'_, PyAny>>,
         json_decode_mode: &str,
+        list_names: bool,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let mode = JsonDecodeMode::parse(json_decode_mode)?;
         self.spawn_single_call(py, sql, params, move |py, outcome| {
+            if list_names {
+                let (rows, names) = outcome_to_rows_list_names(py, outcome, mode)?;
+                return Ok((rows, names).into_pyobject(py)?.into_any().unbind());
+            }
             let (rows, names) = outcome_to_rows(py, outcome, mode)?;
             Ok((rows, names).into_pyobject(py)?.into_any().unbind())
         })
@@ -1024,17 +1034,21 @@ impl_duckdb_client_pymethods!(AsyncDuckDBClient, AsyncDuckDBCursor, AsyncWire<'p
         )
     }
 
-    #[pyo3(signature = (sql, params = None))]
+    #[pyo3(signature = (sql, params = None, *, list_names = false))]
     pub fn fetch_point_row<'py>(
         &self,
         py: Python<'py>,
         sql: &str,
         params: Option<&Bound<'_, PyAny>>,
+        list_names: bool,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        self.spawn_point_call(py, sql, params, PointColumnMode::Always, |py, outcome| {
-            let (row, names) = point_outcome_to_row(py, outcome)?;
-            Ok((row, names).into_pyobject(py)?.into_any().unbind())
-        })
+        self.spawn_point_call(
+            py,
+            sql,
+            params,
+            PointColumnMode::Always,
+            move |py, outcome| point_outcome_to_row(py, outcome, list_names),
+        )
     }
 
     #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]

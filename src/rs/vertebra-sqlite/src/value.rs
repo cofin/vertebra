@@ -482,6 +482,19 @@ impl SqliteRowsWireEncoder {
     }
 }
 
+impl SqliteRowsWireEncoder {
+    fn encode_row_with<S: WireCellSink + ?Sized>(
+        &self,
+        row_idx: usize,
+        sink: &mut S,
+    ) -> Result<(), String> {
+        for (col, value) in self.outcome.rows[row_idx].iter().enumerate() {
+            sink.write_cell(col, value.wire_cell(self.json_column(col)))?;
+        }
+        Ok(())
+    }
+}
+
 impl RowWireEncoder for SqliteRowsWireEncoder {
     fn column_names(&self) -> &[String] {
         self.outcome.columns.as_deref().unwrap_or_default()
@@ -492,10 +505,11 @@ impl RowWireEncoder for SqliteRowsWireEncoder {
     }
 
     fn encode_row(&self, row_idx: usize, sink: &mut dyn WireCellSink) -> Result<(), String> {
-        for (col, value) in self.outcome.rows[row_idx].iter().enumerate() {
-            sink.write_cell(col, value.wire_cell(self.json_column(col)))?;
-        }
-        Ok(())
+        self.encode_row_with(row_idx, sink)
+    }
+
+    fn encode_row_into<S: WireCellSink>(&self, row_idx: usize, sink: &mut S) -> Result<(), String> {
+        self.encode_row_with(row_idx, sink)
     }
 }
 

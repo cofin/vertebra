@@ -5,14 +5,15 @@ use std::sync::Arc;
 
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use vertebra_db::wire_encode::{WireOutputFormat, WireQuery};
 
 use crate::errors::{Db2Error, db2_error_to_py};
 use crate::pool::{Db2PoolCore, Db2PoolSettings};
 use crate::py_codecs::extract_py_params;
 use crate::py_common::{
     Db2ClientCore, arrow_part_to_py_cursor, build_config_from_kwargs, dml_pair_to_py,
-    outcome_to_dicts, outcome_to_first_scalar, outcome_to_rows_and_names,
-    run_sync_with_completion_queue,
+    encode_db2_wire, outcome_to_dicts, outcome_to_first_scalar, outcome_to_rows_and_names,
+    raw_status, run_sync_with_completion_queue,
 };
 use crate::runner::Db2StatementRunner;
 use crate::streaming::{Db2OwnedConn, open_arrow_batch_stream, run_to_arrow_shm};
@@ -30,6 +31,29 @@ impl SyncDB2Pool {
             return Err(db2_error_to_py(py, Db2Error::config("pool is closed")));
         }
         Ok(())
+    }
+
+    fn fetch_wire(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+        query: WireQuery,
+    ) -> PyResult<Py<PyAny>> {
+        let status = raw_status(status)?;
+        self.check_open(py)?;
+        let bound = extract_py_params(py, params).map_err(|err| db2_error_to_py(py, err))?;
+        let pool = self.pool.clone();
+        let sql_owned = sql.to_string();
+        let encoded = run_sync_with_completion_queue(py, async move {
+            let mut conn = pool.acquire().await?;
+            let res = Db2StatementRunner::run_statement(&mut conn, &sql_owned, &bound, false).await;
+            conn.return_to_pool().await;
+            res.map(|outcome| encode_db2_wire(&outcome, query))
+        })
+        .map_err(|err| db2_error_to_py(py, err))?;
+        encoded.into_response(py, status)
     }
 }
 
@@ -109,12 +133,13 @@ impl SyncDB2Pool {
         Ok(())
     }
 
-    #[pyo3(signature = (sql, params = None))]
+    #[pyo3(signature = (sql, params = None, *, list_names = false))]
     fn fetch_rows(
         &self,
         py: Python<'_>,
         sql: &str,
         params: Option<&Bound<'_, PyAny>>,
+        list_names: bool,
     ) -> PyResult<Py<PyAny>> {
         self.check_open(py)?;
         let bound = extract_py_params(py, params).map_err(|err| db2_error_to_py(py, err))?;
@@ -127,7 +152,52 @@ impl SyncDB2Pool {
             res
         })
         .map_err(|err| db2_error_to_py(py, err))?;
-        outcome_to_rows_and_names(py, &outcome)
+        outcome_to_rows_and_names(py, &outcome, list_names)
+    }
+
+    #[pyo3(signature = (sql, params = None, *, status = 200))]
+    fn fetch_json_bytes(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<Py<PyAny>> {
+        self.fetch_wire(
+            py,
+            sql,
+            params,
+            status,
+            WireQuery::Rows(WireOutputFormat::JsonBytes),
+        )
+    }
+
+    #[pyo3(signature = (sql, params = None, *, status = 200))]
+    fn fetch_msgpack_bytes(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<Py<PyAny>> {
+        self.fetch_wire(
+            py,
+            sql,
+            params,
+            status,
+            WireQuery::Rows(WireOutputFormat::MsgPackBytes),
+        )
+    }
+
+    #[pyo3(signature = (sql, params = None, *, status = 200))]
+    fn fetch_raw_json_value(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<Py<PyAny>> {
+        self.fetch_wire(py, sql, params, status, WireQuery::JsonValue)
     }
 
     #[pyo3(signature = (sql, params = None))]

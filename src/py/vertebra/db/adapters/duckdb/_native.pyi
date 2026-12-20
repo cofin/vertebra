@@ -1,7 +1,7 @@
 """Type stubs for the vertebra.db.adapters.duckdb._native native extension module."""
 
 from collections.abc import Awaitable, Mapping, Sequence
-from typing import Any, Literal, final
+from typing import Any, Literal, final, overload
 
 from vertebra._vertebra import ArrowCursor, DatabaseError, RawJsonResponse, RawMsgPackResponse
 
@@ -140,13 +140,33 @@ class SyncDuckDBClient:
         """Return an `AsyncDuckDBClient` sharing the same worker pool."""
     def cursor(self, *, lazy_begin: bool = False) -> SyncDuckDBCursor:
         """Return a PEP 249 cursor sharing the underlying worker pool."""
+    @overload
     def fetch_rows(
         self,
         sql: str,
         params: Sequence[Any] | Mapping[str, Any] | None = None,
         *,
         json_decode_mode: Literal["decode", "raw"] = "decode",
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        list_names: Literal[False] = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        list_names: Literal[True],
+    ) -> tuple[list[tuple[Any, ...]], list[str]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        list_names: bool = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
         """Run one statement and return its rows and column names."""
     def fetch_json_bytes(
         self,
@@ -193,11 +213,30 @@ class SyncDuckDBClient:
         params: Sequence[Any] | Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Run one statement and return the first row as a dictionary, or `None` when empty."""
+    @overload
     def fetch_point_row(
         self,
         sql: str,
         params: Sequence[Any] | Mapping[str, Any] | None = None,
-    ) -> tuple[tuple[Any, ...] | None, tuple[str, ...]]:
+        *,
+        list_names: Literal[False] = False,
+    ) -> tuple[tuple[Any, ...] | None, tuple[str, ...]]: ...
+    @overload
+    def fetch_point_row(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        list_names: Literal[True],
+    ) -> tuple[tuple[Any, ...] | None, list[str]]: ...
+    @overload
+    def fetch_point_row(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        list_names: bool = False,
+    ) -> tuple[tuple[Any, ...] | None, tuple[str, ...] | list[str]]:
         """Run one statement and return `(first_row, column_names)` with `None` when empty."""
     def fetch_value(
         self,
@@ -381,13 +420,33 @@ class AsyncDuckDBClient:
         """Return a `SyncDuckDBClient` sharing the same worker pool."""
     def cursor(self, *, lazy_begin: bool = False) -> AsyncDuckDBCursor:
         """Return an awaitable PEP 249-shaped cursor sharing the underlying worker pool."""
+    @overload
     def fetch_rows(
         self,
         sql: str,
         params: Sequence[Any] | Mapping[str, Any] | None = None,
         *,
         json_decode_mode: Literal["decode", "raw"] = "decode",
-    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...]]]:
+        list_names: Literal[False] = False,
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...]]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        list_names: Literal[True],
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], list[str]]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        list_names: bool = False,
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]]:
         """Run one statement asynchronously and return the rows alongside their column names."""
     def fetch_json_bytes(
         self,
@@ -434,11 +493,30 @@ class AsyncDuckDBClient:
         params: Sequence[Any] | Mapping[str, Any] | None = None,
     ) -> Awaitable[dict[str, Any] | None]:
         """Run one statement asynchronously and return the first row as a dictionary, or `None` when empty."""
+    @overload
     def fetch_point_row(
         self,
         sql: str,
         params: Sequence[Any] | Mapping[str, Any] | None = None,
-    ) -> Awaitable[tuple[tuple[Any, ...] | None, tuple[str, ...]]]:
+        *,
+        list_names: Literal[False] = False,
+    ) -> Awaitable[tuple[tuple[Any, ...] | None, tuple[str, ...]]]: ...
+    @overload
+    def fetch_point_row(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        list_names: Literal[True],
+    ) -> Awaitable[tuple[tuple[Any, ...] | None, list[str]]]: ...
+    @overload
+    def fetch_point_row(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        list_names: bool = False,
+    ) -> Awaitable[tuple[tuple[Any, ...] | None, tuple[str, ...] | list[str]]]:
         """Run one statement asynchronously and return `(first_row, column_names)` with `None` when empty."""
     def fetch_value(
         self,

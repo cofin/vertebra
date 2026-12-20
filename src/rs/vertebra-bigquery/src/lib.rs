@@ -19,9 +19,14 @@ use vertebra_core::gcp_auth::SharedGcpTokenCacheHandle;
 use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
 use vertebra_db::gcp::extract_token_cache_handle;
 use vertebra_db::py_async::{
-    TaskAwaitable, block_on_db, construct_py_arrow_cursor, spawn_rust_db_task_with_attr,
+    TaskAwaitable, WireResult, block_on_db, construct_py_arrow_cursor, raw_status,
+    spawn_rust_db_task_with_attr,
 };
 use vertebra_db::py_bytes::copy_contiguous_buffer;
+use vertebra_db::wire_encode::{
+    RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, WireQuery, encode_rows,
+    validate_json, write_json_cell,
+};
 
 use crate::client::{
     BigQueryClient as NativeBigQueryClient, BigQueryClientConfig, parse_tls_profile,
@@ -422,6 +427,172 @@ pub struct SyncBigQueryClient {
     inner: Arc<NativeBigQueryClient>,
 }
 
+struct BigQueryResultWireEncoder<'a> {
+    result: &'a BigQueryQueryResult,
+}
+
+impl BigQueryResultWireEncoder<'_> {
+    fn encode_row_with<S: WireCellSink + ?Sized>(
+        &self,
+        row_idx: usize,
+        sink: &mut S,
+    ) -> Result<(), String> {
+        for (idx, cell) in self.result.rows[row_idx].iter().enumerate() {
+            emit_bigquery_cell(cell, |wc| sink.write_cell(idx, wc))?;
+        }
+        Ok(())
+    }
+}
+
+impl RowWireEncoder for BigQueryResultWireEncoder<'_> {
+    fn column_names(&self) -> &[String] {
+        &self.result.columns
+    }
+
+    fn row_count(&self) -> usize {
+        self.result.rows.len()
+    }
+
+    fn encode_row(&self, row_idx: usize, sink: &mut dyn WireCellSink) -> Result<(), String> {
+        self.encode_row_with(row_idx, sink)
+    }
+
+    fn encode_row_into<S: WireCellSink>(&self, row_idx: usize, sink: &mut S) -> Result<(), String> {
+        self.encode_row_with(row_idx, sink)
+    }
+}
+
+fn write_bigquery_nested(out: &mut Vec<u8>, cell: &BigQueryCellValue) -> Result<(), String> {
+    match cell {
+        BigQueryCellValue::Array(items) => {
+            out.push(b'[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx != 0 {
+                    out.push(b',');
+                }
+                write_bigquery_nested(out, item)?;
+            }
+            out.push(b']');
+            Ok(())
+        }
+        BigQueryCellValue::Struct(fields) => {
+            out.push(b'{');
+            for (idx, (name, value)) in fields.iter().enumerate() {
+                if idx != 0 {
+                    out.push(b',');
+                }
+                write_json_cell(out, WireCell::Str(name))?;
+                out.push(b':');
+                write_bigquery_nested(out, value)?;
+            }
+            out.push(b'}');
+            Ok(())
+        }
+        other => emit_bigquery_cell(other, |wc| write_json_cell(out, wc)),
+    }
+}
+
+fn emit_bigquery_cell(
+    cell: &BigQueryCellValue,
+    write: impl FnOnce(WireCell<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    let nested;
+    let wc = match cell {
+        BigQueryCellValue::Null => WireCell::Null,
+        BigQueryCellValue::Bool(b) => WireCell::Bool(*b),
+        BigQueryCellValue::Int64(v) => WireCell::I64(*v),
+        BigQueryCellValue::Float64(v) => WireCell::F64(*v),
+        BigQueryCellValue::String(s) => WireCell::Str(s),
+        BigQueryCellValue::Bytes(b) => WireCell::Bytes(b),
+        BigQueryCellValue::Json(s) => WireCell::JsonText(s.as_bytes()),
+        BigQueryCellValue::Array(_) | BigQueryCellValue::Struct(_) => {
+            let mut buf = Vec::new();
+            write_bigquery_nested(&mut buf, cell)?;
+            nested = buf;
+            WireCell::RawJson(&nested)
+        }
+    };
+    write(wc)
+}
+
+fn extract_bigquery_raw_json_value(
+    result: &BigQueryQueryResult,
+) -> Result<Option<Vec<u8>>, String> {
+    if result.rows.is_empty() {
+        return Ok(None);
+    }
+    if result.columns.len() != 1 || result.rows.len() > 1 {
+        return Err("Expected one column and at most one row for a JSON value".to_owned());
+    }
+    let Some(cell) = result.rows[0].first() else {
+        return Err("Expected one JSON column".to_owned());
+    };
+    let data = match cell {
+        BigQueryCellValue::Json(s) | BigQueryCellValue::String(s) => {
+            validate_json(s.as_bytes())?;
+            s.as_bytes().to_vec()
+        }
+        other => {
+            let mut out = Vec::new();
+            emit_bigquery_cell(other, |c| write_json_cell(&mut out, c))?;
+            out
+        }
+    };
+    Ok(Some(data))
+}
+
+fn encode_bigquery_wire(result: &BigQueryQueryResult, query: WireQuery) -> WireResult {
+    let row_count = if result.columns.is_empty() {
+        result
+            .num_dml_affected_rows
+            .map(|n| n.max(0) as u64)
+            .unwrap_or(result.total_rows)
+    } else {
+        result.rows.len() as u64
+    };
+    let encoder = BigQueryResultWireEncoder { result };
+    let (format, payload) = match query {
+        WireQuery::Rows(format) => (format, encode_rows(&encoder, format).map(Some)),
+        WireQuery::JsonValue => (
+            WireOutputFormat::JsonBytes,
+            extract_bigquery_raw_json_value(result),
+        ),
+    };
+    WireResult {
+        payload,
+        format,
+        row_count,
+    }
+}
+
+impl SyncBigQueryClient {
+    fn fetch_wire(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params_json: Option<&str>,
+        status: i64,
+        query: WireQuery,
+    ) -> PyResult<Py<PyAny>> {
+        let status = raw_status(status)?;
+        self.inner
+            .ensure_open()
+            .map_err(|e| bigquery_error_to_py(py, e))?;
+        let params =
+            parse_query_parameters_json(params_json).map_err(|e| bigquery_error_to_py(py, e))?;
+        let opts = BigQueryQueryOptions::default();
+        let encoded = py
+            .detach(|| {
+                block_on_db(async {
+                    let res = self.inner.query_with_options(sql, &params, &opts).await?;
+                    Ok(encode_bigquery_wire(&res, query))
+                })
+            })
+            .map_err(|e| bigquery_error_to_py(py, e))?;
+        encoded.into_response(py, status)
+    }
+}
+
 impl_bigquery_client_pymethods!(
     SyncBigQueryClient,
     cursor = SyncBigQueryCursor,
@@ -473,6 +644,51 @@ impl_bigquery_client_pymethods!(
                 .detach(|| block_on_db(self.inner.query_with_options(sql, &params, &opts)))
                 .map_err(|e| bigquery_error_to_py(py, e))?;
             query_result_to_py(py, res)
+        }
+
+        #[pyo3(signature = (sql, params_json=None, *, status=200))]
+        fn fetch_json_bytes(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            params_json: Option<&str>,
+            status: i64,
+        ) -> PyResult<Py<PyAny>> {
+            self.fetch_wire(
+                py,
+                sql,
+                params_json,
+                status,
+                WireQuery::Rows(WireOutputFormat::JsonBytes),
+            )
+        }
+
+        #[pyo3(signature = (sql, params_json=None, *, status=200))]
+        fn fetch_msgpack_bytes(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            params_json: Option<&str>,
+            status: i64,
+        ) -> PyResult<Py<PyAny>> {
+            self.fetch_wire(
+                py,
+                sql,
+                params_json,
+                status,
+                WireQuery::Rows(WireOutputFormat::MsgPackBytes),
+            )
+        }
+
+        #[pyo3(signature = (sql, params_json=None, *, status=200))]
+        fn fetch_raw_json_value(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            params_json: Option<&str>,
+            status: i64,
+        ) -> PyResult<Py<PyAny>> {
+            self.fetch_wire(py, sql, params_json, status, WireQuery::JsonValue)
         }
 
         #[pyo3(signature = (sql, params_json=None))]
@@ -583,6 +799,36 @@ pub struct AsyncBigQueryClient {
     inner: Arc<NativeBigQueryClient>,
 }
 
+impl AsyncBigQueryClient {
+    fn fetch_wire(
+        &self,
+        py: Python<'_>,
+        sql: String,
+        params_json: Option<String>,
+        status: i64,
+        query: WireQuery,
+    ) -> PyResult<TaskAwaitable> {
+        let status = raw_status(status)?;
+        self.inner
+            .ensure_open()
+            .map_err(|e| bigquery_error_to_py(py, e))?;
+        let params = parse_query_parameters_json(params_json.as_deref())
+            .map_err(|e| bigquery_error_to_py(py, e))?;
+        let opts = BigQueryQueryOptions::default();
+        let client = Arc::clone(&self.inner);
+        spawn_rust_db_task_with_attr(
+            py,
+            async move {
+                let res = client.query_with_options(&sql, &params, &opts).await?;
+                Ok(encode_bigquery_wire(&res, query))
+            },
+            move |py, encoded| encoded.into_response(py, status),
+            bigquery_error_to_py,
+            BIGQUERY_COMPLETION_DRAINER_ATTR,
+        )
+    }
+}
+
 impl_bigquery_client_pymethods!(
     AsyncBigQueryClient,
     cursor = AsyncBigQueryCursor,
@@ -638,6 +884,51 @@ impl_bigquery_client_pymethods!(
                 bigquery_error_to_py,
                 BIGQUERY_COMPLETION_DRAINER_ATTR,
             )
+        }
+
+        #[pyo3(signature = (sql, params_json=None, *, status=200))]
+        fn fetch_json_bytes(
+            &self,
+            py: Python<'_>,
+            sql: String,
+            params_json: Option<String>,
+            status: i64,
+        ) -> PyResult<TaskAwaitable> {
+            self.fetch_wire(
+                py,
+                sql,
+                params_json,
+                status,
+                WireQuery::Rows(WireOutputFormat::JsonBytes),
+            )
+        }
+
+        #[pyo3(signature = (sql, params_json=None, *, status=200))]
+        fn fetch_msgpack_bytes(
+            &self,
+            py: Python<'_>,
+            sql: String,
+            params_json: Option<String>,
+            status: i64,
+        ) -> PyResult<TaskAwaitable> {
+            self.fetch_wire(
+                py,
+                sql,
+                params_json,
+                status,
+                WireQuery::Rows(WireOutputFormat::MsgPackBytes),
+            )
+        }
+
+        #[pyo3(signature = (sql, params_json=None, *, status=200))]
+        fn fetch_raw_json_value(
+            &self,
+            py: Python<'_>,
+            sql: String,
+            params_json: Option<String>,
+            status: i64,
+        ) -> PyResult<TaskAwaitable> {
+            self.fetch_wire(py, sql, params_json, status, WireQuery::JsonValue)
         }
 
         #[pyo3(signature = (sql, params_json=None))]
@@ -765,4 +1056,41 @@ pub fn _bigquery(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<AsyncBigQueryClient>()?;
     cursor::register(m)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod wire_encode_tests {
+    use super::*;
+
+    #[test]
+    fn encodes_bigquery_rows_nested_and_raw_value() {
+        let result = BigQueryQueryResult {
+            columns: vec!["id".to_owned(), "tags".to_owned(), "doc".to_owned()],
+            schema: vec![],
+            rows: vec![vec![
+                BigQueryCellValue::Int64(3),
+                BigQueryCellValue::Array(vec![
+                    BigQueryCellValue::String("a".to_owned()),
+                    BigQueryCellValue::Null,
+                ]),
+                BigQueryCellValue::Json(r#"{"k":1}"#.to_owned()),
+            ]],
+            total_rows: 1,
+            total_bytes_processed: 0,
+            total_bytes_billed: 0,
+            slot_ms: 0,
+            cache_hit: false,
+            job_id: None,
+            session_id: None,
+            num_dml_affected_rows: None,
+        };
+        let json = encode_bigquery_wire(&result, WireQuery::Rows(WireOutputFormat::JsonBytes));
+        assert_eq!(json.row_count, 1);
+        assert_eq!(
+            String::from_utf8(json.payload.unwrap().unwrap()).unwrap(),
+            r#"[{"id":3,"tags":["a",null],"doc":{"k":1}}]"#
+        );
+        let mp = encode_bigquery_wire(&result, WireQuery::Rows(WireOutputFormat::MsgPackBytes));
+        assert!(!mp.payload.unwrap().unwrap().is_empty());
+    }
 }

@@ -14,16 +14,12 @@ pub(crate) struct DuckRowsWireEncoder<'a> {
     column_hints: &'a [ColumnHint],
 }
 
-impl RowWireEncoder for DuckRowsWireEncoder<'_> {
-    fn column_names(&self) -> &[String] {
-        self.columns
-    }
-
-    fn row_count(&self) -> usize {
-        self.rows.len()
-    }
-
-    fn encode_row(&self, row_idx: usize, sink: &mut dyn WireCellSink) -> Result<(), String> {
+impl DuckRowsWireEncoder<'_> {
+    fn encode_row_with<S: WireCellSink + ?Sized>(
+        &self,
+        row_idx: usize,
+        sink: &mut S,
+    ) -> Result<(), String> {
         for (idx, value) in self.rows[row_idx].iter().enumerate() {
             if let DuckValue::Text(text) = value
                 && self.column_hints.get(idx) == Some(&ColumnHint::Json)
@@ -35,6 +31,24 @@ impl RowWireEncoder for DuckRowsWireEncoder<'_> {
             }
         }
         Ok(())
+    }
+}
+
+impl RowWireEncoder for DuckRowsWireEncoder<'_> {
+    fn column_names(&self) -> &[String] {
+        self.columns
+    }
+
+    fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn encode_row(&self, row_idx: usize, sink: &mut dyn WireCellSink) -> Result<(), String> {
+        self.encode_row_with(row_idx, sink)
+    }
+
+    fn encode_row_into<S: WireCellSink>(&self, row_idx: usize, sink: &mut S) -> Result<(), String> {
+        self.encode_row_with(row_idx, sink)
     }
 }
 

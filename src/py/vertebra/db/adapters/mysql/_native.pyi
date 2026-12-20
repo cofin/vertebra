@@ -3,7 +3,7 @@
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, final
 
-from vertebra._vertebra import ArrowCursor
+from vertebra._vertebra import ArrowCursor, RawJsonResponse, RawMsgPackResponse
 
 __version__: str
 FREE_THREADED: bool
@@ -139,6 +139,27 @@ class SyncMySQLClient:
     def execute_many(self, sql: str, parameter_sets: Sequence[Any]) -> int: ...
     def execute_script(self, sql: str) -> int: ...
     def fetch_all_sets(self, sql: str, parameters: Any = None) -> list[list[dict[str, Any]]]: ...
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        params: Any = None,
+        *,
+        status: int = 200,
+    ) -> RawJsonResponse: ...
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        params: Any = None,
+        *,
+        status: int = 200,
+    ) -> RawMsgPackResponse: ...
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        params: Any = None,
+        *,
+        status: int = 200,
+    ) -> RawJsonResponse | None: ...
     def begin(self, isolation_level: str | None = None, readonly: bool = False) -> None: ...
     def commit(self) -> None: ...
     def rollback(self) -> None: ...
@@ -243,6 +264,27 @@ class AsyncMySQLClient:
     def execute_many(self, sql: str, parameter_sets: Sequence[Any]) -> Awaitable[int]: ...
     def execute_script(self, sql: str) -> Awaitable[int]: ...
     def fetch_all_sets(self, sql: str, parameters: Any = None) -> Awaitable[list[list[dict[str, Any]]]]: ...
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        params: Any = None,
+        *,
+        status: int = 200,
+    ) -> Awaitable[RawJsonResponse]: ...
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        params: Any = None,
+        *,
+        status: int = 200,
+    ) -> Awaitable[RawMsgPackResponse]: ...
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        params: Any = None,
+        *,
+        status: int = 200,
+    ) -> Awaitable[RawJsonResponse | None]: ...
     def begin(self, isolation_level: str | None = None, readonly: bool = False) -> Awaitable[None]: ...
     def commit(self) -> Awaitable[None]: ...
     def rollback(self) -> Awaitable[None]: ...
