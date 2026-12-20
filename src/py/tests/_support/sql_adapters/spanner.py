@@ -11,6 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from unittest.mock import patch
 
 import msgspec
 import pytest
@@ -1476,25 +1477,18 @@ def in_process_spanner_wire_server() -> Any:
     admin_thread = threading.Thread(target=admin_server.serve_forever, daemon=True)
     admin_thread.start()
 
-    prev_no_proxy = os.environ.get("NO_PROXY")
-    prev_no_proxy_lower = os.environ.get("no_proxy")
-    os.environ["NO_PROXY"] = "127.0.0.1,localhost"
-    os.environ["no_proxy"] = "127.0.0.1,localhost"
     try:
-        yield (
-            f"http://127.0.0.1:{grpc_port}",
-            f"http://127.0.0.1:{admin_port}",
-            rpc_handler,
-        )
+        with patch.dict(
+            os.environ,
+            {"NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost"},
+            clear=False,
+        ):
+            yield (
+                f"http://127.0.0.1:{grpc_port}",
+                f"http://127.0.0.1:{admin_port}",
+                rpc_handler,
+            )
     finally:
-        if prev_no_proxy is None:
-            os.environ.pop("NO_PROXY", None)
-        else:
-            os.environ["NO_PROXY"] = prev_no_proxy
-        if prev_no_proxy_lower is None:
-            os.environ.pop("no_proxy", None)
-        else:
-            os.environ["no_proxy"] = prev_no_proxy_lower
         grpc_server.stop(grace=0)
         admin_server.shutdown()
         admin_server.server_close()

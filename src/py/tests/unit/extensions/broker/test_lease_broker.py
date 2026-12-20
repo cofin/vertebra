@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import warnings
 import weakref
 from multiprocessing.synchronize import Barrier, Event
@@ -149,10 +150,10 @@ def test_native_lease_broker_sigkill_worker_reclamation() -> None:
     assert broker.stats().active_leases == 0
 
 
-def test_native_lease_broker_from_env_fd_inheritance() -> None:
+def test_native_lease_broker_from_env_fd_inheritance(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify from_env handles unset environment variables and from_fd attaches via shm_fd."""
-    os.environ.pop("VERTEBRA_BROKER_SHM_FD", None)
-    os.environ.pop("VERTEBRA_BROKER_SHM_SIZE", None)
+    monkeypatch.delenv("VERTEBRA_BROKER_SHM_FD", raising=False)
+    monkeypatch.delenv("VERTEBRA_BROKER_SHM_SIZE", raising=False)
     assert LeaseBroker.from_env() is None
 
     broker = LeaseBroker(pool_size=4, max_overflow=2)
@@ -791,20 +792,43 @@ def test_async_broker_weakref_evicts_closed_event_loop() -> None:
     async def _contend_once() -> None:
         held = await transport.acquire(worker_id=1)
         try:
-            with pytest.raises(TimeoutError):
+            with pytest.raises(TimeoutError) as exc_info:
                 await transport.acquire(worker_id=2, timeout_ms=15)
+            traceback.clear_frames(exc_info.tb)
+            exc_info.value.__traceback__ = None
+            del exc_info
         finally:
             assert await transport.release(held.lease_id) is True
 
-    loop = asyncio.new_event_loop()
-    loop_ref = weakref.ref(loop)
-    try:
-        loop.run_until_complete(_contend_once())
-        loop.run_until_complete(asyncio.sleep(0))
-    finally:
-        loop.close()
-    del loop
-    gc.collect()
+    async def _drain_pending_tasks() -> None:
+        current = asyncio.current_task()
+        pending = [task for task in asyncio.all_tasks() if task is not current and not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    def _run_and_close_loop() -> weakref.ref[asyncio.AbstractEventLoop]:
+        loop = asyncio.new_event_loop()
+        loop_ref = weakref.ref(loop)
+        try:
+            loop.run_until_complete(_contend_once())
+            loop.run_until_complete(_drain_pending_tasks())
+            loop.run_until_complete(asyncio.sleep(0.05))
+            drainer = getattr(loop, "_vertebra_core_completion_drainer", None)
+            if callable(drainer):
+                drainer()
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        finally:
+            loop.close()
+        return loop_ref
+
+    loop_ref = _run_and_close_loop()
+    deadline = time.monotonic() + 1.0
+    while loop_ref() is not None and time.monotonic() < deadline:
+        gc.collect()
+        if loop_ref() is not None:
+            time.sleep(0.005)
     assert loop_ref() is None
 
 

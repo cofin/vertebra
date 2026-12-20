@@ -80,6 +80,7 @@ class _LifecycleTrackerPlugin(CLIPlugin):
 
 def test_litestar_plugin_on_app_init_and_server_lifespan(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify VertebraPlugin preserves standalone Python compression and strips it only when vertebra-server is active."""
+    monkeypatch.setenv("LITESTAR_APP", "")
     monkeypatch.delenv("LITESTAR_APP", raising=False)
     monkeypatch.delenv("VERTEBRA_SERVER_ACTIVE", raising=False)
     monkeypatch.delenv("VERTEBRA_RUST_OFFLOAD", raising=False)
@@ -336,9 +337,13 @@ def litestar_cli_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterato
     litestar_group = litestar_cli_group
     original_run = litestar_group.commands.get("run")
     orig_sys_path = list(sys.path)
-    saved_env = {
-        key: os.environ.get(key) for key in ("LITESTAR_APP", "LITESTAR_APP_DIR", "VERTEBRA_APP", "VERTEBRA_APP_DIR")
-    }
+    for key in ("LITESTAR_APP", "LITESTAR_APP_DIR", "VERTEBRA_APP", "VERTEBRA_APP_DIR"):
+        prev = os.environ.get(key)
+        if prev is None:
+            monkeypatch.setenv(key, "")
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, prev)
     try:
         yield captured
     finally:
@@ -346,11 +351,6 @@ def litestar_cli_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterato
             litestar_group.commands["run"] = original_run
         sys.path[:] = orig_sys_path
         sys.modules.pop("ls_cli_app", None)
-        for key, prev in saved_env.items():
-            if prev is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = prev
 
 
 def test_vertebra_plugin_overrides_litestar_cli_run_command(tmp_path: Path, litestar_cli_app: dict[str, Any]) -> None:

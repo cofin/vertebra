@@ -472,22 +472,22 @@ def test_cli_loop_option_enforces_loop_backend_choices(
         "LITESTAR_DEBUG",
         "LITESTAR_PDB",
     )
-    saved_env = {key: os.environ.get(key) for key in env_keys}
-    try:
-        invalid_res = runner.invoke(target_group, [subcommand, "--loop", "invalid_loop"])
-        assert invalid_res.exit_code == 2
-        assert "Invalid value for '--loop'" in invalid_res.output
-        assert captured_env == {}
+    for key in env_keys:
+        prev = os.environ.get(key)
+        if prev is None:
+            monkeypatch.setenv(key, "")
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, prev)
 
-        valid_res = runner.invoke(target_group, [subcommand, "--loop", "zuvloop", "--no-banner"])
-        assert valid_res.exit_code == 0, valid_res.output
-        assert captured_env["VERTEBRA_LOOP"] == "zuvloop"
-    finally:
-        for key, prev in saved_env.items():
-            if prev is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = prev
+    invalid_res = runner.invoke(target_group, [subcommand, "--loop", "invalid_loop"])
+    assert invalid_res.exit_code == 2
+    assert "Invalid value for '--loop'" in invalid_res.output
+    assert captured_env == {}
+
+    valid_res = runner.invoke(target_group, [subcommand, "--loop", "zuvloop", "--no-banner"])
+    assert valid_res.exit_code == 0, valid_res.output
+    assert captured_env["VERTEBRA_LOOP"] == "zuvloop"
 
 
 def test_event_loop_pool_spawn_and_spawn_batch_dispatch_across_threads_and_inline() -> None:
