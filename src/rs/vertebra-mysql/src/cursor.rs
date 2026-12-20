@@ -12,12 +12,11 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType,
 };
-use vertebra_db::py_async::{
-    ReadyAwaitable, TaskAwaitable, block_on_db, ready_ok, spawn_rust_db_task_with_attr,
-};
+use vertebra_db::py_async::{TaskAwaitable, block_on_db, spawn_rust_db_task_with_attr};
 use vertebra_db::py_cursor::{
     BufferedCursorState, BufferedExecutingGuard, DEFAULT_PLAN_CACHE_CAPACITY, PlanLruCache,
-    build_description_7tuple, lock_state, rows_to_tuples,
+    build_description_7tuple, impl_async_buffered_cursor_methods,
+    impl_sync_buffered_cursor_methods, lock_state, rows_to_tuples,
 };
 use vertebra_db::py_errors::{cursor_interface_err, cursor_programming_err};
 
@@ -547,42 +546,6 @@ impl MySQLCursorCore {
         err
     }
 
-    fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.state().description(py)
-    }
-
-    fn rowcount(&self) -> i64 {
-        self.state().rowcount()
-    }
-
-    fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.state().lastrowid(py)
-    }
-
-    fn arraysize(&self) -> usize {
-        self.state().arraysize()
-    }
-
-    fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.state().set_arraysize(py, value)
-    }
-
-    fn fetchone(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
-        self.state().fetchone(py)
-    }
-
-    fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<PyList>> {
-        self.state().fetchmany(py, size)
-    }
-
-    fn fetchall(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        self.state().fetchall(py)
-    }
-
-    fn close(&self) {
-        self.state().close();
-    }
-
     fn prepare_execute(
         &self,
         py: Python<'_>,
@@ -686,33 +649,7 @@ impl SyncMySQLCursor {
     }
 }
 
-#[pymethods]
-impl SyncMySQLCursor {
-    #[getter]
-    pub fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.core.description(py)
-    }
-
-    #[getter]
-    pub fn rowcount(&self) -> i64 {
-        self.core.rowcount()
-    }
-
-    #[getter]
-    pub fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.core.lastrowid(py)
-    }
-
-    #[getter]
-    pub fn arraysize(&self) -> usize {
-        self.core.arraysize()
-    }
-
-    #[setter]
-    pub fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.core.set_arraysize(py, value)
-    }
-
+impl_sync_buffered_cursor_methods!(SyncMySQLCursor, state = |slf| &slf.core.state, {
     #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
     pub fn execute<'py>(
         slf: &Bound<'py, Self>,
@@ -790,40 +727,7 @@ impl SyncMySQLCursor {
             }
         }
     }
-
-    pub fn fetchone(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
-        self.core.fetchone(py)
-    }
-
-    #[pyo3(signature = (size = None))]
-    pub fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<PyList>> {
-        self.core.fetchmany(py, size)
-    }
-
-    pub fn fetchall(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        self.core.fetchall(py)
-    }
-
-    pub fn close(&self) {
-        self.core.close();
-    }
-
-    pub fn __enter__<'py>(slf: &Bound<'py, Self>) -> Bound<'py, Self> {
-        slf.clone()
-    }
-
-    #[pyo3(signature = (exc_type = None, exc_val = None, exc_tb = None))]
-    pub fn __exit__(
-        &self,
-        exc_type: Option<&Bound<'_, PyAny>>,
-        exc_val: Option<&Bound<'_, PyAny>>,
-        exc_tb: Option<&Bound<'_, PyAny>>,
-    ) -> bool {
-        let _ = (exc_type, exc_val, exc_tb);
-        self.close();
-        false
-    }
-}
+});
 
 /// Asynchronous PEP 249 cursor backed by [`MySQLClientCore`] and `vertebra_db::py_async`.
 #[pyclass(
@@ -878,33 +782,7 @@ impl AsyncMySQLCursor {
     }
 }
 
-#[pymethods]
-impl AsyncMySQLCursor {
-    #[getter]
-    pub fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.core.description(py)
-    }
-
-    #[getter]
-    pub fn rowcount(&self) -> i64 {
-        self.core.rowcount()
-    }
-
-    #[getter]
-    pub fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.core.lastrowid(py)
-    }
-
-    #[getter]
-    pub fn arraysize(&self) -> usize {
-        self.core.arraysize()
-    }
-
-    #[setter]
-    pub fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.core.set_arraysize(py, value)
-    }
-
+impl_async_buffered_cursor_methods!(AsyncMySQLCursor, state = |slf| &slf.core.state, {
     #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
     pub fn execute(
         slf: &Bound<'_, Self>,
@@ -965,45 +843,7 @@ impl AsyncMySQLCursor {
             run_mysql_executemany(client, lazy_begin, norm_sql, compiled_sets),
         )
     }
-
-    pub fn fetchone(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        let row = self.core.fetchone(py)?;
-        ready_ok(py, row.map_or_else(|| py.None(), Py::into_any))
-    }
-
-    #[pyo3(signature = (size = None))]
-    pub fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<ReadyAwaitable>> {
-        let rows = self.core.fetchmany(py, size)?;
-        ready_ok(py, rows.into_any())
-    }
-
-    pub fn fetchall(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        let rows = self.core.fetchall(py)?;
-        ready_ok(py, rows.into_any())
-    }
-
-    pub fn close(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        self.core.close();
-        ready_ok(py, py.None())
-    }
-
-    pub fn __aenter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        ready_ok(py, slf.into_any())
-    }
-
-    #[pyo3(signature = (exc_type = None, exc_val = None, exc_tb = None))]
-    pub fn __aexit__(
-        &self,
-        py: Python<'_>,
-        exc_type: Option<&Bound<'_, PyAny>>,
-        exc_val: Option<&Bound<'_, PyAny>>,
-        exc_tb: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Py<ReadyAwaitable>> {
-        let _ = (exc_type, exc_val, exc_tb);
-        let _ = self.close(py)?;
-        ready_ok(py, PyBool::new(py, false).to_owned().into_any().unbind())
-    }
-}
+});
 
 /// Register cursor classes and `compile_binds` on the `vertebra.db.adapters.mysql._native` module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

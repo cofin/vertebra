@@ -1,6 +1,7 @@
 //! Native immutable PEP 249 `SyncDB2Cursor` and `AsyncDB2Cursor` backed by `Db2StatementRunner`
 //! and `vertebra_db::py_cursor` shared guards.
 
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -10,7 +11,10 @@ use vertebra_db::py_async::{
     ReadyAwaitable, TaskAwaitable, ready_err, ready_ok, run_sync_with_completion_queue,
     spawn_rust_db_task_with_attr_and_cancel,
 };
-use vertebra_db::py_cursor::{BufferedCursorState, BufferedExecutingGuard, lock_state};
+use vertebra_db::py_cursor::{
+    BufferedCursorState, BufferedExecutingGuard, CursorResultState,
+    impl_sync_buffered_cursor_methods, lock_state,
+};
 use vertebra_db::py_errors::cursor_interface_err;
 
 use crate::codecs::{Db2ColumnMeta, Db2Param};
@@ -108,6 +112,75 @@ fn apply_statement_outcome(
     Ok(())
 }
 
+struct Db2CursorState(BufferedCursorState);
+
+impl Db2CursorState {
+    const fn new() -> Self {
+        Self(BufferedCursorState::new())
+    }
+
+    fn set_arraysize(&mut self, py: Python<'_>, value: i64) -> PyResult<()> {
+        self.0.ensure_open(py)?;
+        match usize::try_from(value) {
+            Ok(size) if size >= 1 => {
+                self.0.arraysize = size;
+                Ok(())
+            }
+            _ => Err(cursor_interface_err(
+                py,
+                "arraysize must be a positive integer",
+            )),
+        }
+    }
+
+    fn fetchone(&mut self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
+        self.0.ensure_open(py)?;
+        if self.0.description.is_none() {
+            return Err(cursor_interface_err(py, "no result set available"));
+        }
+        self.0.fetchone(py)
+    }
+
+    fn fetchmany(&mut self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<PyList>> {
+        self.0.ensure_open(py)?;
+        if self.0.description.is_none() {
+            return Err(cursor_interface_err(py, "no result set available"));
+        }
+        match size {
+            Some(n) if n <= 0 => Ok(PyList::empty(py).unbind()),
+            _ => self.0.fetchmany(py, size),
+        }
+    }
+
+    fn fetchall(&mut self, py: Python<'_>) -> PyResult<Py<PyList>> {
+        self.0.ensure_open(py)?;
+        if self.0.description.is_none() {
+            return Err(cursor_interface_err(py, "no result set available"));
+        }
+        self.0.fetchall(py)
+    }
+}
+
+impl Deref for Db2CursorState {
+    type Target = BufferedCursorState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for Db2CursorState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl CursorResultState for Db2CursorState {
+    fn clear_result(&mut self) {
+        self.0.clear_result();
+    }
+}
+
 /// Shared non-I/O cursor state, PEP 249 accessors, and connection plumbing owned by both
 /// [`SyncDB2Cursor`] and [`AsyncDB2Cursor`].
 #[derive(Clone)]
@@ -120,7 +193,7 @@ struct Db2CursorCore {
     client_closed: Arc<AtomicBool>,
     stream_active: Arc<AtomicBool>,
     is_pooled: bool,
-    state: Arc<Mutex<BufferedCursorState>>,
+    state: Arc<Mutex<Db2CursorState>>,
     executing: Arc<AtomicBool>,
     lazy_begin: bool,
 }
@@ -150,7 +223,7 @@ impl Db2CursorCore {
             client_closed,
             stream_active,
             is_pooled,
-            state: Arc::new(Mutex::new(BufferedCursorState::new())),
+            state: Arc::new(Mutex::new(Db2CursorState::new())),
             executing: Arc::new(AtomicBool::new(false)),
             lazy_begin,
         }
@@ -167,7 +240,7 @@ impl Db2CursorCore {
             client_closed: Arc::new(AtomicBool::new(false)),
             stream_active: Arc::new(AtomicBool::new(false)),
             is_pooled: false,
-            state: Arc::new(Mutex::new(BufferedCursorState::new())),
+            state: Arc::new(Mutex::new(Db2CursorState::new())),
             executing: Arc::new(AtomicBool::new(false)),
             lazy_begin,
         }
@@ -182,18 +255,7 @@ impl Db2CursorCore {
     }
 
     fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        let mut state = lock_state(&self.state);
-        state.ensure_open(py)?;
-        match usize::try_from(value) {
-            Ok(size) if size >= 1 => {
-                state.arraysize = size;
-                Ok(())
-            }
-            _ => Err(cursor_interface_err(
-                py,
-                "arraysize must be a positive integer",
-            )),
-        }
+        lock_state(&self.state).set_arraysize(py, value)
     }
 
     fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
@@ -213,33 +275,15 @@ impl Db2CursorCore {
     }
 
     fn fetchone(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
-        let mut state = lock_state(&self.state);
-        state.ensure_open(py)?;
-        if state.description.is_none() {
-            return Err(cursor_interface_err(py, "no result set available"));
-        }
-        state.fetchone(py)
+        lock_state(&self.state).fetchone(py)
     }
 
     fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<PyList>> {
-        let mut state = lock_state(&self.state);
-        state.ensure_open(py)?;
-        if state.description.is_none() {
-            return Err(cursor_interface_err(py, "no result set available"));
-        }
-        match size {
-            Some(n) if n <= 0 => Ok(PyList::empty(py).unbind()),
-            _ => state.fetchmany(py, size),
-        }
+        lock_state(&self.state).fetchmany(py, size)
     }
 
     fn fetchall(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        let mut state = lock_state(&self.state);
-        state.ensure_open(py)?;
-        if state.description.is_none() {
-            return Err(cursor_interface_err(py, "no result set available"));
-        }
-        state.fetchall(py)
+        lock_state(&self.state).fetchall(py)
     }
 
     fn close(&self) {
@@ -357,33 +401,7 @@ impl SyncDB2Cursor {
     }
 }
 
-#[pymethods]
-impl SyncDB2Cursor {
-    #[getter]
-    fn arraysize(&self) -> usize {
-        self.core.arraysize()
-    }
-
-    #[setter]
-    fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.core.set_arraysize(py, value)
-    }
-
-    #[getter]
-    fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.core.description(py)
-    }
-
-    #[getter]
-    fn rowcount(&self) -> i64 {
-        self.core.rowcount()
-    }
-
-    #[getter]
-    fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.core.lastrowid(py)
-    }
-
+impl_sync_buffered_cursor_methods!(SyncDB2Cursor, state = |slf| &slf.core.state, {
     #[getter]
     fn closed(&self) -> bool {
         self.core.closed()
@@ -443,50 +461,7 @@ impl SyncDB2Cursor {
             }
         }
     }
-
-    fn fetchone(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
-        self.core.fetchone(py)
-    }
-
-    #[pyo3(signature = (size = None))]
-    fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<PyList>> {
-        self.core.fetchmany(py, size)
-    }
-
-    fn fetchall(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        self.core.fetchall(py)
-    }
-
-    fn close(&self) {
-        self.core.close();
-    }
-
-    fn __enter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<Self>> {
-        slf.get().core.ensure_open(py)?;
-        Ok(slf)
-    }
-
-    #[pyo3(signature = (exc_type = None, exc_val = None, exc_tb = None))]
-    fn __exit__(
-        &self,
-        exc_type: Option<&Bound<'_, PyAny>>,
-        exc_val: Option<&Bound<'_, PyAny>>,
-        exc_tb: Option<&Bound<'_, PyAny>>,
-    ) -> bool {
-        let _ = (exc_type, exc_val, exc_tb);
-        self.core.close();
-        false
-    }
-
-    fn __iter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<Self>> {
-        slf.get().core.ensure_open(py)?;
-        Ok(slf)
-    }
-
-    fn __next__(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
-        self.core.fetchone(py)
-    }
-}
+});
 
 /// Asynchronous PEP 249 cursor backed by [`Db2StatementRunner`] (`vertebra.db.adapters.db2._native.AsyncDB2Cursor`).
 #[pyclass(module = "vertebra.db.adapters.db2._native", frozen, immutable_type)]

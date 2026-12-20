@@ -19,7 +19,9 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 use vertebra_db::py_async::{
     ReadyAwaitable, TaskAwaitable, ready_ok, spawn_blocking_completion_with_cancel,
 };
-use vertebra_db::py_cursor::{lock_state, rows_to_structs};
+use vertebra_db::py_cursor::{
+    lock_state, names_to_py_list as shared_names_to_py_list, rows_to_structs,
+};
 use vertebra_db::wire_encode::validate_json;
 
 use crate::DUCKDB_COMPLETION_DRAINER_ATTR;
@@ -210,6 +212,17 @@ pub(crate) fn names_to_py_tuple<'py>(
     PyTuple::new(py, names)
 }
 
+#[allow(
+    dead_code,
+    reason = "consumed by ch03:t05 DuckDB client fetch_rows opt-in list_names path"
+)]
+pub(crate) fn names_to_py_list<'py>(
+    py: Python<'py>,
+    columns: &[String],
+) -> PyResult<Bound<'py, PyList>> {
+    shared_names_to_py_list(py, columns)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum JsonDecodeMode {
     Decode,
@@ -267,6 +280,27 @@ pub(crate) fn outcome_to_structs<'py>(
     )
 }
 
+fn outcome_rows_to_py_list<'py>(
+    py: Python<'py>,
+    column_count: usize,
+    column_hints: &[ColumnHint],
+    rows: Vec<Vec<DuckValue>>,
+    mode: JsonDecodeMode,
+) -> PyResult<Bound<'py, PyList>> {
+    if column_hints.is_empty() {
+        return rows_to_py_list(py, rows, &[]);
+    }
+    let out = PyList::empty(py);
+    let mut cells = Vec::with_capacity(column_count);
+    for row in rows {
+        for (idx, value) in row.iter().enumerate() {
+            cells.push(mode.cell(py, column_hints, idx, value)?);
+        }
+        out.append(PyTuple::new(py, cells.drain(..))?)?;
+    }
+    Ok(out)
+}
+
 pub(crate) fn outcome_to_rows<'py>(
     py: Python<'py>,
     outcome: StatementOutcome,
@@ -276,17 +310,26 @@ pub(crate) fn outcome_to_rows<'py>(
         return Ok((PyList::empty(py), PyTuple::empty(py)));
     };
     let names = names_to_py_tuple(py, &columns)?;
-    if outcome.column_hints.is_empty() {
-        return Ok((rows_to_py_list(py, outcome.rows, &[])?, names));
-    }
-    let rows = PyList::empty(py);
-    let mut cells = Vec::with_capacity(columns.len());
-    for row in outcome.rows {
-        for (idx, value) in row.iter().enumerate() {
-            cells.push(mode.cell(py, &outcome.column_hints, idx, value)?);
-        }
-        rows.append(PyTuple::new(py, cells.drain(..))?)?;
-    }
+    let rows =
+        outcome_rows_to_py_list(py, columns.len(), &outcome.column_hints, outcome.rows, mode)?;
+    Ok((rows, names))
+}
+
+#[allow(
+    dead_code,
+    reason = "consumed by ch03:t05 DuckDB client fetch_rows opt-in list_names path"
+)]
+pub(crate) fn outcome_to_rows_list_names<'py>(
+    py: Python<'py>,
+    outcome: StatementOutcome,
+    mode: JsonDecodeMode,
+) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyList>)> {
+    let Some(columns) = outcome.columns else {
+        return Ok((PyList::empty(py), PyList::empty(py)));
+    };
+    let names = names_to_py_list(py, &columns)?;
+    let rows =
+        outcome_rows_to_py_list(py, columns.len(), &outcome.column_hints, outcome.rows, mode)?;
     Ok((rows, names))
 }
 
@@ -447,57 +490,65 @@ impl SyncDuckDBCursor {
     }
 }
 
-#[pymethods]
-impl SyncDuckDBCursor {
-    #[getter]
-    pub fn description(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
-        let columns = {
-            let state = self.state();
-            if let Some(cached) = &state.description {
-                return Ok(Some(cached.clone_ref(py)));
+macro_rules! impl_duckdb_cursor_methods {
+    ($ty:ty, { $($extra:tt)* }) => {
+        #[pymethods]
+        impl $ty {
+            #[getter]
+            pub fn description(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
+                let columns = {
+                    let state = self.state();
+                    if let Some(cached) = &state.description {
+                        return Ok(Some(cached.clone_ref(py)));
+                    }
+                    match &state.columns {
+                        Some(columns) => columns.clone(),
+                        None => return Ok(None),
+                    }
+                };
+                let built = description_tuple(py, &columns)?.unbind();
+                let mut state = self.state();
+                if let Some(cached) = &state.description {
+                    return Ok(Some(cached.clone_ref(py)));
+                }
+                if state.columns.as_deref() == Some(columns.as_slice()) {
+                    state.description = Some(built.clone_ref(py));
+                }
+                Ok(Some(built))
             }
-            match &state.columns {
-                Some(columns) => columns.clone(),
-                None => return Ok(None),
+
+            #[getter]
+            pub fn rowcount(&self) -> i64 {
+                self.state().rowcount
             }
-        };
-        let built = description_tuple(py, &columns)?.unbind();
-        let mut state = self.state();
-        if let Some(cached) = &state.description {
-            return Ok(Some(cached.clone_ref(py)));
+
+            #[getter]
+            #[allow(
+                clippy::unused_self,
+                reason = "PyO3 #[getter] requires &self to implement the DB-API 2.0 lastrowid property"
+            )]
+            pub fn lastrowid(&self) -> Option<i64> {
+                None
+            }
+
+            #[getter]
+            pub fn arraysize(&self) -> usize {
+                self.state().arraysize
+            }
+
+            #[setter]
+            pub fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
+                self.state()
+                    .set_arraysize(value)
+                    .map_err(|e| cursor_state_err(py, e))
+            }
+
+            $($extra)*
         }
-        if state.columns.as_deref() == Some(columns.as_slice()) {
-            state.description = Some(built.clone_ref(py));
-        }
-        Ok(Some(built))
-    }
+    };
+}
 
-    #[getter]
-    pub fn rowcount(&self) -> i64 {
-        self.state().rowcount
-    }
-
-    #[getter]
-    #[allow(
-        clippy::unused_self,
-        reason = "PyO3 #[getter] requires &self to implement the DB-API 2.0 lastrowid property"
-    )]
-    pub fn lastrowid(&self) -> Option<i64> {
-        None
-    }
-
-    #[getter]
-    pub fn arraysize(&self) -> usize {
-        self.state().arraysize
-    }
-
-    #[setter]
-    pub fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.state()
-            .set_arraysize(value)
-            .map_err(|e| cursor_state_err(py, e))
-    }
-
+impl_duckdb_cursor_methods!(SyncDuckDBCursor, {
     #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
     pub fn execute<'py>(
         slf: &Bound<'py, Self>,
@@ -588,7 +639,7 @@ impl SyncDuckDBCursor {
         self.close();
         false
     }
-}
+});
 
 /// In-flight marker of one async cursor statement.
 ///
@@ -725,57 +776,7 @@ impl AsyncDuckDBCursor {
     }
 }
 
-#[pymethods]
-impl AsyncDuckDBCursor {
-    #[getter]
-    pub fn description(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
-        let columns = {
-            let state = self.state();
-            if let Some(cached) = &state.description {
-                return Ok(Some(cached.clone_ref(py)));
-            }
-            match &state.columns {
-                Some(columns) => columns.clone(),
-                None => return Ok(None),
-            }
-        };
-        let built = description_tuple(py, &columns)?.unbind();
-        let mut state = self.state();
-        if let Some(cached) = &state.description {
-            return Ok(Some(cached.clone_ref(py)));
-        }
-        if state.columns.as_deref() == Some(columns.as_slice()) {
-            state.description = Some(built.clone_ref(py));
-        }
-        Ok(Some(built))
-    }
-
-    #[getter]
-    pub fn rowcount(&self) -> i64 {
-        self.state().rowcount
-    }
-
-    #[getter]
-    #[allow(
-        clippy::unused_self,
-        reason = "PyO3 #[getter] requires &self to implement the DB-API 2.0 lastrowid property"
-    )]
-    pub fn lastrowid(&self) -> Option<i64> {
-        None
-    }
-
-    #[getter]
-    pub fn arraysize(&self) -> usize {
-        self.state().arraysize
-    }
-
-    #[setter]
-    pub fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.state()
-            .set_arraysize(value)
-            .map_err(|e| cursor_state_err(py, e))
-    }
-
+impl_duckdb_cursor_methods!(AsyncDuckDBCursor, {
     #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
     pub fn execute<'py>(
         slf: &Bound<'py, Self>,
@@ -873,5 +874,43 @@ impl AsyncDuckDBCursor {
         let _ = self.close(py)?;
         let ret = false.into_pyobject(py)?.to_owned().into_any().unbind();
         ready_ok(py, ret)
+    }
+});
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outcome_to_rows_preserves_tuple_and_opt_in_list_names_returns_pylist() {
+        Python::initialize();
+        Python::attach(|py| {
+            let make_outcome = || StatementOutcome {
+                columns: Some(vec!["id".to_string(), "label".to_string()]),
+                column_hints: Vec::new(),
+                rows: vec![vec![
+                    DuckValue::BigInt(1),
+                    DuckValue::Text("alpha".to_string()),
+                ]],
+                rowcount: 1,
+            };
+
+            let (rows_tup, names_tup) =
+                outcome_to_rows(py, make_outcome(), JsonDecodeMode::Decode).expect("tuple names");
+            assert_eq!(rows_tup.len(), 1);
+            assert_eq!(
+                names_tup.extract::<(String, String)>().expect("tuple"),
+                ("id".to_string(), "label".to_string())
+            );
+
+            let (rows_list, names_list) =
+                outcome_to_rows_list_names(py, make_outcome(), JsonDecodeMode::Decode)
+                    .expect("list names");
+            assert_eq!(rows_list.len(), 1);
+            assert_eq!(
+                names_list.extract::<Vec<String>>().expect("list"),
+                vec!["id".to_string(), "label".to_string()]
+            );
+        });
     }
 }

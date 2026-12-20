@@ -1,10 +1,9 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use pyo3::prelude::*;
-use pyo3::types::{PyList, PyTuple};
+use pyo3::types::PyList;
 
 use super::OracleCursorCore;
-use super::binds::OracleOutBindVar;
 use super::callable::{PreparedCallable, build_callfunc_result, build_callproc_result};
 use super::reply::PreparedExecute;
 use crate::client::{OracleWorkerHandle, WorkerCommand, WorkerReply};
@@ -64,53 +63,7 @@ impl SyncOracleCursor {
     }
 }
 
-#[pymethods]
-impl SyncOracleCursor {
-    #[getter]
-    pub fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.core.description(py)
-    }
-
-    #[getter]
-    pub fn rowcount(&self) -> i64 {
-        self.core.rowcount()
-    }
-
-    #[getter]
-    pub fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.core.lastrowid(py)
-    }
-
-    #[getter]
-    pub fn touches_session_context(&self) -> bool {
-        self.core.touches_session_context()
-    }
-
-    #[getter]
-    pub fn out_binds(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.core.out_binds(py)
-    }
-
-    #[getter]
-    pub fn arraysize(&self) -> usize {
-        self.core.arraysize()
-    }
-
-    #[setter]
-    pub fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.core.set_arraysize(py, value)
-    }
-
-    #[getter]
-    pub fn rowfactory(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.core.rowfactory(py)
-    }
-
-    #[setter]
-    pub fn set_rowfactory(&self, value: Option<Bound<'_, PyAny>>) -> PyResult<()> {
-        self.core.set_rowfactory(value)
-    }
-
+impl_oracle_cursor_methods!(SyncOracleCursor, {
     #[pyo3(
         signature = (sql, params = None, *, out_binds = None, suspend_on_success = false),
         text_signature = "($self, sql, params=(), *, out_binds=None, suspend_on_success=False)"
@@ -217,28 +170,6 @@ impl SyncOracleCursor {
         self.core.fetchall(py)
     }
 
-    #[pyo3(signature = (type_code, size = 0, arraysize = 1, outconverter = None))]
-    pub fn var(
-        &self,
-        py: Python<'_>,
-        type_code: Py<PyAny>,
-        size: i64,
-        arraysize: i64,
-        outconverter: Option<Py<PyAny>>,
-    ) -> PyResult<OracleOutBindVar> {
-        self.core.var(py, type_code, size, arraysize, outconverter)
-    }
-
-    #[pyo3(signature = (*sizes))]
-    pub fn setinputsizes(&self, sizes: &Bound<'_, PyTuple>) {
-        let _ = sizes;
-    }
-
-    #[pyo3(signature = (size, column = None))]
-    pub fn setoutputsize(&self, size: &Bound<'_, PyAny>, column: Option<&Bound<'_, PyAny>>) {
-        let _ = (size, column);
-    }
-
     pub fn close(&self) {
         self.core.close();
     }
@@ -258,4 +189,4 @@ impl SyncOracleCursor {
         self.close();
         false
     }
-}
+});

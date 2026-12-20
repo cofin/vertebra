@@ -929,38 +929,6 @@ impl SpannerCursorCore {
         &self.state
     }
 
-    fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.state().description(py)
-    }
-
-    fn rowcount(&self) -> i64 {
-        self.state().rowcount()
-    }
-
-    fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.state().lastrowid(py)
-    }
-
-    fn arraysize(&self) -> usize {
-        self.state().arraysize()
-    }
-
-    fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.state().set_arraysize(py, value)
-    }
-
-    fn fetchone(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
-        self.state().fetchone(py)
-    }
-
-    fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<PyList>> {
-        self.state().fetchmany(py, size)
-    }
-
-    fn fetchall(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        self.state().fetchall(py)
-    }
-
     fn close(&self) {
         self.state().close();
     }
@@ -1097,33 +1065,41 @@ impl SyncSpannerCursor {
     }
 }
 
-#[pymethods]
-impl SyncSpannerCursor {
-    #[getter]
-    fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.core.description(py)
-    }
+macro_rules! impl_spanner_cursor_props {
+    ($ty:ty, { $($extra:tt)* }) => {
+        #[pymethods]
+        impl $ty {
+            #[getter]
+            fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
+                self.core.state().description(py)
+            }
 
-    #[getter]
-    fn rowcount(&self) -> i64 {
-        self.core.rowcount()
-    }
+            #[getter]
+            fn rowcount(&self) -> i64 {
+                self.core.state().rowcount()
+            }
 
-    #[getter]
-    fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.core.lastrowid(py)
-    }
+            #[getter]
+            fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+                self.core.state().lastrowid(py)
+            }
 
-    #[getter]
-    fn arraysize(&self) -> usize {
-        self.core.arraysize()
-    }
+            #[getter]
+            fn arraysize(&self) -> usize {
+                self.core.state().arraysize()
+            }
 
-    #[setter]
-    fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.core.set_arraysize(py, value)
-    }
+            #[setter]
+            fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
+                self.core.state().set_arraysize(py, value)
+            }
 
+            $($extra)*
+        }
+    };
+}
+
+impl_spanner_cursor_props!(SyncSpannerCursor, {
     #[pyo3(signature = (sql, params=None), text_signature = "($self, sql, params=())")]
     fn execute<'py>(
         slf: &Bound<'py, Self>,
@@ -1157,16 +1133,16 @@ impl SyncSpannerCursor {
     }
 
     fn fetchone(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
-        self.core.fetchone(py)
+        self.core.state().fetchone(py)
     }
 
     #[pyo3(signature = (size=None))]
     fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<PyList>> {
-        self.core.fetchmany(py, size)
+        self.core.state().fetchmany(py, size)
     }
 
     fn fetchall(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        self.core.fetchall(py)
+        self.core.state().fetchall(py)
     }
 
     fn commit(&self, py: Python<'_>) -> PyResult<()> {
@@ -1216,7 +1192,7 @@ impl SyncSpannerCursor {
         self.close(py);
         false
     }
-}
+});
 
 /// Asynchronous PEP 249 cursor backed by a Cloud Spanner client or read-write transaction.
 #[pyclass(
@@ -1287,33 +1263,7 @@ impl AsyncSpannerCursor {
     }
 }
 
-#[pymethods]
-impl AsyncSpannerCursor {
-    #[getter]
-    fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.core.description(py)
-    }
-
-    #[getter]
-    fn rowcount(&self) -> i64 {
-        self.core.rowcount()
-    }
-
-    #[getter]
-    fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.core.lastrowid(py)
-    }
-
-    #[getter]
-    fn arraysize(&self) -> usize {
-        self.core.arraysize()
-    }
-
-    #[setter]
-    fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.core.set_arraysize(py, value)
-    }
-
+impl_spanner_cursor_props!(AsyncSpannerCursor, {
     #[pyo3(signature = (sql, params=None), text_signature = "($self, sql, params=())")]
     fn execute<'py>(
         slf: &Bound<'py, Self>,
@@ -1346,18 +1296,18 @@ impl AsyncSpannerCursor {
     }
 
     fn fetchone(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        let row = self.core.fetchone(py)?;
+        let row = self.core.state().fetchone(py)?;
         ready_ok(py, row.map_or_else(|| py.None(), Py::into_any))
     }
 
     #[pyo3(signature = (size=None))]
     fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<ReadyAwaitable>> {
-        let rows = self.core.fetchmany(py, size)?;
+        let rows = self.core.state().fetchmany(py, size)?;
         ready_ok(py, rows.into_any())
     }
 
     fn fetchall(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        let rows = self.core.fetchall(py)?;
+        let rows = self.core.state().fetchall(py)?;
         ready_ok(py, rows.into_any())
     }
 
@@ -1458,7 +1408,7 @@ impl AsyncSpannerCursor {
         }
         Ok(ready_ok(py, PyBool::new(py, false).to_owned().into_any().unbind())?.into_any())
     }
-}
+});
 
 /// Register Spanner cursor classes on `vertebra.db.adapters.spanner._native`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

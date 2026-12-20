@@ -251,54 +251,62 @@ impl SyncSQLiteCursor {
     }
 }
 
-#[pymethods]
-impl SyncSQLiteCursor {
-    #[getter]
-    pub fn description(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
-        let columns = {
-            let state = self.state.lock();
-            if let Some(cached) = &state.description {
-                return Ok(Some(cached.clone_ref(py)));
+macro_rules! impl_sqlite_cursor_methods {
+    ($ty:ty, { $($extra:tt)* }) => {
+        #[pymethods]
+        impl $ty {
+            #[getter]
+            pub fn description(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
+                let columns = {
+                    let state = self.state.lock();
+                    if let Some(cached) = &state.description {
+                        return Ok(Some(cached.clone_ref(py)));
+                    }
+                    match &state.columns {
+                        Some(columns) => columns.clone(),
+                        None => return Ok(None),
+                    }
+                };
+                let built = description_tuple(py, &columns)?.unbind();
+                let mut state = self.state.lock();
+                if let Some(cached) = &state.description {
+                    return Ok(Some(cached.clone_ref(py)));
+                }
+                if state.columns.as_deref() == Some(&*columns) {
+                    state.description = Some(built.clone_ref(py));
+                }
+                Ok(Some(built))
             }
-            match &state.columns {
-                Some(columns) => columns.clone(),
-                None => return Ok(None),
+
+            #[getter]
+            pub fn rowcount(&self) -> i64 {
+                self.state.lock().rowcount
             }
-        };
-        let built = description_tuple(py, &columns)?.unbind();
-        let mut state = self.state.lock();
-        if let Some(cached) = &state.description {
-            return Ok(Some(cached.clone_ref(py)));
+
+            #[getter]
+            pub fn lastrowid(&self) -> Option<i64> {
+                self.state.lock().lastrowid
+            }
+
+            #[getter]
+            pub fn arraysize(&self) -> usize {
+                self.state.lock().arraysize
+            }
+
+            #[setter]
+            pub fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
+                self.state
+                    .lock()
+                    .set_arraysize(value)
+                    .map_err(|e| cursor_state_err(py, e))
+            }
+
+            $($extra)*
         }
-        if state.columns.as_deref() == Some(&*columns) {
-            state.description = Some(built.clone_ref(py));
-        }
-        Ok(Some(built))
-    }
+    };
+}
 
-    #[getter]
-    pub fn rowcount(&self) -> i64 {
-        self.state.lock().rowcount
-    }
-
-    #[getter]
-    pub fn lastrowid(&self) -> Option<i64> {
-        self.state.lock().lastrowid
-    }
-
-    #[getter]
-    pub fn arraysize(&self) -> usize {
-        self.state.lock().arraysize
-    }
-
-    #[setter]
-    pub fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.state
-            .lock()
-            .set_arraysize(value)
-            .map_err(|e| cursor_state_err(py, e))
-    }
-
+impl_sqlite_cursor_methods!(SyncSQLiteCursor, {
     #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
     pub fn execute<'py>(
         slf: &Bound<'py, Self>,
@@ -379,7 +387,7 @@ impl SyncSQLiteCursor {
         self.close();
         false
     }
-}
+});
 
 /// In-flight marker of one async cursor statement.
 ///
@@ -529,54 +537,7 @@ impl AsyncSQLiteCursor {
     }
 }
 
-#[pymethods]
-impl AsyncSQLiteCursor {
-    #[getter]
-    pub fn description(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
-        let columns = {
-            let state = self.state.lock();
-            if let Some(cached) = &state.description {
-                return Ok(Some(cached.clone_ref(py)));
-            }
-            match &state.columns {
-                Some(columns) => columns.clone(),
-                None => return Ok(None),
-            }
-        };
-        let built = description_tuple(py, &columns)?.unbind();
-        let mut state = self.state.lock();
-        if let Some(cached) = &state.description {
-            return Ok(Some(cached.clone_ref(py)));
-        }
-        if state.columns.as_deref() == Some(&*columns) {
-            state.description = Some(built.clone_ref(py));
-        }
-        Ok(Some(built))
-    }
-
-    #[getter]
-    pub fn rowcount(&self) -> i64 {
-        self.state.lock().rowcount
-    }
-
-    #[getter]
-    pub fn lastrowid(&self) -> Option<i64> {
-        self.state.lock().lastrowid
-    }
-
-    #[getter]
-    pub fn arraysize(&self) -> usize {
-        self.state.lock().arraysize
-    }
-
-    #[setter]
-    pub fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.state
-            .lock()
-            .set_arraysize(value)
-            .map_err(|e| cursor_state_err(py, e))
-    }
-
+impl_sqlite_cursor_methods!(AsyncSQLiteCursor, {
     #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
     pub fn execute<'py>(
         slf: &Bound<'py, Self>,
@@ -663,4 +624,4 @@ impl AsyncSQLiteCursor {
     ) -> PyResult<Py<ReadyAwaitable>> {
         self.close(py)
     }
-}
+});

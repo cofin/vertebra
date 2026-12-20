@@ -16,10 +16,13 @@ use pyo3::types::{PyWeakrefMethods, PyWeakrefReference};
 #[cfg(unix)]
 use vertebra_db::py_async::db_runtime_handle;
 use vertebra_db::py_async::{
-    ReadyAwaitable, TaskAwaitable, WireResult, block_on_db, raw_status, ready_err, ready_ok,
+    TaskAwaitable, WireResult, block_on_db, raw_status, ready_err,
     spawn_rust_db_task_with_attr_and_cancel,
 };
-use vertebra_db::py_cursor::{BufferedCursorState, build_description_7tuple};
+use vertebra_db::py_cursor::{
+    BufferedCursorState, build_description_7tuple, impl_async_buffered_cursor_methods,
+    impl_sync_buffered_cursor_methods, lock_state as lock_cursor_state, names_to_py_list,
+};
 pub(crate) use vertebra_db::py_errors::cursor_interface_err;
 use vertebra_db::wire_encode::WireOutputFormat;
 
@@ -139,11 +142,7 @@ pub(crate) fn rows_to_python_structs<'py>(
     mode: JsonDecodeMode,
 ) -> PyResult<Bound<'py, PyList>> {
     let types = resolve_python_types(py).map_err(|e| postgres_error_to_py(py, e))?;
-    let columns = result
-        .columns
-        .iter()
-        .map(|c| c.name.clone())
-        .collect::<Vec<_>>();
+    let columns: Vec<&str> = result.columns.iter().map(|c| c.name.as_str()).collect();
     vertebra_db::py_cursor::rows_to_structs(
         py,
         &columns,
@@ -156,10 +155,25 @@ pub(crate) fn rows_to_python_structs<'py>(
 type RowBuilder = fn(Python<'_>, &QueryResult) -> PyResult<Py<PyAny>>;
 
 pub(crate) fn rows_builder(mode: Option<&str>) -> PyResult<RowBuilder> {
-    Ok(match JsonDecodeMode::parse(mode)? {
-        JsonDecodeMode::Decode => rows_and_names,
-        JsonDecodeMode::Raw => {
-            |py, result| rows_and_names_with_mode(py, result, JsonDecodeMode::Raw)
+    rows_builder_with_options(mode, false)
+}
+
+#[allow(
+    dead_code,
+    reason = "consumed by ch03:t05 Postgres client/pool fetch_rows opt-in list_names path"
+)]
+pub(crate) fn rows_builder_with_options(
+    mode: Option<&str>,
+    list_names: bool,
+) -> PyResult<RowBuilder> {
+    Ok(match (JsonDecodeMode::parse(mode)?, list_names) {
+        (JsonDecodeMode::Decode, false) => rows_and_names,
+        (JsonDecodeMode::Raw, false) => {
+            |py, result| rows_and_names_with_mode(py, result, JsonDecodeMode::Raw, false)
+        }
+        (JsonDecodeMode::Decode, true) => rows_and_names_list,
+        (JsonDecodeMode::Raw, true) => {
+            |py, result| rows_and_names_with_mode(py, result, JsonDecodeMode::Raw, true)
         }
     })
 }
@@ -179,15 +193,29 @@ pub(crate) fn struct_builder(
 }
 
 pub(crate) fn rows_and_names(py: Python<'_>, result: &QueryResult) -> PyResult<Py<PyAny>> {
-    rows_and_names_with_mode(py, result, JsonDecodeMode::Decode)
+    rows_and_names_with_mode(py, result, JsonDecodeMode::Decode, false)
+}
+
+#[allow(
+    dead_code,
+    reason = "consumed by ch03:t05 Postgres client/pool fetch_rows opt-in list_names path"
+)]
+pub(crate) fn rows_and_names_list(py: Python<'_>, result: &QueryResult) -> PyResult<Py<PyAny>> {
+    rows_and_names_with_mode(py, result, JsonDecodeMode::Decode, true)
 }
 
 fn rows_and_names_with_mode(
     py: Python<'_>,
     result: &QueryResult,
     mode: JsonDecodeMode,
+    list_names: bool,
 ) -> PyResult<Py<PyAny>> {
     let rows = rows_to_python_tuples_with_mode(py, result, mode)?;
+    if list_names {
+        let col_names: Vec<&str> = result.columns.iter().map(|col| col.name.as_str()).collect();
+        let names = names_to_py_list(py, &col_names)?;
+        return Ok((rows, names).into_pyobject(py)?.into_any().unbind());
+    }
     let names = PyTuple::new(py, result.columns.iter().map(|col| col.name.as_str()))?;
     Ok((rows, names).into_pyobject(py)?.into_any().unbind())
 }
@@ -904,44 +932,7 @@ impl SyncPostgresCursor {
     }
 }
 
-#[pymethods]
-impl SyncPostgresCursor {
-    /// Return the 7-item PEP 249 column description tuple, or `None` when no result set is present.
-    #[getter]
-    pub fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.lock_state()
-            .description
-            .as_ref()
-            .map(|desc| desc.clone_ref(py))
-    }
-
-    /// Return the PEP 249 row count (`-1` before execute or when the command reports no count).
-    #[getter]
-    pub fn rowcount(&self) -> i64 {
-        self.lock_state().rowcount
-    }
-
-    /// Return `None` (PostgreSQL does not populate a PEP 249 `lastrowid`).
-    #[getter]
-    pub fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.lock_state()
-            .lastrowid
-            .as_ref()
-            .map(|val| val.clone_ref(py))
-    }
-
-    /// Return the default batch size used by `fetchmany()`.
-    #[getter]
-    pub fn arraysize(&self) -> usize {
-        self.lock_state().arraysize
-    }
-
-    /// Set the default batch size used by `fetchmany()` (`>= 1`).
-    #[setter]
-    pub fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.lock_state().set_arraysize(py, value)
-    }
-
+impl_sync_buffered_cursor_methods!(SyncPostgresCursor, state, {
     /// Execute one SQL statement on the client session and buffer its result set on this cursor.
     #[pyo3(
         signature = (sql, params = None, *, parameter_oids = None, timeout = None),
@@ -1087,54 +1078,7 @@ impl SyncPostgresCursor {
         outcome?;
         Ok(slf.clone())
     }
-
-    /// Return the next buffered row tuple, or `None` when exhausted.
-    pub fn fetchone(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
-        self.lock_state().fetchone(py)
-    }
-
-    /// Return up to `size` (or `arraysize` when `size` is `None`) buffered row tuples.
-    #[pyo3(signature = (size = None))]
-    pub fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<PyList>> {
-        self.lock_state().fetchmany(py, size)
-    }
-
-    /// Return all remaining buffered row tuples and leave the cursor exhausted.
-    pub fn fetchall(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        self.lock_state().fetchall(py)
-    }
-
-    /// Close the cursor and release buffered rows. Idempotent.
-    pub fn close(&self) {
-        self.lock_state().close();
-    }
-
-    /// Enter a synchronous context-manager scope returning this `SyncPostgresCursor`.
-    pub fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
-    }
-
-    /// Close the cursor when leaving a `with` block without suppressing exceptions.
-    #[pyo3(signature = (exc_type = None, exc_val = None, exc_tb = None))]
-    pub fn __exit__(
-        &self,
-        exc_type: Option<&Bound<'_, PyAny>>,
-        exc_val: Option<&Bound<'_, PyAny>>,
-        exc_tb: Option<&Bound<'_, PyAny>>,
-    ) -> bool {
-        let _ = (exc_type, exc_val, exc_tb);
-        self.close();
-        false
-    }
-}
-
-fn lock_cursor_state(
-    state: &Mutex<BufferedCursorState>,
-) -> std::sync::MutexGuard<'_, BufferedCursorState> {
-    state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
+});
 
 pub(crate) struct AsyncOpControl {
     active_gen: Mutex<Option<OperationGeneration>>,
@@ -1867,13 +1811,6 @@ pub(crate) fn spawn_pool_single_call<'py>(
         .unbind())
 }
 
-fn ready_from(py: Python<'_>, outcome: PyResult<Py<PyAny>>) -> PyResult<Py<ReadyAwaitable>> {
-    match outcome {
-        Ok(value) => ready_ok(py, value),
-        Err(err) => ready_err(py, err),
-    }
-}
-
 struct ExecReleaseGuard {
     in_flight: Arc<Mutex<Option<u64>>>,
     exec_id: u64,
@@ -2008,44 +1945,7 @@ fn cancel_async_cursor_op(
     }
 }
 
-#[pymethods]
-impl AsyncPostgresCursor {
-    /// Return the 7-item PEP 249 column description tuple, or `None` when no result set is present.
-    #[getter]
-    pub fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.lock_state()
-            .description
-            .as_ref()
-            .map(|desc| desc.clone_ref(py))
-    }
-
-    /// Return the PEP 249 row count (`-1` before execute or when the command reports no count).
-    #[getter]
-    pub fn rowcount(&self) -> i64 {
-        self.lock_state().rowcount
-    }
-
-    /// Return `None` (PostgreSQL does not populate a PEP 249 `lastrowid`).
-    #[getter]
-    pub fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.lock_state()
-            .lastrowid
-            .as_ref()
-            .map(|val| val.clone_ref(py))
-    }
-
-    /// Return the default batch size used by `fetchmany()`.
-    #[getter]
-    pub fn arraysize(&self) -> usize {
-        self.lock_state().arraysize
-    }
-
-    /// Set the default batch size used by `fetchmany()` (`>= 1`).
-    #[setter]
-    pub fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.lock_state().set_arraysize(py, value)
-    }
-
+impl_async_buffered_cursor_methods!(AsyncPostgresCursor, state, {
     /// Execute one SQL statement asynchronously on the client session and buffer its result set.
     #[pyo3(
         signature = (sql, params = None, *, parameter_oids = None, timeout = None),
@@ -2267,57 +2167,7 @@ impl AsyncPostgresCursor {
             POSTGRES_COMPLETION_DRAINER_ATTR,
         )
     }
-
-    /// Return the next buffered row tuple, or `None` when exhausted, without network I/O.
-    pub fn fetchone(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        let outcome = lock_cursor_state(&self.state)
-            .fetchone(py)
-            .map(|row| row.map_or_else(|| py.None(), Py::into_any));
-        ready_from(py, outcome)
-    }
-
-    /// Return up to `size` (or `arraysize` when `size` is `None`) buffered row tuples without I/O.
-    #[pyo3(signature = (size = None))]
-    pub fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<ReadyAwaitable>> {
-        let outcome = lock_cursor_state(&self.state)
-            .fetchmany(py, size)
-            .map(Py::into_any);
-        ready_from(py, outcome)
-    }
-
-    /// Return all remaining buffered row tuples and leave the cursor exhausted without I/O.
-    pub fn fetchall(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        let outcome = lock_cursor_state(&self.state)
-            .fetchall(py)
-            .map(Py::into_any);
-        ready_from(py, outcome)
-    }
-
-    /// Close the cursor and release buffered rows without I/O. Idempotent.
-    pub fn close(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        lock_cursor_state(&self.state).close();
-        ready_ok(py, py.None())
-    }
-
-    /// Enter an `async with` scope resolving to this `AsyncPostgresCursor`.
-    pub fn __aenter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        ready_ok(py, slf.into_any())
-    }
-
-    /// Close the cursor when leaving `async with` without suppressing exceptions.
-    #[pyo3(signature = (exc_type = None, exc_val = None, exc_tb = None))]
-    pub fn __aexit__(
-        &self,
-        py: Python<'_>,
-        exc_type: Option<&Bound<'_, PyAny>>,
-        exc_val: Option<&Bound<'_, PyAny>>,
-        exc_tb: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Py<ReadyAwaitable>> {
-        let _ = (exc_type, exc_val, exc_tb);
-        let _ = self.close(py)?;
-        ready_ok(py, PyBool::new(py, false).to_owned().into_any().unbind())
-    }
-}
+});
 
 #[cfg(test)]
 mod tests {
@@ -2932,6 +2782,65 @@ mod tests {
                     .extract::<(i64, Option<i64>)>()
                     .expect("dml tuple"),
                 (1, None)
+            );
+        });
+    }
+
+    #[test]
+    fn rows_and_names_list_returns_pylist_while_default_preserves_tuple() {
+        Python::attach(|py| {
+            let col_a = Column::try_new("a", 23, Format::Binary, -1, 0, 0).expect("col a");
+            let col_b = Column::try_new("b", 25, Format::Text, -1, 0, 0).expect("col b");
+            let res = QueryResult::try_new(
+                vec![col_a, col_b],
+                vec![vec![PgValue::Int4(10), PgValue::Text("ok".to_owned())]],
+                1,
+                "SELECT 1",
+                TransactionStatus::Idle,
+            )
+            .expect("res");
+
+            let default_builder = rows_builder(None).expect("default builder");
+            let default_out = default_builder(py, &res).expect("default");
+            let default_pair = default_out.bind(py).cast::<PyTuple>().expect("pair");
+            assert!(
+                default_pair
+                    .get_item(1)
+                    .unwrap()
+                    .is_instance_of::<PyTuple>()
+            );
+
+            let list_builder = rows_builder_with_options(None, true).expect("list builder");
+            let list_out = list_builder(py, &res).expect("list");
+            let list_pair = list_out.bind(py).cast::<PyTuple>().expect("pair");
+            let names = list_pair
+                .get_item(1)
+                .unwrap()
+                .cast_into::<PyList>()
+                .expect("PyList column names");
+            assert_eq!(
+                names.extract::<Vec<String>>().expect("names"),
+                vec!["a".to_owned(), "b".to_owned()]
+            );
+
+            let globals = PyDict::new(py);
+            let script = std::ffi::CString::new(
+                "import msgspec\nclass Row(msgspec.Struct):\n    a: int\n    b: str\n",
+            )
+            .unwrap();
+            py.run(&script, Some(&globals), None).unwrap();
+            let schema = globals.get_item("Row").unwrap().unwrap();
+            let hydrated1 =
+                rows_to_python_structs(py, &res, &schema, JsonDecodeMode::Decode).expect("first");
+            let hydrated2 =
+                rows_to_python_structs(py, &res, &schema, JsonDecodeMode::Decode).expect("cached");
+            assert_eq!(hydrated1.len(), 1);
+            assert_eq!(hydrated2.len(), 1);
+            let item = hydrated2.get_item(0).unwrap();
+            assert_eq!(item.getattr("a").unwrap().extract::<i32>().unwrap(), 10);
+            assert_eq!(
+                item.getattr("b").unwrap().extract::<String>().unwrap(),
+                "ok"
             );
         });
     }

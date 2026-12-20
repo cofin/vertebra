@@ -1,6 +1,112 @@
 //! Shared PEP 249 cursor state, description and tuple builders, state-error helpers, and
 //! `SyncOracleCursor` / `AsyncOracleCursor` for `vertebra-oracle`.
 
+/// Generate shared PEP 249 and Oracle-specific `#[pymethods]` delegating to `self.core`.
+macro_rules! impl_oracle_cursor_methods {
+    ($ty:ty, { $($extra:tt)* }) => {
+        #[::pyo3::pymethods]
+        impl $ty {
+            #[getter]
+            pub fn description(
+                &self,
+                py: ::pyo3::Python<'_>,
+            ) -> Option<::pyo3::Py<::pyo3::types::PyTuple>> {
+                ::vertebra_db::py_cursor::lock_state(&self.core.state).description(py)
+            }
+
+            #[getter]
+            pub fn rowcount(&self) -> i64 {
+                ::vertebra_db::py_cursor::lock_state(&self.core.state).rowcount()
+            }
+
+            #[getter]
+            pub fn lastrowid(
+                &self,
+                py: ::pyo3::Python<'_>,
+            ) -> Option<::pyo3::Py<::pyo3::PyAny>> {
+                ::vertebra_db::py_cursor::lock_state(&self.core.state).lastrowid(py)
+            }
+
+            #[getter]
+            pub fn touches_session_context(&self) -> bool {
+                ::vertebra_db::py_cursor::lock_state(&self.core.state).touches_session_context
+            }
+
+            #[getter]
+            pub fn out_binds(
+                &self,
+                py: ::pyo3::Python<'_>,
+            ) -> Option<::pyo3::Py<::pyo3::PyAny>> {
+                ::vertebra_db::py_cursor::lock_state(&self.core.state)
+                    .out_binds
+                    .as_ref()
+                    .map(|ob| ob.clone_ref(py))
+            }
+
+            #[getter]
+            pub fn arraysize(&self) -> usize {
+                ::vertebra_db::py_cursor::lock_state(&self.core.state).arraysize()
+            }
+
+            #[setter]
+            pub fn set_arraysize(
+                &self,
+                py: ::pyo3::Python<'_>,
+                value: i64,
+            ) -> ::pyo3::PyResult<()> {
+                ::vertebra_db::py_cursor::lock_state(&self.core.state).set_arraysize(py, value)
+            }
+
+            #[getter]
+            pub fn rowfactory(
+                &self,
+                py: ::pyo3::Python<'_>,
+            ) -> Option<::pyo3::Py<::pyo3::PyAny>> {
+                ::vertebra_db::py_cursor::lock_state(&self.core.state)
+                    .rowfactory
+                    .as_ref()
+                    .map(|rf| rf.clone_ref(py))
+            }
+
+            #[setter]
+            pub fn set_rowfactory(
+                &self,
+                value: Option<::pyo3::Bound<'_, ::pyo3::PyAny>>,
+            ) -> ::pyo3::PyResult<()> {
+                self.core.set_rowfactory(value)
+            }
+
+            #[pyo3(signature = (type_code, size = 0, arraysize = 1, outconverter = None))]
+            pub fn var(
+                &self,
+                py: ::pyo3::Python<'_>,
+                type_code: ::pyo3::Py<::pyo3::PyAny>,
+                size: i64,
+                arraysize: i64,
+                outconverter: Option<::pyo3::Py<::pyo3::PyAny>>,
+            ) -> ::pyo3::PyResult<super::binds::OracleOutBindVar> {
+                self.core.var(py, type_code, size, arraysize, outconverter)
+            }
+
+            #[pyo3(signature = (*sizes))]
+            pub fn setinputsizes(&self, sizes: &::pyo3::Bound<'_, ::pyo3::types::PyTuple>) {
+                let _ = sizes;
+            }
+
+            #[pyo3(signature = (size, column = None))]
+            pub fn setoutputsize(
+                &self,
+                size: &::pyo3::Bound<'_, ::pyo3::PyAny>,
+                column: Option<&::pyo3::Bound<'_, ::pyo3::PyAny>>,
+            ) {
+                let _ = (size, column);
+            }
+
+            $($extra)*
+        }
+    };
+}
+
 mod asynch;
 mod binds;
 mod callable;
@@ -173,44 +279,6 @@ impl OracleCursorCore {
     fn clear_on_error(&self, err: PyErr) -> PyErr {
         lock_state(&self.state).clear_result();
         err
-    }
-
-    fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        lock_state(&self.state).description(py)
-    }
-
-    fn rowcount(&self) -> i64 {
-        lock_state(&self.state).rowcount()
-    }
-
-    fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        lock_state(&self.state).lastrowid(py)
-    }
-
-    fn touches_session_context(&self) -> bool {
-        lock_state(&self.state).touches_session_context
-    }
-
-    fn out_binds(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        lock_state(&self.state)
-            .out_binds
-            .as_ref()
-            .map(|ob| ob.clone_ref(py))
-    }
-
-    fn arraysize(&self) -> usize {
-        lock_state(&self.state).arraysize()
-    }
-
-    fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        lock_state(&self.state).set_arraysize(py, value)
-    }
-
-    fn rowfactory(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        lock_state(&self.state)
-            .rowfactory
-            .as_ref()
-            .map(|rf| rf.clone_ref(py))
     }
 
     fn set_rowfactory(&self, value: Option<Bound<'_, PyAny>>) -> PyResult<()> {

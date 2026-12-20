@@ -5,12 +5,14 @@ use std::sync::{Arc, Mutex};
 
 use pyo3::exceptions::PyStopAsyncIteration;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyTuple};
+use pyo3::types::PyDict;
 use vertebra_db::py_async::{
     ReadyAwaitable, TaskAwaitable, db_runtime_handle, ready_err, ready_ok,
     spawn_rust_db_task_with_attr_and_cancel,
 };
-use vertebra_db::py_cursor::{BufferedExecutingGuard, lock_state};
+use vertebra_db::py_cursor::{
+    BufferedExecutingGuard, impl_async_buffered_cursor_methods, lock_state,
+};
 
 use crate::DATABRICKS_COMPLETION_DRAINER_ATTR;
 use crate::client::DatabricksClient;
@@ -51,33 +53,7 @@ impl AsyncDatabricksCursor {
     }
 }
 
-#[pymethods]
-impl AsyncDatabricksCursor {
-    #[getter]
-    fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        lock_state(&self.state).description(py)
-    }
-
-    #[getter]
-    fn rowcount(&self) -> i64 {
-        lock_state(&self.state).rowcount()
-    }
-
-    #[getter]
-    fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        lock_state(&self.state).lastrowid(py)
-    }
-
-    #[getter]
-    fn arraysize(&self) -> usize {
-        lock_state(&self.state).arraysize()
-    }
-
-    #[setter]
-    fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        lock_state(&self.state).set_arraysize(py, value)
-    }
-
+impl_async_buffered_cursor_methods!(AsyncDatabricksCursor, state, {
     #[getter]
     fn query_metadata(&self, py: Python<'_>) -> Option<Py<PyDict>> {
         lock_state(&self.state)
@@ -201,22 +177,6 @@ impl AsyncDatabricksCursor {
         )
     }
 
-    fn fetchone(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        let row = lock_state(&self.state).fetchone(py)?;
-        ready_ok(py, row.map_or_else(|| py.None(), Py::into_any))
-    }
-
-    #[pyo3(signature = (size=None))]
-    fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<ReadyAwaitable>> {
-        let rows = lock_state(&self.state).fetchmany(py, size)?;
-        ready_ok(py, rows.into_any())
-    }
-
-    fn fetchall(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        let rows = lock_state(&self.state).fetchall(py)?;
-        ready_ok(py, rows.into_any())
-    }
-
     fn cancel<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, TaskAwaitable>> {
         let client = Arc::clone(&self.client);
         let cancel_client = Arc::clone(&self.client);
@@ -234,11 +194,6 @@ impl AsyncDatabricksCursor {
         )
     }
 
-    fn close(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        lock_state(&self.state).close();
-        ready_ok(py, py.None())
-    }
-
     fn setinputsizes(&self, sizes: &Bound<'_, PyAny>) {
         let _ = sizes;
     }
@@ -246,24 +201,6 @@ impl AsyncDatabricksCursor {
     #[pyo3(signature = (size, column=None))]
     fn setoutputsize(&self, size: i64, column: Option<i64>) {
         let _ = (size, column);
-    }
-
-    fn __aenter__<'py>(slf: Bound<'py, Self>) -> PyResult<Py<ReadyAwaitable>> {
-        let py = slf.py();
-        ready_ok(py, slf.into_any().unbind())
-    }
-
-    #[pyo3(signature = (exc_type=None, exc_value=None, traceback=None))]
-    fn __aexit__(
-        &self,
-        py: Python<'_>,
-        exc_type: Option<&Bound<'_, PyAny>>,
-        exc_value: Option<&Bound<'_, PyAny>>,
-        traceback: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Py<ReadyAwaitable>> {
-        let _ = (exc_type, exc_value, traceback);
-        lock_state(&self.state).close();
-        ready_ok(py, false.into_pyobject(py)?.to_owned().into_any().unbind())
     }
 
     fn __aiter__<'py>(slf: Bound<'py, Self>) -> Bound<'py, Self> {
@@ -277,7 +214,7 @@ impl AsyncDatabricksCursor {
             Err(err) => ready_err(py, err),
         }
     }
-}
+});
 
 /// Register `AsyncDatabricksCursor` on `vertebra.db.adapters.databricks._native`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
