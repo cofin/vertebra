@@ -22,7 +22,9 @@ use crate::arrow_bridge::{ArrowResultPayload, decode_arrow_ipc_or_vtbarrow};
 use crate::config::{SqliteClientConfig, SqliteSynchronous};
 use crate::cursor::{AsyncSQLiteCursor, SyncSQLiteCursor, rows_to_py_list};
 use crate::errors::SqliteClientError;
-use crate::value::{BoundParams, PipelineResultItem, SqliteRowsWireEncoder, StatementOutcome};
+use crate::value::{
+    BoundParams, PipelineResultItem, SqliteRowsWireEncoder, SqliteValue, StatementOutcome,
+};
 use crate::worker::SqlitePool;
 
 pub(crate) const SQLITE_COMPLETION_DRAINER_ATTR: &str = "_vertebra_sqlite_completion_drainer";
@@ -468,6 +470,30 @@ fn encode_wire_query(query: WireQuery, rows: SqliteRowsWireEncoder) -> WireResul
     }
 }
 
+struct FirstRow {
+    columns: Arc<[String]>,
+    values: Vec<SqliteValue>,
+}
+
+fn first_row(rows: SqliteRowsWireEncoder) -> Option<FirstRow> {
+    // Drain the statement normally, then drop later rows while Python is detached.
+    Some(FirstRow {
+        columns: rows.outcome.columns?,
+        values: rows.outcome.rows.into_iter().next()?,
+    })
+}
+
+fn first_row_to_dict(py: Python<'_>, row: Option<FirstRow>) -> PyResult<Py<PyAny>> {
+    let Some(row) = row else {
+        return Ok(py.None());
+    };
+    let dict = PyDict::new(py);
+    for (name, value) in row.columns.iter().zip(row.values) {
+        dict.set_item(PyString::intern(py, name), value.into_py(py))?;
+    }
+    Ok(dict.into_any().unbind())
+}
+
 fn outcome_to_dicts<'py>(
     py: Python<'py>,
     outcome: StatementOutcome,
@@ -880,6 +906,17 @@ impl SyncSQLiteClient {
         status: i64,
     ) -> PyResult<Py<PyAny>> {
         self.fetch_response(py, sql, params, status, WireQuery::JsonValue)
+    }
+
+    #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
+    pub fn fetch_dict(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let row = self.run_projected(py, sql, params, false, first_row)?;
+        first_row_to_dict(py, row)
     }
 
     #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
@@ -1371,6 +1408,16 @@ impl AsyncSQLiteClient {
         status: i64,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
         self.fetch_response(py, sql, params, status, WireQuery::JsonValue)
+    }
+
+    #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
+    pub fn fetch_dict<'py>(
+        &self,
+        py: Python<'py>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
+        self.spawn_projected(py, sql, params, false, first_row, first_row_to_dict)
     }
 
     #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]

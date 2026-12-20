@@ -182,15 +182,33 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
     """Synchronous SQLite WAL driver backed by native `vertebra.db.adapters.sqlite._native.SyncSQLiteClient`."""
 
     if TYPE_CHECKING:
-        __slots__ = ("_client", "_fetch_dicts", "_fetch_rows", "_fetch_structs", "_fetch_value", "_run_dml")
+        __slots__ = (
+            "_client",
+            "_fetch_dict",
+            "_fetch_dicts",
+            "_fetch_rows",
+            "_fetch_structs",
+            "_fetch_value",
+            "_run_dml",
+        )
 
         def cursor(self, *, lazy_begin: bool = False) -> "SyncSQLiteCursor":
             """Return a native synchronous SQLite cursor bound to this driver."""
             ...
     else:
-        __slots__ = ("_client", "_fetch_dicts", "_fetch_rows", "_fetch_structs", "_fetch_value", "_run_dml", "cursor")
+        __slots__ = (
+            "_client",
+            "_fetch_dict",
+            "_fetch_dicts",
+            "_fetch_rows",
+            "_fetch_structs",
+            "_fetch_value",
+            "_run_dml",
+            "cursor",
+        )
 
     _client: "SyncSQLiteClient | None"
+    _fetch_dict: Callable[..., dict[str, Any] | None]
     _fetch_dicts: Callable[..., list[dict[str, Any]]]
     _fetch_rows: Callable[..., tuple[list[tuple[Any, ...]], tuple[str, ...]]]
     _fetch_structs: Callable[..., list[Any]]
@@ -259,11 +277,16 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
         **kwargs: Any,
     ) -> Any:
         """Execute a query and return the first row, raising `NotFoundError` when 0 rows match."""
-        raw, cols = self._fetch_rows(sql, parameters)
-        if not raw:
-            msg = "Query returned no rows"
-            raise NotFoundError(msg)
-        return self.hydrate_rows((raw[0],), cols, schema_type)[0]
+        if schema_type is None or schema_type is dict:
+            row = self._fetch_dict(sql, parameters)
+            if row is not None:
+                return row
+        else:
+            raw, cols = self._fetch_rows(sql, parameters)
+            if raw:
+                return self.hydrate_rows((raw[0],), cols, schema_type)[0]
+        msg = "Query returned no rows"
+        raise NotFoundError(msg)
 
     def select_one_or_none(
         self,
@@ -274,6 +297,8 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
         **kwargs: Any,
     ) -> Any | None:
         """Execute a query and return the first row or `None` when empty."""
+        if schema_type is None or schema_type is dict:
+            return self._fetch_dict(sql, parameters)
         raw, cols = self._fetch_rows(sql, parameters)
         if not raw:
             return None
@@ -498,11 +523,11 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
         """Set the client and bind its native methods, or the closed-driver error when there is none."""
         self._client = client
         if client is None:
-            self._fetch_dicts = self._fetch_rows = self._fetch_structs = self._fetch_value = self._run_dml = (
-                _raise_closed
-            )
+            self._fetch_dict = self._fetch_dicts = self._fetch_rows = _raise_closed
+            self._fetch_structs = self._fetch_value = self._run_dml = _raise_closed
             object.__setattr__(self, "cursor", _raise_closed)
             return
+        self._fetch_dict = client.fetch_dict
         self._fetch_dicts = client.fetch_dicts
         self._fetch_rows = client.fetch_rows
         self._fetch_structs = getattr(client, "fetch_structs", _raise_no_fetch_structs)
@@ -519,9 +544,10 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
 class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDriver[SQLiteConfig]):
     """Asynchronous SQLite WAL driver backed by native `vertebra.db.adapters.sqlite._native.AsyncSQLiteClient`."""
 
-    __slots__ = ("_client", "_fetch_dicts", "_fetch_rows", "_fetch_structs", "_fetch_value", "_run_dml")
+    __slots__ = ("_client", "_fetch_dict", "_fetch_dicts", "_fetch_rows", "_fetch_structs", "_fetch_value", "_run_dml")
 
     _client: "AsyncSQLiteClient | None"
+    _fetch_dict: Callable[..., Awaitable[dict[str, Any] | None]]
     _fetch_dicts: Callable[..., Awaitable[list[dict[str, Any]]]]
     _fetch_rows: Callable[..., Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...]]]]
     _fetch_structs: Callable[..., Awaitable[list[Any]]]
@@ -594,11 +620,16 @@ class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDri
         **kwargs: Any,
     ) -> Any:
         """Execute a query and return the first row, raising `NotFoundError` when 0 rows match."""
-        raw, cols = await self._fetch_rows(sql, parameters)
-        if not raw:
-            msg = "Query returned no rows"
-            raise NotFoundError(msg)
-        return self.hydrate_rows((raw[0],), cols, schema_type)[0]
+        if schema_type is None or schema_type is dict:
+            row = await self._fetch_dict(sql, parameters)
+            if row is not None:
+                return row
+        else:
+            raw, cols = await self._fetch_rows(sql, parameters)
+            if raw:
+                return self.hydrate_rows((raw[0],), cols, schema_type)[0]
+        msg = "Query returned no rows"
+        raise NotFoundError(msg)
 
     async def select_one_or_none(
         self,
@@ -609,6 +640,8 @@ class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDri
         **kwargs: Any,
     ) -> Any | None:
         """Execute a query and return the first row or `None` when empty."""
+        if schema_type is None or schema_type is dict:
+            return await self._fetch_dict(sql, parameters)
         raw, cols = await self._fetch_rows(sql, parameters)
         if not raw:
             return None
@@ -839,10 +872,10 @@ class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDri
         """Set the client and bind its single-call methods, or the closed-driver error when there is none."""
         self._client = client
         if client is None:
-            self._fetch_dicts = self._fetch_rows = self._fetch_structs = self._fetch_value = self._run_dml = (
-                _raise_closed
-            )
+            self._fetch_dict = self._fetch_dicts = self._fetch_rows = _raise_closed
+            self._fetch_structs = self._fetch_value = self._run_dml = _raise_closed
             return
+        self._fetch_dict = client.fetch_dict
         self._fetch_dicts = client.fetch_dicts
         self._fetch_rows = client.fetch_rows
         self._fetch_structs = getattr(client, "fetch_structs", _raise_no_fetch_structs)

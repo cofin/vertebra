@@ -209,6 +209,13 @@ class SyncSQLiteClient:
     ) -> RawJsonResponse | None:
         """Return one validated JSON value or None for an empty result."""
 
+    def fetch_dict(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+    ) -> dict[str, Any] | None:
+        """Execute the full statement and return its first row as a dictionary, or None."""
+
     def fetch_dicts(
         self,
         sql: str,
@@ -461,6 +468,13 @@ class AsyncSQLiteClient:
         status: int = 200,
     ) -> Awaitable[RawJsonResponse | None]:
         """Return one validated JSON value or None for an empty result."""
+
+    def fetch_dict(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+    ) -> Awaitable[dict[str, Any] | None]:
+        """Execute the full statement and return its first row as a dictionary, or None."""
 
     def fetch_dicts(
         self,

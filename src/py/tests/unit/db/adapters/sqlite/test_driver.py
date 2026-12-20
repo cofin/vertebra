@@ -473,6 +473,28 @@ class _ItemSchema(msgspec.Struct, frozen=True, gc=False):
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_sqlite_first_dict_completes_statement(mode: Literal["sync", "async"]) -> None:
+    """First-row projection preserves later errors, RETURNING effects and duplicate-column semantics."""
+    driver = SyncSQLiteDriver() if mode == "sync" else AsyncSQLiteDriver()
+    try:
+        sql = "SELECT 1 AS n, 2 AS n UNION ALL SELECT 3, 4"
+        assert await settle(mode, driver.select_one(sql)) == {"n": 2}
+        assert await settle(mode, driver.select_one_or_none(sql, schema_type=dict)) == {"n": 2}
+        assert await settle(mode, driver.select(sql)) == [{"n": 2}, {"n": 4}]
+        await settle(mode, driver.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)"))
+        result = await settle(mode, driver.select_one("INSERT INTO items VALUES (1), (2), (3) RETURNING id"))
+        assert result == {"id": 1}
+        assert driver.lastrowid == 3
+        assert await settle(mode, driver.select_value("SELECT count(*) FROM items")) == 3
+        late_error = "SELECT 1 AS n UNION ALL SELECT abs(-9223372036854775808)"
+        for method in (driver.select_one, driver.select_one_or_none):
+            with pytest.raises(DatabaseError, match="integer overflow"):
+                await settle(mode, method(late_error))
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_driver_single_call_dispatch_and_hydration(mode: Literal["sync", "async"]) -> None:
     """Each SQLite driver query method dispatches through one bound native client call."""
     client_cls: Any = {"sync": SyncSQLiteClient, "async": AsyncSQLiteClient}[mode]
@@ -499,14 +521,13 @@ async def test_sqlite_driver_single_call_dispatch_and_hydration(mode: Literal["s
             "id": 1,
             "label": "alpha",
         }
-        assert counter.calls == ["fetch_rows"]
+        assert counter.calls == ["fetch_dict"]
 
         counter.calls.clear()
-        assert await settle(mode, driver.select_one_or_none("SELECT id, label FROM items WHERE id = ?", (1,))) == {
-            "id": 1,
-            "label": "alpha",
-        }
-        assert counter.calls == ["fetch_rows"]
+        assert await settle(
+            mode, driver.select_one_or_none("SELECT id, label FROM items WHERE id = ?", (1,), schema_type=dict)
+        ) == {"id": 1, "label": "alpha"}
+        assert counter.calls == ["fetch_dict"]
 
         counter.calls.clear()
         assert await settle(mode, driver.select_value("SELECT label FROM items WHERE id = ?", (1,))) == "alpha"
@@ -723,11 +744,13 @@ def test_sqlite_driver_base_mro_slots_and_direct_bound_methods() -> None:
     try:
         assert sync_driver._client is not None
         assert async_driver._client is not None
+        assert sync_driver._fetch_dict == sync_driver._client.fetch_dict
         assert sync_driver._fetch_dicts == sync_driver._client.fetch_dicts
         assert sync_driver._fetch_rows == sync_driver._client.fetch_rows
         assert sync_driver._fetch_value == sync_driver._client.fetch_value
         assert sync_driver._run_dml == sync_driver._client.execute_dml
         assert sync_driver.cursor == sync_driver._client.cursor
+        assert async_driver._fetch_dict == async_driver._client.fetch_dict
         assert async_driver._fetch_dicts == async_driver._client.fetch_dicts
         assert async_driver._fetch_rows == async_driver._client.fetch_rows
         assert async_driver._fetch_value == async_driver._client.fetch_value
@@ -1245,6 +1268,9 @@ def test_sqlite_driver_open_in_memory_and_loose_config_coercion(
     class _FakeClient:
         in_transaction = False
         last_statement_rowid: int | None = None
+
+        def fetch_dict(self, sql: str, params: Any = None) -> Any:
+            return None
 
         def fetch_dicts(self, sql: str, params: Any = None) -> Any:
             return []
