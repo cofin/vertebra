@@ -725,6 +725,7 @@ bench-diff:                                         ## Compare latest benchmark 
 
 .PHONY: rs-bench
 rs-bench:                                           ## Run Rust Criterion benchmarks
+	@mkdir -p src/rs/target && touch src/rs/target/.criterion-start
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@cd src/rs && \
 		cargo bench -p vertebra-core --features compression --locked && \

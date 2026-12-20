@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -25,6 +26,7 @@ class BaselineRecord(msgspec.Struct, frozen=True):
     micro_p99_ns: dict[str, float]
     import_ms: dict[str, float]
     e2e_rps: dict[str, float]
+    micro_iterations: int = 1000
 
 
 def get_git_commit(repo_root: Path) -> str:
@@ -48,16 +50,10 @@ def find_criterion_estimates(repo_root: Path) -> dict[str, float]:
     """Search for Criterion estimates.json files and parse median/mean ns per iter."""
     results: dict[str, float] = {}
 
-    search_dirs: list[Path] = []
-    cargo_target = os.environ.get("CARGO_TARGET_DIR")
-    if cargo_target:
-        search_dirs.append(Path(cargo_target) / "criterion")
-    search_dirs.extend(
-        [
-            repo_root / "src/rs/target/criterion",
-            repo_root / "target/criterion",
-        ]
-    )
+    target = Path(os.environ.get("CARGO_TARGET_DIR", repo_root / "src/rs/target"))
+    search_dirs = [target / "criterion"]
+    marker = repo_root / "src/rs/target/.criterion-start"
+    started = marker.stat().st_mtime_ns if marker.exists() else 0
 
     seen_benchmarks: set[str] = set()
 
@@ -65,7 +61,7 @@ def find_criterion_estimates(repo_root: Path) -> dict[str, float]:
         if not cdir.is_dir():
             continue
         for est_path in cdir.rglob("estimates.json"):
-            if "new" not in est_path.parts:
+            if est_path.parent.name != "new" or est_path.stat().st_mtime_ns < started:
                 continue
             rel_parts = est_path.parent.parent.relative_to(cdir).parts
             bench_name = "::".join(rel_parts)
@@ -137,6 +133,7 @@ def collect_baseline(
         micro_p99_ns=micro_p99,
         import_ms=import_timings,
         e2e_rps=e2e_metrics,
+        micro_iterations=micro_iterations,
     )
 
 
@@ -150,42 +147,69 @@ def compare_baselines(
     """Compare current measurements against baseline, identifying any regressions."""
     regressions: list[str] = []
 
-    throughput_groups = (
-        ("micro_ops_per_sec", baseline.micro_ops_per_sec, current.micro_ops_per_sec),
-        ("e2e_rps", baseline.e2e_rps, current.e2e_rps),
-    )
-    for category, base_dict, cur_dict in throughput_groups:
-        for metric_name, base_val in base_dict.items():
-            if base_val <= 0:
-                continue
-            cur_val = cur_dict.get(metric_name)
-            if cur_val is None:
-                continue
-            pct = ((cur_val - base_val) / base_val) * 100.0
-            if pct < throughput_threshold_pct:
-                regressions.append(
-                    f"REGRESSION [{category}] {metric_name}: {pct:+.2f}% exceeds {throughput_threshold_pct:+.2f}% threshold"
-                )
-
-    latency_groups = (
-        ("criterion_ns_per_iter", baseline.criterion_ns_per_iter, current.criterion_ns_per_iter),
-        ("micro_p99_ns", baseline.micro_p99_ns, current.micro_p99_ns),
-        ("import_ms", baseline.import_ms, current.import_ms),
-    )
-    for category, base_dict, cur_dict in latency_groups:
-        for metric_name, base_val in base_dict.items():
-            if base_val <= 0:
-                continue
-            cur_val = cur_dict.get(metric_name)
-            if cur_val is None:
-                continue
-            pct = ((cur_val - base_val) / base_val) * 100.0
-            if pct > latency_threshold_pct:
-                regressions.append(
-                    f"REGRESSION [{category}] {metric_name}: {pct:+.2f}% exceeds +{latency_threshold_pct:.2f}% threshold"
-                )
+    if baseline.micro_iterations != current.micro_iterations or baseline.micro_iterations <= 0:
+        regressions.append("Incompatible microbenchmark iteration counts")
+    for category in ("micro_ops_per_sec", "e2e_rps", "criterion_ns_per_iter", "micro_p99_ns", "import_ms"):
+        previous: dict[str, float] = getattr(baseline, category)
+        measured: dict[str, float] = getattr(current, category)
+        if not previous and category != "e2e_rps":
+            regressions.append(f"Missing baseline measurements [{category}]")
+        throughput = category in {"micro_ops_per_sec", "e2e_rps"}
+        threshold = throughput_threshold_pct if throughput else latency_threshold_pct
+        for name, original in previous.items():
+            value = measured.get(name)
+            if value is None:
+                regressions.append(f"Missing measurement [{category}] {name}")
+            elif not (math.isfinite(original) and math.isfinite(value) and original > 0 and value > 0):
+                regressions.append(f"Invalid measurement [{category}] {name}")
+            else:
+                pct = ((value - original) / original) * 100.0
+                if pct < threshold if throughput else pct > threshold:
+                    regressions.append(
+                        f"REGRESSION [{category}] {name}: {pct:+.2f}% exceeds {threshold:+.2f}% threshold"
+                    )
 
     return regressions
+
+
+def compare_supplemental(reference: Path, candidate: Path) -> list[str]:
+    """Check each archived free-threaded and adapter workload with its original configuration."""
+    failures: list[str] = []
+    for path in sorted(reference.glob("*.json")):
+        current = candidate / path.name
+        if not current.is_file():
+            failures.append(f"Missing report {current}")
+            continue
+        before, after = (json.loads(item.read_bytes()) for item in (path, current))
+        if path.name == "ft-summary.json":
+            header = ("python_version", "ft_python", "host", "gil_enabled")
+            cases = "e2e_results"
+            identity = ("target", "topology", "scenario", "protocol", "concurrency", "duration", "gil_enabled")
+            metrics = ("rps", "latency_p50_s", "latency_p95_s", "latency_p99_s")
+        else:
+            header = ("schema_version", "category", "engine", "gil_enabled")
+            cases = "cases"
+            identity = ("case", "driver", "driver_mode", "threads", "iterations", "gil_enabled")
+            metrics = ("ops_per_sec", "median_ms", "p99_ms")
+        if any(k not in before or before[k] != after.get(k) for k in header):
+            failures.append(f"Incompatible configuration {path.name}")
+            continue
+        for row in before[cases]:
+            label = f"{path.name} {row[identity[0]]} {row.get('scenario', row.get('driver'))}"
+            matches = [r for r in after.get(cases, []) if all(r.get(k) == row[k] for k in identity)]
+            if len(matches) != 1:
+                failures.append(f"Missing or ambiguous measurement {label}")
+                continue
+            sample = matches[0]
+            if cases == "e2e_results" and (sample.get("errors") != 0 or sample.get("gil_enabled") is not False):
+                failures.append(f"Invalid free-threaded run {label}")
+            for metric in metrics:
+                old, new = row.get(metric), sample.get(metric)
+                if any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0 for v in (old, new)):
+                    failures.append(f"Invalid {label} {metric}")
+                elif new < old * 0.97 if metric in {"rps", "ops_per_sec"} else new > old * 1.05:
+                    failures.append(f"REGRESSION {label} {metric}: {(new / old - 1):+.2%}")
+    return failures
 
 
 def record_command(args: argparse.Namespace, repo_root: Path) -> int:
@@ -194,6 +218,9 @@ def record_command(args: argparse.Namespace, repo_root: Path) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     out_file = out_dir / f"{args.name}.json"
 
+    if out_file.exists():
+        sys.stderr.write(f"Refusing to overwrite baseline {out_file}\n")
+        return 1
     record = collect_baseline(
         args.name,
         repo_root,
@@ -232,6 +259,13 @@ def check_command(args: argparse.Namespace, repo_root: Path) -> int:
         )
 
     regressions = compare_baselines(baseline, current)
+
+    supplemental = baseline_dir / args.baseline
+    if supplemental.is_dir():
+        candidate = (
+            Path(args.current).with_suffix("") if args.current else repo_root / "tools/benchmarks/results/current"
+        )
+        regressions.extend(compare_supplemental(supplemental, candidate))
 
     if regressions:
         sys.stderr.write("Benchmark check FAILED with regressions:\n")

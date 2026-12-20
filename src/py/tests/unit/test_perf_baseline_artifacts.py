@@ -2,13 +2,14 @@
 
 import json
 import math
+import os
 from pathlib import Path
 from typing import Final
 
 import msgspec
 import pytest
 from tools.benchmarks.adapters.base import parse_adapter_report_bytes
-from tools.benchmarks.baseline import BaselineRecord, compare_baselines
+from tools.benchmarks.baseline import BaselineRecord, compare_baselines, compare_supplemental, find_criterion_estimates
 
 REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[4]
 BASELINES_DIR: Final[Path] = REPO_ROOT / "tools" / "benchmarks" / "baselines"
@@ -118,3 +119,33 @@ def test_free_threaded_baseline_summary() -> None:
         assert isinstance(rps, (int, float)) and math.isfinite(rps) and rps > 0.0
         assert isinstance(p99_s, (int, float)) and math.isfinite(p99_s) and p99_s > 0.0
         assert entry.get("errors") == 0
+
+
+def test_missing_invalid_and_incompatible_results_fail() -> None:
+    """Reject incomplete runs even when all remaining measurements match."""
+    record = msgspec.json.decode(CORE_BASELINE_PATH.read_bytes(), type=BaselineRecord)
+    for value in (0.0, -1.0, math.inf, math.nan):
+        invalid = dict.fromkeys(record.micro_ops_per_sec, value)
+        assert compare_baselines(record, msgspec.structs.replace(record, micro_ops_per_sec=invalid))
+    assert compare_baselines(record, msgspec.structs.replace(record, import_ms={}))
+    assert compare_baselines(record, msgspec.structs.replace(record, micro_iterations=1))
+
+
+def test_stale_criterion_estimate_is_excluded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only consume estimates from the current Criterion invocation."""
+    monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
+    target = tmp_path / "src/rs/target"
+    estimate = target / "criterion/case/new/estimates.json"
+    estimate.parent.mkdir(parents=True)
+    estimate.write_text('{"median":{"point_estimate":1}}')
+    os.utime(estimate, (1, 1))
+    (target / ".criterion-start").touch()
+    assert find_criterion_estimates(tmp_path) == {}
+    estimate.touch()
+    assert find_criterion_estimates(tmp_path) == {"case": 1.0}
+
+
+def test_supplemental_reports_require_all_cases(tmp_path: Path) -> None:
+    """Include independent adapter and GIL-disabled reports in the gate."""
+    assert not compare_supplemental(SUBDIR_BASELINES_PATH, SUBDIR_BASELINES_PATH)
+    assert compare_supplemental(SUBDIR_BASELINES_PATH, tmp_path)
