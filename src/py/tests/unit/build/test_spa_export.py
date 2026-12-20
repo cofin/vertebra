@@ -1590,3 +1590,66 @@ output = "sw.js"
     assert paths == (f"/lab/{worker_rel}",)
     policy = CrossOriginIsolationPolicy(mode="require-corp", frontend_prefix="/lab", worker_paths=paths)
     assert policy.worker_paths == paths
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_static_export_batches_browser_workers_and_service_worker_into_single_bun_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Browser entry + 2 workers + 1 service worker execute in a single Bun subprocess call."""
+    _project(tmp_path, 'entry = "src/main.ts"\nprecompress = false')
+    src = tmp_path / "src"
+    (src / "alpha.worker.ts").write_text("self.onmessage = () => self.postMessage('alpha');\n", encoding="utf-8")
+    (src / "beta.worker.ts").write_text("self.onmessage = () => self.postMessage('beta');\n", encoding="utf-8")
+    (src / "sw.ts").write_text('self.addEventListener("install", () => {});\n', encoding="utf-8")
+    (src / "main.ts").write_text(
+        'globalThis.__A__ = new Worker(new URL("./alpha.worker.ts", import.meta.url), { type: "module" });\n'
+        'globalThis.__B__ = new Worker(new URL("./beta.worker.ts", import.meta.url), { type: "module" });\n',
+        encoding="utf-8",
+    )
+    config = BuildConfig(
+        entry="src/main.ts",
+        precompress=False,
+        entry_configs=(
+            BuildEntryConfig(src="src/alpha.worker.ts", target="worker"),
+            BuildEntryConfig(src="src/beta.worker.ts", target="worker", output="workers/beta.js"),
+            BuildEntryConfig(src="src/sw.ts", target="service-worker", output="sw.js"),
+        ),
+    )
+
+    bun_calls = 0
+    orig_run = subprocess.run
+
+    def _counting_run(*args: Any, **kwargs: Any) -> Any:
+        nonlocal bun_calls
+        cmd = args[0] if args else kwargs.get("args")
+        if isinstance(cmd, list) and cmd and Path(str(cmd[0])).name.startswith("bun"):
+            bun_calls += 1
+        return orig_run(*args, **kwargs)
+
+    monkeypatch.setattr("vertebra.build.spa.subprocess.run", _counting_run)
+
+    output = export_static_spa(tmp_path, config)
+    assert bun_calls == 1
+
+    manifest = decode_json((output / "manifest.json").read_bytes())
+    alpha_rel = next(path.name for path in output.glob("alpha.worker-*.js"))
+    assert manifest[alpha_rel]["target"] == "worker"
+    assert manifest["workers/beta.js"]["target"] == "worker"
+    assert manifest["sw.js"]["target"] == "service-worker"
+    main_code = next(output.glob("main-*.js")).read_text(encoding="utf-8")
+    assert alpha_rel in main_code
+    assert "workers/beta.js" in main_code
+
+    (src / "dup.worker.ts").write_text("self.onmessage = () => self.postMessage('alpha');\n", encoding="utf-8")
+    colliding_config = BuildConfig(
+        entry="src/main.ts",
+        precompress=False,
+        entry_configs=(
+            BuildEntryConfig(src="src/alpha.worker.ts", target="worker", output="same.js", hash=True),
+            BuildEntryConfig(src="src/dup.worker.ts", target="worker", output="same.js", hash=True),
+        ),
+    )
+    with pytest.raises(ValueError, match="Duplicate build entry output path"):
+        export_static_spa(tmp_path, colliding_config)

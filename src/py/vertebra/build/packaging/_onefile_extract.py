@@ -3,6 +3,7 @@
 import hashlib
 import importlib
 import io
+import os
 import pathlib
 import struct
 import sys
@@ -13,6 +14,45 @@ from pathlib import Path
 TRAILER_MAGIC: bytes = b"VTB1FILE"
 TRAILER_STRUCT: struct.Struct = struct.Struct("<8sQ32s")
 TRAILER_SIZE: int = TRAILER_STRUCT.size
+_HASH_CHUNK_SIZE: int = 65536
+
+
+def inspect_trailer_file(binary_path: Path) -> tuple[int, int, str]:
+    """Inspect and verify the 48-byte trailer by seeking to EOF and stream-hashing the payload.
+
+    Returns:
+        A tuple of (payload_size, stub_size, hex_digest).
+    """
+    with binary_path.open("rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        file_size = handle.tell()
+        if file_size < TRAILER_SIZE:
+            msg = f"Binary too small to contain VTB1FILE trailer: {file_size} bytes"
+            raise ValueError(msg)
+        handle.seek(-TRAILER_SIZE, os.SEEK_END)
+        trailer = handle.read(TRAILER_SIZE)
+        magic, payload_size, digest = TRAILER_STRUCT.unpack(trailer)
+        if magic != TRAILER_MAGIC:
+            msg = f"Invalid onefile trailer magic: {magic!r}"
+            raise ValueError(msg)
+        payload_start = file_size - TRAILER_SIZE - payload_size
+        if payload_start < 0:
+            msg = "Corrupt onefile payload length in trailer"
+            raise ValueError(msg)
+        hasher = hashlib.sha256()
+        handle.seek(payload_start)
+        remaining = payload_size
+        while remaining > 0:
+            chunk = handle.read(min(_HASH_CHUNK_SIZE, remaining))
+            if not chunk:
+                msg = "Corrupt onefile payload length in trailer"
+                raise ValueError(msg)
+            hasher.update(chunk)
+            remaining -= len(chunk)
+        if hasher.digest() != digest:
+            msg = "Onefile SHA-256 payload digest mismatch"
+            raise ValueError(msg)
+        return int(payload_size), payload_start, digest.hex()
 
 
 def inspect_trailer_bytes(payload: bytes) -> tuple[int, int, str]:
@@ -56,9 +96,10 @@ def decompress_payload(payload: bytes) -> bytes:
 
 def extract_payload_archive(binary_path: Path, cache_root: Path) -> Path:
     """Verify trailer and extract archive to cache_root."""
-    raw = binary_path.read_bytes()
-    payload_size, stub_size, _ = inspect_trailer_bytes(raw)
-    payload = raw[stub_size : stub_size + payload_size]
+    payload_size, stub_size, _ = inspect_trailer_file(binary_path)
+    with binary_path.open("rb") as handle:
+        handle.seek(stub_size)
+        payload = handle.read(payload_size)
     tar_bytes = decompress_payload(payload)
 
     dest_root = cache_root.resolve()

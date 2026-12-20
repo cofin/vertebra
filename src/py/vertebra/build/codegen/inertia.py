@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 import msgspec
 
-from vertebra.build.codegen._emitter import allocate_safe_ts_identifier
+from vertebra.build.codegen._emitter import allocate_safe_ts_identifier, format_ts_property_key, unwrap_annotated
 from vertebra.build.codegen._extractor import TypeExtractor
 from vertebra.build.codegen._ir import (
     AnnotatedType,
@@ -181,9 +181,8 @@ def render_page_props_ts(
     lines.append("export interface SharedProps {")
     for prop_name in sorted(shared_fields):
         ts_type, is_optional = shared_fields[prop_name]
-        key = prop_name if prop_name.isidentifier() else encode_json(prop_name)
         opt_mark = "?" if is_optional else ""
-        lines.append(f"  readonly {key}{opt_mark}: {ts_type};")
+        lines.append(f"  readonly {format_ts_property_key(prop_name)}{opt_mark}: {ts_type};")
     lines.append("  readonly [key: string]: unknown;")
     lines.append("}")
     lines.append("")
@@ -349,7 +348,7 @@ def _type_node_to_props_type(
     fallback_type: Literal["unknown", "any"],
 ) -> tuple[str, bool, tuple[tuple[str, str], ...]]:
     """Convert a return ``TypeNode`` into ``(ts_type, wrap_with_content, named_types)``."""
-    unwrapped = _unwrap_annotated(node)
+    unwrapped = unwrap_annotated(node)
     if isinstance(unwrapped, UnknownType):
         return f"Record<string, {fallback_type}>", False, ()
     if isinstance(unwrapped, PrimitiveType) and unwrapped.kind == "null":
@@ -393,9 +392,8 @@ def _render_object_body(
     for field_name in sorted(node.fields):
         field_type = node.fields[field_name]
         optional = "?" if field_name in node.optional_fields else ""
-        key = field_name if field_name.isidentifier() else encode_json(field_name)
         rendered_field = _render_inline_ts(field_type, fallback_type=fallback_type, recursive_map=recursive_map)
-        parts.append(f"readonly {key}{optional}: {rendered_field};")
+        parts.append(f"readonly {format_ts_property_key(field_name)}{optional}: {rendered_field};")
     parts.append("}")
     return " ".join(parts)
 
@@ -446,14 +444,6 @@ def _render_inline_ts(
             return rec_map[node.name]
         return _render_object_body(node, fallback_type=fallback_type, recursive_map=rec_map)
     return fallback_type
-
-
-def _unwrap_annotated(node: TypeNode) -> TypeNode:
-    """Strip outer ``AnnotatedType`` wrappers from ``node``."""
-    cursor = node
-    while isinstance(cursor, AnnotatedType):
-        cursor = cursor.base
-    return cursor
 
 
 def _resolve_inertia_config(app: Any) -> InertiaConfig | None:
@@ -587,10 +577,8 @@ def _infer_value_ts_type(
             return f"Record<string, {fallback_type}>"
         parts = ["{"]
         for k in sorted(value, key=str):
-            k_str = str(k)
-            key_repr = k_str if k_str.isidentifier() else encode_json(k_str)
             val_ts = _infer_value_ts_type(value[k], extractor=extractor, fallback_type=fallback_type)
-            parts.append(f"readonly {key_repr}: {val_ts};")
+            parts.append(f"readonly {format_ts_property_key(str(k))}: {val_ts};")
         parts.append("}")
         return " ".join(parts)
     node = extractor.from_hint(type(value))

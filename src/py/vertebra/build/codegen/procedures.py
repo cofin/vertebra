@@ -11,7 +11,7 @@ from typing import Any, ClassVar, Self, cast, overload
 
 import msgspec
 
-from vertebra.build.codegen._emitter import SchemaEmitter
+from vertebra.build.codegen._emitter import SchemaEmitter, format_ts_property_key, unwrap_annotated
 from vertebra.build.codegen._extractor import TypeExtractor
 from vertebra.build.codegen._ir import (
     AnnotatedType,
@@ -268,7 +268,7 @@ def procedure[**P, R](
         is_async_gen = inspect.isasyncgenfunction(fn)
         is_async = inspect.iscoroutinefunction(fn) or is_async_gen
         return_node = _resolve_procedure_return_node(fn, return_node, extractor)
-        is_stream = is_async_gen or isinstance(_unwrap_annotated_node(return_node), StreamType)
+        is_stream = is_async_gen or isinstance(unwrap_annotated(return_node), StreamType)
         info = ProcedureInfo(
             name=proc_name,
             func=fn,
@@ -355,9 +355,8 @@ class ProcedureClientGenerator(SchemaEmitter):
             param_entries: list[str] = []
             for param in proc.params.values():
                 wire_name = param.resolution.external_name or param.name
-                key_repr = wire_name if wire_name.isidentifier() else encode_json(wire_name)
                 opt = "?" if param.optional else ""
-                param_entries.append(f"{key_repr}{opt}: {self._type_ref(param.type_node)}")
+                param_entries.append(f"{format_ts_property_key(wire_name)}{opt}: {self._type_ref(param.type_node)}")
             params_sig = f"{{ {'; '.join(param_entries)} }}" if param_entries else "Record<string, never>"
             all_optional = not param_entries or all(param.optional for param in proc.params.values())
             param_arg = f"params?: {params_sig}" if all_optional else f"params: {params_sig}"
@@ -383,7 +382,7 @@ class ProcedureClientGenerator(SchemaEmitter):
         return "\n\n".join(blocks).strip() + "\n"
 
     def _return_ts_type(self, proc: ProcedureInfo) -> str:
-        unwrapped = _unwrap_annotated_node(proc.return_type)
+        unwrapped = unwrap_annotated(proc.return_type)
         if isinstance(unwrapped, StreamType):
             return f"AsyncIterable<{self._type_ref(unwrapped.item)}>"
         if proc.is_stream:
@@ -395,13 +394,6 @@ class ProcedureClientGenerator(SchemaEmitter):
 
     def _type_ref(self, node: TypeNode) -> str:
         return self._ts_gen._type_ref(node)
-
-
-def _unwrap_annotated_node(node: TypeNode) -> TypeNode:
-    cursor = node
-    while isinstance(cursor, AnnotatedType):
-        cursor = cursor.base
-    return cursor
 
 
 _STREAM_RETURN_ORIGINS: frozenset[Any] = frozenset(
@@ -422,7 +414,7 @@ def _resolve_procedure_return_node(
     extractor: TypeExtractor,
 ) -> TypeNode:
     """Resolve ``AsyncIterator``/``AsyncIterable``/``AsyncGenerator`` return hints into ``StreamType``."""
-    if isinstance(_unwrap_annotated_node(extracted), StreamType):
+    if isinstance(unwrap_annotated(extracted), StreamType):
         return extracted
     try:
         hints = typing.get_type_hints(fn, include_extras=True)
@@ -535,9 +527,7 @@ def _canonical_procedure_dict(proc: ProcedureInfo) -> dict[str, Any]:
         for p in proc.params.values()
     ]
     stream_kind = (
-        "server_stream"
-        if (proc.is_stream or isinstance(_unwrap_annotated_node(proc.return_type), StreamType))
-        else "unary"
+        "server_stream" if (proc.is_stream or isinstance(unwrap_annotated(proc.return_type), StreamType)) else "unary"
     )
     return {
         "name": proc.name,
