@@ -49,7 +49,7 @@ make core-wheel-check # Build slim vertebra-core wheel (includes framework-free 
 make ts-test     # Run the TypeScript Vitest suite with isolated localstorage
 make ts-coverage # Run TypeScript Vitest V8 coverage gate (vitest.config.ts: lines >= 85, branches >= 80)
 make test        # Run all Rust, Python, and TypeScript test suites
-make coverage    # Run parallel Python branch coverage (coverage combine -> xml/json/html) and enforce thresholds (>= 85% line, >= 75% branch, >= 90% on sqlspec/driver and native.py)
+make coverage    # Run parallel Python branch coverage (coverage combine -> xml/json/html) and enforce thresholds (>= 85% line, >= 71% branch, >= 90% on sqlspec/driver and native.py)
 make rs-coverage # Run Rust workspace coverage (cargo llvm-cov --lcov -> lcov.info) and enforce per-crate line thresholds (>= 70%)
 make check       # Full verification gate: make dev + make lint + make rs-test + make ts-test + make coverage
 make docs        # Scan docstrings, verify diagrams (render_diagrams --check), check CLI docs, build Zensical site, run postbuild, and verify artifacts

@@ -5,7 +5,7 @@ import gc
 import importlib
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
 from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,7 +16,7 @@ import msgspec
 import pydantic
 import pytest
 from sqlspec import SQLResult
-from sqlspec.core import SQL, ParameterStyle, ParameterStyleConfig, StatementConfig
+from sqlspec.core import SQL, ParameterStyle, ParameterStyleConfig, StatementConfig, StatementStack
 from sqlspec.driver import (
     AsyncDriverAdapterBase,
     ExecutionResult,
@@ -37,6 +37,7 @@ from sqlspec.exceptions import (
     OperationalError,
     OperationCancelledError,
     PermissionDeniedError,
+    QueryTimeoutError,
     SerializationConflictError,
     SQLParsingError,
     UniqueViolationError,
@@ -175,8 +176,15 @@ from vertebra.extensions.sqlspec.driver import (
     LazyStoreAttr,
     SyncAdapterConfig,
     _AdapterAsyncConnectionContext,
+    _AdapterAsyncSessionContext,
     _AdapterLifecycleMixin,
     _AdapterSyncConnectionContext,
+    _AdapterSyncSessionContext,
+    _arrow_cursor_to_pyarrow,
+    _build_companion_index,
+    _DriverAsyncRowSource,
+    _DriverSyncRowSource,
+    _FallbackCompanionIndex,
     native_statement_config,
 )
 from vertebra.typing import (
@@ -2330,3 +2338,811 @@ async def test_nested_integer_limits_in_msgpack_projection(mode: Literal["sync",
                 await settle(mode, driver.execute(sql, key, return_format="msgpack_bytes"))
     finally:
         await settle(mode, driver.close())
+
+
+async def test_connection_context_tenant_lease_acquire_release_and_errors(mode: Literal["sync", "async"]) -> None:
+    """Connection contexts acquire/release tenant leases and surface acquire/release errors."""
+    events: list[str] = []
+
+    class _TenantLease:
+        def __init__(self, *, fail_acquire: bool = False, fail_release: bool = False) -> None:
+            self._fail_acquire = fail_acquire
+            self._fail_release = fail_release
+
+        def acquire(self) -> Any:
+            events.append("acquire")
+            if self._fail_acquire:
+                raise RuntimeError("lease acquire failed")
+            if mode == "async":
+
+                async def _acq() -> object:
+                    return object()
+
+                return _acq()
+            return object()
+
+        def release(self, **kwargs: Any) -> Any:
+            events.append(f"release:{kwargs['exc_type'] is not None}")
+            if self._fail_release:
+                if mode == "async":
+
+                    async def _fail() -> None:
+                        raise RuntimeError("lease release failed")
+
+                    return _fail()
+                raise RuntimeError("lease release failed")
+            if mode == "async":
+
+                async def _ok() -> None:
+                    return None
+
+                return _ok()
+            return None
+
+    class _LeaseConfig:
+        connection_instance: Any = None
+        share_pool: bool = False
+        driver_features: dict[str, Any] = {}
+
+        def __init__(self, lease: _TenantLease) -> None:
+            self._lease = lease
+            self._initialized_conns = InitializedConnections()
+
+        def _create_tenant_lease(self) -> _TenantLease:
+            return self._lease
+
+    ctx_cls: Any = _AdapterSyncConnectionContext if mode == "sync" else _AdapterAsyncConnectionContext
+
+    ok_ctx = ctx_cls(_LeaseConfig(_TenantLease()))
+    async with enter_context(mode, ok_ctx) as conn:
+        assert conn is not None
+    assert events == ["acquire", "release:False"]
+
+    fail_acq_ctx = ctx_cls(_LeaseConfig(_TenantLease(fail_acquire=True)))
+    with pytest.raises(RuntimeError, match="lease acquire failed"):
+        async with enter_context(mode, fail_acq_ctx):
+            pass
+    assert fail_acq_ctx._tenant_lease is None
+
+    fail_rel_ctx = ctx_cls(_LeaseConfig(_TenantLease(fail_release=True)))
+    with pytest.raises(RuntimeError, match="lease release failed"):
+        async with enter_context(mode, fail_rel_ctx):
+            pass
+
+
+async def test_connection_context_pool_lease_and_exit_error(mode: Literal["sync", "async"]) -> None:
+    """Connection contexts support pools exposing lease() and propagate context exit failures."""
+    released: list[bool] = []
+
+    class _LeaseCM:
+        def __init__(self, *, fail_exit: bool = False) -> None:
+            self._fail_exit = fail_exit
+
+        def __enter__(self) -> str:
+            return "leased-conn"
+
+        def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+            released.append(exc_type is not None)
+            if self._fail_exit:
+                raise RuntimeError("ctx exit failed")
+
+        async def __aenter__(self) -> str:
+            return "leased-conn"
+
+        async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+            released.append(exc_type is not None)
+            if self._fail_exit:
+                raise RuntimeError("ctx exit failed")
+
+    class _LeasePool:
+        def __init__(self, *, fail_exit: bool = False) -> None:
+            self._fail_exit = fail_exit
+
+        def lease(self) -> _LeaseCM:
+            return _LeaseCM(fail_exit=self._fail_exit)
+
+    class _PoolConfig:
+        connection_instance: Any = None
+        share_pool: bool = True
+        driver_features: dict[str, Any] = {}
+
+        def __init__(self, pool: _LeasePool) -> None:
+            self._pool = pool
+            self._initialized_conns = InitializedConnections()
+
+        def _create_tenant_lease(self) -> None:
+            return None
+
+        def provide_pool(self) -> Any:
+            if mode == "async":
+
+                async def _provide() -> _LeasePool:
+                    return self._pool
+
+                return _provide()
+            return self._pool
+
+    ctx_cls: Any = _AdapterSyncConnectionContext if mode == "sync" else _AdapterAsyncConnectionContext
+
+    async with enter_context(mode, ctx_cls(_PoolConfig(_LeasePool()))) as conn:
+        assert conn == "leased-conn"
+    assert released == [False]
+
+    with pytest.raises(RuntimeError, match="ctx exit failed"):
+        async with enter_context(mode, ctx_cls(_PoolConfig(_LeasePool(fail_exit=True)))):
+            pass
+
+
+async def test_connection_context_on_acquire_replacement_and_callable_in_transaction(
+    mode: Literal["sync", "async"],
+) -> None:
+    """on_connection_create can replace the connection and callable in_transaction triggers rollback."""
+    rolled_back: list[bool] = []
+
+    class _CallableTxConn:
+        def in_transaction(self) -> bool:
+            return True
+
+        def rollback(self) -> Any:
+            rolled_back.append(True)
+            if mode == "async":
+
+                async def _rb() -> None:
+                    return None
+
+                return _rb()
+            return None
+
+    replacement = _CallableTxConn()
+
+    def _sync_hook(_conn: Any) -> _CallableTxConn:
+        return replacement
+
+    async def _async_hook(_conn: Any) -> _CallableTxConn:
+        return replacement
+
+    class _HookConfig:
+        connection_instance: Any = None
+        share_pool: bool = False
+
+        def __init__(self) -> None:
+            self.driver_features: dict[str, Any] = {
+                "on_connection_create": _sync_hook if mode == "sync" else _async_hook
+            }
+            self._initialized_conns = InitializedConnections()
+
+        def _create_tenant_lease(self) -> None:
+            return None
+
+        def provide_pool(self) -> Any:
+            raw = object()
+            if mode == "async":
+
+                async def _provide() -> object:
+                    return raw
+
+                return _provide()
+            return raw
+
+    ctx_cls: Any = _AdapterSyncConnectionContext if mode == "sync" else _AdapterAsyncConnectionContext
+    with pytest.raises(ValueError, match="body boom"):
+        async with enter_context(mode, ctx_cls(_HookConfig())) as conn:
+            assert conn is replacement
+            raise ValueError("body boom")
+    assert rolled_back == [True]
+
+
+async def test_connection_context_enter_failure_cleanup_unshared_and_close_errors(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Enter failure closes unshared connections, clears connection_instance, and attaches cleanup notes."""
+    closed: list[str] = []
+
+    class _UnsharedConn:
+        in_transaction: bool = True
+
+        def __init__(self, *, fail_rollback: bool = False, fail_close: bool = False) -> None:
+            self._fail_rollback = fail_rollback
+            self._fail_close = fail_close
+
+        def rollback(self) -> Any:
+            if self._fail_rollback:
+                if mode == "async":
+
+                    async def _rb_fail() -> None:
+                        raise RuntimeError("rollback boom")
+
+                    return _rb_fail()
+                raise RuntimeError("rollback boom")
+            if mode == "async":
+
+                async def _rb_ok() -> None:
+                    return None
+
+                return _rb_ok()
+            return None
+
+        def close(self) -> Any:
+            closed.append("closed")
+            if self._fail_close:
+                if mode == "async":
+
+                    async def _close_fail() -> None:
+                        raise RuntimeError("close boom")
+
+                    return _close_fail()
+                raise RuntimeError("close boom")
+            if mode == "async":
+
+                async def _close_ok() -> None:
+                    return None
+
+                return _close_ok()
+            return None
+
+    def _failing_hook(_conn: Any) -> Any:
+        raise ValueError("hook boom")
+
+    class _UnsharedConfig:
+        share_pool: bool = False
+
+        def __init__(self, conn: _UnsharedConn) -> None:
+            self._conn = conn
+            self.connection_instance: Any = None
+            self.driver_features: dict[str, Any] = {"on_connection_create": _failing_hook}
+            self._initialized_conns = InitializedConnections()
+
+        def _create_tenant_lease(self) -> None:
+            return None
+
+        def provide_pool(self) -> Any:
+            self.connection_instance = self._conn
+            if mode == "async":
+
+                async def _provide() -> _UnsharedConn:
+                    return self._conn
+
+                return _provide()
+            return self._conn
+
+    ctx_cls: Any = _AdapterSyncConnectionContext if mode == "sync" else _AdapterAsyncConnectionContext
+
+    cfg_ok = _UnsharedConfig(_UnsharedConn())
+    with pytest.raises(ValueError, match="hook boom"):
+        async with enter_context(mode, ctx_cls(cfg_ok)):
+            pass
+    assert closed == ["closed"]
+    assert cfg_ok.connection_instance is None
+
+    cfg_err = _UnsharedConfig(_UnsharedConn(fail_rollback=True, fail_close=True))
+    with pytest.raises(ValueError, match="hook boom") as exc_info:
+        async with enter_context(mode, ctx_cls(cfg_err)):
+            pass
+    notes = getattr(exc_info.value, "__notes__", [])
+    assert any("close failed" in note for note in notes)
+    assert cfg_err.connection_instance is None
+
+
+async def test_session_context_enter_cleanup_stream_close_and_conn_exit_errors(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Session contexts attach enter-cleanup notes and propagate stream-close and connection-exit errors."""
+
+    class _FailingConnCtx:
+        _tenant_lease: Any = None
+        _conn_ctx: Any = None
+        _acquired_pool: Any = None
+
+        def __init__(self, config: Any, *args: Any, **kwargs: Any) -> None:
+            self._config = config
+
+        def __enter__(self) -> object:
+            return object()
+
+        def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+            if self._config.fail_conn_exit:
+                raise RuntimeError("conn exit boom")
+
+        async def __aenter__(self) -> object:
+            return object()
+
+        async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+            if self._config.fail_conn_exit:
+                raise RuntimeError("conn exit boom")
+
+    class _DummyDriver:
+        in_transaction: bool = False
+
+        def __init__(
+            self,
+            conn: Any,
+            *,
+            fail_streams: bool = False,
+            fail_mark_closed: bool = False,
+            **kwargs: Any,
+        ) -> None:
+            self.connection = conn
+            self._fail_streams = fail_streams
+            self._fail_mark_closed = fail_mark_closed
+            self.closed = False
+
+        def _close_open_streams(self, *, error: bool = False) -> Any:
+            if self._fail_streams:
+                if mode == "async":
+
+                    async def _fail() -> None:
+                        raise RuntimeError("stream close boom")
+
+                    return _fail()
+                raise RuntimeError("stream close boom")
+            return None
+
+        def _mark_closed(self) -> None:
+            self.closed = True
+            if self._fail_mark_closed:
+                raise RuntimeError("mark closed boom")
+
+    class _SessionConfig:
+        statement_config: Any = None
+        driver_features: dict[str, Any] = {}
+        share_pool: bool = False
+        _pool_is_shared: bool = False
+
+        def __init__(
+            self,
+            *,
+            fail_prepare: bool = False,
+            fail_streams: bool = False,
+            fail_conn_exit: bool = False,
+            fail_mark_closed: bool = False,
+        ) -> None:
+            self.fail_prepare = fail_prepare
+            self.fail_streams = fail_streams
+            self.fail_conn_exit = fail_conn_exit
+            self.fail_mark_closed = fail_mark_closed
+
+        def driver_type(self, conn: Any, **kwargs: Any) -> _DummyDriver:
+            return _DummyDriver(
+                conn,
+                fail_streams=self.fail_streams,
+                fail_mark_closed=self.fail_mark_closed,
+                **kwargs,
+            )
+
+        def _prepare_driver(self, driver: _DummyDriver) -> _DummyDriver:
+            if self.fail_prepare:
+                raise ValueError("prepare boom")
+            return driver
+
+    class _SyncTestSessionCtx(_AdapterSyncSessionContext[Any]):
+        _connection_context_type = cast("type[_AdapterSyncConnectionContext[Any]]", _FailingConnCtx)
+
+    class _AsyncTestSessionCtx(_AdapterAsyncSessionContext[Any]):
+        _connection_context_type = cast("type[_AdapterAsyncConnectionContext[Any]]", _FailingConnCtx)
+
+    session_ctx_cls: Any = _SyncTestSessionCtx if mode == "sync" else _AsyncTestSessionCtx
+
+    with pytest.raises(ValueError, match="prepare boom") as exc_info:
+        async with enter_context(
+            mode,
+            session_ctx_cls(_SessionConfig(fail_prepare=True, fail_conn_exit=True, fail_mark_closed=True)),
+        ):
+            pass
+    assert any("enter cleanup failed" in note for note in getattr(exc_info.value, "__notes__", []))
+
+    with pytest.raises(RuntimeError, match="stream close boom"):
+        async with enter_context(mode, session_ctx_cls(_SessionConfig(fail_streams=True))):
+            pass
+
+    with pytest.raises(RuntimeError, match="conn exit boom"):
+        async with enter_context(mode, session_ctx_cls(_SessionConfig(fail_conn_exit=True))):
+            pass
+
+
+def test_resolve_native_driver_config_url_broker_and_missing_cls() -> None:
+    """_resolve_adapter_driver_config handles build_connection_config, from_url, dsn fallback, broker, and TypeError."""
+
+    class _BrokerStruct(msgspec.Struct):
+        dsn: str = ""
+        pool_size: int = 4
+        broker: str | None = None
+
+        @classmethod
+        def from_url(cls, url: str) -> "_BrokerStruct":
+            return cls(dsn=f"parsed:{url}")
+
+    class _DsnOnlyStruct(msgspec.Struct):
+        dsn: str = ""
+        broker: str | None = None
+
+    class _BuildAdapter:
+        _config_cls = _BrokerStruct
+
+        @staticmethod
+        def build_connection_config(url: str | None, _unused: Any, extra: dict[str, Any]) -> _BrokerStruct:
+            return _BrokerStruct(dsn=url or str(extra.get("dsn", "")), **extra)
+
+    resolved_url = _AdapterLifecycleMixin._resolve_adapter_driver_config(
+        _BuildAdapter(),
+        "postgres://db/app",
+        connection_config=None,
+        broker="broker-a",
+        kwargs={"pool_size": 8},
+    )
+    assert resolved_url == _BrokerStruct(dsn="postgres://db/app", pool_size=8, broker="broker-a")
+
+    resolved_no_url = _AdapterLifecycleMixin._resolve_adapter_driver_config(
+        _BuildAdapter(),
+        None,
+        connection_config={"dsn": "postgres://db/other"},
+        broker="broker-b",
+        kwargs={},
+    )
+    assert resolved_no_url == _BrokerStruct(dsn="postgres://db/other", broker="broker-b")
+
+    class _FromUrlAdapter:
+        _config_cls = _BrokerStruct
+
+    resolved_str = _AdapterLifecycleMixin._resolve_adapter_driver_config(
+        _FromUrlAdapter(),
+        "sqlite:///tmp/a.db",
+        connection_config=None,
+        broker="broker-c",
+        kwargs={},
+    )
+    assert resolved_str == _BrokerStruct(dsn="sqlite:///tmp/a.db", broker="broker-c")
+
+    resolved_from_url = _AdapterLifecycleMixin._resolve_adapter_driver_config(
+        _FromUrlAdapter(),
+        None,
+        connection_config={"url": "postgres://host/db"},
+        broker="broker-d",
+        kwargs={"pool_size": 12},
+    )
+    assert resolved_from_url == _BrokerStruct(dsn="parsed:postgres://host/db", pool_size=12, broker="broker-d")
+
+    class _DsnOnlyAdapter:
+        _config_cls = _DsnOnlyStruct
+
+    resolved_dsn = _AdapterLifecycleMixin._resolve_adapter_driver_config(
+        _DsnOnlyAdapter(),
+        None,
+        connection_config={"url": "postgres://host/dsn-only"},
+        broker=None,
+        kwargs={},
+    )
+    assert resolved_dsn == _DsnOnlyStruct(dsn="postgres://host/dsn-only")
+
+    class _MissingConfigAdapter:
+        pass
+
+    with pytest.raises(TypeError, match="must define _config_cls or build_connection_config"):
+        _AdapterLifecycleMixin._resolve_adapter_driver_config(
+            _MissingConfigAdapter(),
+            None,
+            connection_config=None,
+            broker=None,
+            kwargs={},
+        )
+
+
+def test_derive_adapter_pool_feature_overrides_broker_and_dsn_fallback() -> None:
+    """_derive_adapter_pool merges driver_features_overrides, propagates broker, and preserves dsn/url on non-structs."""
+
+    class _BrokerCfg(msgspec.Struct):
+        dsn: str = "sqlite:///:memory:"
+        broker: str | None = None
+
+    class _StructAdapter:
+        def __init__(
+            self,
+            driver_config: Any = None,
+            *,
+            connection_config: dict[str, Any] | None = None,
+            bind_key: str = "default",
+            broker: Any = None,
+            share_pool: bool = False,
+            arrow_threshold_rows: int = 1000,
+            statement_config: Any = None,
+            migration_config: Any = None,
+            driver_features: dict[str, Any] | None = None,
+            extension_config: dict[str, Any] | None = None,
+            observability_config: Any = None,
+            **extra: Any,
+        ) -> None:
+            self.driver_config = driver_config
+            self.connection_config = dict(connection_config or {})
+            self.bind_key = bind_key
+            self.broker = broker
+            self.share_pool = share_pool
+            self.arrow_threshold_rows = arrow_threshold_rows
+            self.statement_config = statement_config
+            self.migration_config = migration_config
+            self.driver_features = dict(driver_features or {})
+            self.extension_config = dict(extension_config or {})
+            self.observability_config = observability_config
+            self.extra = extra
+
+    base = _StructAdapter(_BrokerCfg(), driver_features={"existing": True})
+    derived = _AdapterLifecycleMixin._derive_adapter_pool(
+        base,
+        {
+            "broker": "new-broker",
+            "driver_features_overrides": {"added": 1},
+        },
+    )
+    assert derived.driver_config == _BrokerCfg(dsn="sqlite:///:memory:", broker="new-broker")
+    assert derived.driver_features == {"existing": True, "added": 1}
+
+    class _DsnHolder:
+        __struct_fields__ = ("dsn",)
+        dsn = "postgres://fallback/db"
+
+    class _UrlHolder:
+        __struct_fields__ = ("url",)
+        url = "https://fallback/db"
+
+    derived_dsn = _AdapterLifecycleMixin._derive_adapter_pool(_StructAdapter(_DsnHolder()), {})
+    assert derived_dsn.extra["dsn"] == "postgres://fallback/db"
+
+    derived_url = _AdapterLifecycleMixin._derive_adapter_pool(_StructAdapter(_UrlHolder()), {})
+    assert derived_url.extra["url"] == "https://fallback/db"
+
+
+async def test_async_adapter_config_acquire_pool_sync_and_companion_index(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """AsyncAdapterConfig._acquire_pool_sync caches shared pools with finalizers and _build_companion_index falls back."""
+    db_path = str(tmp_path / "shared_pool.db")
+    cfg = SQLiteAsyncConfig(SQLiteConfig(db_path), share_pool=True)
+    try:
+        pool_a = cfg._acquire_pool_sync()
+        pool_b = cfg._acquire_pool_sync()
+        assert pool_a is pool_b
+        assert cfg._pool_finalizer is not None
+        cfg.connection_instance = None
+        pool_c = cfg._acquire_pool_sync()
+        assert pool_c is not None
+        if pool_c is not pool_a:
+            await pool_a.close()
+    finally:
+        await cfg.close_pool()
+
+    monkeypatch.setitem(sys.modules, "sqlspec.extensions.litestar.store", None)
+    idx = _build_companion_index(name="idx_sessions", table="sessions", schema="public", ddl="CREATE INDEX ...")
+    assert isinstance(idx, _FallbackCompanionIndex)
+    assert idx.name == "idx_sessions"
+    assert idx.table == "sessions"
+
+
+async def test_driver_savepoints_close_idempotent_collect_rows_and_execute_stack_validation(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Drivers delegate native savepoints, guard double close, handle None cursor descriptions, and validate stacks."""
+    calls: list[tuple[str, str]] = []
+
+    class _SavepointNative:
+        def __init__(self) -> None:
+            self.close_count = 0
+
+        def create_savepoint(self, name: str) -> Any:
+            calls.append(("create", name))
+            if mode == "async":
+
+                async def _fn() -> None:
+                    return None
+
+                return _fn()
+            return None
+
+        def release_savepoint(self, name: str) -> Any:
+            calls.append(("release", name))
+            if mode == "async":
+
+                async def _fn() -> None:
+                    return None
+
+                return _fn()
+            return None
+
+        def rollback_to_savepoint(self, name: str) -> Any:
+            calls.append(("rollback", name))
+            if mode == "async":
+
+                async def _fn() -> None:
+                    return None
+
+                return _fn()
+            return None
+
+        def close(self) -> Any:
+            self.close_count += 1
+            if mode == "async":
+
+                async def _fn() -> None:
+                    return None
+
+                return _fn()
+            return None
+
+    class _NullDescCursor:
+        description = None
+
+    native = _SavepointNative()
+    driver: Any = SampleSyncAdapter(native) if mode == "sync" else SampleAsyncAdapter(native)
+
+    await settle(mode, driver.create_savepoint("sp_one"))
+    await settle(mode, driver.rollback_to_savepoint("sp_one"))
+    await settle(mode, driver.release_savepoint("sp_one"))
+    assert calls == [("create", "sp_one"), ("rollback", "sp_one"), ("release", "sp_one")]
+
+    assert driver.collect_rows(_NullDescCursor(), []) == ([], [], 0)
+
+    with pytest.raises(TypeError, match="StatementStack"):
+        await settle(mode, driver.execute_stack(cast("Any", "not-a-stack")))
+    with pytest.raises(ValueError, match="empty StatementStack"):
+        await settle(mode, driver.execute_stack(StatementStack()))
+
+    await settle(mode, driver.close())
+    await settle(mode, driver.close())
+    assert native.close_count == 1
+
+
+async def test_driver_stream_arrow_batches_and_row_sources(mode: Literal["sync", "async"]) -> None:
+    """stream_arrow_batches falls back to select_to_arrow and row sources handle unstarted, list, and iterable batches."""
+    import pyarrow as pa
+
+    sample_table = pa.table({"x": [1, 2]})
+
+    class _ArrowRes:
+        def __init__(self, data: Any) -> None:
+            self.data = data
+
+    class _SyncFallbackDriver(SampleSyncAdapter):
+        def __init__(self, payload: Any) -> None:
+            super().__init__(object())
+            self._payload = payload
+
+        def select_to_arrow(self, *args: Any, **kwargs: Any) -> Any:
+            return _ArrowRes(self._payload)
+
+    class _AsyncFallbackDriver(SampleAsyncAdapter):
+        def __init__(self, payload: Any) -> None:
+            super().__init__(object())
+            self._payload = payload
+
+        async def select_to_arrow(self, *args: Any, **kwargs: Any) -> Any:
+            return _ArrowRes(self._payload)
+
+    if mode == "sync":
+        table_batches = list(_SyncFallbackDriver(sample_table).stream_arrow_batches("SELECT 1", batch_size=1))
+        assert len(table_batches) == 2
+        assert all(isinstance(batch, pa.RecordBatch) for batch in table_batches)
+        raw_batches = list(_SyncFallbackDriver([{"x": 1}]).stream_arrow_batches("SELECT 1", batch_size=1))
+        assert raw_batches == [[{"x": 1}]]
+    else:
+        table_batches = [
+            batch async for batch in _AsyncFallbackDriver(sample_table).stream_arrow_batches("SELECT 1", batch_size=1)
+        ]
+        assert len(table_batches) == 2
+        assert all(isinstance(batch, pa.RecordBatch) for batch in table_batches)
+        raw_batches = [
+            batch async for batch in _AsyncFallbackDriver([{"x": 1}]).stream_arrow_batches("SELECT 1", batch_size=1)
+        ]
+        assert raw_batches == [[{"x": 1}]]
+
+    class _ListAndTupleDriver:
+        def stream_arrow_batches(self, sql: str, params: Any, *, batch_size: int) -> Any:
+            if mode == "sync":
+
+                def _gen() -> Iterator[Any]:
+                    yield [{"id": 1}]
+                    yield ({"id": 2},)
+
+                return _gen()
+
+            async def _agen() -> AsyncIterator[Any]:
+                yield [{"id": 1}]
+                yield ({"id": 2},)
+
+            return _agen()
+
+    if mode == "sync":
+        sync_src = _DriverSyncRowSource(_ListAndTupleDriver(), "SELECT 1", None, 2)
+        assert sync_src.fetch_chunk() == []
+        sync_src.start()
+        assert sync_src.fetch_chunk() == [{"id": 1}]
+        assert sync_src.fetch_chunk() == [{"id": 2}]
+        assert sync_src.fetch_chunk() == []
+        sync_src.close()
+    else:
+        async_src = _DriverAsyncRowSource(_ListAndTupleDriver(), "SELECT 1", None, 2)
+        assert await async_src.fetch_chunk() == []
+        await async_src.start()
+        assert await async_src.fetch_chunk() == [{"id": 1}]
+        assert await async_src.fetch_chunk() == [{"id": 2}]
+        assert await async_src.fetch_chunk() == []
+        await async_src.close()
+
+
+def test_driver_exception_mapping_and_arrow_helpers() -> None:
+    """Native exception mapping, StatementConfig merge, and Arrow coercion helpers cover all fallback branches."""
+    import pyarrow as pa
+
+    class _CodedGcpError(GoogleCloudError):
+        code: Any
+
+        def __init__(self, message: str, code: str) -> None:
+            super().__init__(message)
+            self.code = code
+
+    assert BaseSyncDriver._map_native_database_exception(OperationalError("already mapped")) is None
+    assert isinstance(
+        BaseSyncDriver._map_native_database_exception(NativeIntegrityError("generic integrity error")),
+        IntegrityError,
+    )
+    assert isinstance(
+        BaseSyncDriver._map_native_database_exception(NativeOperationalError("connection refused")),
+        DatabaseConnectionError,
+    )
+    assert isinstance(
+        BaseSyncDriver._map_native_database_exception(_CodedGcpError("row conflict", "ALREADY_EXISTS")),
+        UniqueViolationError,
+    )
+    assert isinstance(
+        BaseSyncDriver._map_native_database_exception(_CodedGcpError("rpc slow", "DEADLINE_EXCEEDED")),
+        QueryTimeoutError,
+    )
+    assert isinstance(
+        BaseSyncDriver._map_native_database_exception(_CodedGcpError("iam reject", "PERMISSION_DENIED")),
+        PermissionDeniedError,
+    )
+    assert isinstance(
+        BaseSyncDriver._map_native_database_exception(_CodedGcpError("tx retry", "ABORTED")),
+        SerializationConflictError,
+    )
+    assert isinstance(
+        BaseSyncDriver._map_native_database_exception(_CodedGcpError("rpc stopped", "CANCELLED")),
+        OperationCancelledError,
+    )
+    assert BaseSyncDriver._map_native_database_exception(RuntimeError("unexpected")) is None
+
+    base_cfg = StatementConfig(dialect="sqlite")
+    override_cfg = StatementConfig(dialect="postgres")
+    assert BaseSyncDriver._merge_statement_config(base_cfg, override_cfg) is override_cfg
+    assert BaseSyncDriver._merge_statement_config(base_cfg) is base_cfg
+
+    table = pa.table({"id": [1, 2, 3]})
+    reader = pa.RecordBatchReader.from_batches(table.schema, table.to_batches())
+    coerced, count = BaseSyncDriver._coerce_arrow_payload(
+        reader, return_format="unknown_format", batch_size=None, arrow_schema=None
+    )
+    assert isinstance(coerced, pa.Table)
+    assert count == 3
+    assert BaseSyncDriver._table_row_count([1, 2]) == 2
+    assert BaseSyncDriver._table_row_count(object()) == 0
+
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, table.schema) as writer:
+        writer.write_table(table)
+    ipc_bytes: bytes = bytes(sink.getvalue().to_pybytes())
+
+    class _IpcCursor:
+        def to_arrow_ipc(self) -> bytes:
+            return ipc_bytes
+
+    ipc_table, ipc_rows = _arrow_cursor_to_pyarrow(_IpcCursor(), "table")
+    assert isinstance(ipc_table, pa.Table)
+    assert ipc_rows == 3
+
+    pylist_reader, pylist_rows = _arrow_cursor_to_pyarrow([{"id": 1}, {"id": 2}], "reader")
+    assert isinstance(pylist_reader, pa.RecordBatchReader)
+    assert pylist_rows == 2
+
+    batches_out, batches_rows = _arrow_cursor_to_pyarrow(table, "batches")
+    assert len(batches_out) == 1
+    assert batches_rows == 3
+
+    batch_out, batch_rows = _arrow_cursor_to_pyarrow(table, "batch")
+    assert isinstance(batch_out, pa.RecordBatch)
+    assert batch_rows == 3
