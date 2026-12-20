@@ -92,10 +92,6 @@ class _SQLiteDialectMixin:
         _ = dbapi_connection
         return ("SERIALIZABLE", "READ UNCOMMITTED", "AUTOCOMMIT")
 
-    def detect_autocommit_setting(self, dbapi_conn: Any) -> bool:
-        """Return the current DBAPI connection autocommit setting."""
-        return bool(getattr(dbapi_conn, "autocommit", False))
-
     def get_isolation_level(self, dbapi_connection: Any) -> Any:
         """Return AUTOCOMMIT when autocommit is enabled, otherwise query PRAGMA read_uncommitted."""
         if getattr(dbapi_connection, "autocommit", False):

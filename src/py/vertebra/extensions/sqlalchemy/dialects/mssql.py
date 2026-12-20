@@ -8,6 +8,7 @@ from sqlalchemy.dialects.mssql.base import MSDialect, MSExecutionContext
 
 from vertebra.extensions.sqlalchemy.dialects._base import (
     _AsyncDialectMixin,
+    _inspect_driver_server_version,
     _SyncDialectMixin,
 )
 
@@ -42,30 +43,6 @@ def _parse_dotted_version(raw: str) -> tuple[int, ...]:
     return tuple(parts)
 
 
-def _inspect_raw_server_version_info(connection: Any) -> tuple[int, ...] | None:
-    raw_conn = getattr(connection, "connection", None)
-    driver = getattr(raw_conn, "driver", None)
-    candidates = (
-        raw_conn,
-        getattr(raw_conn, "driver_connection", None),
-        getattr(raw_conn, "dbapi_connection", None),
-        getattr(raw_conn, "_connection", None),
-        driver,
-        getattr(driver, "client", None),
-        getattr(driver, "_client", None),
-    )
-    for candidate in candidates:
-        if candidate is None:
-            continue
-        info = getattr(candidate, "server_version_info", None)
-        if isinstance(info, (tuple, list)) and info:
-            try:
-                return tuple(int(part) for part in info)
-            except (TypeError, ValueError):
-                continue
-    return None
-
-
 class MSSQLExecutionContext(MSExecutionContext):
     """Execution context advancing result sets for T-SQL OUTPUT clauses."""
 
@@ -94,7 +71,7 @@ class _MSSQLDialectMixin:
 
     def _get_server_version_info(self, connection: Any) -> tuple[int, ...]:
         """Resolve SQL Server version tuple from driver metadata, ProductVersion, or @@VERSION."""
-        raw_info = _inspect_raw_server_version_info(connection)
+        raw_info = _inspect_driver_server_version(connection, dialect=self)
         if raw_info is not None:
             return raw_info
 

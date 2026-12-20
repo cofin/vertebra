@@ -1,11 +1,17 @@
 """Databricks SQL type definitions, JSONPath processors, and complex-type parsing helpers."""
 
-import re
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 from sqlalchemy.sql import sqltypes
 from sqlalchemy.types import TypeEngine, UserDefinedType
+
+from vertebra.extensions.sqlalchemy.dialects._base import (
+    build_googlesql_json_path,
+    format_googlesql_json_path,
+    quote_googlesql_string_literal,
+    split_top_level_commas,
+)
 
 if TYPE_CHECKING:
     from sqlalchemy.engine.interfaces import Dialect
@@ -29,7 +35,9 @@ __all__ = (
     "split_top_level_databricks",
 )
 
-_SIMPLE_JSON_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+quote_databricks_string_literal = quote_googlesql_string_literal
+build_json_path = build_googlesql_json_path
+split_top_level_databricks = split_top_level_commas
 
 
 class TINYINT(sqltypes.Integer):
@@ -106,11 +114,7 @@ class DatabricksJSONFormatMixin:
     def literal_processor(self, dialect: "Dialect") -> "_LiteralProcessorType[Any]":
         """Return a literal processor rendering Databricks JSONPath SQL string literals."""
         _ = dialect
-
-        def process(value: Any) -> str:
-            return quote_databricks_string_literal(build_json_path(value))
-
-        return process
+        return format_googlesql_json_path
 
 
 class DatabricksJSONIndexType(DatabricksJSONFormatMixin, sqltypes.JSON.JSONIndexType):
@@ -127,60 +131,6 @@ class DatabricksJSONStrIndexType(DatabricksJSONFormatMixin, sqltypes.JSON.JSONSt
 
 class DatabricksJSONPathType(DatabricksJSONFormatMixin, sqltypes.JSON.JSONPathType):
     """Databricks JSON path type formatting nested path tuples as JSONPath."""
-
-
-def quote_databricks_string_literal(value: str) -> str:
-    """Format a Python string as a Databricks SQL single-quoted string literal."""
-    escaped = (
-        value.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
-    )
-    return f"'{escaped}'"
-
-
-def build_json_path(path_value: Any) -> str:
-    """Build an unquoted Databricks JSONPath string from a key, index, or path sequence."""
-    if isinstance(path_value, (list, tuple)):
-        suffix = "".join(_format_json_path_segment(part) for part in path_value)
-    else:
-        suffix = _format_json_path_segment(path_value)
-    return f"${suffix}"
-
-
-def split_top_level_databricks(expr: str) -> list[str]:
-    """Split a Databricks complex-type expression on top-level commas outside brackets and backticks."""
-    parts: list[str] = []
-    buf: list[str] = []
-    depth = 0
-    in_quotes = False
-    index = 0
-    length = len(expr)
-    while index < length:
-        ch = expr[index]
-        if ch == "`":
-            buf.append(ch)
-            if in_quotes and index + 1 < length and expr[index + 1] == "`":
-                buf.append("`")
-                index += 2
-                continue
-            in_quotes = not in_quotes
-        elif not in_quotes and ch in {"(", "<"}:
-            depth += 1
-            buf.append(ch)
-        elif not in_quotes and ch in {")", ">"}:
-            depth = max(0, depth - 1)
-            buf.append(ch)
-        elif not in_quotes and ch == "," and depth == 0:
-            token = "".join(buf).strip()
-            if token:
-                parts.append(token)
-            buf.clear()
-        else:
-            buf.append(ch)
-        index += 1
-    trailing = "".join(buf).strip()
-    if trailing:
-        parts.append(trailing)
-    return parts
 
 
 def parse_optional_int(value: Any) -> int | None:
@@ -306,16 +256,6 @@ def resolve_databricks_type(
     if target_cls is None:
         return sqltypes.NullType()
     return cast("TypeEngine[Any]", target_cls())
-
-
-def _format_json_path_segment(segment: Any) -> str:
-    if isinstance(segment, int) and not isinstance(segment, bool):
-        return f"[{segment}]"
-    key = str(segment)
-    if _SIMPLE_JSON_KEY_RE.match(key):
-        return f".{key}"
-    escaped_key = key.replace("\\", "\\\\").replace('"', '\\"')
-    return f'."{escaped_key}"'
 
 
 _resolve_databricks_type = resolve_databricks_type

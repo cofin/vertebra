@@ -15,6 +15,7 @@ from sqlalchemy.engine.interfaces import (
     ReflectedUniqueConstraint,
 )
 
+from vertebra.extensions.sqlalchemy.dialects._base import _BaseReflectionMixin
 from vertebra.extensions.sqlalchemy.dialects.bigquery.types import resolve_bigquery_type
 
 __all__ = (
@@ -45,7 +46,7 @@ def clean_bq_scope_part(value: str) -> str:
     return cleaned
 
 
-class BigQueryReflectionMixin:
+class BigQueryReflectionMixin(_BaseReflectionMixin):
     """Google BigQuery catalog reflection methods querying ``INFORMATION_SCHEMA`` views."""
 
     ischema_names: dict[str, Any]
@@ -104,8 +105,7 @@ class BigQueryReflectionMixin:
         )
         sql_text = connection.scalar(stmt, {"view_name": view_name, "schema_name": dataset_id})
         if sql_text is None:
-            qualified = f"{schema}.{view_name}" if schema else view_name
-            raise exc.NoSuchTableError(qualified)
+            self._raise_missing_table(schema, view_name)
         return str(sql_text)
 
     @reflection.cache
@@ -141,9 +141,7 @@ class BigQueryReflectionMixin:
         )
         rows = connection.execute(stmt, {"table_name": table_name, "schema_name": dataset_id}).mappings().all()
         if not rows:
-            if not self.has_table(connection, table_name, schema=schema):
-                qualified = f"{schema}.{table_name}" if schema else table_name
-                raise exc.NoSuchTableError(qualified)
+            self._ensure_table_exists(connection, table_name, schema)
             return []
 
         columns: list[ReflectedColumn] = []
@@ -194,9 +192,7 @@ class BigQueryReflectionMixin:
         )
         rows = connection.execute(stmt, {"table_name": table_name, "schema_name": dataset_id}).mappings().all()
         if not rows:
-            if not self.has_table(connection, table_name, schema=schema):
-                qualified = f"{schema}.{table_name}" if schema else table_name
-                raise exc.NoSuchTableError(qualified)
+            self._ensure_table_exists(connection, table_name, schema)
             return {"constrained_columns": [], "name": None}
         return {
             "constrained_columns": [str(row["column_name"]) for row in rows],
@@ -242,9 +238,7 @@ class BigQueryReflectionMixin:
         )
         rows = connection.execute(stmt, {"table_name": table_name, "schema_name": dataset_id}).mappings().all()
         if not rows:
-            if not self.has_table(connection, table_name, schema=schema):
-                qualified = f"{schema}.{table_name}" if schema else table_name
-                raise exc.NoSuchTableError(qualified)
+            self._ensure_table_exists(connection, table_name, schema)
             return []
 
         grouped: dict[str, ReflectedForeignKeyConstraint] = {}
@@ -279,8 +273,7 @@ class BigQueryReflectionMixin:
         """Reflect BigQuery search indexes from INFORMATION_SCHEMA.SEARCH_INDEXES."""
         _ = kw
         if not self.has_table(connection, table_name, schema=schema):
-            qualified = f"{schema}.{table_name}" if schema else table_name
-            raise exc.NoSuchTableError(qualified)
+            self._raise_missing_table(schema, table_name)
         project_id, dataset_id, si_table = self._resolve_info_schema_table(connection, schema, "SEARCH_INDEXES")
         region_qualifier = self._resolve_bq_location(connection) if dataset_id is None else None
         sic_table = _format_bq_info_schema_table(
@@ -329,8 +322,7 @@ class BigQueryReflectionMixin:
         """Return an empty list because BigQuery does not enforce UNIQUE constraints."""
         _ = kw
         if not self.has_table(connection, table_name, schema=schema):
-            qualified = f"{schema}.{table_name}" if schema else table_name
-            raise exc.NoSuchTableError(qualified)
+            self._raise_missing_table(schema, table_name)
         return []
 
     @reflection.cache
@@ -344,8 +336,7 @@ class BigQueryReflectionMixin:
         """Return an empty list because BigQuery does not support CHECK constraints."""
         _ = kw
         if not self.has_table(connection, table_name, schema=schema):
-            qualified = f"{schema}.{table_name}" if schema else table_name
-            raise exc.NoSuchTableError(qualified)
+            self._raise_missing_table(schema, table_name)
         return []
 
     @reflection.cache

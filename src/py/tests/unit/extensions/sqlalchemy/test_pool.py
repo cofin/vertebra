@@ -1020,3 +1020,37 @@ def test_broker_pool_rejects_non_conforming_broker_without_quarantine() -> None:
         assert "quarantine_sync" not in str(exc_info.value)
 
     asyncio.run(_check_loop_error())
+
+
+def test_sync_broker_pool_idle_do_get_acquires_lease_lock_once(tmp_path: Path) -> None:
+    """Verify SyncBrokerPool._do_get acquires _lease_lock only once on the hot idle-hit path."""
+    import threading
+
+    transport = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=50))
+    url = f"sqlite+vtb:///{tmp_path / 'single_lock.db'}"
+    pool = SyncBrokerPool(broker=transport, url=url, pool_size=2, max_overflow=0)
+    try:
+        conn = pool.connect()
+        conn.close()
+
+        lock_entries = 0
+        real_lock = pool._lease_lock
+
+        class _CountingLock:
+            def __enter__(self) -> bool:
+                nonlocal lock_entries
+                lock_entries += 1
+                return real_lock.__enter__()
+
+            def __exit__(self, *args: Any) -> None:
+                real_lock.__exit__(*args)
+
+        pool._lease_lock = cast("threading.Lock", _CountingLock())
+        reused = pool._do_get()
+        assert lock_entries == 1
+        assert reused.info["vtb_dispose_epoch"] == pool._dispose_epoch
+        assert id(reused) in pool._entry_leases
+        pool._do_return_conn(reused)
+    finally:
+        pool.dispose()
+        transport.close()

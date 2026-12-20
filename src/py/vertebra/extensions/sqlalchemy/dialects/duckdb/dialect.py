@@ -1,6 +1,6 @@
 """DuckDB synchronous and asynchronous SQLAlchemy 2.1 dialects."""
 
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from sqlalchemy import exc
 from sqlalchemy.dialects.postgresql.base import PGDialect, PGExecutionContext
@@ -91,20 +91,6 @@ class DuckDBDialectBase(DuckDBReflectionMixin):
         """Leave transaction start to DBAPI execution since async adapters omit .begin()."""
         _ = dbapi_connection
 
-    def do_rollback(self, dbapi_connection: Any) -> None:
-        """Roll back the active DBAPI transaction cleanly."""
-        dbapi_connection.rollback()
-
-    def do_ping(self, dbapi_connection: Any) -> Literal[True]:
-        """Verify liveness using SELECT 1 without requiring a .closed attribute."""
-        select_one: str = getattr(self, "_dialect_specific_select_one", "SELECT 1")
-        cursor = dbapi_connection.cursor()
-        try:
-            cursor.execute(select_one)
-        finally:
-            cursor.close()
-        return True
-
     def get_default_isolation_level(self, dbapi_conn: Any) -> IsolationLevel:
         """Return the default DuckDB isolation level without issuing PG-only SHOW queries."""
         _ = dbapi_conn
@@ -130,10 +116,6 @@ class DuckDBDialectBase(DuckDBReflectionMixin):
             return
         msg = f"Invalid DuckDB isolation level: {level!r}"
         raise exc.ArgumentError(msg)
-
-    def detect_autocommit_setting(self, dbapi_conn: Any) -> bool:
-        """Return the current DBAPI connection autocommit setting."""
-        return bool(getattr(dbapi_conn, "autocommit", False))
 
     def _get_server_version_info(self, connection: Connection) -> tuple[int, int]:
         """Return PostgreSQL 8.0 compatibility tuple for SQLAlchemy dialect initialization."""

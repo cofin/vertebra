@@ -1,19 +1,19 @@
 """IBM Db2 LUW SQLAlchemy identifier preparer, type compiler, SQL compiler, and DDL compiler."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from collections.abc import Sequence as AbcSequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from sqlalchemy.sql import sqltypes
 from sqlalchemy.sql.compiler import (
     RESERVED_WORDS,
     DDLCompiler,
-    GenericTypeCompiler,
     IdentifierPreparer,
     SQLCompiler,
 )
 
-from vertebra.extensions.sqlalchemy.dialects.db2.types import DECFLOAT, XML
+from vertebra.extensions.sqlalchemy.dialects._base import _DeclarativeTypeCompiler
+from vertebra.extensions.sqlalchemy.dialects.db2.types import DECFLOAT
 
 if TYPE_CHECKING:
     from sqlalchemy.sql.ddl import CreateSequence, DropSequence
@@ -83,35 +83,54 @@ class DB2IdentifierPreparer(IdentifierPreparer):
     reserved_words = _DB2_RESERVED_WORDS
 
 
-class DB2TypeCompiler(GenericTypeCompiler):
+class DB2TypeCompiler(_DeclarativeTypeCompiler):
     """SQLAlchemy type compiler targeting IBM Db2 LUW column types."""
 
-    def visit_SMALLINT(self, type_: sqltypes.SmallInteger, **kw: Any) -> str:
-        """Compile SMALLINT."""
-        _ = type_, kw
-        return "SMALLINT"
-
-    def visit_small_integer(self, type_: sqltypes.SmallInteger, **kw: Any) -> str:
-        """Compile SmallInteger to SMALLINT."""
-        return self.visit_SMALLINT(type_, **kw)
-
-    def visit_INTEGER(self, type_: sqltypes.Integer, **kw: Any) -> str:
-        """Compile INTEGER."""
-        _ = type_, kw
-        return "INTEGER"
-
-    def visit_integer(self, type_: sqltypes.Integer, **kw: Any) -> str:
-        """Compile Integer to INTEGER."""
-        return self.visit_INTEGER(type_, **kw)
-
-    def visit_BIGINT(self, type_: sqltypes.BigInteger, **kw: Any) -> str:
-        """Compile BIGINT."""
-        _ = type_, kw
-        return "BIGINT"
-
-    def visit_big_integer(self, type_: sqltypes.BigInteger, **kw: Any) -> str:
-        """Compile BigInteger to BIGINT."""
-        return self.visit_BIGINT(type_, **kw)
+    _STATIC_TYPES: ClassVar[Mapping[str, str]] = {
+        "SMALLINT": "SMALLINT",
+        "INTEGER": "INTEGER",
+        "BIGINT": "BIGINT",
+        "REAL": "REAL",
+        "DOUBLE": "DOUBLE",
+        "DOUBLE_PRECISION": "DOUBLE",
+        "BOOLEAN": "BOOLEAN",
+        "DATE": "DATE",
+        "TIME": "TIME",
+        "XML": "XML",
+        "JSON": "CLOB",
+        "UUID": "CHAR(32)",
+    }
+    _LENGTH_TYPES: ClassVar[Mapping[str, tuple[str, str]]] = {
+        "CHAR": ("CHAR", "CHAR(1)"),
+        "TEXT": ("CLOB", "CLOB"),
+        "CLOB": ("CLOB", "CLOB"),
+        "NCHAR": ("GRAPHIC", "GRAPHIC(1)"),
+        "GRAPHIC": ("GRAPHIC", "GRAPHIC(1)"),
+        "DBCLOB": ("DBCLOB", "DBCLOB"),
+        "unicode_text": ("DBCLOB", "DBCLOB"),
+        "BLOB": ("BLOB", "BLOB"),
+    }
+    _TYPE_ALIASES: ClassVar[Mapping[str, str]] = {
+        "small_integer": "SMALLINT",
+        "integer": "INTEGER",
+        "big_integer": "BIGINT",
+        "NUMERIC": "DECIMAL",
+        "numeric": "DECIMAL",
+        "real": "REAL",
+        "double": "DOUBLE",
+        "float": "FLOAT",
+        "boolean": "BOOLEAN",
+        "string": "VARCHAR",
+        "text": "TEXT",
+        "VARGRAPHIC": "NVARCHAR",
+        "unicode": "NVARCHAR",
+        "large_binary": "BLOB",
+        "date": "DATE",
+        "time": "TIME",
+        "DATETIME": "TIMESTAMP",
+        "datetime": "TIMESTAMP",
+        "uuid": "UUID",
+    }
 
     def visit_DECIMAL(self, type_: sqltypes.Numeric[Any], **kw: Any) -> str:
         """Compile DECIMAL with optional precision and scale."""
@@ -122,144 +141,23 @@ class DB2TypeCompiler(GenericTypeCompiler):
             return f"DECIMAL({type_.precision})"
         return f"DECIMAL({type_.precision}, {type_.scale})"
 
-    def visit_NUMERIC(self, type_: sqltypes.Numeric[Any], **kw: Any) -> str:
-        """Compile NUMERIC as Db2 DECIMAL."""
-        return self.visit_DECIMAL(type_, **kw)
-
-    def visit_numeric(self, type_: sqltypes.Numeric[Any], **kw: Any) -> str:
-        """Compile Numeric as Db2 DECIMAL."""
-        return self.visit_DECIMAL(type_, **kw)
-
-    def visit_REAL(self, type_: sqltypes.REAL[Any], **kw: Any) -> str:
-        """Compile REAL."""
-        _ = type_, kw
-        return "REAL"
-
-    def visit_real(self, type_: sqltypes.REAL[Any], **kw: Any) -> str:
-        """Compile Real to REAL."""
-        return self.visit_REAL(type_, **kw)
-
-    def visit_DOUBLE(self, type_: sqltypes.Double[Any], **kw: Any) -> str:
-        """Compile DOUBLE."""
-        _ = type_, kw
-        return "DOUBLE"
-
-    def visit_double(self, type_: sqltypes.Double[Any], **kw: Any) -> str:
-        """Compile Double to DOUBLE."""
-        return self.visit_DOUBLE(type_, **kw)
-
-    def visit_DOUBLE_PRECISION(self, type_: sqltypes.DOUBLE_PRECISION[Any], **kw: Any) -> str:
-        """Compile DOUBLE PRECISION as Db2 DOUBLE."""
-        _ = type_, kw
-        return "DOUBLE"
-
     def visit_FLOAT(self, type_: sqltypes.Float[Any], **kw: Any) -> str:
         """Compile FLOAT to REAL (<=24-bit precision) or DOUBLE."""
         _ = kw
-        if type_.precision is not None and type_.precision <= 24:
-            return "REAL"
-        return "DOUBLE"
-
-    def visit_float(self, type_: sqltypes.Float[Any], **kw: Any) -> str:
-        """Compile Float to REAL or DOUBLE."""
-        return self.visit_FLOAT(type_, **kw)
-
-    def visit_BOOLEAN(self, type_: sqltypes.Boolean, **kw: Any) -> str:
-        """Compile BOOLEAN."""
-        _ = type_, kw
-        return "BOOLEAN"
-
-    def visit_boolean(self, type_: sqltypes.Boolean, **kw: Any) -> str:
-        """Compile Boolean to BOOLEAN."""
-        return self.visit_BOOLEAN(type_, **kw)
-
-    def visit_CHAR(self, type_: sqltypes.CHAR, **kw: Any) -> str:
-        """Compile CHAR with explicit length or CHAR(1)."""
-        _ = kw
-        if type_.length is not None:
-            return f"CHAR({type_.length})"
-        return "CHAR(1)"
+        return "REAL" if type_.precision is not None and type_.precision <= 24 else "DOUBLE"
 
     def visit_VARCHAR(self, type_: sqltypes.String, **kw: Any) -> str:
         """Compile VARCHAR(n), defaulting unbounded non-key strings to CLOB and key strings to VARCHAR(32672)."""
         if type_.length is not None:
             return f"VARCHAR({type_.length})"
-        if _is_non_clob_key(kw.get("type_expression")):
-            return "VARCHAR(32672)"
-        return "CLOB"
-
-    def visit_string(self, type_: sqltypes.String, **kw: Any) -> str:
-        """Compile String via VARCHAR/CLOB rules."""
-        return self.visit_VARCHAR(type_, **kw)
-
-    def visit_TEXT(self, type_: sqltypes.Text, **kw: Any) -> str:
-        """Compile TEXT as Db2 CLOB."""
-        _ = kw
-        if type_.length is not None:
-            return f"CLOB({type_.length})"
-        return "CLOB"
-
-    def visit_text(self, type_: sqltypes.Text, **kw: Any) -> str:
-        """Compile Text as Db2 CLOB."""
-        return self.visit_TEXT(type_, **kw)
-
-    def visit_CLOB(self, type_: sqltypes.CLOB, **kw: Any) -> str:
-        """Compile CLOB with optional length."""
-        _ = kw
-        if type_.length is not None:
-            return f"CLOB({type_.length})"
-        return "CLOB"
-
-    def visit_NCHAR(self, type_: sqltypes.NCHAR, **kw: Any) -> str:
-        """Compile NCHAR as Db2 GRAPHIC."""
-        _ = kw
-        if type_.length is not None:
-            return f"GRAPHIC({type_.length})"
-        return "GRAPHIC(1)"
-
-    def visit_GRAPHIC(self, type_: Any, **kw: Any) -> str:
-        """Compile GRAPHIC."""
-        _ = kw
-        length = getattr(type_, "length", None)
-        if length is not None:
-            return f"GRAPHIC({length})"
-        return "GRAPHIC(1)"
+        return "VARCHAR(32672)" if _is_non_clob_key(kw.get("type_expression")) else "CLOB"
 
     def visit_NVARCHAR(self, type_: sqltypes.String, **kw: Any) -> str:
         """Compile NVARCHAR as Db2 VARGRAPHIC(n) or DBCLOB."""
-        if type_.length is not None:
-            return f"VARGRAPHIC({type_.length})"
-        if _is_non_clob_key(kw.get("type_expression")):
-            return "VARGRAPHIC(16336)"
-        return "DBCLOB"
-
-    def visit_VARGRAPHIC(self, type_: Any, **kw: Any) -> str:
-        """Compile VARGRAPHIC."""
         length = getattr(type_, "length", None)
         if length is not None:
             return f"VARGRAPHIC({length})"
-        if _is_non_clob_key(kw.get("type_expression")):
-            return "VARGRAPHIC(16336)"
-        return "DBCLOB"
-
-    def visit_unicode(self, type_: sqltypes.Unicode, **kw: Any) -> str:
-        """Compile Unicode via VARGRAPHIC/DBCLOB rules."""
-        return self.visit_NVARCHAR(type_, **kw)
-
-    def visit_DBCLOB(self, type_: Any, **kw: Any) -> str:
-        """Compile DBCLOB."""
-        _ = kw
-        length = getattr(type_, "length", None)
-        if length is not None:
-            return f"DBCLOB({length})"
-        return "DBCLOB"
-
-    def visit_unicode_text(self, type_: sqltypes.UnicodeText, **kw: Any) -> str:
-        """Compile UnicodeText as Db2 DBCLOB."""
-        _ = kw
-        if type_.length is not None:
-            return f"DBCLOB({type_.length})"
-        return "DBCLOB"
+        return "VARGRAPHIC(16336)" if _is_non_clob_key(kw.get("type_expression")) else "DBCLOB"
 
     def visit_BINARY(self, type_: sqltypes.BINARY, **kw: Any) -> str:
         """Compile BINARY as CHAR(n) FOR BIT DATA."""
@@ -274,85 +172,19 @@ class DB2TypeCompiler(GenericTypeCompiler):
             return f"VARCHAR({type_.length}) FOR BIT DATA"
         return "BLOB"
 
-    def visit_BLOB(self, type_: sqltypes.LargeBinary, **kw: Any) -> str:
-        """Compile BLOB with optional length."""
-        _ = kw
-        if type_.length is not None:
-            return f"BLOB({type_.length})"
-        return "BLOB"
-
-    def visit_large_binary(self, type_: sqltypes.LargeBinary, **kw: Any) -> str:
-        """Compile LargeBinary as Db2 BLOB."""
-        return self.visit_BLOB(type_, **kw)
-
-    def visit_DATE(self, type_: sqltypes.Date, **kw: Any) -> str:
-        """Compile DATE."""
-        _ = type_, kw
-        return "DATE"
-
-    def visit_date(self, type_: sqltypes.Date, **kw: Any) -> str:
-        """Compile Date to DATE."""
-        return self.visit_DATE(type_, **kw)
-
-    def visit_TIME(self, type_: sqltypes.Time, **kw: Any) -> str:
-        """Compile TIME."""
-        _ = type_, kw
-        return "TIME"
-
-    def visit_time(self, type_: sqltypes.Time, **kw: Any) -> str:
-        """Compile Time to TIME."""
-        return self.visit_TIME(type_, **kw)
-
     def visit_TIMESTAMP(self, type_: sqltypes.TIMESTAMP, **kw: Any) -> str:
         """Compile TIMESTAMP with optional fractional-second precision."""
         _ = kw
         precision = getattr(type_, "precision", None)
         if precision is None:
             precision = getattr(type_, "fsp", None)
-        if precision is not None:
-            return f"TIMESTAMP({precision})"
-        return "TIMESTAMP"
-
-    def visit_DATETIME(self, type_: sqltypes.DateTime, **kw: Any) -> str:
-        """Compile DATETIME as Db2 TIMESTAMP."""
-        _ = kw
-        precision = getattr(type_, "precision", None)
-        if precision is None:
-            precision = getattr(type_, "fsp", None)
-        if precision is not None:
-            return f"TIMESTAMP({precision})"
-        return "TIMESTAMP"
-
-    def visit_datetime(self, type_: sqltypes.DateTime, **kw: Any) -> str:
-        """Compile DateTime as Db2 TIMESTAMP."""
-        return self.visit_DATETIME(type_, **kw)
+        return f"TIMESTAMP({precision})" if precision is not None else "TIMESTAMP"
 
     def visit_DECFLOAT(self, type_: DECFLOAT, **kw: Any) -> str:
         """Compile DECFLOAT with optional precision."""
         _ = kw
         precision = getattr(type_, "precision", None)
-        if precision is not None:
-            return f"DECFLOAT({precision})"
-        return "DECFLOAT"
-
-    def visit_XML(self, type_: XML, **kw: Any) -> str:
-        """Compile XML."""
-        _ = type_, kw
-        return "XML"
-
-    def visit_JSON(self, type_: sqltypes.JSON[Any], **kw: Any) -> str:
-        """Compile JSON as Db2 CLOB."""
-        _ = type_, kw
-        return "CLOB"
-
-    def visit_UUID(self, type_: sqltypes.Uuid[Any], **kw: Any) -> str:
-        """Compile UUID as CHAR(32) for Db2 compatibility."""
-        _ = type_, kw
-        return "CHAR(32)"
-
-    def visit_uuid(self, type_: sqltypes.Uuid[Any], **kw: Any) -> str:
-        """Compile Uuid as CHAR(32)."""
-        return self.visit_UUID(type_, **kw)
+        return f"DECFLOAT({precision})" if precision is not None else "DECFLOAT"
 
 
 class DB2Compiler(SQLCompiler):

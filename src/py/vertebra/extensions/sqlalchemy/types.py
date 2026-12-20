@@ -3,7 +3,7 @@
 import array
 import inspect
 import struct
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 import msgspec
@@ -106,7 +106,30 @@ _SLOTTED_VECTOR_ATTRS: tuple[str, ...] = ("dimensions", "column_name", "precisio
 class _SlottedVectorType(UserDefinedType[Any]):
     """Shared slotted vector base preserving attributes across SQLAlchemy ``adapt()`` calls."""
 
-    __slots__ = ()
+    cache_ok: bool | None = True
+    operator_classes = OperatorClass.ANY
+    Comparator = _VectorComparator
+    comparator_factory = _VectorComparator
+    __slots__ = ("column_name", "dimensions")
+
+    dimensions: int | None
+    column_name: str
+
+    def __init__(
+        self,
+        dimensions: int | None = None,
+        *,
+        dim: int | None = None,
+        column_name: str = "embedding",
+    ) -> None:
+        """Initialize slotted vector metadata with optional dimensions and column name."""
+        self.dimensions = dim if dim is not None else dimensions
+        self.column_name = column_name
+
+    @property
+    def dim(self) -> int | None:
+        """Return dimensions."""
+        return self.dimensions
 
     def adapt(self, cls: type[Any], **kw: Any) -> Any:
         """Instantiate ``cls`` with slotted vector attributes merged with ``kw``."""
@@ -134,10 +157,7 @@ class Vector(_SlottedVectorType):
     """Dense vector column type supporting PostgreSQL, Spangres, Oracle 23ai, MySQL 9.0, SQLite, MSSQL, BigQuery, Spanner, and DuckDB."""
 
     cache_ok: bool | None = True
-    operator_classes = OperatorClass.ANY
-    Comparator = _VectorComparator
-    comparator_factory = _VectorComparator
-    __slots__ = ("binary_format", "column_name", "dimensions", "precision")
+    __slots__ = ("binary_format", "precision")
 
     def __init__(
         self,
@@ -154,16 +174,9 @@ class Vector(_SlottedVectorType):
         if resolved_dim is not None and (isinstance(resolved_dim, bool) or resolved_dim <= 0):
             msg = f"Vector dimensions must be a positive integer, got {resolved_dim!r}"
             raise ValueError(msg)
-        resolved_prec = storage_format if storage_format is not None else precision
-        self.dimensions = resolved_dim
-        self.precision: VectorStorageFormat = resolved_prec
-        self.column_name = column_name
+        super().__init__(resolved_dim, column_name=column_name)
+        self.precision: VectorStorageFormat = storage_format if storage_format is not None else precision
         self.binary_format = binary_format
-
-    @property
-    def dim(self) -> int | None:
-        """Return dimensions."""
-        return self.dimensions
 
     @property
     def storage_format(self) -> VectorStorageFormat:
@@ -177,155 +190,74 @@ class Vector(_SlottedVectorType):
             target_name = dialect_name
         elif "dialect" in kw:
             target_name = getattr(kw["dialect"], "name", "")
-        lowered = target_name.lower() if target_name else "postgresql"
-        base = lowered.split("+", 1)[0]
-        if base == "spangres":
-            return f"VECTOR({self.dimensions})" if self.dimensions is not None else "VECTOR"
+        base = (target_name.lower() if target_name else "postgresql").split("+", 1)[0]
         if base == "bigquery":
             return "ARRAY<FLOAT64>"
         if base == "spanner":
             elem_type = "FLOAT64" if self.precision == "float64" else "FLOAT32"
-            if self.dimensions is not None:
-                return f"ARRAY<{elem_type}>(vector_length=>{self.dimensions})"
-            return f"ARRAY<{elem_type}>"
+            return (
+                f"ARRAY<{elem_type}>(vector_length=>{self.dimensions})"
+                if self.dimensions is not None
+                else f"ARRAY<{elem_type}>"
+            )
         if base == "oracle":
-            ora_fmt = {
-                "float32": "FLOAT32",
-                "float64": "FLOAT64",
-                "int8": "INT8",
-                "binary": "BINARY",
-            }.get(self.precision, "FLOAT32")
-            if self.dimensions is None:
-                return f"VECTOR(*, {ora_fmt})"
-            return f"VECTOR({self.dimensions}, {ora_fmt})"
+            ora_fmt = _ORACLE_PRECISION_MAP.get(self.precision, "FLOAT32")
+            return f"VECTOR(*, {ora_fmt})" if self.dimensions is None else f"VECTOR({self.dimensions}, {ora_fmt})"
         if base == "duckdb":
             return f"FLOAT[{self.dimensions}]" if self.dimensions is not None else "FLOAT[]"
-        if base in ("postgres", "postgresql", "mysql", "mariadb", "mssql"):
-            return f"VECTOR({self.dimensions})" if self.dimensions is not None else "VECTOR"
         if base == "sqlite":
             return "BLOB"
         return f"VECTOR({self.dimensions})" if self.dimensions is not None else "VECTOR"
 
-    def bind_processor(self, dialect: "Dialect | Any") -> Any:
-        """Return a processor callable for binding Python float lists to DBAPI parameters."""
-        dname = getattr(dialect, "name", "postgresql")
-
-        def _process(value: Any) -> Any:
-            return self.process_bind_param(value, dialect_name=dname)
-
-        return _process
-
-    def result_processor(self, dialect: "Dialect | Any", coltype: Any) -> Any:
-        """Return a processor callable for decoding database result values into Python float lists."""
-        _ = coltype
-        dname = getattr(dialect, "name", "postgresql")
-
-        def _process(value: Any) -> list[float] | None:
-            return self.process_result_value(value, dialect_name=dname)
-
-        return _process
-
-    def process_bind_param(
-        self,
-        value: Any,
-        dialect_name: str = "postgresql",
-    ) -> Any:
-        """Convert a Python float sequence or VectorView into a dialect-optimal bind representation."""
-        if value is None:
-            return None
+    def _select_bind_processor(self, dialect_name: str) -> Any:
         base = dialect_name.split("+", 1)[0].lower()
         typecode = "d" if self.precision == "float64" else "f"
-
-        if isinstance(value, _vertebra.VectorView):
-            if base in ("bigquery", "duckdb", "spanner"):
-                return [float(x) for x in value.to_list()]
-            if base == "oracle":
-                if self.binary_format:
-                    return value.to_oracle_bytes()
-                return array.array(typecode, value.to_list())
-            if base == "sqlite":
-                return value.to_sqlite_blob()
-            if base in ("postgres", "postgresql", "spangres") and self.binary_format:
-                return value.to_pgvector_bytes()
-            return "[" + ",".join(str(float(x)) for x in value.to_list()) + "]"
-
-        if base in ("bigquery", "duckdb", "spanner"):
-            return [float(x) for x in value]
+        if base in _FLOAT_LIST_DIALECTS:
+            return _bind_float_list
         if base == "oracle":
-            if self.binary_format:
-                return _vertebra.encode_oracle_vector_f32(value)
-            if isinstance(value, array.array):
-                return value
-            return array.array(typecode, [float(x) for x in value])
+            return _bind_oracle_binary if self.binary_format else _make_oracle_array_binder(typecode)
         if base == "sqlite":
-            if isinstance(value, (bytes, bytearray, memoryview)):
-                return bytes(value)
-            arr = value if isinstance(value, array.array) else array.array(typecode, [float(x) for x in value])
-            return arr.tobytes()
-        if base in ("postgres", "postgresql", "spangres") and self.binary_format:
-            return _vertebra.encode_pgvector_f32(value)
-        return "[" + ",".join(str(float(x)) for x in value) + "]"
+            return _make_sqlite_blob_binder(typecode)
+        if base in _PGVECTOR_DIALECTS and self.binary_format:
+            return _bind_pgvector_binary
+        return _bind_vector_text
 
-    def process_result_value(
-        self,
-        value: Any,
-        dialect_name: str = "postgresql",
-    ) -> list[float] | None:
+    def _select_result_processor(self, dialect_name: str) -> Callable[[Any], list[float] | None]:
+        base = dialect_name.split("+", 1)[0].lower()
+        if base == "oracle":
+            return _result_oracle
+        if base in _PGVECTOR_DIALECTS:
+            return _result_pgvector
+        return _result_generic
+
+    def bind_processor(self, dialect: "Dialect | Any") -> Any:
+        """Return a hoisted dialect-specialized processor for binding Python float sequences."""
+        return self._select_bind_processor(getattr(dialect, "name", "postgresql"))
+
+    def result_processor(self, dialect: "Dialect | Any", coltype: Any) -> Any:
+        """Return a hoisted dialect-specialized processor for decoding vector results."""
+        _ = coltype
+        return self._select_result_processor(getattr(dialect, "name", "postgresql"))
+
+    def process_bind_param(self, value: Any, dialect_name: str = "postgresql") -> Any:
+        """Convert a Python float sequence or VectorView into a dialect-optimal bind representation."""
+        return self._select_bind_processor(dialect_name)(value)
+
+    def process_result_value(self, value: Any, dialect_name: str = "postgresql") -> list[float] | None:
         """Decode a database vector result into a Python list of floats."""
-        if value is None:
-            return None
-        if isinstance(value, _vertebra.VectorView):
-            return value.to_list()
-        if isinstance(value, array.array):
-            return list(value)
-        if isinstance(value, (list, tuple)):
-            return [float(x) for x in value]
-        if isinstance(value, (bytes, bytearray, memoryview)):
-            raw = bytes(value)
-            base = dialect_name.split("+", 1)[0].lower()
-            if base == "oracle" and len(raw) >= 8 and raw[0] == 0xDB:
-                return _vertebra.decode_oracle_vector_f32(raw)
-            if base in ("postgres", "postgresql", "spangres") and len(raw) >= 4:
-                dim, unused = struct.unpack(">HH", raw[:4])
-                if unused == 0 and len(raw) == 4 + dim * 4:
-                    return _vertebra.decode_pgvector_f32(raw)
-            count = len(raw) // 4
-            return list(struct.unpack(f"<{count}f", raw))
-        if isinstance(value, str):
-            return _decode_text_vector(value)
-        return list(value)
+        return self._select_result_processor(dialect_name)(value)
 
 
 class PgVector(_SlottedVectorType):
     """PostgreSQL pgvector dense vector column type."""
 
     cache_ok: bool | None = True
-    operator_classes = OperatorClass.ANY
-    comparator_factory = _VectorComparator
-    __slots__ = ("column_name", "dimensions")
-
-    def __init__(
-        self,
-        dimensions: int | None = None,
-        *,
-        dim: int | None = None,
-        column_name: str = "embedding",
-    ) -> None:
-        """Initialize PostgreSQL pgvector column type with dimensions and column name."""
-        self.dimensions = dim if dim is not None else dimensions
-        self.column_name = column_name
-
-    @property
-    def dim(self) -> int | None:
-        """Return dimensions."""
-        return self.dimensions
+    __slots__ = ()
 
     def get_col_spec(self, dialect_name: str | None = None, **kw: Any) -> str:
         """Render VECTOR DDL specification."""
         _ = (dialect_name, kw)
-        if self.dimensions is not None:
-            return f"VECTOR({self.dimensions})"
-        return "VECTOR"
+        return f"VECTOR({self.dimensions})" if self.dimensions is not None else "VECTOR"
 
     def bind_processor(self, dialect: "Dialect | Any") -> Any:
         """Return bind processor converting sequence of floats to pgvector string."""
@@ -335,59 +267,19 @@ class PgVector(_SlottedVectorType):
     def result_processor(self, dialect: "Dialect | Any", coltype: Any) -> Any:
         """Return result processor converting pgvector result to list of floats."""
         _ = (dialect, coltype)
-
-        def _process(value: Any) -> list[float] | None:
-            if value is None:
-                return None
-            if isinstance(value, _vertebra.VectorView):
-                return value.to_list()
-            if isinstance(value, (list, tuple)):
-                return [float(x) for x in value]
-            if isinstance(value, (bytes, bytearray, memoryview)):
-                raw = bytes(value)
-                if len(raw) >= 4:
-                    dim_count, unused = struct.unpack(">HH", raw[:4])
-                    if unused == 0 and len(raw) == 4 + dim_count * 4:
-                        return _vertebra.decode_pgvector_f32(raw)
-                count = len(raw) // 4
-                return list(struct.unpack(f"<{count}f", raw))
-            if isinstance(value, str):
-                return _decode_text_vector(value)
-            return [float(x) for x in value]
-
-        return _process
+        return _result_pgvector
 
 
 class HalfVector(_SlottedVectorType):
     """PostgreSQL pgvector 16-bit halfvec column type."""
 
     cache_ok: bool | None = True
-    operator_classes = OperatorClass.ANY
-    comparator_factory = _VectorComparator
-    __slots__ = ("column_name", "dimensions")
-
-    def __init__(
-        self,
-        dimensions: int | None = None,
-        *,
-        dim: int | None = None,
-        column_name: str = "embedding",
-    ) -> None:
-        """Initialize halfvec column type with dimensions and column name."""
-        self.dimensions = dim if dim is not None else dimensions
-        self.column_name = column_name
-
-    @property
-    def dim(self) -> int | None:
-        """Return dimensions."""
-        return self.dimensions
+    __slots__ = ()
 
     def get_col_spec(self, dialect_name: str | None = None, **kw: Any) -> str:
         """Render HALFVEC DDL specification."""
         _ = (dialect_name, kw)
-        if self.dimensions is not None:
-            return f"HALFVEC({self.dimensions})"
-        return "HALFVEC"
+        return f"HALFVEC({self.dimensions})" if self.dimensions is not None else "HALFVEC"
 
     def bind_processor(self, dialect: "Dialect | Any") -> Any:
         """Return bind processor converting sequence of floats to halfvec string."""
@@ -397,80 +289,36 @@ class HalfVector(_SlottedVectorType):
     def result_processor(self, dialect: "Dialect | Any", coltype: Any) -> Any:
         """Return result processor converting halfvec result to list of floats."""
         _ = (dialect, coltype)
-
-        def _process(value: Any) -> list[float] | None:
-            if value is None:
-                return None
-            if isinstance(value, _vertebra.VectorView):
-                return value.to_list()
-            if isinstance(value, (list, tuple)):
-                return [float(x) for x in value]
-            if isinstance(value, str):
-                return _decode_text_vector(value)
-            return [float(x) for x in value]
-
-        return _process
+        return _result_generic
 
 
 class SparseVector(_SlottedVectorType):
     """PostgreSQL pgvector sparsevec column type."""
 
     cache_ok: bool | None = True
-    operator_classes = OperatorClass.ANY
-    comparator_factory = _VectorComparator
-    __slots__ = ("column_name", "dimensions")
-
-    def __init__(
-        self,
-        dimensions: int | None = None,
-        *,
-        dim: int | None = None,
-        column_name: str = "embedding",
-    ) -> None:
-        """Initialize sparsevec column type with dimensions and column name."""
-        self.dimensions = dim if dim is not None else dimensions
-        self.column_name = column_name
-
-    @property
-    def dim(self) -> int | None:
-        """Return dimensions."""
-        return self.dimensions
+    __slots__ = ()
 
     def get_col_spec(self, dialect_name: str | None = None, **kw: Any) -> str:
         """Render SPARSEVEC DDL specification."""
         _ = (dialect_name, kw)
-        if self.dimensions is not None:
-            return f"SPARSEVEC({self.dimensions})"
-        return "SPARSEVEC"
+        return f"SPARSEVEC({self.dimensions})" if self.dimensions is not None else "SPARSEVEC"
 
     def bind_processor(self, dialect: "Dialect | Any") -> Any:
         """Return bind processor for sparse vectors."""
         _ = dialect
-
-        def _process(value: Any) -> Any:
-            if value is None or isinstance(value, str):
-                return value
-            return str(value)
-
-        return _process
+        return _bind_sparse_vector
 
     def result_processor(self, dialect: "Dialect | Any", coltype: Any) -> Any:
         """Return result processor for sparse vectors."""
         _ = (dialect, coltype)
-
-        def _process(value: Any) -> Any:
-            return value
-
-        return _process
+        return _identity
 
 
 class OracleVector(_SlottedVectorType):
     """Oracle 23ai native VECTOR column type."""
 
     cache_ok: bool | None = True
-    operator_classes = OperatorClass.ANY
-    comparator_factory = _VectorComparator
-    __slots__ = ("binary_format", "column_name", "dimensions", "precision")
+    __slots__ = ("binary_format", "precision")
 
     def __init__(
         self,
@@ -482,77 +330,35 @@ class OracleVector(_SlottedVectorType):
         binary_format: bool = False,
     ) -> None:
         """Initialize Oracle VECTOR column type with dimensions, precision format, and column name."""
-        self.dimensions = dim if dim is not None else dimensions
+        super().__init__(dimensions, dim=dim, column_name=column_name)
         self.precision = precision
-        self.column_name = column_name
         self.binary_format = binary_format
-
-    @property
-    def dim(self) -> int | None:
-        """Return dimensions."""
-        return self.dimensions
 
     def get_col_spec(self, dialect_name: str | None = None, **kw: Any) -> str:
         """Render Oracle VECTOR DDL specification."""
         _ = (dialect_name, kw)
         ora_fmt = self.precision.upper()
-        if self.dimensions is None:
-            return f"VECTOR(*, {ora_fmt})"
-        return f"VECTOR({self.dimensions}, {ora_fmt})"
+        return f"VECTOR(*, {ora_fmt})" if self.dimensions is None else f"VECTOR({self.dimensions}, {ora_fmt})"
 
     def bind_processor(self, dialect: "Dialect | Any") -> Any:
         """Return bind processor converting floats to array.array or binary bytes."""
         _ = dialect
+        if self.binary_format:
+            return _bind_oracle_binary
         typecode = "d" if self.precision == "float64" else "f"
-
-        def _process(value: Any) -> Any:
-            if value is None:
-                return None
-            if self.binary_format:
-                if isinstance(value, _vertebra.VectorView):
-                    return value.to_oracle_bytes()
-                return _vertebra.encode_oracle_vector_f32(value)
-            if isinstance(value, array.array):
-                return value
-            if isinstance(value, _vertebra.VectorView):
-                return array.array(typecode, value.to_list())
-            if isinstance(value, (list, tuple)):
-                return array.array(typecode, [float(x) for x in value])
-            return value
-
-        return _process
+        return _make_oracle_array_binder(typecode)
 
     def result_processor(self, dialect: "Dialect | Any", coltype: Any) -> Any:
         """Return result processor converting Oracle vector bytes/arrays to list of floats."""
         _ = (dialect, coltype)
-
-        def _process(value: Any) -> list[float] | None:
-            if value is None:
-                return None
-            if isinstance(value, _vertebra.VectorView):
-                return value.to_list()
-            if isinstance(value, array.array):
-                return list(value)
-            if isinstance(value, (list, tuple)):
-                return [float(x) for x in value]
-            if isinstance(value, (bytes, bytearray, memoryview)):
-                raw = bytes(value)
-                if len(raw) >= 8 and raw[0] == 0xDB:
-                    return _vertebra.decode_oracle_vector_f32(raw)
-                count = len(raw) // 4
-                return list(struct.unpack(f"<{count}f", raw))
-            return [float(x) for x in value]
-
-        return _process
+        return _result_oracle
 
 
 class SpannerVector(_SlottedVectorType):
     """Google Cloud Spanner ARRAY<FLOAT32> vector column type."""
 
     cache_ok: bool | None = True
-    operator_classes = OperatorClass.ANY
-    comparator_factory = _VectorComparator
-    __slots__ = ("column_name", "dimensions", "precision")
+    __slots__ = ("precision",)
 
     def __init__(
         self,
@@ -563,14 +369,8 @@ class SpannerVector(_SlottedVectorType):
         dim: int | None = None,
     ) -> None:
         """Initialize Cloud Spanner vector column type with length, precision, and column name."""
-        self.dimensions = dim if dim is not None else dimensions
+        super().__init__(dimensions, dim=dim, column_name=column_name)
         self.precision = precision
-        self.column_name = column_name
-
-    @property
-    def dim(self) -> int | None:
-        """Return dimensions."""
-        return self.dimensions
 
     def get_col_spec(self, dialect_name: str | None = None, **kw: Any) -> str:
         """Render Spanner ARRAY DDL specification."""
@@ -583,28 +383,12 @@ class SpannerVector(_SlottedVectorType):
     def bind_processor(self, dialect: "Dialect | Any") -> Any:
         """Return bind processor converting float sequence to list."""
         _ = dialect
-
-        def _process(value: Any) -> list[float] | None:
-            if value is None:
-                return None
-            if isinstance(value, _vertebra.VectorView):
-                return [float(x) for x in value.to_list()]
-            return [float(x) for x in value]
-
-        return _process
+        return _bind_float_list
 
     def result_processor(self, dialect: "Dialect | Any", coltype: Any) -> Any:
         """Return result processor converting Spanner result to list of floats."""
         _ = (dialect, coltype)
-
-        def _process(value: Any) -> list[float] | None:
-            if value is None:
-                return None
-            if isinstance(value, _vertebra.VectorView):
-                return value.to_list()
-            return [float(x) for x in value]
-
-        return _process
+        return _result_generic
 
 
 class BigQueryGeography(UserDefinedType[Any]):
@@ -781,6 +565,40 @@ class _VectorDistance(ColumnElement[float]):
         self.type = Float()
 
 
+_FLOAT_LIST_DIALECTS: frozenset[str] = frozenset({"bigquery", "duckdb", "spanner"})
+_PGVECTOR_DIALECTS: frozenset[str] = frozenset({"postgres", "postgresql", "spangres"})
+_ORACLE_PRECISION_MAP: dict[str, str] = {
+    "float32": "FLOAT32",
+    "float64": "FLOAT64",
+    "int8": "INT8",
+    "binary": "BINARY",
+}
+
+
+def _to_float_list(value: Any) -> list[float]:
+    if isinstance(value, _vertebra.VectorView):
+        return value.to_list()
+    if isinstance(value, array.array):
+        return value.tolist()
+    return list(map(float, value))
+
+
+def _to_array(value: Any, typecode: str) -> array.array[Any]:
+    if isinstance(value, array.array):
+        return value
+    if isinstance(value, _vertebra.VectorView):
+        return array.array(typecode, value.to_list())
+    try:
+        return array.array(typecode, value)
+    except TypeError:
+        return array.array(typecode, map(float, value))
+
+
+def _decode_raw_f32(raw: bytes) -> list[float]:
+    count = len(raw) // 4
+    return list(struct.unpack(f"<{count}f", raw))
+
+
 def _decode_text_vector(value: str) -> list[float]:
     trimmed = value.strip().lstrip("[").rstrip("]")
     if not trimmed:
@@ -788,20 +606,118 @@ def _decode_text_vector(value: str) -> list[float]:
     try:
         decoded = decode_json(f"[{trimmed}]")
         if isinstance(decoded, list):
-            return [float(x) for x in decoded]
+            return list(map(float, decoded))
     except (msgspec.DecodeError, ValueError, TypeError):
         pass
     return [float(item) for item in trimmed.split(",") if item.strip()]
 
 
-def _bind_pgvector_text(value: Any) -> str | None:
+def _bind_float_list(value: Any) -> list[float] | None:
+    if value is None:
+        return None
+    return _to_float_list(value)
+
+
+def _bind_oracle_binary(value: Any) -> bytes | None:
     if value is None:
         return None
     if isinstance(value, _vertebra.VectorView):
-        return "[" + ",".join(str(float(x)) for x in value.to_list()) + "]"
-    if isinstance(value, str):
+        return value.to_oracle_bytes()
+    return _vertebra.encode_oracle_vector_f32(value)
+
+
+def _make_oracle_array_binder(typecode: str) -> Any:
+    def _process(value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, (array.array, _vertebra.VectorView, list, tuple)):
+            return _to_array(value, typecode)
+        return (
+            _to_array(value, typecode) if hasattr(value, "__iter__") and not isinstance(value, (str, bytes)) else value
+        )
+
+    return _process
+
+
+def _make_sqlite_blob_binder(typecode: str) -> Any:
+    def _process(value: Any) -> bytes | None:
+        if value is None:
+            return None
+        if isinstance(value, _vertebra.VectorView):
+            return value.to_sqlite_blob()
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            return bytes(value)
+        return _to_array(value, typecode).tobytes()
+
+    return _process
+
+
+def _bind_pgvector_binary(value: Any) -> bytes | None:
+    if value is None:
+        return None
+    if isinstance(value, _vertebra.VectorView):
+        return value.to_pgvector_bytes()
+    return _vertebra.encode_pgvector_f32(value)
+
+
+def _bind_vector_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    return encode_json(_to_float_list(value))
+
+
+def _bind_pgvector_text(value: Any) -> str | None:
+    if value is None or isinstance(value, str):
         return value
-    return "[" + ",".join(str(float(x)) for x in value) + "]"
+    return encode_json(_to_float_list(value))
+
+
+def _bind_sparse_vector(value: Any) -> Any:
+    if value is None or isinstance(value, str):
+        return value
+    return str(value)
+
+
+def _identity(value: Any) -> Any:
+    return value
+
+
+def _result_oracle(value: Any) -> list[float] | None:
+    if value is None:
+        return None
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raw = bytes(value)
+        if len(raw) >= 8 and raw[0] == 0xDB:
+            return _vertebra.decode_oracle_vector_f32(raw)
+        return _decode_raw_f32(raw)
+    if isinstance(value, str):
+        return _decode_text_vector(value)
+    return _to_float_list(value)
+
+
+def _result_pgvector(value: Any) -> list[float] | None:
+    if value is None:
+        return None
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raw = bytes(value)
+        if len(raw) >= 4:
+            dim_count, unused = struct.unpack(">HH", raw[:4])
+            if unused == 0 and len(raw) == 4 + dim_count * 4:
+                return _vertebra.decode_pgvector_f32(raw)
+        return _decode_raw_f32(raw)
+    if isinstance(value, str):
+        return _decode_text_vector(value)
+    return _to_float_list(value)
+
+
+def _result_generic(value: Any) -> list[float] | None:
+    if value is None:
+        return None
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return _decode_raw_f32(bytes(value))
+    if isinstance(value, str):
+        return _decode_text_vector(value)
+    return _to_float_list(value)
 
 
 def _coerce_geography_wkt(value: Any) -> str | None:
@@ -906,77 +822,13 @@ def _compile_vector_distance_duckdb(element: _VectorDistance, compiler: "SQLComp
     return f"{fn}({left_sql}, {right_sql})"
 
 
-@compiles(Vector, "bigquery")
-def _compile_vector_bigquery(element: Vector, compiler: Any, **kw: Any) -> str:
-    _ = (element, compiler, kw)
-    return "ARRAY<FLOAT64>"
-
-
-@compiles(Vector, "duckdb")
-def _compile_vector_duckdb(element: Vector, compiler: Any, **kw: Any) -> str:
-    _ = (compiler, kw)
-    return f"FLOAT[{element.dimensions}]" if element.dimensions is not None else "FLOAT[]"
-
-
-@compiles(Vector, "postgresql")
-@compiles(Vector, "spangres")
-@compiles(Vector, "mysql")
-@compiles(Vector, "mssql")
-@compiles(PgVector, "postgresql")
-@compiles(PgVector, "spangres")
-def _compile_vector_dim(element: Vector | PgVector, compiler: Any, **kw: Any) -> str:
-    _ = (compiler, kw)
-    return f"VECTOR({element.dimensions})" if element.dimensions is not None else "VECTOR"
-
-
-@compiles(Vector, "oracle")
-def _compile_vector_oracle(element: Vector, compiler: Any, **kw: Any) -> str:
-    _ = (compiler, kw)
-    ora_fmt = {
-        "float32": "FLOAT32",
-        "float64": "FLOAT64",
-        "int8": "INT8",
-        "binary": "BINARY",
-    }.get(element.precision, "FLOAT32")
-    return f"VECTOR(*, {ora_fmt})" if element.dimensions is None else f"VECTOR({element.dimensions}, {ora_fmt})"
-
-
-@compiles(Vector, "sqlite")
-def _compile_vector_sqlite(element: Vector, compiler: Any, **kw: Any) -> str:
-    _ = (element, compiler, kw)
-    return "BLOB"
-
-
-@compiles(HalfVector, "postgresql")
-def _compile_halfvector(element: HalfVector, compiler: Any, **kw: Any) -> str:
-    _ = (compiler, kw)
-    return f"HALFVEC({element.dimensions})" if element.dimensions is not None else "HALFVEC"
-
-
-@compiles(SparseVector, "postgresql")
-def _compile_sparsevector(element: SparseVector, compiler: Any, **kw: Any) -> str:
-    _ = (compiler, kw)
-    return f"SPARSEVEC({element.dimensions})" if element.dimensions is not None else "SPARSEVEC"
-
-
-@compiles(OracleVector, "oracle")
-def _compile_oracle_vector(element: OracleVector, compiler: Any, **kw: Any) -> str:
-    _ = (compiler, kw)
-    ora_fmt = element.precision.upper()
-    return f"VECTOR(*, {ora_fmt})" if element.dimensions is None else f"VECTOR({element.dimensions}, {ora_fmt})"
-
-
-@compiles(Vector, "spanner")
-@compiles(SpannerVector, "spanner")
-def _compile_spanner_vector(element: Vector | SpannerVector, compiler: Any, **kw: Any) -> str:
-    _ = (compiler, kw)
-    elem_type = "FLOAT64" if element.precision == "float64" else "FLOAT32"
-    if element.dimensions is not None:
-        return f"ARRAY<{elem_type}>(vector_length=>{element.dimensions})"
-    return f"ARRAY<{elem_type}>"
-
-
-@compiles(BigQueryGeography, "bigquery")
-def _compile_bq_geography(element: BigQueryGeography, compiler: Any, **kw: Any) -> str:
-    _ = (element, compiler, kw)
-    return "GEOGRAPHY"
+@compiles(Vector)
+@compiles(PgVector)
+@compiles(HalfVector)
+@compiles(SparseVector)
+@compiles(OracleVector)
+@compiles(SpannerVector)
+@compiles(BigQueryGeography)
+def _compile_custom_col_spec(element: Any, compiler: Any, **kw: Any) -> str:
+    _ = kw
+    return str(element.get_col_spec(dialect=compiler.dialect))

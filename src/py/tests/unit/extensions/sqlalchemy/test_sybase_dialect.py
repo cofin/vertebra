@@ -689,42 +689,30 @@ class _ProtocolFakeSybaseDriver:
         if "FROM SYSINDEXES AS I" in upper:
             schema_arg = str(self._param(parameters, 0) or "")
             table_arg = str(self._param(parameters, 1) or "")
-            if schema_arg == "sales" and table_arg == "orders":
-                idx_rows: list[tuple[Any, ...]] = [
-                    ("pk_orders", 1, 2050, 1, 2),
-                    ("uq_orders_tag", 2, 2, 1, 2),
-                    ("ix_orders_cust_created", 3, 0, 3, 0),
-                ]
-                return idx_rows, (
-                    ("name", None, None, None, None, None, None),
-                    ("indid", None, None, None, None, None, None),
-                    ("status", None, None, None, None, None, None),
-                    ("keycnt", None, None, None, None, None, None),
-                    ("status2", None, None, None, None, None, None),
-                )
-            return [], (
+            col_desc = (
                 ("name", None, None, None, None, None, None),
                 ("indid", None, None, None, None, None, None),
                 ("status", None, None, None, None, None, None),
                 ("keycnt", None, None, None, None, None, None),
                 ("status2", None, None, None, None, None, None),
+                *tuple((f"col_{pos}", None, None, None, None, None, None) for pos in range(1, 32)),
             )
-
-        if "SELECT INDEX_COL(" in upper:
-            table_arg = str(self._param(parameters, 0) or "")
-            indid = self._param(parameters, 1)
-            key_num = self._param(parameters, 2)
-            schema_arg = str(self._param(parameters, 3) or "")
-            idx_map: dict[tuple[str, str, int, int], str] = {
-                ("sales", "orders", 1, 1): "id",
-                ("sales", "orders", 2, 1): "tag",
-                ("sales", "orders", 3, 1): "customer_id",
-                ("sales", "orders", 3, 2): "created_at",
-            }
-            col_name = idx_map.get((schema_arg, table_arg, int(indid), int(key_num)))
-            return ([(col_name,)] if col_name is not None else [(None,)]), (
-                ("col_0", None, None, None, None, None, None),
-            )
+            if schema_arg == "sales" and table_arg == "orders":
+                idx_key_cols: dict[int, tuple[str, ...]] = {
+                    1: ("id",),
+                    2: ("tag",),
+                    3: ("customer_id", "created_at"),
+                }
+                base_rows: list[tuple[Any, ...]] = [
+                    ("pk_orders", 1, 2050, 1, 2),
+                    ("uq_orders_tag", 2, 2, 1, 2),
+                    ("ix_orders_cust_created", 3, 0, 3, 0),
+                ]
+                idx_rows: list[tuple[Any, ...]] = [
+                    (*row, *idx_key_cols[row[1]], *((None,) * (31 - len(idx_key_cols[row[1]])))) for row in base_rows
+                ]
+                return idx_rows, col_desc
+            return [], col_desc
 
         if "FROM SYSREFERENCES AS R" in upper:
             schema_arg = str(self._param(parameters, 0) or "")
@@ -1319,3 +1307,35 @@ def test_sybase_is_disconnect_codes_and_sqlstates(
     dialect = dialect_cls(dbapi=cast("Any", _StubDBAPI))
     conn = SimpleNamespace(closed=closed_conn)
     assert dialect.is_disconnect(exc_factory(), connection=conn) is expected
+
+
+def test_sybase_batched_index_reflection_avoids_n_plus_one(register_sybase_dialects: None) -> None:
+    """Verify Sybase get_indexes, get_unique_constraints, and get_pk_constraint each execute one batched query."""
+    _ = register_sybase_dialects
+    driver = _ProtocolFakeSybaseDriver()
+    engine = create_engine(
+        "sybase+vtb://sa:test-token-placeholder@127.0.0.1:5000/master",
+        creator=lambda: SyncDBAPIConnection(
+            "sybase+vtb://sa:test-token-placeholder@127.0.0.1:5000/master",
+            driver=driver,
+        ),
+    )
+    try:
+        inspector = inspect(engine)
+        driver.queries.clear()
+        indexes = inspector.get_indexes("orders", schema="sales")
+        assert len(indexes) == 2
+        assert indexes[1]["column_names"] == ["customer_id", "created_at"]
+        assert len(driver.queries) == 1
+
+        driver.queries.clear()
+        uniques = inspector.get_unique_constraints("orders", schema="sales")
+        assert uniques == [{"name": "uq_orders_tag", "column_names": ["tag"]}]
+        assert len(driver.queries) == 1
+
+        driver.queries.clear()
+        pk = inspector.get_pk_constraint("orders", schema="sales")
+        assert pk == {"name": "pk_orders", "constrained_columns": ["id"]}
+        assert len(driver.queries) == 1
+    finally:
+        engine.dispose()

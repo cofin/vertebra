@@ -1,8 +1,9 @@
 """Cloud Spanner GoogleSQL and Spangres execution contexts and synchronous/asynchronous dialects."""
 
+import re
 import threading
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
-from typing import Any, Literal, NoReturn, cast
+from typing import Any, NoReturn, cast
 from weakref import WeakKeyDictionary, WeakSet
 
 from sqlalchemy import exc
@@ -11,12 +12,16 @@ from sqlalchemy.engine.default import DefaultDialect, DefaultExecutionContext
 from sqlalchemy.engine.interfaces import ExecutionContext, IsolationLevel
 from sqlalchemy.schema import Column, ForeignKeyConstraint, Index, SchemaItem, Table
 from sqlalchemy.sql import compiler, sqltypes
-from sqlalchemy.sql.base import DialectKWArgs
 from sqlalchemy.sql.elements import ClauseElement
 from sqlalchemy.sql.type_api import TypeEngine
 
 from vertebra.db.dbapi import NotSupportedError as DbapiNotSupportedError
 from vertebra.extensions.sqlalchemy.dialects import _AsyncDialectMixin, _SyncDialectMixin
+from vertebra.extensions.sqlalchemy.dialects._base import (
+    _DISCONNECT_SQLSTATES,
+    _GCP_DISCONNECT_PHRASES,
+    _register_dialect_kw_args,
+)
 from vertebra.extensions.sqlalchemy.dialects.spanner.compiler import (
     SpannerDDLCompiler,
     SpannerIdentifierPreparer,
@@ -49,17 +54,28 @@ __all__ = (
 )
 
 _SPANNER_ISOLATION_LEVELS: frozenset[str] = frozenset({"SERIALIZABLE", "REPEATABLE READ"})
-_SPANNER_DISCONNECT_SQLSTATES: frozenset[str] = frozenset({"57P01", "57P02", "57P03"})
-_SPANNER_GCP_DISCONNECT_PHRASES: tuple[str, ...] = (
-    "unavailable",
-    "channel closed",
-    "closed channel",
-    "channel is closed",
-    "transport is closing",
-    "goaway",
-    "reset by peer",
-)
 _UNSET = object()
+_FOR_UPDATE_RE = re.compile(r"\bFOR\s+UPDATE\b", re.IGNORECASE)
+_CTE_MUTATING_RE = re.compile(r"\b(?:INSERT|UPDATE|DELETE|MERGE|CREATE|ALTER|DROP|FOR\s+UPDATE)\b", re.IGNORECASE)
+_SELECT_KW_RE = re.compile(r"\bSELECT\b", re.IGNORECASE)
+
+
+def _skip_leading_sql_trivia(sql: str) -> int:
+    pos = 0
+    length = len(sql)
+    while pos < length:
+        ch = sql[pos]
+        if ch.isspace():
+            pos += 1
+        elif ch == "-" and pos + 1 < length and sql[pos + 1] == "-":
+            nl = sql.find("\n", pos + 2)
+            pos = length if nl == -1 else nl + 1
+        elif ch == "/" and pos + 1 < length and sql[pos + 1] == "*":
+            end = sql.find("*/", pos + 2)
+            pos = length if end == -1 else end + 2
+        else:
+            break
+    return pos
 
 
 class SpannerExecutionContext(DefaultExecutionContext):
@@ -190,8 +206,8 @@ class SpannerExecutionContext(DefaultExecutionContext):
 class SpannerCommonDisconnectMixin:
     """Declarative disconnect and pool-class defaults shared by Spanner and Spangres dialects."""
 
-    _disconnect_sqlstates = _SPANNER_DISCONNECT_SQLSTATES
-    _extra_disconnect_phrases = _SPANNER_GCP_DISCONNECT_PHRASES
+    _disconnect_sqlstates = _DISCONNECT_SQLSTATES
+    _extra_disconnect_phrases = _GCP_DISCONNECT_PHRASES
     _check_connection_closed = True
     _check_grpc_unavailable = True
     _guard_parent_dbapi = True
@@ -383,23 +399,10 @@ class SpannerDialectMixin(SpannerReflectionMixin, SpannerCommonDisconnectMixin):
             return
         dbapi_connection.close()
 
-    def do_ping(self, dbapi_connection: Any) -> Literal[True]:
-        """Verify Cloud Spanner connection liveness with SELECT 1."""
-        cursor = dbapi_connection.cursor()
-        try:
-            cursor.execute("SELECT 1")
-        finally:
-            cursor.close()
-        return True
-
     def get_isolation_level_values(self, dbapi_conn: Any) -> Sequence[IsolationLevel]:
         """Return supported Cloud Spanner GoogleSQL isolation levels."""
         _ = dbapi_conn
         return ("AUTOCOMMIT", "SERIALIZABLE", "REPEATABLE READ")
-
-    def detect_autocommit_setting(self, dbapi_conn: Any) -> bool:
-        """Return the current DBAPI connection autocommit setting."""
-        return bool(getattr(dbapi_conn, "autocommit", False))
 
     def get_isolation_level(self, dbapi_connection: Any) -> IsolationLevel:
         """Return the active Cloud Spanner isolation level without spanner_dbapi proxies."""
@@ -439,7 +442,17 @@ class SpannerDialectMixin(SpannerReflectionMixin, SpannerCommonDisconnectMixin):
             or getattr(context, "isdelete", False)
         ):
             return False
-        return statement.lstrip().upper().startswith("SELECT")
+        pos = _skip_leading_sql_trivia(statement)
+        end = pos
+        limit = min(len(statement), pos + 16)
+        while end < limit and (statement[end].isalpha() or statement[end] == "_"):
+            end += 1
+        keyword = statement[pos:end].upper()
+        if keyword == "SELECT":
+            return _FOR_UPDATE_RE.search(statement, end) is None
+        if keyword == "WITH":
+            return _CTE_MUTATING_RE.search(statement, end) is None and _SELECT_KW_RE.search(statement, end) is not None
+        return False
 
     def _begin_statement_tx_tracking(self, statement: str, context: Any) -> tuple[Any, bool, bool]:
         if context is None or getattr(context, "isddl", False):
@@ -532,10 +545,6 @@ class SpangresDialectMixin(SpannerCommonDisconnectMixin):
         """Return supported Spangres isolation levels including AUTOCOMMIT."""
         _ = dbapi_conn
         return ("AUTOCOMMIT", "SERIALIZABLE", "REPEATABLE READ")
-
-    def detect_autocommit_setting(self, dbapi_conn: Any) -> bool:
-        """Return the current DBAPI connection autocommit setting."""
-        return bool(getattr(dbapi_conn, "autocommit", False))
 
     def get_isolation_level(self, dbapi_connection: Any) -> IsolationLevel:
         """Return AUTOCOMMIT when autocommit is enabled or query the active Spangres transaction isolation level."""
@@ -652,8 +661,4 @@ class AsyncSpangresDialect(SpangresDialectMixin, _AsyncDialectMixin, PGDialect):
     supports_native_jsonb = True
 
 
-if SpannerDialectMixin.construct_arguments is not None:
-    cast("Any", DialectKWArgs)._kw_registry.setdefault(
-        "spanner",
-        dict(SpannerDialectMixin.construct_arguments),
-    )
+_register_dialect_kw_args("spanner", SpannerDialectMixin.construct_arguments)

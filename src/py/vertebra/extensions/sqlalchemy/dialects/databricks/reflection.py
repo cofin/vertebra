@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final
 from sqlalchemy import exc, text
 from sqlalchemy.engine import reflection
 
+from vertebra.extensions.sqlalchemy.dialects._base import _BaseReflectionMixin, _parse_version_tuple
 from vertebra.extensions.sqlalchemy.dialects.databricks.types import (
     parse_optional_int,
     resolve_databricks_type,
@@ -33,7 +34,7 @@ _CONTROL_CHARACTERS_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f]")
 _DATABRICKS_VERSION_RE: Final[re.Pattern[str]] = re.compile(r"(\d+(?:\.\d+)+)")
 
 
-class DatabricksReflectionMixin:
+class DatabricksReflectionMixin(_BaseReflectionMixin):
     """Unity Catalog INFORMATION_SCHEMA reflection methods shared by sync and async Databricks dialects."""
 
     ischema_names: ClassVar[dict[str, Any]]
@@ -143,8 +144,7 @@ class DatabricksReflectionMixin:
         )
         rows = connection.execute(stmt, {"schema_name": schema_name, "table_name": table_name}).mappings().all()
         if not rows:
-            if not self.has_table(connection, table_name, schema=schema):
-                self._raise_missing_table(schema, table_name)
+            self._ensure_table_exists(connection, table_name, schema)
             return []
 
         columns: list[ReflectedColumn] = []
@@ -259,8 +259,7 @@ class DatabricksReflectionMixin:
         )
         rows = connection.execute(stmt, {"schema_name": schema_name, "table_name": table_name}).mappings().all()
         if not rows:
-            if not self.has_table(connection, table_name, schema=schema):
-                self._raise_missing_table(schema, table_name)
+            self._ensure_table_exists(connection, table_name, schema)
             return []
 
         grouped: dict[str, ReflectedForeignKeyConstraint] = {}
@@ -305,8 +304,7 @@ class DatabricksReflectionMixin:
     ) -> list["ReflectedIndex"]:
         """Return an empty list because Databricks SQL does not expose B-tree indexes."""
         _ = kw
-        if not self.has_table(connection, table_name, schema=schema):
-            self._raise_missing_table(schema, table_name)
+        self._ensure_table_exists(connection, table_name, schema)
         return []
 
     @reflection.cache
@@ -319,8 +317,7 @@ class DatabricksReflectionMixin:
     ) -> list["ReflectedUniqueConstraint"]:
         """Return an empty list because Databricks SQL does not support UNIQUE table constraints."""
         _ = kw
-        if not self.has_table(connection, table_name, schema=schema):
-            self._raise_missing_table(schema, table_name)
+        self._ensure_table_exists(connection, table_name, schema)
         return []
 
     @reflection.cache
@@ -333,8 +330,7 @@ class DatabricksReflectionMixin:
     ) -> list["ReflectedCheckConstraint"]:
         """Return an empty list when table_name exists in Unity Catalog."""
         _ = kw
-        if not self.has_table(connection, table_name, schema=schema):
-            self._raise_missing_table(schema, table_name)
+        self._ensure_table_exists(connection, table_name, schema)
         return []
 
     @reflection.cache
@@ -402,11 +398,6 @@ class DatabricksReflectionMixin:
                 return clean_databricks_scope_part(parts[0]), clean_databricks_scope_part(parts[1])
         return None, clean_databricks_scope_part(resolved)
 
-    @staticmethod
-    def _raise_missing_table(schema: str | None, table_name: str) -> None:
-        qualified = f"{schema}.{table_name}" if schema else table_name
-        raise exc.NoSuchTableError(qualified)
-
 
 def clean_databricks_scope_part(value: str) -> str:
     """Validate and unquote a Databricks catalog or schema scope identifier."""
@@ -428,18 +419,10 @@ def format_databricks_info_schema_table(catalog: str | None, view_name: str) -> 
 
 
 def _parse_databricks_version(raw: Any) -> tuple[int, ...] | None:
+    if isinstance(raw, (tuple, list)):
+        return _parse_version_tuple(raw)
     if raw is None:
         return None
-    if isinstance(raw, (tuple, list)):
-        parts: list[int] = []
-        for item in raw:
-            if isinstance(item, int) and not isinstance(item, bool):
-                parts.append(item)
-            elif isinstance(item, str) and item.strip().isdigit():
-                parts.append(int(item.strip()))
-            else:
-                return None
-        return tuple(parts) if parts else None
     match = _DATABRICKS_VERSION_RE.search(str(raw).strip())
     if match is None:
         return None

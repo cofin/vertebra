@@ -608,3 +608,40 @@ async def test_async_adapter_enabling_autocommit_commits_open_transaction() -> N
         assert not bool(driver_b.in_transaction)
     finally:
         await conn.close()
+
+
+async def test_async_cursor_close_outside_greenlet_uses_sync_fallback() -> None:
+    """Verify SQLAlchemyAsyncCursor.close() outside greenlet invokes close_sync/terminate and clears _cursor."""
+    events: list[str] = []
+
+    class _SyncCloseCursor:
+        def close_sync(self) -> None:
+            events.append("close_sync")
+
+        async def close(self) -> None:
+            events.append("async_close")
+
+    class _TerminateCursor:
+        def terminate(self) -> None:
+            events.append("terminate")
+
+        async def close(self) -> None:
+            events.append("async_close")
+
+    class _FakeConn:
+        def __init__(self, cur: Any) -> None:
+            self._cur = cur
+
+        def cursor(self) -> Any:
+            return self._cur
+
+    dbapi = AsyncSQLAlchemyDBAPI(dialect="sqlite")
+    for raw_cur, expected_event in ((_SyncCloseCursor(), "close_sync"), (_TerminateCursor(), "terminate")):
+        adapted = SQLAlchemyAsyncConnection(dbapi, cast("Any", _FakeConn(raw_cur)))
+        cur = await greenlet_spawn(adapted.cursor)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            cur.close()
+        assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
+        assert cur._cursor is None
+        assert events[-1] == expected_event

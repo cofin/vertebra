@@ -83,10 +83,27 @@ class SQLAlchemyAsyncCursor(AsyncAdapt_dbapi_cursor):
         raw_cursor: Any = self._cursor
         if raw_cursor is None or bool(self._soft_closed_memoized):
             return
-        if not self._awaitable_cursor_close:
-            raw_cursor.close()
-        elif in_greenlet():
-            await_(raw_cursor.close())
+        try:
+            if not self._awaitable_cursor_close:
+                raw_cursor.close()
+            elif in_greenlet():
+                await_(raw_cursor.close())
+            else:
+                close_sync = getattr(raw_cursor, "close_sync", None)
+                if callable(close_sync):
+                    close_sync()
+                else:
+                    terminate = getattr(raw_cursor, "terminate", None)
+                    if callable(terminate):
+                        terminate()
+                    else:
+                        close_fn = getattr(raw_cursor, "close", None)
+                        if callable(close_fn) and not inspect.iscoroutinefunction(close_fn):
+                            res = close_fn()
+                            if inspect.iscoroutine(res):
+                                res.close()
+        finally:
+            cast("Any", self)._cursor = None
 
     def fetchone(self) -> Any | None:
         """Return the next buffered row or ``None`` when exhausted."""

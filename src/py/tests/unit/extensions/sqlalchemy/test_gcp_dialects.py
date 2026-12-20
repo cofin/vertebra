@@ -1609,3 +1609,24 @@ def test_bigquery_info_schema_without_dataset_uses_region_qualifier() -> None:
         dialect.get_table_comment(cast("Any", conn), "missing_tbl")
     assert "`solo-proj.region-europe-west1.INFORMATION_SCHEMA.TABLE_OPTIONS`" in conn.queries[0]
     assert "`solo-proj.region-europe-west1.INFORMATION_SCHEMA.TABLES`" in conn.queries[1]
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("SELECT 1", True),
+        ("  -- leading line comment\n/* block comment */\n  select id, updated_at from users", True),
+        ("WITH active AS (SELECT id FROM users) SELECT * FROM active", True),
+        ("/* cte */ WITH c AS (SELECT 1) SELECT * FROM c", True),
+        ("SELECT * FROM users WHERE id = 1 FOR UPDATE", False),
+        ("WITH d AS (DELETE FROM users RETURNING id) SELECT * FROM d", False),
+        ("WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c", False),
+        ("WITH c AS (SELECT 1) UPDATE t SET x = 1", False),
+        ("INSERT INTO users (id) VALUES (1)", False),
+        ("DELETE FROM users WHERE id = 1", False),
+    ],
+)
+def test_spanner_is_readonly_statement_classification(sql: str, expected: bool) -> None:
+    """Verify Spanner _is_readonly_statement handles comments, CTEs, FOR UPDATE, and DML."""
+    ctx = SimpleNamespace(isddl=False, isinsert=False, isupdate=False, isdelete=False)
+    assert SyncSpannerDialect._is_readonly_statement(sql, ctx) is expected

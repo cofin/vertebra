@@ -2,15 +2,15 @@
 
 import re
 from collections.abc import Callable, Mapping, MutableMapping
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
-from sqlalchemy.engine.default import DefaultDialect, DefaultExecutionContext
+from sqlalchemy.engine.default import DefaultDialect
 from sqlalchemy.sql import sqltypes
-from sqlalchemy.sql.base import DialectKWArgs
 from sqlalchemy.sql.schema import Table
 from sqlalchemy.types import TypeEngine
 
 from vertebra.extensions.sqlalchemy.dialects import _AsyncDialectMixin, _SyncDialectMixin
+from vertebra.extensions.sqlalchemy.dialects._base import _ArraysizeExecutionContext, _register_dialect_kw_args
 from vertebra.extensions.sqlalchemy.dialects.databricks.compiler import (
     DatabricksCompiler,
     DatabricksDDLCompiler,
@@ -74,26 +74,8 @@ _DATABRICKS_DISCONNECT_REGEX: Final[re.Pattern[str]] = re.compile(
 )
 
 
-class DatabricksExecutionContext(DefaultExecutionContext):
+class DatabricksExecutionContext(_ArraysizeExecutionContext):
     """Execution context supporting Databricks REST v2.0 and Thrift execution modes."""
-
-    def create_cursor(self) -> Any:
-        """Create a DBAPI cursor and apply configured dialect arraysize when present."""
-        cursor = super().create_cursor()
-        arraysize = getattr(self.dialect, "arraysize", None)
-        if arraysize:
-            cursor.arraysize = arraysize
-        return cursor
-
-    def get_insert_default(self, column: Any) -> Any:
-        """Evaluate SQLAlchemy column insert defaults cleanly without sequence assumptions."""
-        super_default: Callable[[Any], Any] = super().get_insert_default
-        return super_default(column)
-
-    def pre_exec(self) -> None:
-        """Run pre-execution setup cleanly for both REST v2.0 and Thrift transports."""
-        super_pre_exec: Callable[[], None] = super().pre_exec
-        super_pre_exec()
 
     def post_exec(self) -> None:
         """Preserve DML rowcount and delegate post-execution hooks."""
@@ -147,6 +129,7 @@ class DatabricksDialectMixin(DatabricksReflectionMixin):
     _disconnect_codes: ClassVar[frozenset[int]] = _DATABRICKS_DISCONNECT_CODES
     _non_disconnect_codes: ClassVar[frozenset[int]] = _DATABRICKS_NON_DISCONNECT_CODES
     _non_disconnect_sqlstates: ClassVar[frozenset[str]] = _DATABRICKS_NON_DISCONNECT_SQLSTATES
+    _disconnect_exception_names: ClassVar[frozenset[str]] = frozenset({"ConnectionFailure"})
     _extra_disconnect_phrases: ClassVar[tuple[str, ...]] = _DATABRICKS_DISCONNECT_PHRASES
     _disconnect_regex: ClassVar[re.Pattern[str] | None] = _DATABRICKS_DISCONNECT_REGEX
 
@@ -227,44 +210,6 @@ class DatabricksDialectMixin(DatabricksReflectionMixin):
             kwargs["autocommit"] = True
         return args, kwargs
 
-    def is_disconnect(self, e: Exception, connection: Any = None, cursor: Any = None) -> bool:
-        """Return True if the exception represents a Databricks REST/Thrift disconnect, never raising."""
-        vendor_code = self._extract_error_code_for_disconnect(e)
-        if vendor_code is not None and vendor_code in self._non_disconnect_codes:
-            return False
-        for candidate in (e, getattr(e, "orig", None), e.__cause__):
-            if candidate is not None and type(candidate).__name__ == "ConnectionFailure":
-                return True
-        parent_is_disconnect: Callable[[Exception, Any, Any], bool] = getattr(
-            super(),
-            "is_disconnect",
-            lambda _e, _c, _cur: False,
-        )
-        if parent_is_disconnect(e, connection, cursor):
-            return True
-        orig = getattr(e, "orig", None)
-        if orig is not None and orig is not e.__cause__ and isinstance(orig, Exception):
-            return parent_is_disconnect(orig, connection, cursor)
-        return False
-
-    def do_ping(self, dbapi_connection: Any) -> Literal[True]:
-        """Verify Databricks SQL connection liveness with SELECT 1."""
-        cursor = dbapi_connection.cursor()
-        try:
-            cursor.execute("SELECT 1")
-        finally:
-            cursor.close()
-        return True
-
-    def do_rollback(self, dbapi_connection: Any) -> None:
-        """Delegate rollback cleanly to the DBAPI connection."""
-        rollback_fn = getattr(dbapi_connection, "rollback", None)
-        if callable(rollback_fn):
-            rollback_fn()
-
-    def _extract_error_code_for_disconnect(self, e: Exception) -> int | None:
-        return _extract_databricks_error_code(e)
-
 
 class SyncDatabricksDialect(DatabricksDialectMixin, _SyncDialectMixin, DefaultDialect):
     """SQLAlchemy 2.1 synchronous dialect for Databricks SQL (+vtb / +vertebra)."""
@@ -314,21 +259,4 @@ def _databricks_url_uses_rest(url: "URL") -> bool:
     return True
 
 
-def _extract_databricks_error_code(exc_obj: BaseException) -> int | None:
-    for candidate in (exc_obj, getattr(exc_obj, "orig", None), exc_obj.__cause__):
-        if candidate is None:
-            continue
-        for attr in ("http_status", "vendor_code", "errno", "code"):
-            raw = getattr(candidate, attr, None)
-            if isinstance(raw, int) and not isinstance(raw, bool):
-                return raw
-            if isinstance(raw, str) and raw.strip().isdigit():
-                return int(raw.strip())
-    return None
-
-
-if DatabricksDialectMixin.construct_arguments is not None:
-    cast("Any", DialectKWArgs)._kw_registry.setdefault(
-        "databricks",
-        dict(DatabricksDialectMixin.construct_arguments),
-    )
+_register_dialect_kw_args("databricks", DatabricksDialectMixin.construct_arguments)

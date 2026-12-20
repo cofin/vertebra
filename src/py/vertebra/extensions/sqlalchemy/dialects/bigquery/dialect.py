@@ -1,16 +1,21 @@
 """Google BigQuery execution context and synchronous/asynchronous SQLAlchemy 2.1 dialects."""
 
-from collections.abc import Callable, Mapping, MutableMapping
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from collections.abc import Mapping, MutableMapping
+from typing import TYPE_CHECKING, Any
 
-from sqlalchemy.engine.default import DefaultDialect, DefaultExecutionContext
-from sqlalchemy.schema import Column, SchemaItem, Table
+from sqlalchemy.engine.default import DefaultDialect
+from sqlalchemy.schema import SchemaItem, Table
 from sqlalchemy.sql import compiler
-from sqlalchemy.sql.base import DialectKWArgs
 from sqlalchemy.sql.elements import ClauseElement
 from sqlalchemy.sql.type_api import TypeEngine
 
 from vertebra.extensions.sqlalchemy.dialects import _AsyncDialectMixin, _SyncDialectMixin
+from vertebra.extensions.sqlalchemy.dialects._base import (
+    _DISCONNECT_SQLSTATES,
+    _GCP_DISCONNECT_PHRASES,
+    _ArraysizeExecutionContext,
+    _register_dialect_kw_args,
+)
 from vertebra.extensions.sqlalchemy.dialects.bigquery.compiler import (
     BigQueryCompiler,
     BigQueryDDLCompiler,
@@ -30,38 +35,9 @@ __all__ = (
     "SyncBigQueryDialect",
 )
 
-_DISCONNECT_SQLSTATES: Final[frozenset[str]] = frozenset({"57P01", "57P02", "57P03"})
-_GCP_DISCONNECT_PHRASES: Final[tuple[str, ...]] = (
-    "unavailable",
-    "channel closed",
-    "closed channel",
-    "channel is closed",
-    "transport is closing",
-    "goaway",
-    "reset by peer",
-)
 
-
-class BigQueryExecutionContext(DefaultExecutionContext):
+class BigQueryExecutionContext(_ArraysizeExecutionContext):
     """Execution context for Vertebra BigQuery dialects."""
-
-    def create_cursor(self) -> Any:
-        """Create a DBAPI cursor and apply configured dialect arraysize when present."""
-        cursor = super().create_cursor()
-        arraysize = getattr(self.dialect, "arraysize", None)
-        if arraysize:
-            cursor.arraysize = arraysize
-        return cursor
-
-    def get_insert_default(self, column: Column[Any]) -> Any:
-        """Evaluate SQLAlchemy column insert defaults cleanly without autoincrement assumptions."""
-        super_default: Callable[[Column[Any]], Any] = super().get_insert_default
-        return super_default(column)
-
-    def pre_exec(self) -> None:
-        """Run pre-execution setup cleanly for BigQuery DBAPI statements."""
-        super_pre_exec: Callable[[], None] = super().pre_exec
-        super_pre_exec()
 
 
 class BigQueryDialectBase(BigQueryReflectionMixin):
@@ -149,21 +125,6 @@ class BigQueryDialectBase(BigQueryReflectionMixin):
         if json_deserializer is not None:
             self._json_deserializer = json_deserializer
 
-    def do_ping(self, dbapi_connection: Any) -> Literal[True]:
-        """Verify BigQuery connection liveness with SELECT 1."""
-        cursor = dbapi_connection.cursor()
-        try:
-            cursor.execute("SELECT 1")
-        finally:
-            cursor.close()
-        return True
-
-    def do_rollback(self, dbapi_connection: Any) -> None:
-        """Roll back the active BigQuery DBAPI transaction cleanly."""
-        rollback_fn = getattr(dbapi_connection, "rollback", None)
-        if callable(rollback_fn):
-            rollback_fn()
-
 
 class SyncBigQueryDialect(BigQueryDialectBase, _SyncDialectMixin, DefaultDialect):
     """SQLAlchemy 2.1 synchronous dialect for Google BigQuery (+vtb / +vertebra)."""
@@ -182,8 +143,4 @@ class AsyncBigQueryDialect(BigQueryDialectBase, _AsyncDialectMixin, DefaultDiale
     supports_statement_cache = True
 
 
-if BigQueryDialectBase.construct_arguments is not None:
-    cast("Any", DialectKWArgs)._kw_registry.setdefault(
-        "bigquery",
-        dict(BigQueryDialectBase.construct_arguments),
-    )
+_register_dialect_kw_args("bigquery", BigQueryDialectBase.construct_arguments)

@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from sqlalchemy import exc, text
+from sqlalchemy import text
 from sqlalchemy.engine import Connection, reflection
 from sqlalchemy.engine.interfaces import (
     ReflectedColumn,
@@ -12,12 +12,13 @@ from sqlalchemy.engine.interfaces import (
     ReflectedUniqueConstraint,
 )
 
+from vertebra.extensions.sqlalchemy.dialects._base import _BaseReflectionMixin
 from vertebra.extensions.sqlalchemy.dialects.spanner.types import resolve_spanner_type
 
 __all__ = ("SpannerReflectionMixin",)
 
 
-class SpannerReflectionMixin:
+class SpannerReflectionMixin(_BaseReflectionMixin):
     """INFORMATION_SCHEMA reflection methods shared by sync and async Cloud Spanner GoogleSQL dialects."""
 
     ischema_names: dict[str, Any]
@@ -75,8 +76,7 @@ class SpannerReflectionMixin:
         )
         sql_text = connection.scalar(stmt, {"schema_name": target_schema, "view_name": view_name})
         if sql_text is None:
-            qualified = f"{schema}.{view_name}" if schema else view_name
-            raise exc.NoSuchTableError(qualified)
+            self._raise_missing_table(schema, view_name)
         return str(sql_text)
 
     @reflection.cache
@@ -113,9 +113,7 @@ class SpannerReflectionMixin:
         )
         rows = connection.execute(stmt, {"schema_name": target_schema, "table_name": table_name}).mappings().all()
         if not rows:
-            if not self.has_table(connection, table_name, schema=schema):
-                qualified = f"{schema}.{table_name}" if schema else table_name
-                raise exc.NoSuchTableError(qualified)
+            self._ensure_table_exists(connection, table_name, schema)
             return []
 
         columns: list[ReflectedColumn] = []
@@ -156,9 +154,7 @@ class SpannerReflectionMixin:
         )
         rows = connection.execute(stmt, {"schema_name": target_schema, "table_name": table_name}).mappings().all()
         if not rows:
-            if not self.has_table(connection, table_name, schema=schema):
-                qualified = f"{schema}.{table_name}" if schema else table_name
-                raise exc.NoSuchTableError(qualified)
+            self._ensure_table_exists(connection, table_name, schema)
             return {"constrained_columns": [], "name": None}
         return {
             "constrained_columns": [str(row["column_name"]) for row in rows],
@@ -198,9 +194,7 @@ class SpannerReflectionMixin:
         )
         rows = connection.execute(stmt, {"schema_name": target_schema, "table_name": table_name}).mappings().all()
         if not rows:
-            if not self.has_table(connection, table_name, schema=schema):
-                qualified = f"{schema}.{table_name}" if schema else table_name
-                raise exc.NoSuchTableError(qualified)
+            self._ensure_table_exists(connection, table_name, schema)
             return []
 
         grouped: dict[str, ReflectedForeignKeyConstraint] = {}
@@ -255,9 +249,7 @@ class SpannerReflectionMixin:
         )
         rows = connection.execute(stmt, {"schema_name": target_schema, "table_name": table_name}).mappings().all()
         if not rows:
-            if not self.has_table(connection, table_name, schema=schema):
-                qualified = f"{schema}.{table_name}" if schema else table_name
-                raise exc.NoSuchTableError(qualified)
+            self._ensure_table_exists(connection, table_name, schema)
             return []
 
         grouped: dict[str, dict[str, Any]] = {}
@@ -308,9 +300,7 @@ class SpannerReflectionMixin:
     ) -> list[ReflectedUniqueConstraint]:
         """Return an empty list because Cloud Spanner enforces uniqueness via UNIQUE indexes."""
         _ = kw
-        if not self.has_table(connection, table_name, schema=schema):
-            qualified = f"{schema}.{table_name}" if schema else table_name
-            raise exc.NoSuchTableError(qualified)
+        self._ensure_table_exists(connection, table_name, schema)
         return []
 
     @reflection.cache
