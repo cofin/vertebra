@@ -1142,3 +1142,80 @@ def test_gcs_cmek_rejects_malformed_kms_key_name(bad_kms_key: str) -> None:
             verify_key_pem="unused",
             kms_key_name=bad_kms_key,
         )
+
+
+async def test_signer_concurrent_gcs_token_cache_init_and_sync_async_separation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify concurrent presign() builds one SyncGcpTokenCache and keeps sync/async caches isolated."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = SyncObjectStore.from_gcs(
+        "keyless-bucket",
+        service_account_email="signer@proj.iam.gserviceaccount.com",
+        allow_http=True,
+        endpoint="http://127.0.0.1:9",
+        skip_signature=True,
+    )
+    assert store._signer is not None
+
+    sync_creations: list[object] = []
+    async_creations: list[object] = []
+    count_lock = threading.Lock()
+
+    class _FakeCache:
+        def __init__(self, kind: str) -> None:
+            self.kind = kind
+
+        def _capsule(self) -> str:
+            return f"capsule:{self.kind}"
+
+    def fake_sync_token_cache(self: GCSConfig, *, allow_ambient_adc: bool = True) -> Any:
+        _ = (self, allow_ambient_adc)
+        time.sleep(0.02)
+        cache = _FakeCache("sync")
+        with count_lock:
+            sync_creations.append(cache)
+        return cache
+
+    def fake_async_token_cache(self: GCSConfig, *, allow_ambient_adc: bool = True) -> Any:
+        _ = (self, allow_ambient_adc)
+        cache = _FakeCache("async")
+        with count_lock:
+            async_creations.append(cache)
+        return cache
+
+    def fake_sign_sync(*args: Any, **kwargs: Any) -> str:
+        _ = (args, kwargs)
+        return "https://storage.googleapis.com/keyless-bucket/obj?sync=1"
+
+    async def fake_sign_async(*args: Any, **kwargs: Any) -> str:
+        _ = (args, kwargs)
+        return "https://storage.googleapis.com/keyless-bucket/obj?async=1"
+
+    monkeypatch.setattr(GCSConfig, "sync_token_cache", fake_sync_token_cache)
+    monkeypatch.setattr(GCSConfig, "async_token_cache", fake_async_token_cache)
+    monkeypatch.setattr(native_storage_mod, "sign_gcs_v4_iam_url", fake_sign_sync)
+    monkeypatch.setattr(native_storage_mod, "sign_gcs_v4_iam_url_async", fake_sign_async)
+
+    workers = 8
+    barrier = threading.Barrier(workers)
+
+    def worker(_idx: int) -> str:
+        barrier.wait(timeout=10.0)
+        return store.presign_get("obj", timestamp=1_700_000_000)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        urls = list(pool.map(worker, range(workers)))
+
+    assert all(url.endswith("sync=1") for url in urls)
+    assert len(sync_creations) == 1
+
+    async_url = await store._presign_async("obj", method="GET", expires_in_secs=3600, timestamp=1_700_000_000)
+    assert async_url.endswith("async=1")
+    assert len(async_creations) == 1
+
+    assert store.presign_get("obj", timestamp=1_700_000_000).endswith("sync=1")
+    assert await store._presign_async("obj", method="GET", expires_in_secs=3600, timestamp=1_700_000_000) == async_url
+    assert len(sync_creations) == 1
+    assert len(async_creations) == 1

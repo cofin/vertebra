@@ -3,8 +3,9 @@
 import contextlib
 import io
 import warnings
+from collections import deque
 from collections.abc import AsyncIterator, Buffer, Iterator, Mapping
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Self, cast
 
 if TYPE_CHECKING:
     from typing import TypedDict
@@ -40,6 +41,93 @@ __all__ = (
 )
 
 
+class _ByteChunkQueue:
+    """Linear-time FIFO byte buffer backed by a deque of immutable chunks and a head read offset."""
+
+    __slots__ = ("_chunks", "_offset", "_size")
+
+    def __init__(self) -> None:
+        self._chunks: deque[bytes] = deque()
+        self._offset = 0
+        self._size = 0
+
+    def __len__(self) -> int:
+        return self._size
+
+    def __bool__(self) -> bool:
+        return self._size > 0
+
+    def append(self, buf: Buffer) -> int:
+        """Append bytes from any PEP 3118 buffer in O(len(buf)) time and return the byte count."""
+        if type(buf) is bytes:
+            count = len(buf)
+            if count:
+                self._chunks.append(buf)
+                self._size += count
+            return count
+        with memoryview(buf) as view:
+            count = view.nbytes
+            if count:
+                self._chunks.append(view.tobytes())
+                self._size += count
+        return count
+
+    def take(self, size: int) -> bytes:
+        """Pop and return up to ``size`` bytes from the front of the queue in linear time."""
+        if size <= 0 or self._size == 0:
+            return b""
+        chunks, offset = self._chunks, self._offset
+        remaining = min(size, self._size)
+        head = chunks[0]
+        avail = len(head) - offset
+        if avail >= remaining:
+            end = offset + remaining
+            out = head if offset == 0 and end == len(head) else head[offset:end]
+            if end == len(head):
+                chunks.popleft()
+                self._offset = 0
+            else:
+                self._offset = end
+            self._size -= remaining
+            return out
+        parts: list[bytes] = []
+        taken = 0
+        while taken < remaining:
+            head = chunks[0]
+            avail = len(head) - offset
+            need = remaining - taken
+            if avail <= need:
+                parts.append(head if offset == 0 else head[offset:])
+                chunks.popleft()
+                offset = 0
+                taken += avail
+            else:
+                parts.append(head[offset : offset + need])
+                offset += need
+                taken += need
+        self._offset = offset
+        self._size -= taken
+        return b"".join(parts)
+
+    def drain_into(self, out: list[bytes]) -> None:
+        """Move all currently buffered chunks into ``out`` and reset the queue."""
+        if self._size == 0:
+            return
+        head = self._chunks.popleft()
+        out.append(head if self._offset == 0 else head[self._offset :])
+        if self._chunks:
+            out.extend(self._chunks)
+            self._chunks.clear()
+        self._offset = 0
+        self._size = 0
+
+    def clear(self) -> None:
+        """Discard all buffered chunks."""
+        self._chunks.clear()
+        self._offset = 0
+        self._size = 0
+
+
 class _ReadableFileMixin[
     StoreT: SyncObjectStore | AsyncObjectStore,
     ReaderT: SyncStreamReader | AsyncStreamReader,
@@ -59,7 +147,7 @@ class _ReadableFileMixin[
     _read_ahead: int
     _size: int | None
     _store: StoreT
-    _stream_buf: bytes
+    _stream_buf: _ByteChunkQueue
     _stream_eof: bool
     _stream_reader: ReaderT | None
 
@@ -110,7 +198,7 @@ class _ReadableFileMixin[
                 reader, self._stream_reader = self._stream_reader, None
                 if reader is not None:
                     reader.close()
-                self._stream_buf = b""
+                self._stream_buf.clear()
                 self._stream_eof = False
         self._pos = clamped
         return self._pos
@@ -139,7 +227,7 @@ class _ReadableFileMixin[
         self._buf = b""
         self._buf_start = 0
         self._pos = 0
-        self._stream_buf = b""
+        self._stream_buf = _ByteChunkQueue()
         self._stream_eof = False
         self._stream_reader = None
         self._closed = False
@@ -158,9 +246,49 @@ class _ReadableFileMixin[
     def _detach_buffers(self) -> ReaderT | None:
         self._closed = True
         self._buf = b""
-        self._stream_buf = b""
+        self._stream_buf.clear()
         reader, self._stream_reader = self._stream_reader, None
         return reader
+
+    def _open_stream_reader(self) -> ReaderT:
+        if self._stream_reader is None:
+            self._stream_reader = cast(
+                "ReaderT",
+                self._store._require_native().get_stream(
+                    self._store._key(self._key),
+                    chunk_size=self._chunk_size,
+                    expected_sha256=self._expected_sha256,
+                ),
+            )
+        return self._stream_reader
+
+    def _plan_range_read(self, total_size: int, size: int | None) -> tuple[bytes | None, int, int]:
+        """Return ``(cached_slice, fetch_len, return_len)`` for a range read against ``total_size``."""
+        if size == 0 or self._pos >= total_size:
+            return b"", 0, 0
+        remaining = total_size - self._pos
+        length = remaining if (size is None or size < 0) else min(size, remaining)
+        if length <= 0:
+            return b"", 0, 0
+        offset = self._pos - self._buf_start
+        if self._read_ahead == 0 or length >= self._read_ahead:
+            return None, length, length
+        if offset >= 0 and offset + length <= len(self._buf):
+            data = self._buf[offset : offset + length]
+            self._pos += len(data)
+            return data, 0, 0
+        return None, min(self._read_ahead, remaining), length
+
+    def _commit_range_read(self, fetched: bytes, length: int) -> bytes:
+        """Store a read-ahead window when applicable, advance cursor, and return ``length`` bytes."""
+        if self._read_ahead == 0 or length >= self._read_ahead:
+            self._pos += len(fetched)
+            return fetched
+        self._buf = fetched
+        self._buf_start = self._pos
+        data = fetched[:length]
+        self._pos += len(data)
+        return data
 
 
 class SyncReadableFile(_ReadableFileMixin["SyncObjectStore", "SyncStreamReader"], io.RawIOBase):
@@ -194,12 +322,7 @@ class SyncReadableFile(_ReadableFileMixin["SyncObjectStore", "SyncStreamReader"]
     ) -> None:
         super().__init__()
         self._init_readable(
-            store,
-            key,
-            size=size,
-            chunk_size=chunk_size,
-            read_ahead=read_ahead,
-            expected_sha256=expected_sha256,
+            store, key, size=size, chunk_size=chunk_size, read_ahead=read_ahead, expected_sha256=expected_sha256
         )
         self._size = store.head(key).size if size is None else size
 
@@ -237,24 +360,10 @@ class SyncReadableFile(_ReadableFileMixin["SyncObjectStore", "SyncStreamReader"]
         self._ensure_open()
         if self._expected_sha256 is not None:
             return self._read_verified(size)
-        total_size = self.size
-        if size == 0 or self._pos >= total_size:
-            return b""
-        remaining = total_size - self._pos
-        length = remaining if (size is None or size < 0) else min(size, remaining)
-        if length <= 0:
-            return b""
-        offset = self._pos - self._buf_start
-        if self._read_ahead == 0 or length >= self._read_ahead:
-            data = self._store.get_range(self._key, self._pos, length)
-        elif offset >= 0 and offset + length <= len(self._buf):
-            data = self._buf[offset : offset + length]
-        else:
-            self._buf = self._store.get_range(self._key, self._pos, min(self._read_ahead, remaining))
-            self._buf_start = self._pos
-            data = self._buf[:length]
-        self._pos += len(data)
-        return data
+        cached, fetch_len, length = self._plan_range_read(self.size, size)
+        if cached is not None:
+            return cached
+        return self._commit_range_read(self._store.get_range(self._key, self._pos, fetch_len), length)
 
     def readinto(self, b: Buffer) -> int:
         """Read bytes directly into a writable buffer and return the byte count."""
@@ -282,45 +391,31 @@ class SyncReadableFile(_ReadableFileMixin["SyncObjectStore", "SyncStreamReader"]
             reader.close()
         super().close()
 
-    def _open_stream_reader(self) -> "SyncStreamReader":
-        if self._stream_reader is None:
-            self._stream_reader = self._store._require_native().get_stream(
-                self._store._key(self._key),
-                chunk_size=self._chunk_size,
-                expected_sha256=self._expected_sha256,
-            )
-        return self._stream_reader
-
     def _read_verified(self, size: int | None) -> bytes:
         if size == 0 or self._stream_eof:
             return b""
         reader = self._open_stream_reader()
         if size is None or size < 0:
-            chunks = [self._stream_buf] if self._stream_buf else []
-            self._stream_buf = b""
+            chunks: list[bytes] = []
+            self._stream_buf.drain_into(chunks)
             while (buf := reader.next_chunk()) is not None:
                 chunks.append(bytes(buf))
             self._stream_eof = True
             data = b"".join(chunks)
             self._pos += len(data)
             return data
-        collected = bytearray(self._stream_buf)
-        self._stream_buf = b""
-        while len(collected) < size:
+        while len(self._stream_buf) < size:
             buf = reader.next_chunk()
             if buf is None:
                 self._stream_eof = True
                 break
-            collected += memoryview(buf)
-        if len(collected) > size:
-            self._stream_buf = bytes(collected[size:])
-            del collected[size:]
-        elif not self._stream_eof and self._pos + len(collected) >= self.size:
+            self._stream_buf.append(buf)
+        data = self._stream_buf.take(size)
+        if not self._stream_buf and not self._stream_eof and self._pos + len(data) >= self.size:
             while (extra := reader.next_chunk()) is not None:
-                self._stream_buf += bytes(extra)
+                self._stream_buf.append(extra)
             if not self._stream_buf:
                 self._stream_eof = True
-        data = bytes(collected)
         self._pos += len(data)
         return data
 
@@ -396,23 +491,10 @@ class AsyncReadableFile(_ReadableFileMixin["AsyncObjectStore", "AsyncStreamReade
         if size == 0:
             return b""
         total_size = await self._ensure_size()
-        if self._pos >= total_size:
-            return b""
-        remaining = total_size - self._pos
-        length = remaining if (size is None or size < 0) else min(size, remaining)
-        if length <= 0:
-            return b""
-        offset = self._pos - self._buf_start
-        if self._read_ahead == 0 or length >= self._read_ahead:
-            data = await self._store.get_range(self._key, self._pos, length)
-        elif offset >= 0 and offset + length <= len(self._buf):
-            data = self._buf[offset : offset + length]
-        else:
-            self._buf = await self._store.get_range(self._key, self._pos, min(self._read_ahead, remaining))
-            self._buf_start = self._pos
-            data = self._buf[:length]
-        self._pos += len(data)
-        return data
+        cached, fetch_len, length = self._plan_range_read(total_size, size)
+        if cached is not None:
+            return cached
+        return self._commit_range_read(await self._store.get_range(self._key, self._pos, fetch_len), length)
 
     async def readinto(self, b: Buffer) -> int:
         """Asynchronously read bytes into a writable buffer and return the byte count."""
@@ -452,22 +534,13 @@ class AsyncReadableFile(_ReadableFileMixin["AsyncObjectStore", "AsyncStreamReade
             self._size = (await self._store.head(self._key)).size
         return self._size
 
-    def _open_stream_reader(self) -> "AsyncStreamReader":
-        if self._stream_reader is None:
-            self._stream_reader = self._store._require_native().get_stream(
-                self._store._key(self._key),
-                chunk_size=self._chunk_size,
-                expected_sha256=self._expected_sha256,
-            )
-        return self._stream_reader
-
     async def _read_verified(self, size: int | None) -> bytes:
         if size == 0 or self._stream_eof:
             return b""
         reader = self._open_stream_reader()
         if size is None or size < 0:
-            chunks = [self._stream_buf] if self._stream_buf else []
-            self._stream_buf = b""
+            chunks: list[bytes] = []
+            self._stream_buf.drain_into(chunks)
             while (buf := await reader.next_chunk()) is not None:
                 chunks.append(bytes(buf))
             self._stream_eof = True
@@ -476,23 +549,23 @@ class AsyncReadableFile(_ReadableFileMixin["AsyncObjectStore", "AsyncStreamReade
             if self._size is None:
                 self._size = self._pos
             return data
-        collected = bytearray(self._stream_buf)
-        self._stream_buf = b""
-        while len(collected) < size:
+        while len(self._stream_buf) < size:
             buf = await reader.next_chunk()
             if buf is None:
                 self._stream_eof = True
                 break
-            collected += memoryview(buf)
-        if len(collected) > size:
-            self._stream_buf = bytes(collected[size:])
-            del collected[size:]
-        elif self._size is not None and not self._stream_eof and self._pos + len(collected) >= self._size:
+            self._stream_buf.append(buf)
+        data = self._stream_buf.take(size)
+        if (
+            not self._stream_buf
+            and self._size is not None
+            and not self._stream_eof
+            and self._pos + len(data) >= self._size
+        ):
             while (extra := await reader.next_chunk()) is not None:
-                self._stream_buf += bytes(extra)
+                self._stream_buf.append(extra)
             if not self._stream_buf:
                 self._stream_eof = True
-        data = bytes(collected)
         self._pos += len(data)
         if self._stream_eof and self._size is None:
             self._size = self._pos
@@ -508,23 +581,14 @@ class _WritableFileMixin[
     if not TYPE_CHECKING:
         __slots__ = ()
 
-    _attributes: dict[str, str] | None
-    _buffer: bytearray
-    _checksum: bool
+    _buffer: _ByteChunkQueue
     _closed: bool
-    _content_type: str | None
-    _expected_crc32c: str | None
-    _expected_md5: str | None
-    _expected_sha256: str | None
-    _if_match: str | None
-    _if_none_match: str | None
-    _if_not_exists: bool
     _key: str
-    _kms_key_name: str | None
     _part_size: int
     _result: "PutResult | None"
     _store: StoreT
     _upload: UploadT | None
+    _upload_kwargs: "_MultipartKwargs"
     _written: int
 
     @property
@@ -578,22 +642,22 @@ class _WritableFileMixin[
         self._store = store
         self._key = store._key(key)
         store._validate_expected_digests(
-            expected_sha256=expected_sha256,
-            expected_crc32c=expected_crc32c,
-            expected_md5=expected_md5,
+            expected_sha256=expected_sha256, expected_crc32c=expected_crc32c, expected_md5=expected_md5
         )
-        self._content_type = content_type
-        self._attributes = {str(k): str(v) for k, v in attributes.items()} if attributes is not None else None
         self._part_size = part_size
-        self._if_not_exists = if_not_exists
-        self._if_match = if_match
-        self._if_none_match = if_none_match
-        self._checksum = checksum
-        self._expected_sha256 = expected_sha256
-        self._expected_crc32c = expected_crc32c
-        self._expected_md5 = expected_md5
-        self._kms_key_name = kms_key_name
-        self._buffer = bytearray()
+        self._upload_kwargs = {
+            "content_type": content_type,
+            "attributes": {str(k): str(v) for k, v in attributes.items()} if attributes is not None else None,
+            "if_not_exists": if_not_exists,
+            "if_match": if_match,
+            "if_none_match": if_none_match,
+            "checksum": checksum,
+            "expected_sha256": expected_sha256,
+            "expected_crc32c": expected_crc32c,
+            "expected_md5": expected_md5,
+            "kms_key_name": kms_key_name,
+        }
+        self._buffer = _ByteChunkQueue()
         self._written = 0
         self._result = None
         self._closed = False
@@ -604,25 +668,17 @@ class _WritableFileMixin[
 
     def _append_buffer(self, b: Buffer) -> int:
         self._ensure_open()
-        with memoryview(b) as view:
-            count = view.nbytes
-            self._buffer += view
+        count = self._buffer.append(b)
         self._written += count
         return count
 
-    def _multipart_kwargs(self) -> "_MultipartKwargs":
-        return {
-            "content_type": self._content_type,
-            "attributes": self._attributes,
-            "if_not_exists": self._if_not_exists,
-            "if_match": self._if_match,
-            "if_none_match": self._if_none_match,
-            "checksum": self._checksum,
-            "expected_sha256": self._expected_sha256,
-            "expected_crc32c": self._expected_crc32c,
-            "expected_md5": self._expected_md5,
-            "kms_key_name": self._kms_key_name,
-        }
+    def _detach_abort(self) -> UploadT | None:
+        if self._closed:
+            return None
+        self._closed = True
+        self._buffer.clear()
+        upload, self._upload = self._upload, None
+        return upload
 
     def _finalize_result(self, native_meta: "NativeObjectMeta") -> None:
         self._upload = None
@@ -634,23 +690,14 @@ class SyncWritableFile(_WritableFileMixin["SyncObjectStore", "SyncMultipartUploa
     """Write-only synchronous stream uploading buffered ``part_size`` slices through a native multipart upload."""
 
     __slots__ = (
-        "_attributes",
         "_buffer",
-        "_checksum",
         "_closed",
-        "_content_type",
-        "_expected_crc32c",
-        "_expected_md5",
-        "_expected_sha256",
-        "_if_match",
-        "_if_none_match",
-        "_if_not_exists",
         "_key",
-        "_kms_key_name",
         "_part_size",
         "_result",
         "_store",
         "_upload",
+        "_upload_kwargs",
         "_written",
     )
 
@@ -711,7 +758,7 @@ class SyncWritableFile(_WritableFileMixin["SyncObjectStore", "SyncMultipartUploa
         count = self._append_buffer(b)
         try:
             while len(self._buffer) >= self._part_size:
-                self._ensure_upload().write_part(_take_part(self._buffer, self._part_size))
+                self._ensure_upload().write_part(self._buffer.take(self._part_size))
         except BaseException:
             self.abort()
             raise
@@ -724,7 +771,7 @@ class SyncWritableFile(_WritableFileMixin["SyncObjectStore", "SyncMultipartUploa
         try:
             upload = self._ensure_upload()
             if self._buffer:
-                upload.write_part(_take_part(self._buffer, self._part_size))
+                upload.write_part(self._buffer.take(self._part_size))
             native_meta = upload.complete()
         except BaseException:
             self.abort()
@@ -736,9 +783,7 @@ class SyncWritableFile(_WritableFileMixin["SyncObjectStore", "SyncMultipartUploa
         """Discard buffered bytes and abort the multipart upload without committing an object."""
         if self._closed:
             return
-        self._closed = True
-        self._buffer = bytearray()
-        upload, self._upload = self._upload, None
+        upload = self._detach_abort()
         if upload is not None:
             with contextlib.suppress(Exception):
                 upload.abort()
@@ -746,7 +791,7 @@ class SyncWritableFile(_WritableFileMixin["SyncObjectStore", "SyncMultipartUploa
 
     def _ensure_upload(self) -> "SyncMultipartUpload":
         if self._upload is None:
-            self._upload = self._store._require_native().create_multipart(self._key, **self._multipart_kwargs())
+            self._upload = self._store._require_native().create_multipart(self._key, **self._upload_kwargs)
         return self._upload
 
 
@@ -754,23 +799,14 @@ class AsyncWritableFile(_WritableFileMixin["AsyncObjectStore", "AsyncMultipartUp
     """Write-only asynchronous stream uploading buffered ``part_size`` slices through a native multipart upload."""
 
     __slots__ = (
-        "_attributes",
         "_buffer",
-        "_checksum",
         "_closed",
-        "_content_type",
-        "_expected_crc32c",
-        "_expected_md5",
-        "_expected_sha256",
-        "_if_match",
-        "_if_none_match",
-        "_if_not_exists",
         "_key",
-        "_kms_key_name",
         "_part_size",
         "_result",
         "_store",
         "_upload",
+        "_upload_kwargs",
         "_written",
     )
 
@@ -840,7 +876,7 @@ class AsyncWritableFile(_WritableFileMixin["AsyncObjectStore", "AsyncMultipartUp
         try:
             while len(self._buffer) >= self._part_size:
                 upload = await self._ensure_upload()
-                await upload.write_part(_take_part(self._buffer, self._part_size))
+                await upload.write_part(self._buffer.take(self._part_size))
         except BaseException:
             await self.abort()
             raise
@@ -853,7 +889,7 @@ class AsyncWritableFile(_WritableFileMixin["AsyncObjectStore", "AsyncMultipartUp
         try:
             upload = await self._ensure_upload()
             if self._buffer:
-                await upload.write_part(_take_part(self._buffer, self._part_size))
+                await upload.write_part(self._buffer.take(self._part_size))
             native_meta = await upload.complete()
         except BaseException:
             await self.abort()
@@ -863,11 +899,7 @@ class AsyncWritableFile(_WritableFileMixin["AsyncObjectStore", "AsyncMultipartUp
 
     async def abort(self) -> None:
         """Discard buffered bytes and abort the multipart upload without committing an object."""
-        if self._closed:
-            return
-        self._closed = True
-        self._buffer = bytearray()
-        upload, self._upload = self._upload, None
+        upload = self._detach_abort()
         if upload is not None:
             with contextlib.suppress(Exception):
                 await upload.abort()
@@ -875,17 +907,8 @@ class AsyncWritableFile(_WritableFileMixin["AsyncObjectStore", "AsyncMultipartUp
     async def _ensure_upload(self) -> "AsyncMultipartUpload":
         if self._upload is None:
             upload: AsyncMultipartUpload = await self._store._require_native().create_multipart(
-                self._key, **self._multipart_kwargs()
+                self._key, **self._upload_kwargs
             )
             self._upload = upload
             return upload
         return self._upload
-
-
-def _take_part(buffer: bytearray, part_size: int) -> bytes:
-    """Copy the next part out of a writer's rolling buffer as immutable bytes and drop it from the buffer."""
-    size = min(part_size, len(buffer))
-    with memoryview(buffer) as view:
-        part = bytes(view[:size])
-    del buffer[:size]
-    return part

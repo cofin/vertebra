@@ -1063,3 +1063,50 @@ def test_storage_plugin_registers_registries_and_named_object_stores() -> None:
     assert solve("sync_storage") is sync_registry["uploads"]
     assert solve("avatars_storage") is async_registry["avatars"]
     assert solve("avatars_sync_storage") is sync_registry["avatars"]
+
+
+def test_local_resolve_avoids_realpath_and_rejects_symlinks_after_warm_ops(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify _resolve_local skips realpath on clean keys while rejecting leaf and parent symlink escapes."""
+    if not hasattr(os, "symlink"):
+        pytest.skip("os.symlink not available")
+    root = tmp_path / "root"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "secret.txt"
+    secret.write_bytes(b"top-secret")
+
+    store = SyncObjectStore.from_local(root)
+    real_realpath = os.path.realpath
+    realpath_calls: list[str] = []
+
+    def tracking_realpath(path: Any, *, strict: bool = False) -> str:
+        realpath_calls.append(os.fspath(path))
+        return real_realpath(path, strict=strict)
+
+    monkeypatch.setattr(os.path, "realpath", tracking_realpath)
+
+    store.put("nested/dir/sibling.txt", b"hello")
+    assert store.get("nested/dir/sibling.txt") == b"hello"
+    assert store.head("nested/dir/sibling.txt").size == 5
+    assert realpath_calls == []
+
+    internal_link = root / "nested" / "dir" / "internal.txt"
+    os.symlink(root / "nested" / "dir" / "sibling.txt", internal_link)
+    assert store.get("nested/dir/internal.txt") == b"hello"
+
+    leaf_escape = root / "nested" / "dir" / "evil.txt"
+    os.symlink(secret, leaf_escape)
+    with pytest.raises(ValueError, match="Path traversal outside storage root rejected"):
+        store.get("nested/dir/evil.txt")
+
+    sub_dir = root / "sub"
+    store.put("sub/warm.txt", b"warm")
+    assert store.get("sub/warm.txt") == b"warm"
+    (sub_dir / "warm.txt").unlink()
+    sub_dir.rmdir()
+    os.symlink(outside, sub_dir)
+    with pytest.raises(ValueError, match="Path traversal outside storage root rejected"):
+        store.get("sub/secret.txt")

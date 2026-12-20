@@ -1912,3 +1912,59 @@ def test_non_atomic_schemes_reject_atomic_only_rename(
     assert store.supports_atomic_rename is False
     with pytest.raises(ValueError, match="atomic rename is not supported"):
         store.rename("a.txt", "b.txt", overwrite=overwrite, atomic_only=True)
+
+
+async def test_async_download_many_and_staged_download_offload_fs_and_shield_cancel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify AsyncObjectStore offloads local FS ops via asyncio.to_thread and shields staging cleanup on cancel."""
+    store = AsyncObjectStore("memory://")
+    await store.put("batch/a.txt", b"alpha")
+    await store.put("batch/b.txt", b"beta")
+
+    real_to_thread = asyncio.to_thread
+    offloaded: list[str] = []
+
+    async def tracking_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        offloaded.append(getattr(func, "__name__", repr(func)))
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", tracking_to_thread)
+
+    dest = tmp_path / "dl"
+    paths = await store.download_many(["batch/a.txt", "batch/b.txt"], dest)
+    assert [p.read_bytes() for p in paths] == [b"alpha", b"beta"]
+    assert "mkdir" in offloaded
+
+    offloaded.clear()
+    upload_dir = tmp_path / "up"
+    upload_dir.mkdir()
+    src_file = upload_dir / "c.txt"
+    src_file.write_bytes(b"gamma")
+    results = await store.upload_many([src_file], destination_prefix="uploaded")
+    assert len(results) == 1
+    assert "_upload_sources" in offloaded
+
+    offloaded.clear()
+    staged_dir_ref: list[Path] = []
+    ready = asyncio.Event()
+
+    async def run_cancelled_staged() -> None:
+        async with store.staged_download(["batch/a.txt"]) as staged:
+            staged_dir_ref.append(staged[0].parent)
+            assert staged[0].read_bytes() == b"alpha"
+            ready.set()
+            await asyncio.sleep(60)
+
+    task = asyncio.create_task(run_cancelled_staged())
+    await ready.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert staged_dir_ref
+    assert not staged_dir_ref[0].exists()
+    assert "_prepare_staged_download" in offloaded
+    assert "mkdir" in offloaded
+    assert "_discard_staged" in offloaded
