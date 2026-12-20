@@ -6,6 +6,7 @@ use super::{ArenaLockGuard, SharedCache};
 use crate::broker::{
     BrokerError, CHAN_MAX_PAYLOAD_BYTES, CLOCK_REF_BIT, ShmLeaseTable, monotonic_now_ns,
 };
+use std::mem::MaybeUninit;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -46,10 +47,15 @@ impl SharedCache {
         Vec::new()
     }
 
-    pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+    fn lookup_with<R>(
+        &self,
+        key: &[u8],
+        allow_arena: bool,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Option<Option<R>> {
         if key.is_empty() || key.len() > SHM_CACHE_MAX_KEY_BYTES {
             self.header().misses.fetch_add(1, Ordering::Relaxed);
-            return None;
+            return Some(None);
         }
         let hash = Self::compute_key_hash(key);
         let hdr = self.header();
@@ -68,38 +74,17 @@ impl SharedCache {
                 let seq1 = slot.seq.load(Ordering::Acquire);
                 if seq1 == 0 {
                     hdr.misses.fetch_add(1, Ordering::Relaxed);
-                    return None;
+                    return Some(None);
                 }
                 if (seq1 & 1) != 0 {
-                    if seq1 == last_odd_seq {
-                        stuck_spins += 1;
-                        if stuck_spins > 2048 {
-                            break;
-                        }
-                        if stuck_spins > 64 {
-                            std::thread::yield_now();
-                        } else {
-                            std::hint::spin_loop();
-                        }
-                    } else {
-                        last_odd_seq = seq1;
-                        stuck_spins = 1;
-                        std::hint::spin_loop();
+                    if !Self::backoff_odd_seq(seq1, &mut last_odd_seq, &mut stuck_spins) {
+                        break;
                     }
                     continue;
                 }
                 let klen = slot.key_len.load(Ordering::Relaxed) as usize;
-                if klen == 0 {
-                    std::sync::atomic::fence(Ordering::Acquire);
-                    if slot.seq.load(Ordering::Relaxed) == seq1 {
-                        break;
-                    }
-                    std::hint::spin_loop();
-                    continue;
-                }
-                if klen > SHM_CACHE_MAX_KEY_BYTES {
-                    std::sync::atomic::fence(Ordering::Acquire);
-                    if slot.seq.load(Ordering::Relaxed) == seq1 {
+                if klen == 0 || klen > SHM_CACHE_MAX_KEY_BYTES {
+                    if Self::seqlock_unchanged(slot, seq1) {
                         break;
                     }
                     std::hint::spin_loop();
@@ -107,8 +92,7 @@ impl SharedCache {
                 }
                 let slot_hash = slot.key_hash.load(Ordering::Relaxed);
                 if slot_hash != hash || klen != key.len() {
-                    std::sync::atomic::fence(Ordering::Acquire);
-                    if slot.seq.load(Ordering::Relaxed) == seq1 {
+                    if Self::seqlock_unchanged(slot, seq1) {
                         break;
                     }
                     std::hint::spin_loop();
@@ -124,73 +108,75 @@ impl SharedCache {
                     SHM_CACHE_MAX_VALUE_BYTES.min(self.max_value_bytes)
                 };
                 if vlen > max_allowed_vlen || (is_arena && vlen <= SHM_CACHE_MAX_VALUE_BYTES) {
-                    std::sync::atomic::fence(Ordering::Acquire);
-                    if slot.seq.load(Ordering::Relaxed) == seq1 {
+                    if Self::seqlock_unchanged(slot, seq1) {
                         break;
                     }
                     std::hint::spin_loop();
                     continue;
                 }
 
-                let mut key_words = [0u64; 16];
+                let mut key_words = [MaybeUninit::<u64>::uninit(); 16];
                 let num_kwords = klen.div_ceil(8);
                 for (i, w) in key_words.iter_mut().enumerate().take(num_kwords) {
-                    *w = slot.key[i].load(Ordering::Relaxed);
+                    w.write(slot.key[i].load(Ordering::Relaxed));
                 }
 
                 let expired = exp > 0 && now >= exp;
 
                 if !is_arena {
-                    let mut val_words = [0u64; 107];
+                    let mut val_words = [MaybeUninit::<u64>::uninit(); 107];
                     if !expired {
                         let num_vwords = vlen.div_ceil(8);
                         for (i, w) in val_words.iter_mut().enumerate().take(num_vwords) {
-                            *w = slot.value[i].load(Ordering::Relaxed);
+                            w.write(slot.value[i].load(Ordering::Relaxed));
                         }
                     }
 
-                    std::sync::atomic::fence(Ordering::Acquire);
-                    let seq2 = slot.seq.load(Ordering::Relaxed);
-                    if seq1 != seq2 {
+                    if !Self::seqlock_unchanged(slot, seq1) {
                         std::hint::spin_loop();
                         continue;
                     }
 
-                    if !Self::key_words_eq(&key_words, klen, key) {
+                    if !Self::uninit_key_words_eq(&key_words, klen, key) {
                         break;
                     }
                     if expired {
                         hdr.expirations.fetch_add(1, Ordering::Relaxed);
                         hdr.misses.fetch_add(1, Ordering::Relaxed);
-                        return None;
+                        return Some(None);
                     }
-                    slot.clock_and_flags
-                        .fetch_or(CLOCK_REF_BIT, Ordering::Relaxed);
+                    if (flags & CLOCK_REF_BIT) == 0 {
+                        slot.clock_and_flags
+                            .fetch_or(CLOCK_REF_BIT, Ordering::Relaxed);
+                    }
                     hdr.hits.fetch_add(1, Ordering::Relaxed);
-                    // SAFETY: `vlen <= SHM_CACHE_MAX_VALUE_BYTES` (856) == `size_of_val(&val_words)`.
+                    // SAFETY: `vlen <= SHM_CACHE_MAX_VALUE_BYTES` (856) == `size_of_val(&val_words)`,
+                    // and the first `vlen.div_ceil(8)` words (`>= vlen` bytes) were initialized above.
                     let val_bytes = unsafe {
                         std::slice::from_raw_parts(val_words.as_ptr().cast::<u8>(), vlen)
                     };
-                    return Some(val_bytes.to_vec());
+                    return Some(Some(f(val_bytes)));
                 }
 
                 let ticket = slot.value[0].load(Ordering::Relaxed);
                 let digest = slot.value[1].load(Ordering::Relaxed);
-                std::sync::atomic::fence(Ordering::Acquire);
-                if slot.seq.load(Ordering::Relaxed) != seq1 {
+                if !Self::seqlock_unchanged(slot, seq1) {
                     std::hint::spin_loop();
                     continue;
                 }
-                if !Self::key_words_eq(&key_words, klen, key) {
+                if !Self::uninit_key_words_eq(&key_words, klen, key) {
                     break;
                 }
                 if expired {
                     hdr.expirations.fetch_add(1, Ordering::Relaxed);
                     hdr.misses.fetch_add(1, Ordering::Relaxed);
-                    return None;
+                    return Some(None);
                 }
                 if !self.is_arena_entry_live(ticket, vlen) {
                     hdr.misses.fetch_add(1, Ordering::Relaxed);
+                    return Some(None);
+                }
+                if !allow_arena {
                     return None;
                 }
 
@@ -214,18 +200,36 @@ impl SharedCache {
                 }
                 if Self::arena_payload_digest(ticket, &out) != digest {
                     hdr.misses.fetch_add(1, Ordering::Relaxed);
-                    return None;
+                    return Some(None);
                 }
 
-                slot.clock_and_flags
-                    .fetch_or(CLOCK_REF_BIT, Ordering::Relaxed);
+                if (flags & CLOCK_REF_BIT) == 0 {
+                    slot.clock_and_flags
+                        .fetch_or(CLOCK_REF_BIT, Ordering::Relaxed);
+                }
                 hdr.hits.fetch_add(1, Ordering::Relaxed);
-                return Some(out);
+                return Some(Some(f(&out)));
             }
         }
 
         hdr.misses.fetch_add(1, Ordering::Relaxed);
-        None
+        Some(None)
+    }
+
+    pub fn get_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        self.lookup_with(key, true, f).flatten()
+    }
+
+    pub fn try_get_inline_with<R>(
+        &self,
+        key: &[u8],
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Option<Option<R>> {
+        self.lookup_with(key, false, f)
+    }
+
+    pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.get_with(key, <[u8]>::to_vec)
     }
 
     pub fn set(&self, key: &[u8], value: &[u8], ttl_ns: Option<u64>) -> bool {
@@ -616,6 +620,7 @@ impl SharedCache {
                     key_words,
                     val_len,
                     arena_ticket,
+                    clock_and_flags,
                     ..
                 } => {
                     if key_hash != hash || !Self::key_words_eq(&key_words, key_len, key) {
@@ -630,8 +635,10 @@ impl SharedCache {
                     {
                         break;
                     }
-                    slot.clock_and_flags
-                        .fetch_or(CLOCK_REF_BIT, Ordering::Relaxed);
+                    if (clock_and_flags & CLOCK_REF_BIT) == 0 {
+                        slot.clock_and_flags
+                            .fetch_or(CLOCK_REF_BIT, Ordering::Relaxed);
+                    }
                     hdr.hits.fetch_add(1, Ordering::Relaxed);
                     return true;
                 }
@@ -793,12 +800,13 @@ impl SharedCache {
                     let live = self.is_snapshot_live(exp, now, vlen, arena_ticket);
                     let (new_val, preserved_expiry) = if live {
                         let cur = if !is_arena && vlen <= SHM_CACHE_MAX_VALUE_BYTES {
-                            let mut val_words = [0u64; 107];
+                            let mut val_words = [MaybeUninit::<u64>::uninit(); 107];
                             let num_vwords = vlen.div_ceil(8);
                             for (i, w) in val_words.iter_mut().enumerate().take(num_vwords) {
-                                *w = slot.value[i].load(Ordering::Relaxed);
+                                w.write(slot.value[i].load(Ordering::Relaxed));
                             }
-                            // SAFETY: `vlen <= SHM_CACHE_MAX_VALUE_BYTES` (856) == `size_of_val(&val_words)`.
+                            // SAFETY: `vlen <= SHM_CACHE_MAX_VALUE_BYTES` (856) == `size_of_val(&val_words)`,
+                            // and the first `vlen.div_ceil(8)` words (`>= vlen` bytes) were initialized above.
                             let val_bytes = unsafe {
                                 std::slice::from_raw_parts(val_words.as_ptr().cast::<u8>(), vlen)
                             };

@@ -986,6 +986,48 @@ impl SharedCache {
         Self::unlock_slot(slot, odd_seq);
     }
 
+    #[inline]
+    pub(super) fn backoff_odd_seq(seq: u64, last_odd_seq: &mut u64, stuck_spins: &mut u32) -> bool {
+        if seq == *last_odd_seq {
+            *stuck_spins += 1;
+            if *stuck_spins > 2048 {
+                return false;
+            }
+            if *stuck_spins > 64 {
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
+        } else {
+            *last_odd_seq = seq;
+            *stuck_spins = 1;
+            std::hint::spin_loop();
+        }
+        true
+    }
+
+    #[inline]
+    pub(super) fn seqlock_unchanged(slot: &ShmCacheSlot, seq1: u64) -> bool {
+        std::sync::atomic::fence(Ordering::Acquire);
+        slot.seq.load(Ordering::Relaxed) == seq1
+    }
+
+    #[inline]
+    pub(super) fn uninit_key_words_eq(
+        key_words: &[std::mem::MaybeUninit<u64>; 16],
+        klen: usize,
+        expected: &[u8],
+    ) -> bool {
+        if klen != expected.len() || klen > SHM_CACHE_MAX_KEY_BYTES {
+            return false;
+        }
+        // SAFETY: Callers initialize the first `klen.div_ceil(8)` words (`>= klen` bytes)
+        // of `key_words` and `klen <= SHM_CACHE_MAX_KEY_BYTES` (128) == `size_of_val(key_words)`.
+        let key_bytes =
+            unsafe { std::slice::from_raw_parts(key_words.as_ptr().cast::<u8>(), klen) };
+        key_bytes == expected
+    }
+
     fn read_slot_snapshot(&self, slot: &ShmCacheSlot) -> CacheSlotSnapshot {
         let mut last_odd_seq = 0u64;
         let mut stuck_spins = 0u32;
@@ -995,35 +1037,21 @@ impl SharedCache {
                 return CacheSlotSnapshot::Empty;
             }
             if (seq1 & 1) != 0 {
-                if seq1 == last_odd_seq {
-                    stuck_spins += 1;
-                    if stuck_spins > 2048 {
-                        return CacheSlotSnapshot::Busy;
-                    }
-                    if stuck_spins > 64 {
-                        std::thread::yield_now();
-                    } else {
-                        std::hint::spin_loop();
-                    }
-                } else {
-                    last_odd_seq = seq1;
-                    stuck_spins = 1;
-                    std::hint::spin_loop();
+                if !Self::backoff_odd_seq(seq1, &mut last_odd_seq, &mut stuck_spins) {
+                    return CacheSlotSnapshot::Busy;
                 }
                 continue;
             }
             let klen = slot.key_len.load(Ordering::Relaxed) as usize;
             if klen == 0 {
-                std::sync::atomic::fence(Ordering::Acquire);
-                if slot.seq.load(Ordering::Relaxed) == seq1 {
+                if Self::seqlock_unchanged(slot, seq1) {
                     return CacheSlotSnapshot::Tombstone { seq: seq1 };
                 }
                 std::hint::spin_loop();
                 continue;
             }
             if klen > SHM_CACHE_MAX_KEY_BYTES {
-                std::sync::atomic::fence(Ordering::Acquire);
-                if slot.seq.load(Ordering::Relaxed) == seq1 {
+                if Self::seqlock_unchanged(slot, seq1) {
                     return CacheSlotSnapshot::Unreadable;
                 }
                 std::hint::spin_loop();
@@ -1040,8 +1068,7 @@ impl SharedCache {
                 SHM_CACHE_MAX_VALUE_BYTES.min(self.max_value_bytes)
             };
             if vlen > max_allowed_vlen || (is_arena && vlen <= SHM_CACHE_MAX_VALUE_BYTES) {
-                std::sync::atomic::fence(Ordering::Acquire);
-                if slot.seq.load(Ordering::Relaxed) == seq1 {
+                if Self::seqlock_unchanged(slot, seq1) {
                     return CacheSlotSnapshot::Unreadable;
                 }
                 std::hint::spin_loop();
@@ -1057,8 +1084,7 @@ impl SharedCache {
             for (i, w) in key_words.iter_mut().enumerate().take(num_kwords) {
                 *w = slot.key[i].load(Ordering::Relaxed);
             }
-            std::sync::atomic::fence(Ordering::Acquire);
-            if slot.seq.load(Ordering::Relaxed) == seq1 {
+            if Self::seqlock_unchanged(slot, seq1) {
                 return CacheSlotSnapshot::Occupied {
                     seq: seq1,
                     key_hash,

@@ -1,3 +1,4 @@
+use std::mem::MaybeUninit;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
@@ -420,21 +421,24 @@ impl ShmStatementCache {
 
             let total_bytes = sql_len + plan_len;
             let num_words = total_bytes.div_ceil(8);
-            let mut words = [0u64; 28];
+            let mut words = [MaybeUninit::<u64>::uninit(); 28];
             for (i, word) in words.iter_mut().enumerate().take(num_words.min(28)) {
-                *word = slot.payload[i].load(Ordering::Relaxed);
+                word.write(slot.payload[i].load(Ordering::Relaxed));
             }
 
             std::sync::atomic::fence(Ordering::Acquire);
             let seq2 = slot.seq.load(Ordering::Relaxed);
 
             if seq1 == seq2 {
-                slot.dialect_and_clock
-                    .fetch_or(CLOCK_REF_BIT, Ordering::Relaxed);
+                if (dc & CLOCK_REF_BIT) == 0 {
+                    slot.dialect_and_clock
+                        .fetch_or(CLOCK_REF_BIT, Ordering::Relaxed);
+                }
                 hdr.hits.fetch_add(1, Ordering::Relaxed);
 
-                let byte_ptr = words.as_ptr() as *const u8;
-                // SAFETY: `total_bytes == sql_len + plan_len <= STMT_SLOT_PAYLOAD_BYTES` (224) == `size_of_val(&words)`.
+                let byte_ptr = words.as_ptr().cast::<u8>();
+                // SAFETY: `total_bytes == sql_len + plan_len <= STMT_SLOT_PAYLOAD_BYTES` (224) == `size_of_val(&words)`,
+                // and the first `total_bytes.div_ceil(8)` words (`>= total_bytes` bytes) were initialized above.
                 let payload_slice = unsafe { std::slice::from_raw_parts(byte_ptr, total_bytes) };
 
                 let compiled_sql = payload_slice[..sql_len].to_vec();
@@ -777,5 +781,45 @@ mod tests {
 
         w_handle.join().unwrap();
         i_handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_statement_cache_clock_ref_bit_resets_after_sweep_and_payload_bounds() {
+        let req_size = ShmStatementCache::required_size(4);
+        let region = ShmRegion::create(req_size).unwrap();
+        let cache = ShmStatementCache::from_region_at_offset(Arc::new(region), 0, 4, true).unwrap();
+
+        // Test boundary payload sizes (0 bytes and full 224 bytes) with MaybeUninit buffer.
+        assert!(cache.insert(1, b"empty_payload", 0, b"", b""));
+        let empty = cache.lookup(1, b"empty_payload").expect("empty entry");
+        assert!(empty.compiled_sql.is_empty());
+        assert!(empty.param_plan.is_empty());
+
+        let max_sql = vec![b's'; 200];
+        let max_plan = vec![b'p'; 24];
+        assert!(cache.insert(1, b"max_payload", 3, &max_sql, &max_plan));
+        let full = cache.lookup(1, b"max_payload").expect("max entry");
+        assert_eq!(full.compiled_sql, max_sql);
+        assert_eq!(full.param_plan, max_plan);
+
+        // CLOCK_REF_BIT starts set on insert, clears on sweep, and re-sets on lookup.
+        let slot0 = cache.slot(0);
+        assert_ne!(
+            slot0.dialect_and_clock.load(Ordering::Acquire) & CLOCK_REF_BIT,
+            0
+        );
+        slot0
+            .dialect_and_clock
+            .fetch_and(!CLOCK_REF_BIT, Ordering::AcqRel);
+        assert_eq!(
+            slot0.dialect_and_clock.load(Ordering::Acquire) & CLOCK_REF_BIT,
+            0
+        );
+
+        assert!(cache.lookup(1, b"empty_payload").is_some());
+        assert_ne!(
+            slot0.dialect_and_clock.load(Ordering::Acquire) & CLOCK_REF_BIT,
+            0
+        );
     }
 }
