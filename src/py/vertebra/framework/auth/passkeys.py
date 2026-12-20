@@ -1,10 +1,8 @@
 """WebAuthn ceremonies with application-owned challenge and credential storage."""
 
 import asyncio
-import base64
 import hashlib
 import hmac
-import inspect
 import logging
 import math
 import re
@@ -20,6 +18,7 @@ from urllib.parse import urlsplit
 
 import msgspec
 
+from vertebra.framework.auth._common import decode_b64url, encode_b64url, maybe_await
 from vertebra.framework.di import Provider
 from vertebra.framework.expiring_store import ExpiringStore
 from vertebra.framework.plugins import InitPlugin
@@ -517,20 +516,7 @@ class PasskeyService:
         if grant.user_handle is None:
             raise PasskeyError("Passkey challenge is invalid or expired")
         outcome = await self._verify_registration_proof(grant, credential)
-        verified = outcome.verified
-        saved = PasskeyCredential(
-            id=verified.credential_id,
-            rp_id=grant.rp_id,
-            tenant_id=principal.tenant_id,
-            subject=principal.subject,
-            user_handle=grant.user_handle,
-            public_key=verified.credential_public_key,
-            sign_count=verified.sign_count,
-            device_type=verified.credential_device_type.value,
-            backed_up=verified.credential_backed_up,
-            attestation_format=outcome.attestation_format,
-            attestation_type=outcome.attestation_type,
-        )
+        saved = self._build_credential(grant, outcome, subject=principal.subject, tenant_id=principal.tenant_id)
         if not await self._store.add_credential(saved):
             raise PasskeyError("Passkey registration proof is invalid")
         return saved
@@ -607,24 +593,10 @@ class PasskeyService:
         if grant.user_handle is None:
             raise PasskeyError("Passkey challenge is invalid or expired")
         outcome = await self._verify_registration_proof(grant, credential)
-        verified = outcome.verified
-        if await self._store.get_credential(grant.rp_id, verified.credential_id) is not None:
+        if await self._store.get_credential(grant.rp_id, outcome.verified.credential_id) is not None:
             raise PasskeyError("Passkey registration proof is invalid")
-        provisional = PasskeyCredential(
-            id=verified.credential_id,
-            rp_id=grant.rp_id,
-            tenant_id=grant.tenant_id,
-            subject="",
-            user_handle=grant.user_handle,
-            public_key=verified.credential_public_key,
-            sign_count=verified.sign_count,
-            device_type=verified.credential_device_type.value,
-            backed_up=verified.credential_backed_up,
-            attestation_format=outcome.attestation_format,
-            attestation_type=outcome.attestation_type,
-        )
-        created = create_account(grant.user_handle, provisional)
-        principal = await created if inspect.isawaitable(created) else created
+        provisional = self._build_credential(grant, outcome, subject="", tenant_id=grant.tenant_id)
+        principal = await maybe_await(create_account(grant.user_handle, provisional))
         saved = await self._persist_signup_to_completion(provisional, principal, discard_account)
         return PasskeySignupResult(principal=principal, credential=saved)
 
@@ -764,9 +736,7 @@ class PasskeyService:
         except BaseException:
             if discard_account is not None:
                 try:
-                    cleanup = discard_account(principal)
-                    if inspect.isawaitable(cleanup):
-                        await cleanup
+                    await maybe_await(discard_account(principal))
                 except Exception:
                     _logger.warning(
                         "Passkey signup account discard failed for subject %r", principal.subject, exc_info=True
@@ -821,6 +791,31 @@ class PasskeyService:
         if not await self._store.add_signup_credential(saved):
             raise PasskeyError("Passkey registration proof is invalid")
         return saved
+
+    @staticmethod
+    def _build_credential(
+        grant: PasskeyChallenge,
+        outcome: "_VerifiedRegistration",
+        *,
+        subject: str,
+        tenant_id: str | None,
+    ) -> PasskeyCredential:
+        verified = outcome.verified
+        if grant.user_handle is None:
+            raise PasskeyError("Passkey challenge is invalid or expired")
+        return PasskeyCredential(
+            id=verified.credential_id,
+            rp_id=grant.rp_id,
+            tenant_id=tenant_id,
+            subject=subject,
+            user_handle=grant.user_handle,
+            public_key=verified.credential_public_key,
+            sign_count=verified.sign_count,
+            device_type=verified.credential_device_type.value,
+            backed_up=verified.credential_backed_up,
+            attestation_format=outcome.attestation_format,
+            attestation_type=outcome.attestation_type,
+        )
 
     def _build_creation_options(
         self, grant: PasskeyChallenge, user_handle: bytes, user_name: str, display_name: str | None
@@ -1310,16 +1305,14 @@ class PasskeyService:
 
     @staticmethod
     def _encode_base64url(data: bytes) -> str:
-        return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+        return encode_b64url(data)
 
     @staticmethod
     def _decode_base64url(value: str | None, *, max_length: int) -> bytes:
-        if value is None or len(value) > max_length or not _BASE64URL.fullmatch(value):
+        decoded = decode_b64url(value, max_length=max_length)
+        if decoded is None:
             raise ValueError("Invalid base64url field")
-        data = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
-        if PasskeyService._encode_base64url(data) != value:
-            raise ValueError("Invalid base64url field")
-        return data
+        return decoded
 
     @staticmethod
     def _creation_options(options: Any, config: PasskeyConfig) -> "_CreationOptions":
@@ -1394,7 +1387,6 @@ _logger = logging.getLogger(__name__)
 _SIGNUP_DRAIN_GRACE_SECONDS = 1.0
 _RP_ID = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _ANDROID_ORIGIN = re.compile(r"android:apk-key-hash:[A-Za-z0-9_-]{43}")
-_BASE64URL = re.compile(r"[A-Za-z0-9_-]+")
 _RESIDENT_KEY_POLICIES: frozenset[str] = frozenset({"required", "preferred", "discouraged"})
 _USER_VERIFICATION_POLICIES: frozenset[str] = frozenset({"required", "preferred", "discouraged"})
 _ATTESTATION_POLICIES: frozenset[str] = frozenset({"none", "indirect", "direct", "enterprise"})

@@ -1400,3 +1400,72 @@ async def test_verify_apple_notification_rejects_invalid_tokens_and_claims(
     )
     with pytest.raises(OAuthError):
         await verify_apple_notification(forged, audience="com.example.web", jwks_keys=[fixture.jwk])
+
+
+def test_verify_apple_notification_caches_jwks_across_loops(monkeypatch: pytest.MonkeyPatch) -> None:
+    """verify_apple_notification and verify_apple_notification_sync reuse cached JWKSVerifiers when http_client is None."""
+    from vertebra.framework.auth import oauth as oauth_mod
+    from vertebra.framework.security import jwt as jwt_mod
+
+    fixture = _AppleECFixture()
+    token = fixture.sign_notification(
+        events={"type": "consent-revoked", "sub": "001.cached", "event_time": 1700000000000},
+        encode_events_as_json=True,
+    )
+    jwks_uri_clean = "https://appleid.apple.com/auth/keys"
+
+    async_calls = 0
+    sync_calls = 0
+
+    class _FakeAsyncClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            _ = (args, kwargs)
+
+        async def request(self, method: str, url: str, **kwargs: Any) -> Any:
+            nonlocal async_calls
+            _ = kwargs
+            async_calls += 1
+            return await fixture.request(method, url)
+
+        def close(self) -> None:
+            return None
+
+    class _FakeSyncClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            _ = (args, kwargs)
+            self._stub = _AppleSyncHTTPStub(fixture)
+
+        def request(self, method: str, url: str, **kwargs: Any) -> Any:
+            nonlocal sync_calls
+            _ = kwargs
+            sync_calls += 1
+            return self._stub.request(method, url)
+
+        def close(self) -> None:
+            return None
+
+    oauth_mod._APPLE_JWKS_VERIFIERS.clear()
+    monkeypatch.setattr(jwt_mod, "AsyncHttpClient", _FakeAsyncClient)
+    monkeypatch.setattr(jwt_mod, "SyncHttpClient", _FakeSyncClient)
+
+    try:
+        ev1 = asyncio.run(verify_apple_notification(token, audience="com.example.web", jwks_uri=jwks_uri_clean))
+        ev2 = asyncio.run(verify_apple_notification(token, audience="com.example.web", jwks_uri=jwks_uri_clean))
+        assert ev1 == ev2
+        assert async_calls == 1
+
+        ev3 = verify_apple_notification_sync(token, audience="com.example.web", jwks_uri=jwks_uri_clean)
+        assert ev3 == ev1
+        assert sync_calls == 0
+
+        custom_stub = _AppleSyncHTTPStub(fixture)
+        ev4 = verify_apple_notification_sync(
+            token,
+            audience="com.example.web",
+            jwks_uri=jwks_uri_clean,
+            http_client=custom_stub,
+        )
+        assert ev4 == ev1
+        assert custom_stub.calls == 1
+    finally:
+        oauth_mod._APPLE_JWKS_VERIFIERS.clear()

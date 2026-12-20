@@ -3,13 +3,12 @@
 import base64
 import binascii
 import hashlib
+import heapq
 import hmac
-import inspect
 import logging
 import secrets
 import struct
 import threading
-import uuid
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol, cast, runtime_checkable
@@ -17,6 +16,16 @@ from urllib.parse import quote, urlencode
 
 import msgspec
 
+from vertebra.framework.auth._common import (
+    ASCII_CONTROL_LIMIT,
+    aware_utc,
+    emit_auth_event,
+    encode_b64url,
+    maybe_await,
+    new_event_id,
+    set_utc_field,
+    utc_now,
+)
 from vertebra.framework.auth.accounts import (
     LocalAccountState,
     LoginMethod,
@@ -25,12 +34,7 @@ from vertebra.framework.auth.accounts import (
     RevokeLoginMethodStatus,
 )
 from vertebra.framework.security.crypto import ProtectedSecret, SecretProtector
-from vertebra.framework.security.events import (
-    NoOpSecurityEventSink,
-    SecurityEvent,
-    SecurityEventSink,
-    emit_security_event,
-)
+from vertebra.framework.security.events import NoOpSecurityEventSink, SecurityEvent, SecurityEventSink
 from vertebra.framework.security.operations import (
     LOGIN_MFA,
     MFA_RECOVERY_CONSUME,
@@ -106,20 +110,13 @@ def totp_code(
     Returns:
         Zero-padded decimal TOTP string of exact length ``digits``.
     """
-    if type(period) is not int or not 1 <= period <= _MAXIMUM_PERIOD_SECONDS:
-        msg = f"TOTP period must be an integer between 1 and {_MAXIMUM_PERIOD_SECONDS}"
-        raise ValueError(msg)
-    if type(digits) is not int or digits not in (6, 8):
-        msg = "TOTP digits must be 6 or 8"
-        raise ValueError(msg)
+    _validate_totp_params(period=period, digits=digits)
     digest_fn = _resolve_totp_algorithm(algorithm)
     key_bytes = _decode_totp_secret(secret)
     timestamp = _resolve_timestamp(for_time)
     if timestamp < 0:
-        msg = "TOTP timestamp must be non-negative"
-        raise ValueError(msg)
-    counter = int(timestamp) // period
-    return _hotp_code(key_bytes, counter, digits=digits, digest_fn=digest_fn)
+        raise ValueError("TOTP timestamp must be non-negative")
+    return _hotp_code(key_bytes, int(timestamp) // period, digits=digits, digest_fn=digest_fn)
 
 
 def provisioning_uri(
@@ -145,16 +142,10 @@ def provisioning_uri(
         RFC-compatible ``otpauth://totp/...`` URI string.
     """
     if not _is_strict_context_text(account_name) or not _is_strict_context_text(issuer):
-        msg = "provisioning_uri requires non-empty account_name and issuer"
-        raise ValueError(msg)
+        raise ValueError("provisioning_uri requires non-empty account_name and issuer")
     _decode_totp_secret(secret)
     _resolve_totp_algorithm(algorithm)
-    if type(period) is not int or not 1 <= period <= _MAXIMUM_PERIOD_SECONDS:
-        msg = f"TOTP period must be between 1 and {_MAXIMUM_PERIOD_SECONDS}"
-        raise ValueError(msg)
-    if type(digits) is not int or digits not in (6, 8):
-        msg = "TOTP digits must be 6 or 8"
-        raise ValueError(msg)
+    _validate_totp_params(period=period, digits=digits)
     label = f"{quote(issuer, safe='')}:{quote(account_name, safe='')}"
     params = urlencode(
         {
@@ -181,25 +172,17 @@ class TOTPPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     def __post_init__(self) -> None:
         """Validate issuer text, OTP length, interval, algorithm, drift window, and enrollment TTL."""
         if not _is_strict_context_text(self.issuer):
-            msg = "TOTPPolicy.issuer must be non-empty control-free text"
-            raise ImproperConfigurationError(msg)
-        raw_digits: object = self.digits
-        if type(raw_digits) is not int or raw_digits not in (6, 8):
-            msg = "TOTPPolicy.digits must be 6 or 8"
-            raise ImproperConfigurationError(msg)
-        if type(self.period) is not int or not 1 <= self.period <= _MAXIMUM_PERIOD_SECONDS:
-            msg = f"TOTPPolicy.period must be an integer between 1 and {_MAXIMUM_PERIOD_SECONDS}"
-            raise ImproperConfigurationError(msg)
-        raw_algorithm: object = self.algorithm
+            raise ImproperConfigurationError("TOTPPolicy.issuer must be non-empty control-free text")
+        _validate_totp_params(period=self.period, digits=self.digits, error_cls=ImproperConfigurationError)
+        raw_algorithm = cast("object", self.algorithm)
         if not isinstance(raw_algorithm, str) or raw_algorithm.lower() not in _TOTP_ALGORITHMS:
-            msg = "TOTPPolicy.algorithm must be sha1, sha256, or sha512"
-            raise ImproperConfigurationError(msg)
+            raise ImproperConfigurationError("TOTPPolicy.algorithm must be sha1, sha256, or sha512")
         if type(self.skew_steps) is not int or not 0 <= self.skew_steps <= _MAXIMUM_SKEW_STEPS:
-            msg = f"TOTPPolicy.skew_steps must be an integer between 0 and {_MAXIMUM_SKEW_STEPS}"
-            raise ImproperConfigurationError(msg)
+            raise ImproperConfigurationError(
+                f"TOTPPolicy.skew_steps must be an integer between 0 and {_MAXIMUM_SKEW_STEPS}"
+            )
         if self.enrollment_ttl <= timedelta(0) or self.enrollment_ttl > _MAXIMUM_ENROLLMENT_TTL:
-            msg = "TOTPPolicy.enrollment_ttl must be positive and at most one hour"
-            raise ImproperConfigurationError(msg)
+            raise ImproperConfigurationError("TOTPPolicy.enrollment_ttl must be positive and at most one hour")
 
 
 class PendingTOTPEnrollment(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -215,8 +198,8 @@ class PendingTOTPEnrollment(msgspec.Struct, frozen=True, gc=False, kw_only=True)
 
     def __post_init__(self) -> None:
         """Validate identifiers, UTC timestamps, and bounded enrollment lifetime."""
-        created_utc = _aware_utc(self.created_at)
-        expires_utc = _aware_utc(self.expires_at)
+        created_utc = aware_utc(self.created_at)
+        expires_utc = aware_utc(self.expires_at)
         if (
             not _is_strict_context_text(self.enrollment_id)
             or not _is_strict_context_text(self.method_id)
@@ -224,8 +207,7 @@ class PendingTOTPEnrollment(msgspec.Struct, frozen=True, gc=False, kw_only=True)
             or expires_utc <= created_utc
             or expires_utc - created_utc > _MAXIMUM_ENROLLMENT_TTL
         ):
-            msg = "PendingTOTPEnrollment requires valid identifiers and bounded lifetime"
-            raise ValueError(msg)
+            raise ValueError("PendingTOTPEnrollment requires valid identifiers and bounded lifetime")
         if created_utc is not self.created_at:
             msgspec.structs.force_setattr(self, "created_at", created_utc)
         if expires_utc is not self.expires_at:
@@ -252,16 +234,15 @@ class TOTPMethod(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     def __post_init__(self) -> None:
         """Validate identifiers, non-negative monotonic counter, and UTC timestamps."""
-        created_utc = _aware_utc(self.created_at)
-        last_used_utc = _aware_utc(self.last_used_at) if self.last_used_at is not None else None
+        created_utc = aware_utc(self.created_at)
+        last_used_utc = aware_utc(self.last_used_at) if self.last_used_at is not None else None
         if (
             not _is_strict_context_text(self.method_id)
             or not _is_strict_context_text(self.account_id)
             or type(self.last_accepted_counter) is not int
             or self.last_accepted_counter < 0
         ):
-            msg = "TOTPMethod requires valid identifiers and a non-negative last_accepted_counter"
-            raise ValueError(msg)
+            raise ValueError("TOTPMethod requires valid identifiers and a non-negative last_accepted_counter")
         if created_utc is not self.created_at:
             msgspec.structs.force_setattr(self, "created_at", created_utc)
         if last_used_utc is not self.last_used_at:
@@ -285,9 +266,7 @@ class TOTPProvisioningGrant(msgspec.Struct, frozen=True, gc=False, kw_only=True)
 
     def __post_init__(self) -> None:
         """Normalize ``expires_at`` to UTC."""
-        utc_expiry = _aware_utc(self.expires_at)
-        if utc_expiry is not self.expires_at:
-            msgspec.structs.force_setattr(self, "expires_at", utc_expiry)
+        set_utc_field(self, "expires_at", self.expires_at)
 
     def __repr__(self) -> str:
         """Return a redacted representation that never leaks the TOTP provisioning URI or secret."""
@@ -424,13 +403,27 @@ class MFAStore(Protocol):
 class MemoryMFAStore:
     """Thread-safe in-memory reference ``MFAStore`` with monotonic replay and constant-time recovery checks."""
 
-    __slots__ = ("_enrollments", "_events", "_lock", "_methods", "_recovery_codes")
+    __slots__ = (
+        "_enrollment_expiry",
+        "_enrollments",
+        "_events",
+        "_lock",
+        "_max_enrollments",
+        "_methods",
+        "_methods_by_account",
+        "_recovery_codes",
+    )
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_enrollments: int = 10_000) -> None:
         """Initialize empty in-memory enrollment, method, and recovery-code tables."""
+        if type(max_enrollments) is not int or max_enrollments < 1:
+            raise ValueError("MemoryMFAStore.max_enrollments must be a positive integer")
         self._lock = threading.Lock()
+        self._max_enrollments = max_enrollments
         self._enrollments: dict[str, PendingTOTPEnrollment] = {}
+        self._enrollment_expiry: list[tuple[datetime, str]] = []
         self._methods: dict[str, TOTPMethod] = {}
+        self._methods_by_account: dict[str, set[str]] = {}
         self._recovery_codes: dict[str, list[RecoveryCodeDigest]] = {}
         self._events: list[SecurityEvent] = []
 
@@ -441,9 +434,16 @@ class MemoryMFAStore:
             return tuple(self._events)
 
     async def create_totp_enrollment(self, enrollment: PendingTOTPEnrollment) -> None:
-        """Persist a pending TOTP enrollment."""
+        """Persist a pending TOTP enrollment, pruning expired enrollments lazily."""
         with self._lock:
-            self._enrollments[enrollment.enrollment_id] = enrollment
+            _put_expiring(
+                self._enrollments,
+                self._enrollment_expiry,
+                enrollment.enrollment_id,
+                enrollment,
+                now=enrollment.created_at,
+                max_size=self._max_enrollments,
+            )
 
     async def get_totp_enrollment(self, enrollment_id: str) -> PendingTOTPEnrollment | None:
         """Retrieve a pending TOTP enrollment by ID."""
@@ -462,8 +462,9 @@ class MemoryMFAStore:
     ) -> TOTPMethod | None:
         """Atomically consume the enrollment and activate the TOTP method with initial ``accepted_counter``."""
         _ = login_method
-        current = _aware_utc(now)
+        current = aware_utc(now)
         with self._lock:
+            _prune_expiring(self._enrollments, self._enrollment_expiry, current)
             enrollment = self._enrollments.get(enrollment_id)
             if enrollment is None or enrollment.account_id != account_id or enrollment.expires_at <= current:
                 return None
@@ -478,6 +479,7 @@ class MemoryMFAStore:
                 last_used_at=current,
             )
             self._methods[method.method_id] = method
+            self._methods_by_account.setdefault(account_id, set()).add(method.method_id)
             self._events.append(event)
             return method
 
@@ -492,12 +494,14 @@ class MemoryMFAStore:
     async def list_totp_methods(self, account_id: str) -> tuple[TOTPMethod, ...]:
         """Return all active TOTP methods for ``account_id`` sorted by ``method_id``."""
         with self._lock:
-            matched = [method for method in self._methods.values() if method.account_id == account_id]
-        return tuple(sorted(matched, key=lambda item: item.method_id))
+            method_ids = self._methods_by_account.get(account_id)
+            if not method_ids:
+                return ()
+            return tuple(self._methods[mid] for mid in sorted(method_ids) if mid in self._methods)
 
     async def advance_totp_counter(self, method_id: str, *, accepted_counter: int, now: datetime) -> bool:
         """Atomically advance ``last_accepted_counter`` only when ``accepted_counter`` is strictly greater."""
-        current = _aware_utc(now)
+        current = aware_utc(now)
         with self._lock:
             method = self._methods.get(method_id)
             if method is None or accepted_counter <= method.last_accepted_counter:
@@ -518,12 +522,17 @@ class MemoryMFAStore:
         event: SecurityEvent,
     ) -> bool:
         """Remove an active TOTP method belonging to ``account_id``."""
-        _ = _aware_utc(now)
+        aware_utc(now)
         with self._lock:
             method = self._methods.get(method_id)
             if method is None or method.account_id != account_id:
                 return False
             del self._methods[method_id]
+            account_methods = self._methods_by_account.get(account_id)
+            if account_methods is not None:
+                account_methods.discard(method_id)
+                if not account_methods:
+                    del self._methods_by_account[account_id]
             self._events.append(event)
             return True
 
@@ -535,13 +544,13 @@ class MemoryMFAStore:
         now: datetime,
     ) -> None:
         """Atomically replace all stored recovery-code digests for ``account_id``."""
-        _ = _aware_utc(now)
+        aware_utc(now)
         with self._lock:
             self._recovery_codes[account_id] = list(codes)
 
     async def consume_recovery_code(self, account_id: str, digest: bytes, *, now: datetime) -> bool:
         """Compare ``digest`` in constant time across stored recovery codes and consume the match."""
-        _ = _aware_utc(now)
+        aware_utc(now)
         with self._lock:
             stored = self._recovery_codes.get(account_id)
             if not stored:
@@ -605,11 +614,11 @@ class MFAService:
         self._recovery_code_count = recovery_code_count
         self._login_methods = login_methods
         self._events: SecurityEventSink = events if events is not None else NoOpSecurityEventSink()
-        self._clock: Callable[[], datetime] = clock or _utc_now
+        self._clock: Callable[[], datetime] = clock or utc_now
         self._secret_generator: Callable[[], str] = secret_generator or generate_totp_secret
         self._identifiers: Callable[[], str] = identifiers or _new_identifier
         self._recovery_entropy = recovery_entropy
-        self._event_ids: Callable[[], str] = event_ids or _new_event_id
+        self._event_ids: Callable[[], str] = event_ids or new_event_id
 
     @property
     def policy(self) -> TOTPPolicy:
@@ -630,14 +639,17 @@ class MFAService:
     ) -> TOTPProvisioningGrant | VerificationUnavailable:
         """Generate an encrypted pending TOTP enrollment and return its reveal-once provisioning URI."""
         try:
-            occurred_at = _aware_utc(self._clock() if now is None else now)
+            occurred_at = aware_utc(self._clock() if now is None else now)
             enrollment_id = self._identifiers()
             method_id = self._identifiers()
             secret = self._secret_generator()
             _decode_totp_secret(secret)
             key_version = self._secret_protector.active_key_version
             aad = _totp_aad(account_id, method_id, key_version)
-            protected = await _protect_secret(self._secret_protector, secret.encode("ascii"), associated_data=aad)
+            protected = cast(
+                "ProtectedSecret",
+                await maybe_await(self._secret_protector.protect(secret.encode("ascii"), associated_data=aad)),
+            )
             if protected.key_version != key_version:
                 return VerificationUnavailable()
             pending = PendingTOTPEnrollment(
@@ -661,16 +673,14 @@ class MFAService:
         except Exception:
             _logger.exception("TOTP enrollment failed for account %r", account_id)
             return VerificationUnavailable()
-        await emit_security_event(
+        await emit_auth_event(
             self._events,
-            SecurityEvent(
-                event_id=self._event_ids(),
-                occurred_at=occurred_at,
-                operation=MFA_TOTP_ENROLL,
-                outcome="created",
-                account_id=account_id,
-                mechanism="totp",
-            ),
+            event_id=self._event_ids(),
+            occurred_at=occurred_at,
+            operation=MFA_TOTP_ENROLL,
+            outcome="created",
+            account_id=account_id,
+            mechanism="totp",
         )
         return TOTPProvisioningGrant(
             enrollment_id=enrollment_id,
@@ -689,7 +699,7 @@ class MFAService:
     ) -> TOTPMethod | InvalidCredentials | VerificationUnavailable:
         """Verify an initial TOTP code and atomically activate the enrolled method."""
         try:
-            occurred_at = _aware_utc(self._clock() if now is None else now)
+            occurred_at = aware_utc(self._clock() if now is None else now)
             enrollment = await self._store.get_totp_enrollment(enrollment_id)
             if enrollment is None or enrollment.account_id != account_id or enrollment.expires_at <= occurred_at:
                 return InvalidCredentials()
@@ -721,16 +731,14 @@ class MFAService:
             return VerificationUnavailable()
         if method is None:
             return InvalidCredentials()
-        await emit_security_event(
+        await emit_auth_event(
             self._events,
-            SecurityEvent(
-                event_id=self._event_ids(),
-                occurred_at=occurred_at,
-                operation=MFA_TOTP_ENROLL,
-                outcome="activated",
-                account_id=account_id,
-                mechanism="totp",
-            ),
+            event_id=self._event_ids(),
+            occurred_at=occurred_at,
+            operation=MFA_TOTP_ENROLL,
+            outcome="activated",
+            account_id=account_id,
+            mechanism="totp",
         )
         return method
 
@@ -744,7 +752,7 @@ class MFAService:
     ) -> AuthenticationEvidence | InvalidCredentials | VerificationUnavailable:
         """Verify a TOTP code against one or all active methods while rejecting replayed counters."""
         try:
-            occurred_at = _aware_utc(self._clock() if now is None else now)
+            occurred_at = aware_utc(self._clock() if now is None else now)
             if method_id is not None:
                 candidate = await self._store.get_totp_method(account_id, method_id)
                 methods: tuple[TOTPMethod, ...] = (candidate,) if candidate is not None else ()
@@ -763,9 +771,7 @@ class MFAService:
                 if counter is None or counter <= method.last_accepted_counter:
                     continue
                 advanced = await self._store.advance_totp_counter(
-                    method.method_id,
-                    accepted_counter=counter,
-                    now=occurred_at,
+                    method.method_id, accepted_counter=counter, now=occurred_at
                 )
                 if not advanced:
                     continue
@@ -773,16 +779,14 @@ class MFAService:
                 _logger.exception("TOTP verification failed for method %r", method.method_id)
                 unavailable = True
                 continue
-            await emit_security_event(
+            await emit_auth_event(
                 self._events,
-                SecurityEvent(
-                    event_id=self._event_ids(),
-                    occurred_at=occurred_at,
-                    operation=MFA_TOTP_VERIFY,
-                    outcome="verified",
-                    account_id=account_id,
-                    mechanism="totp",
-                ),
+                event_id=self._event_ids(),
+                occurred_at=occurred_at,
+                operation=MFA_TOTP_VERIFY,
+                outcome="verified",
+                account_id=account_id,
+                mechanism="totp",
             )
             return AuthenticationEvidence(
                 mechanism="totp",
@@ -810,7 +814,7 @@ class MFAService:
         ):
             return VerificationUnavailable()
         try:
-            occurred_at = _aware_utc(self._clock() if now is None else now)
+            occurred_at = aware_utc(self._clock() if now is None else now)
             active_pepper = self._recovery_peppers[0]
             codes = _mint_recovery_codes(active_pepper.key_version, target_count, self._recovery_entropy)
             digests = tuple(
@@ -825,16 +829,14 @@ class MFAService:
         except Exception:
             _logger.exception("Recovery code generation failed for account %r", account_id)
             return VerificationUnavailable()
-        await emit_security_event(
+        await emit_auth_event(
             self._events,
-            SecurityEvent(
-                event_id=self._event_ids(),
-                occurred_at=occurred_at,
-                operation=MFA_RECOVERY_REPLACE,
-                outcome="updated",
-                account_id=account_id,
-                mechanism="recovery-code",
-            ),
+            event_id=self._event_ids(),
+            occurred_at=occurred_at,
+            operation=MFA_RECOVERY_REPLACE,
+            outcome="updated",
+            account_id=account_id,
+            mechanism="recovery-code",
         )
         return RecoveryCodeGrant(codes=codes)
 
@@ -857,7 +859,7 @@ class MFAService:
     ) -> AuthenticationEvidence | InvalidCredentials | VerificationUnavailable:
         """Verify and atomically consume one single-use recovery code."""
         try:
-            occurred_at = _aware_utc(self._clock() if now is None else now)
+            occurred_at = aware_utc(self._clock() if now is None else now)
             version = _parse_recovery_code_version(code)
             pepper = next((candidate for candidate in self._recovery_peppers if candidate.key_version == version), None)
             if pepper is None:
@@ -871,16 +873,14 @@ class MFAService:
             return VerificationUnavailable()
         if not consumed:
             return InvalidCredentials()
-        await emit_security_event(
+        await emit_auth_event(
             self._events,
-            SecurityEvent(
-                event_id=self._event_ids(),
-                occurred_at=occurred_at,
-                operation=MFA_RECOVERY_CONSUME,
-                outcome="verified",
-                account_id=account_id,
-                mechanism="recovery-code",
-            ),
+            event_id=self._event_ids(),
+            occurred_at=occurred_at,
+            operation=MFA_RECOVERY_CONSUME,
+            outcome="verified",
+            account_id=account_id,
+            mechanism="recovery-code",
         )
         return AuthenticationEvidence(
             mechanism="recovery-code",
@@ -901,7 +901,7 @@ class MFAService:
     ) -> RevokeLoginMethodOutcome | VerificationUnavailable:
         """Remove an active TOTP method and emit a ``MFA_TOTP_REMOVE`` security event."""
         try:
-            occurred_at = _aware_utc(self._clock() if now is None else now)
+            occurred_at = aware_utc(self._clock() if now is None else now)
             event = SecurityEvent(
                 event_id=self._event_ids(),
                 occurred_at=occurred_at,
@@ -912,10 +912,7 @@ class MFAService:
             )
             if self._login_methods is not None:
                 outcome = await self._login_methods.revoke_login_method(
-                    account_id,
-                    method_id,
-                    require_remaining=require_remaining,
-                    event=event,
+                    account_id, method_id, require_remaining=require_remaining, event=event
                 )
                 if outcome.status is not RevokeLoginMethodStatus.REVOKED:
                     return outcome
@@ -925,22 +922,20 @@ class MFAService:
             return VerificationUnavailable()
         if not removed and self._login_methods is None:
             return RevokeLoginMethodOutcome(RevokeLoginMethodStatus.NOT_FOUND)
-        await emit_security_event(
+        await emit_auth_event(
             self._events,
-            SecurityEvent(
-                event_id=self._event_ids(),
-                occurred_at=occurred_at,
-                operation=MFA_TOTP_REMOVE,
-                outcome="revoked",
-                account_id=account_id,
-                mechanism="totp",
-            ),
+            event_id=self._event_ids(),
+            occurred_at=occurred_at,
+            operation=MFA_TOTP_REMOVE,
+            outcome="revoked",
+            account_id=account_id,
+            mechanism="totp",
         )
         return RevokeLoginMethodOutcome(RevokeLoginMethodStatus.REVOKED)
 
     async def _recover_secret(self, account_id: str, method_id: str, protected: ProtectedSecret) -> str:
         aad = _totp_aad(account_id, method_id, protected.key_version)
-        plaintext = await _unprotect_secret(self._secret_protector, protected, associated_data=aad)
+        plaintext = cast("bytes", await maybe_await(self._secret_protector.unprotect(protected, associated_data=aad)))
         secret = plaintext.decode("ascii")
         _decode_totp_secret(secret)
         return secret
@@ -958,9 +953,7 @@ class MFARequired(msgspec.Struct, frozen=True, kw_only=True):
 
     def __post_init__(self) -> None:
         """Normalize ``expires_at`` to UTC."""
-        utc_expiry = _aware_utc(self.expires_at)
-        if utc_expiry is not self.expires_at:
-            msgspec.structs.force_setattr(self, "expires_at", utc_expiry)
+        set_utc_field(self, "expires_at", self.expires_at)
 
     def __repr__(self) -> str:
         """Return a redacted representation hiding the opaque MFA challenge token."""
@@ -982,8 +975,8 @@ class MFALoginChallenge(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     def __post_init__(self) -> None:
         """Validate digest width, account/epoch bindings, and <= 10m lifetime."""
-        issued_utc = _aware_utc(self.issued_at)
-        expires_utc = _aware_utc(self.expires_at)
+        issued_utc = aware_utc(self.issued_at)
+        expires_utc = aware_utc(self.expires_at)
         raw_digest: object = self.challenge_digest
         if (
             type(raw_digest) is not bytes
@@ -995,8 +988,7 @@ class MFALoginChallenge(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             or expires_utc <= issued_utc
             or expires_utc - issued_utc > _MAXIMUM_MFA_LOGIN_TTL
         ):
-            msg = "MFALoginChallenge requires exact digest, identity, epoch, and <= 10m lifetime"
-            raise ValueError(msg)
+            raise ValueError("MFALoginChallenge requires exact digest, identity, epoch, and <= 10m lifetime")
         if issued_utc is not self.issued_at:
             msgspec.structs.force_setattr(self, "issued_at", issued_utc)
         if expires_utc is not self.expires_at:
@@ -1033,17 +1025,28 @@ class MFALoginChallengeStore(Protocol):
 class MemoryMFALoginChallengeStore:
     """Thread-safe in-memory ``MFALoginChallengeStore`` burning challenges on first lookup."""
 
-    __slots__ = ("_challenges", "_lock")
+    __slots__ = ("_challenges", "_expiry_heap", "_lock", "_max_challenges")
 
-    def __init__(self) -> None:
-        """Initialize an empty challenge table."""
+    def __init__(self, *, max_challenges: int = 10_000) -> None:
+        """Initialize an empty bounded challenge table."""
+        if type(max_challenges) is not int or max_challenges < 1:
+            raise ValueError("MemoryMFALoginChallengeStore.max_challenges must be a positive integer")
         self._lock = threading.Lock()
+        self._max_challenges = max_challenges
         self._challenges: dict[bytes, MFALoginChallenge] = {}
+        self._expiry_heap: list[tuple[datetime, bytes]] = []
 
     async def put(self, challenge: MFALoginChallenge) -> None:
-        """Persist ``challenge`` keyed by its HMAC digest."""
+        """Persist ``challenge`` keyed by its HMAC digest, pruning expired challenges lazily."""
         with self._lock:
-            self._challenges[challenge.challenge_digest] = challenge
+            _put_expiring(
+                self._challenges,
+                self._expiry_heap,
+                challenge.challenge_digest,
+                challenge,
+                now=challenge.issued_at,
+                max_size=self._max_challenges,
+            )
 
     async def consume(
         self,
@@ -1054,15 +1057,13 @@ class MemoryMFALoginChallengeStore:
         now: datetime,
     ) -> MFALoginChallenge | None:
         """Atomically burn the stored challenge matching ``challenge_digest`` and verify bindings."""
-        current = _aware_utc(now)
+        current = aware_utc(now)
         with self._lock:
-            matched_key: bytes | None = None
-            for stored_key in self._challenges:
-                if hmac.compare_digest(stored_key, challenge_digest):
-                    matched_key = stored_key
-            if matched_key is None:
+            _prune_expiring(self._challenges, self._expiry_heap, current)
+            record = self._challenges.get(challenge_digest)
+            if record is None or not hmac.compare_digest(record.challenge_digest, challenge_digest):
                 return None
-            record = self._challenges.pop(matched_key)
+            del self._challenges[challenge_digest]
         if record.account_id != account_id or record.security_epoch != security_epoch or record.expires_at <= current:
             return None
         return record
@@ -1103,9 +1104,9 @@ class MFALoginService:
         self._methods = frozenset(methods)
         self._ttl = ttl
         self._events: SecurityEventSink = events if events is not None else NoOpSecurityEventSink()
-        self._clock: Callable[[], datetime] = clock or _utc_now
+        self._clock: Callable[[], datetime] = clock or utc_now
         self._entropy = entropy
-        self._event_ids: Callable[[], str] = event_ids or _new_event_id
+        self._event_ids: Callable[[], str] = event_ids or new_event_id
 
     async def create_challenge(
         self,
@@ -1116,11 +1117,11 @@ class MFALoginService:
     ) -> MFARequired | VerificationUnavailable:
         """Mint and store a short-lived MFA challenge after primary password authentication."""
         try:
-            occurred_at = _aware_utc(self._clock() if now is None else now)
+            occurred_at = aware_utc(self._clock() if now is None else now)
             raw_token = self._entropy(_MFA_CHALLENGE_BYTES)
             if type(raw_token) is not bytes or len(raw_token) != _MFA_CHALLENGE_BYTES:
                 return VerificationUnavailable()
-            token = base64.urlsafe_b64encode(raw_token).rstrip(b"=").decode("ascii")
+            token = encode_b64url(raw_token)
             expires_at = occurred_at + self._ttl
             totp_methods = (
                 await self._mfa.store.list_totp_methods(account.account_id) if "totp" in self._methods else ()
@@ -1162,7 +1163,7 @@ class MFALoginService:
         if not challenge or not challenge.isascii() or method not in self._methods:
             return InvalidCredentials()
         try:
-            occurred_at = _aware_utc(self._clock() if now is None else now)
+            occurred_at = aware_utc(self._clock() if now is None else now)
             record = await self._store.consume(
                 _challenge_digest(self._pepper, challenge),
                 account_id=account_id,
@@ -1175,30 +1176,19 @@ class MFALoginService:
         if record is None or not _client_keys_match(record.client_key, client_key):
             return InvalidCredentials()
         if method == "totp":
-            factor_result = await self._mfa.verify_totp(
-                account_id,
-                code,
-                method_id=method_id,
-                now=occurred_at,
-            )
+            factor_result = await self._mfa.verify_totp(account_id, code, method_id=method_id, now=occurred_at)
         else:
-            factor_result = await self._mfa.consume_recovery_code(
-                account_id,
-                code,
-                now=occurred_at,
-            )
+            factor_result = await self._mfa.consume_recovery_code(account_id, code, now=occurred_at)
         if not isinstance(factor_result, AuthenticationEvidence):
             return factor_result
-        await emit_security_event(
+        await emit_auth_event(
             self._events,
-            SecurityEvent(
-                event_id=self._event_ids(),
-                occurred_at=occurred_at,
-                operation=LOGIN_MFA,
-                outcome="authenticated",
-                account_id=account_id,
-                mechanism=method,
-            ),
+            event_id=self._event_ids(),
+            occurred_at=occurred_at,
+            operation=LOGIN_MFA,
+            outcome="authenticated",
+            account_id=account_id,
+            mechanism=method,
         )
         return AuthenticationEvidence(
             mechanism="mfa_login",
@@ -1222,7 +1212,6 @@ _MAXIMUM_PEPPER_VERSION_LENGTH = 16
 _RECOVERY_CODE_BYTES = 16
 _MAXIMUM_RECOVERY_CODE_COUNT = 100
 _MFA_CHALLENGE_BYTES = 32
-_ASCII_CONTROL_LIMIT = 32
 _MAXIMUM_CONTEXT_TEXT = 512
 _RECOVERY_CODE_DOMAIN = b"vertebra:recovery-code:v1\x00"
 _MFA_CHALLENGE_DOMAIN = b"vertebra:mfa-login-challenge:v1\x00"
@@ -1234,23 +1223,47 @@ _TOTP_ALGORITHMS: dict[str, Callable[[], Any]] = {
 _logger = logging.getLogger(__name__)
 
 
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
+def _prune_expiring[K, V: PendingTOTPEnrollment | MFALoginChallenge](
+    table: dict[K, V],
+    heap: list[tuple[datetime, K]],
+    now: datetime,
+) -> None:
+    while heap and heap[0][0] <= now:
+        expires_at, key = heapq.heappop(heap)
+        existing = table.get(key)
+        if existing is not None and existing.expires_at == expires_at:
+            del table[key]
 
 
-def _new_event_id() -> str:
-    return uuid.uuid4().hex
+def _put_expiring[K, V: PendingTOTPEnrollment | MFALoginChallenge](
+    table: dict[K, V],
+    heap: list[tuple[datetime, K]],
+    key: K,
+    value: V,
+    *,
+    now: datetime,
+    max_size: int,
+) -> None:
+    _prune_expiring(table, heap, now)
+    if key not in table:
+        while len(table) >= max_size and heap:
+            expires_at, old_key = heapq.heappop(heap)
+            existing = table.get(old_key)
+            if existing is not None and existing.expires_at == expires_at:
+                del table[old_key]
+    table[key] = value
+    heapq.heappush(heap, (value.expires_at, key))
+
+
+def _validate_totp_params(*, period: object, digits: object, error_cls: type[Exception] = ValueError) -> None:
+    if type(period) is not int or not 1 <= period <= _MAXIMUM_PERIOD_SECONDS:
+        raise error_cls(f"TOTP period must be an integer between 1 and {_MAXIMUM_PERIOD_SECONDS}")
+    if type(digits) is not int or digits not in (6, 8):
+        raise error_cls("TOTP digits must be 6 or 8")
 
 
 def _new_identifier() -> str:
     return secrets.token_urlsafe(18)
-
-
-def _aware_utc(value: datetime) -> datetime:
-    if value.tzinfo is None or value.utcoffset() is None:
-        msg = "Timestamp must be timezone-aware"
-        raise ValueError(msg)
-    return value.astimezone(UTC)
 
 
 def _is_strict_context_text(value: object) -> bool:
@@ -1259,7 +1272,7 @@ def _is_strict_context_text(value: object) -> bool:
         and bool(value)
         and value == value.strip()
         and len(value) <= _MAXIMUM_CONTEXT_TEXT
-        and all(ord(ch) >= _ASCII_CONTROL_LIMIT for ch in value)
+        and all(ord(ch) >= ASCII_CONTROL_LIMIT for ch in value)
     )
 
 
@@ -1297,10 +1310,9 @@ def _resolve_timestamp(for_time: datetime | int | float | None) -> float:
     if for_time is None:
         return datetime.now(UTC).timestamp()
     if isinstance(for_time, datetime):
-        return _aware_utc(for_time).timestamp()
+        return aware_utc(for_time).timestamp()
     if isinstance(for_time, bool):
-        msg = "TOTP for_time must be a timezone-aware datetime or numeric Unix timestamp"
-        raise ValueError(msg)
+        raise ValueError("TOTP for_time must be a timezone-aware datetime or numeric Unix timestamp")
     return float(for_time)
 
 
@@ -1332,33 +1344,8 @@ def _matched_totp_counter(secret: str, code: str, now: datetime, policy: TOTPPol
 def _totp_aad(account_id: str, method_id: str, key_version: str) -> bytes:
     parts = (account_id, method_id, "totp", key_version)
     if any(not _is_strict_context_text(part) or "\x00" in part for part in parts):
-        msg = "Invalid TOTP associated data binding"
-        raise ValueError(msg)
+        raise ValueError("Invalid TOTP associated data binding")
     return b"\x00".join(part.encode("utf-8") for part in parts)
-
-
-async def _protect_secret(
-    protector: SecretProtector,
-    secret: bytes,
-    *,
-    associated_data: bytes,
-) -> ProtectedSecret:
-    result: Any = protector.protect(secret, associated_data=associated_data)
-    if inspect.isawaitable(result):
-        return cast("ProtectedSecret", await result)
-    return cast("ProtectedSecret", result)
-
-
-async def _unprotect_secret(
-    protector: SecretProtector,
-    protected: ProtectedSecret,
-    *,
-    associated_data: bytes,
-) -> bytes:
-    result: Any = protector.unprotect(protected, associated_data=associated_data)
-    if inspect.isawaitable(result):
-        return cast("bytes", await result)
-    return cast("bytes", result)
 
 
 def _mint_recovery_codes(key_version: str, count: int, entropy: Callable[[int], bytes]) -> tuple[str, ...]:

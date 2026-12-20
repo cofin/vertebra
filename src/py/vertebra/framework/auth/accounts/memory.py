@@ -77,49 +77,22 @@ class MemoryPurposeTokenStore:
     ) -> None:
         """Record an invitation token issue for subsequent invitation-only registration."""
         if issue.purpose is not TokenPurpose.INVITATION:
-            msg = "store_invitation requires a TokenPurpose.INVITATION issue"
-            raise ValueError(msg)
+            raise ValueError("store_invitation requires a TokenPurpose.INVITATION issue")
         with self._lock:
-            self._tokens[issue.token_id] = _StoredPurposeToken(
-                token_id=issue.token_id,
-                digest=issue.digest,
-                purpose=issue.purpose,
-                expires_at=issue.expires_at,
-                maximum_attempts=issue.maximum_attempts,
+            self._store_token_locked(
+                issue,
                 account_id=issue.account_id if isinstance(issue, TokenIssue) else None,
                 issued_security_epoch=None,
+                notification=notification,
             )
-            if notification is not None:
-                self._outbox.append(notification)
 
     def verify_invitation_sync(self, proof: PurposeTokenProof, *, now: datetime) -> bool:
         """Synchronously check whether an invitation proof is valid without consuming it."""
-        current = aware_utc(now)
-        with self._lock:
-            record = self._tokens.get(proof.token_id)
-            if record is None or record.purpose is not TokenPurpose.INVITATION:
-                return False
-            if record.consumed or record.expires_at <= current or record.attempts >= record.maximum_attempts:
-                return False
-            if not hmac.compare_digest(record.digest, proof.digest):
-                record.attempts += 1
-                return False
-            return True
+        return self._check_invitation_sync(proof, now=now, consume=False)
 
     def consume_invitation_sync(self, proof: PurposeTokenProof, *, now: datetime) -> bool:
         """Synchronously verify and consume an invitation token inside an atomic lock."""
-        current = aware_utc(now)
-        with self._lock:
-            record = self._tokens.get(proof.token_id)
-            if record is None or record.purpose is not TokenPurpose.INVITATION:
-                return False
-            if record.consumed or record.expires_at <= current or record.attempts >= record.maximum_attempts:
-                return False
-            record.attempts += 1
-            if not hmac.compare_digest(record.digest, proof.digest):
-                return False
-            record.consumed = True
-            return True
+        return self._check_invitation_sync(proof, now=now, consume=True)
 
     async def issue_verification_token(
         self,
@@ -130,22 +103,17 @@ class MemoryPurposeTokenStore:
         now: datetime,
     ) -> None:
         """Persist a digest-only verification token and append its notification to ``outbox``."""
-        _ = aware_utc(now)
+        aware_utc(now)
         if issue.purpose is not TokenPurpose.VERIFICATION:
-            msg = "issue_verification_token requires a TokenPurpose.VERIFICATION issue"
-            raise ValueError(msg)
+            raise ValueError("issue_verification_token requires a TokenPurpose.VERIFICATION issue")
         with self._lock:
-            self._tokens[issue.token_id] = _StoredPurposeToken(
-                token_id=issue.token_id,
-                digest=issue.digest,
-                purpose=issue.purpose,
-                expires_at=issue.expires_at,
-                maximum_attempts=issue.maximum_attempts,
+            self._store_token_locked(
+                issue,
                 account_id=issue.account_id,
                 issued_security_epoch=None,
+                notification=notification,
+                event=event,
             )
-            self._outbox.append(notification)
-            self._events.append(event)
 
     async def consume_verification_token(
         self,
@@ -157,20 +125,10 @@ class MemoryPurposeTokenStore:
         """Atomically verify and consume one verification token."""
         current = aware_utc(now)
         with self._lock:
-            record = self._tokens.get(proof.token_id)
-            if record is None or record.purpose is not TokenPurpose.VERIFICATION or record.account_id is None:
-                return VerificationOutcome(VerificationStatus.INVALID)
-            if record.consumed:
-                return VerificationOutcome(VerificationStatus.USED)
-            if record.expires_at <= current:
-                return VerificationOutcome(VerificationStatus.EXPIRED)
-            if record.attempts >= record.maximum_attempts:
-                return VerificationOutcome(VerificationStatus.INVALID)
-            record.attempts += 1
-            if not hmac.compare_digest(record.digest, proof.digest):
-                return VerificationOutcome(VerificationStatus.INVALID)
+            record, account_id, status = self._validate_account_token_locked(proof, TokenPurpose.VERIFICATION, current)
+            if record is None or account_id is None:
+                return VerificationOutcome(VerificationStatus(status))
             record.consumed = True
-            account_id = record.account_id
             self._events.append(event)
             security_epoch = 0
             if self._accounts is not None:
@@ -178,11 +136,7 @@ class MemoryPurposeTokenStore:
                 if marked is None:
                     return VerificationOutcome(VerificationStatus.INVALID)
                 security_epoch = marked.security_epoch
-        return VerificationOutcome(
-            VerificationStatus.CONSUMED,
-            account_id=account_id,
-            security_epoch=security_epoch,
-        )
+        return VerificationOutcome(VerificationStatus.CONSUMED, account_id=account_id, security_epoch=security_epoch)
 
     async def issue_recovery_token(
         self,
@@ -193,22 +147,17 @@ class MemoryPurposeTokenStore:
         now: datetime,
     ) -> None:
         """Persist a digest-only recovery token bound to its account's security epoch."""
-        _ = aware_utc(now)
+        aware_utc(now)
         if issue.purpose is not TokenPurpose.RECOVERY:
-            msg = "issue_recovery_token requires a TokenPurpose.RECOVERY issue"
-            raise ValueError(msg)
+            raise ValueError("issue_recovery_token requires a TokenPurpose.RECOVERY issue")
         with self._lock:
-            self._tokens[issue.token_id] = _StoredPurposeToken(
-                token_id=issue.token_id,
-                digest=issue.digest,
-                purpose=issue.purpose,
-                expires_at=issue.expires_at,
-                maximum_attempts=issue.maximum_attempts,
+            self._store_token_locked(
+                issue,
                 account_id=issue.account_id,
                 issued_security_epoch=issue.issued_security_epoch,
+                notification=notification,
+                event=event,
             )
-            self._outbox.append(notification)
-            self._events.append(event)
 
     async def consume_recovery_token_and_reset_password(
         self,
@@ -221,28 +170,15 @@ class MemoryPurposeTokenStore:
         """Atomically validate a recovery token and reset the linked account's password and epoch."""
         current = aware_utc(now)
         with self._lock:
-            record = self._tokens.get(proof.token_id)
-            if record is None or record.purpose is not TokenPurpose.RECOVERY or record.account_id is None:
-                return PasswordResetOutcome(PasswordResetStatus.INVALID)
-            if record.consumed:
-                return PasswordResetOutcome(PasswordResetStatus.USED)
-            if record.expires_at <= current:
-                return PasswordResetOutcome(PasswordResetStatus.EXPIRED)
-            if record.attempts >= record.maximum_attempts:
-                return PasswordResetOutcome(PasswordResetStatus.INVALID)
-            record.attempts += 1
-            if not hmac.compare_digest(record.digest, proof.digest):
-                return PasswordResetOutcome(PasswordResetStatus.INVALID)
-            account_id = record.account_id
+            record, account_id, status = self._validate_account_token_locked(proof, TokenPurpose.RECOVERY, current)
+            if record is None or account_id is None:
+                return PasswordResetOutcome(PasswordResetStatus(status))
             issued_epoch = record.issued_security_epoch
             if self._accounts is not None:
                 if issued_epoch is None:
                     return PasswordResetOutcome(PasswordResetStatus.INVALID)
                 change_outcome = self._accounts.replace_password_sync(
-                    account_id,
-                    password_hash,
-                    expected_epoch=issued_epoch,
-                    event=event,
+                    account_id, password_hash, expected_epoch=issued_epoch, event=event
                 )
                 if change_outcome.status is PasswordChangeStatus.CONFLICT:
                     return PasswordResetOutcome(PasswordResetStatus.CONFLICT)
@@ -250,21 +186,74 @@ class MemoryPurposeTokenStore:
                     return PasswordResetOutcome(PasswordResetStatus.EPOCH_EXHAUSTED)
                 if change_outcome.status is not PasswordChangeStatus.CHANGED or change_outcome.security_epoch is None:
                     return PasswordResetOutcome(PasswordResetStatus.INVALID)
-                record.consumed = True
-                self._events.append(event)
-                return PasswordResetOutcome(
-                    PasswordResetStatus.RESET,
-                    account_id=account_id,
-                    security_epoch=change_outcome.security_epoch,
-                )
+                next_epoch = change_outcome.security_epoch
+            else:
+                next_epoch = (issued_epoch or 0) + 1
             record.consumed = True
             self._events.append(event)
-            next_epoch = (issued_epoch or 0) + 1
-            return PasswordResetOutcome(
-                PasswordResetStatus.RESET,
-                account_id=account_id,
-                security_epoch=next_epoch,
-            )
+            return PasswordResetOutcome(PasswordResetStatus.RESET, account_id=account_id, security_epoch=next_epoch)
+
+    def _store_token_locked(
+        self,
+        issue: PendingTokenIssue | TokenIssue,
+        *,
+        account_id: str | None,
+        issued_security_epoch: int | None,
+        notification: NotificationCommand | None = None,
+        event: SecurityEvent | None = None,
+    ) -> None:
+        self._tokens[issue.token_id] = _StoredPurposeToken(
+            token_id=issue.token_id,
+            digest=issue.digest,
+            purpose=issue.purpose,
+            expires_at=issue.expires_at,
+            maximum_attempts=issue.maximum_attempts,
+            account_id=account_id,
+            issued_security_epoch=issued_security_epoch,
+        )
+        if notification is not None:
+            self._outbox.append(notification)
+        if event is not None:
+            self._events.append(event)
+
+    def _check_invitation_sync(self, proof: PurposeTokenProof, *, now: datetime, consume: bool) -> bool:
+        current = aware_utc(now)
+        with self._lock:
+            record = self._tokens.get(proof.token_id)
+            if (
+                record is None
+                or record.purpose is not TokenPurpose.INVITATION
+                or record.consumed
+                or record.expires_at <= current
+                or record.attempts >= record.maximum_attempts
+            ):
+                return False
+            if consume:
+                record.attempts += 1
+            if not hmac.compare_digest(record.digest, proof.digest):
+                if not consume:
+                    record.attempts += 1
+                return False
+            if consume:
+                record.consumed = True
+            return True
+
+    def _validate_account_token_locked(
+        self, proof: PurposeTokenProof, purpose: TokenPurpose, current: datetime
+    ) -> tuple[_StoredPurposeToken | None, str | None, str]:
+        record = self._tokens.get(proof.token_id)
+        if record is None or record.purpose is not purpose or record.account_id is None:
+            return None, None, "invalid"
+        if record.consumed:
+            return None, None, "used"
+        if record.expires_at <= current:
+            return None, None, "expired"
+        if record.attempts >= record.maximum_attempts:
+            return None, None, "invalid"
+        record.attempts += 1
+        if not hmac.compare_digest(record.digest, proof.digest):
+            return None, None, "invalid"
+        return record, record.account_id, "ok"
 
 
 class MemoryAccountStore:
@@ -345,14 +334,8 @@ class MemoryAccountStore:
         now = aware_utc(created_at) if created_at is not None else utc_now()
         with self._lock:
             if normalized in self._id_by_identifier or resolved_id in self._accounts_by_id:
-                msg = f"Account already exists for {normalized!r}"
-                raise ValueError(msg)
-            self._accounts_by_id[resolved_id] = state
-            self._id_by_identifier[normalized] = resolved_id
-            self._passwords[resolved_id] = password_hash
-            self._methods[resolved_id] = {
-                "password": LoginMethod(method_id="password", kind="password", created_at=now)
-            }
+                raise ValueError(f"Account already exists for {normalized!r}")
+            self._insert_account_locked(state, password_hash=password_hash, created_at=now)
         return state
 
     def set_active(self, account_id: str, *, active: bool) -> LocalAccountState[Any] | None:
@@ -466,22 +449,26 @@ class MemoryAccountStore:
                 verified=verified,
                 security_epoch=0,
             )
-            self._accounts_by_id[account_id] = account
-            self._id_by_identifier[normalized_identifier] = account_id
-            self._passwords[account_id] = password_hash
-            self._methods[account_id] = {
-                "password": LoginMethod(method_id="password", kind="password", created_at=occurred_at)
-            }
+            self._insert_account_locked(account, password_hash=password_hash, created_at=occurred_at)
             self._events.append(event)
         if verification is not None:
             issue, notification = verification.bind(account_id)
-            await self._tokens.issue_verification_token(
-                issue,
-                notification=notification,
-                event=event,
-                now=occurred_at,
-            )
+            await self._tokens.issue_verification_token(issue, notification=notification, event=event, now=occurred_at)
         return RegistrationOutcome(RegistrationStatus.CREATED, account=account)
+
+    def _insert_account_locked(
+        self,
+        account: LocalAccountState[Any],
+        *,
+        password_hash: str,
+        created_at: datetime,
+    ) -> None:
+        self._accounts_by_id[account.account_id] = account
+        self._id_by_identifier[account.normalized_identifier] = account.account_id
+        self._passwords[account.account_id] = password_hash
+        self._methods[account.account_id] = {
+            "password": LoginMethod(method_id="password", kind="password", created_at=created_at)
+        }
 
     async def issue_verification_token(
         self,

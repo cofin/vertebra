@@ -4,10 +4,8 @@ import base64
 import binascii
 import hashlib
 import hmac
-import inspect
 import logging
 import secrets
-import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import UTC, datetime, timedelta
@@ -16,12 +14,15 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import msgspec
 
 from vertebra.framework.auth._common import (
-    ASCII_CONTROL_LIMIT,
-    ASCII_DELETE,
     MAX_SECURITY_EPOCH,
     aware_utc,
     decode_b64url,
+    emit_auth_event,
     encode_b64url,
+    is_strict_claim_text,
+    maybe_await,
+    new_event_id,
+    set_utc_field,
     utc_now,
     valid_security_epoch,
 )
@@ -52,12 +53,7 @@ from vertebra.framework.auth.accounts import (
 from vertebra.framework.di import Provider
 from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.security.crypto import KeyRing
-from vertebra.framework.security.events import (
-    NoOpSecurityEventSink,
-    SecurityEvent,
-    SecurityEventSink,
-    emit_security_event,
-)
+from vertebra.framework.security.events import NoOpSecurityEventSink, SecurityEvent, SecurityEventSink
 from vertebra.framework.security.operations import (
     LOGIN,
     PASSWORD_RESET,
@@ -431,10 +427,7 @@ class LocalAccessToken(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         ):
             msg = "LocalAccessToken requires a compact JWT and expires_in between 30 and 3600 seconds"
             raise ValueError(msg)
-        if self.expires_at is not None:
-            utc_expiry = aware_utc(self.expires_at)
-            if utc_expiry is not self.expires_at:
-                msgspec.structs.force_setattr(self, "expires_at", utc_expiry)
+        set_utc_field(self, "expires_at", self.expires_at)
 
     def __repr__(self) -> str:
         """Return a redacted representation omitting ``access_token``."""
@@ -472,7 +465,7 @@ class LocalAccessTokenIssuer:
             token_ids: Callable minting unique ``jti`` values.
         """
         for label, value in (("issuer", issuer), ("audience", audience), ("client_id", client_id)):
-            if not _is_strict_claim_text(value):
+            if not is_strict_claim_text(value):
                 msg = f"LocalAccessTokenIssuer.{label} must be non-empty whitespace-free text"
                 raise ImproperConfigurationError(msg)
         _validate_access_token_lifetime(lifetime)
@@ -482,7 +475,7 @@ class LocalAccessTokenIssuer:
         self._client_id = client_id
         self._lifetime = lifetime
         self._clock: Callable[[], datetime] = clock or utc_now
-        self._token_ids: Callable[[], str] = token_ids or _new_token_id
+        self._token_ids: Callable[[], str] = token_ids or new_event_id
 
     @property
     def issuer(self) -> str:
@@ -510,7 +503,7 @@ class LocalAccessTokenIssuer:
     ) -> LocalAccessToken | InvalidCredentials | VerificationUnavailable:
         """Sign and return a short-lived HS256 access token for an account state or authenticated principal."""
         if isinstance(account, Principal):
-            if not account.is_authenticated or not _is_strict_claim_text(account.subject):
+            if not account.is_authenticated or not is_strict_claim_text(account.subject):
                 return InvalidCredentials()
             if security_epoch is not None:
                 effective_epoch = security_epoch
@@ -564,11 +557,11 @@ class LocalAccessTokenIssuer:
         now: datetime | None = None,
     ) -> LocalAccessToken | InvalidCredentials | VerificationUnavailable:
         """Sign and return a short-lived HS256 access token from explicit validated claims."""
-        if not _is_strict_claim_text(subject):
+        if not is_strict_claim_text(subject):
             msg = "LocalAccessTokenIssuer.issue_claims requires a non-empty whitespace-free subject"
             raise ValueError(msg)
         _validate_security_epoch(security_epoch)
-        if tenant_id is not None and not _is_strict_claim_text(tenant_id):
+        if tenant_id is not None and not is_strict_claim_text(tenant_id):
             msg = "LocalAccessTokenIssuer.issue_claims requires a non-empty whitespace-free tenant_id"
             raise ValueError(msg)
         validated_extra = _validate_extra_claims(extra_claims)
@@ -605,7 +598,7 @@ class LocalAccessTokenIssuer:
         except Exception:
             _logger.exception("Clock or token ID generator failed during access-token issuance")
             return VerificationUnavailable()
-        if not _is_strict_claim_text(jti):
+        if not is_strict_claim_text(jti):
             return VerificationUnavailable()
         expires_at = issued_at + self._lifetime
         auth_time = _resolve_auth_time(evidence, fallback=issued_at)
@@ -675,8 +668,8 @@ class LocalAccessTokenIssuer:
         if (
             claims.get("iss") != self._issuer
             or claims.get("aud") != self._audience
-            or not _is_strict_claim_text(claims.get("sub"))
-            or not _is_strict_claim_text(claims.get("jti"))
+            or not is_strict_claim_text(claims.get("sub"))
+            or not is_strict_claim_text(claims.get("jti"))
             or type(exp) is not int
             or type(iat) is not int
             or type(se) is not int
@@ -747,7 +740,7 @@ class LocalBearerIdentityResolver:
             or account.security_epoch != token_epoch
         ):
             return InvalidCredentials()
-        if self._epoch_store is not None:
+        if self._epoch_store is not None and cast("object", self._epoch_store) is not self._accounts:
             try:
                 authoritative_epoch = await self._epoch_store.current_epoch(subject)
             except Exception:
@@ -770,7 +763,7 @@ class LocalBearerIdentityResolver:
         raw_scope = claims.get("scope", "")
         scopes = frozenset(raw_scope.split()) if isinstance(raw_scope, str) and raw_scope else frozenset()
         raw_tenant = claims.get("tenant_id")
-        tenant_id = raw_tenant if isinstance(raw_tenant, str) and _is_strict_claim_text(raw_tenant) else None
+        tenant_id = raw_tenant if isinstance(raw_tenant, str) and is_strict_claim_text(raw_tenant) else None
         raw_amr = claims.get("amr")
         amr = tuple(str(item) for item in raw_amr) if isinstance(raw_amr, list) else ()
         raw_traits = claims.get("security_traits")
@@ -819,7 +812,7 @@ class LocalAuthConfig(msgspec.Struct, frozen=True, kw_only=True):
             ("audience", self.audience),
             ("client_id", self.client_id),
         ):
-            if not _is_strict_claim_text(value):
+            if not is_strict_claim_text(value):
                 msg = f"LocalAuthConfig.{label} must be non-empty whitespace-free text"
                 raise ImproperConfigurationError(msg)
         _validate_access_token_lifetime(self.access_token_lifetime)
@@ -886,7 +879,7 @@ class LocalAuthService:
         self._on_logout_session = on_logout_session
         self._clock: Callable[[], datetime] = clock or utc_now
         self._normalizer = normalizer
-        self._event_ids: Callable[[], str] = event_ids or _new_token_id
+        self._event_ids: Callable[[], str] = event_ids or new_event_id
 
     @property
     def config(self) -> LocalAuthConfig:
@@ -916,11 +909,7 @@ class LocalAuthService:
         try:
             normalized = self._normalizer(identifier)
         except (TypeError, UnicodeError, ValueError):
-            limited = await _check_rate_limit(self._rate_limits, LOGIN, client_key=client_key, identifier=None)
-            if limited is not None:
-                return limited
-            await _verify_password(self._hasher, password, None)
-            return InvalidCredentials()
+            normalized = ""
         if not normalized:
             limited = await _check_rate_limit(self._rate_limits, LOGIN, client_key=client_key, identifier=None)
             if limited is not None:
@@ -950,16 +939,14 @@ class LocalAuthService:
             and verification.verified
         )
         if not eligible or account is None or credential_state is None:
-            await emit_security_event(
+            await emit_auth_event(
                 self._events,
-                SecurityEvent(
-                    event_id=self._event_ids(),
-                    occurred_at=occurred_at,
-                    operation=LOGIN,
-                    outcome="invalid_credentials",
-                    account_id=account.account_id if account is not None else None,
-                    mechanism="password",
-                ),
+                event_id=self._event_ids(),
+                occurred_at=occurred_at,
+                operation=LOGIN,
+                outcome="invalid_credentials",
+                account_id=account.account_id if account is not None else None,
+                mechanism="password",
             )
             return InvalidCredentials()
         if verification.replacement_hash is not None:
@@ -980,16 +967,14 @@ class LocalAuthService:
                 )
             except Exception:
                 _logger.exception("Best-effort password rehash failed for account %r", account.account_id)
-        await emit_security_event(
+        await emit_auth_event(
             self._events,
-            SecurityEvent(
-                event_id=self._event_ids(),
-                occurred_at=occurred_at,
-                operation=LOGIN,
-                outcome="authenticated",
-                account_id=account.account_id,
-                mechanism="password",
-            ),
+            event_id=self._event_ids(),
+            occurred_at=occurred_at,
+            operation=LOGIN,
+            outcome="authenticated",
+            account_id=account.account_id,
+            mechanism="password",
         )
         evidence = AuthenticationEvidence(
             mechanism="password",
@@ -1152,26 +1137,18 @@ class LocalAuthService:
         if access_token_jti is not None and self._revocation_store is not None:
             revoke_fn = getattr(self._revocation_store, "revoke", None)
             if callable(revoke_fn):
-                result = revoke_fn(
-                    access_token_jti,
-                    subject=account_id,
-                    expires_at=access_token_expires_at,
-                )
-                if inspect.isawaitable(result):
-                    await result
+                await maybe_await(revoke_fn(access_token_jti, subject=account_id, expires_at=access_token_expires_at))
         if self._on_logout_session is not None:
             await self._on_logout_session(account_id, session_id)
-        await emit_security_event(
+        await emit_auth_event(
             self._events,
-            SecurityEvent(
-                event_id=self._event_ids(),
-                occurred_at=occurred_at,
-                operation="local.logout",
-                outcome="revoked",
-                account_id=account_id,
-                session_id=session_id,
-                mechanism="password",
-            ),
+            event_id=self._event_ids(),
+            occurred_at=occurred_at,
+            operation="local.logout",
+            outcome="revoked",
+            account_id=account_id,
+            session_id=session_id,
+            mechanism="password",
         )
 
 
@@ -1262,19 +1239,6 @@ class _ParsedScryptHash(msgspec.Struct, frozen=True, gc=False):
     digest: bytes
 
 
-def _new_token_id() -> str:
-    return uuid.uuid4().hex
-
-
-def _is_strict_claim_text(value: object) -> bool:
-    return (
-        type(value) is str
-        and bool(value)
-        and value == value.strip()
-        and all(not ch.isspace() and ord(ch) >= ASCII_CONTROL_LIMIT and ord(ch) != ASCII_DELETE for ch in value)
-    )
-
-
 def _validate_access_token_lifetime(lifetime: timedelta) -> None:
     if (
         type(lifetime) is not timedelta
@@ -1298,7 +1262,7 @@ def _validate_extra_claims(extra_claims: Mapping[str, Any] | None) -> dict[str, 
         return None
     validated: dict[str, Any] = {}
     for key, value in extra_claims.items():
-        if not _is_strict_claim_text(key):
+        if not is_strict_claim_text(key):
             msg = "extra_claims keys must be non-empty whitespace-free text"
             raise ValueError(msg)
         if key in _RESERVED_ACCESS_TOKEN_CLAIMS:
@@ -1314,7 +1278,7 @@ def _normalize_amr(amr: Sequence[str], evidence: AuthenticationEvidence | None) 
         raise ValueError(msg)
     if amr:
         items = tuple(amr)
-        if any(not _is_strict_claim_text(item) for item in items):
+        if any(not is_strict_claim_text(item) for item in items):
             msg = "amr entries must be non-empty whitespace-free text"
             raise ValueError(msg)
         return items
@@ -1328,6 +1292,19 @@ def _merge_traits(traits: AbstractSet[AssuranceTrait], evidence: AuthenticationE
     return sorted(trait.value for trait in merged)
 
 
+def _valid_scrypt_work(n: object, r: object, p: object) -> bool:
+    return (
+        type(n) is int
+        and _SCRYPT_MIN_N <= n <= _SCRYPT_MAX_N
+        and (n & (n - 1)) == 0
+        and type(r) is int
+        and 1 <= r <= _SCRYPT_MAX_R
+        and type(p) is int
+        and 1 <= p <= _SCRYPT_MAX_P
+        and 128 * r * n <= _SCRYPT_MAX_MEMORY_BYTES
+    )
+
+
 def _validate_scrypt_params(
     *,
     n: int,
@@ -1337,23 +1314,16 @@ def _validate_scrypt_params(
     dklen: int,
     max_workers: int,
 ) -> None:
-    is_power_of_two = type(n) is int and n >= _SCRYPT_MIN_N and n <= _SCRYPT_MAX_N and (n & (n - 1)) == 0
     if (
-        not is_power_of_two
-        or type(r) is not int
-        or not 1 <= r <= _SCRYPT_MAX_R
-        or type(p) is not int
-        or not 1 <= p <= _SCRYPT_MAX_P
+        not _valid_scrypt_work(n, r, p)
         or type(salt_len) is not int
         or not 16 <= salt_len <= 64
         or type(dklen) is not int
         or not 32 <= dklen <= 64
         or type(max_workers) is not int
         or max_workers < 1
-        or 128 * r * n > _SCRYPT_MAX_MEMORY_BYTES
     ):
-        msg = "ScryptPasswordHasher parameters are outside safe bounds"
-        raise ImproperConfigurationError(msg)
+        raise ImproperConfigurationError("ScryptPasswordHasher parameters are outside safe bounds")
 
 
 def _validate_argon2_params(
@@ -1443,14 +1413,7 @@ def _parse_scrypt_hash(encoded: str) -> _ParsedScryptHash | None:
     if set(parsed_params.keys()) != {"n", "r", "p"}:
         return None
     n, r, p = parsed_params["n"], parsed_params["r"], parsed_params["p"]
-    if (
-        n < _SCRYPT_MIN_N
-        or n > _SCRYPT_MAX_N
-        or (n & (n - 1)) != 0
-        or not 1 <= r <= _SCRYPT_MAX_R
-        or not 1 <= p <= _SCRYPT_MAX_P
-        or 128 * r * n > _SCRYPT_MAX_MEMORY_BYTES
-    ):
+    if not _valid_scrypt_work(n, r, p):
         return None
     salt = _b64_decode_no_pad(salt_part)
     digest = _b64_decode_no_pad(digest_part)
@@ -1502,14 +1465,8 @@ async def _verify_password(
 ) -> PasswordVerificationResult:
     averify = getattr(hasher, "averify", None)
     if callable(averify):
-        async_result: Any = averify(password, stored_hash)
-        if inspect.isawaitable(async_result):
-            return cast("PasswordVerificationResult", await async_result)
-        return cast("PasswordVerificationResult", async_result)
-    sync_result: Any = await run_sync(hasher.verify, password, stored_hash)
-    if inspect.isawaitable(sync_result):
-        return cast("PasswordVerificationResult", await sync_result)
-    return cast("PasswordVerificationResult", sync_result)
+        return cast("PasswordVerificationResult", await maybe_await(averify(password, stored_hash)))
+    return cast("PasswordVerificationResult", await maybe_await(await run_sync(hasher.verify, password, stored_hash)))
 
 
 async def _check_rate_limit(

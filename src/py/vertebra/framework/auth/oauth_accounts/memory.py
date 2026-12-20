@@ -29,6 +29,9 @@ class MemoryOAuthAccountStore:
     """Thread-safe in-memory OAuth account and encrypted token-vault store."""
 
     __slots__ = (
+        "_account_ids",
+        "_by_account",
+        "_by_account_provider_subject",
         "_identity_index",
         "_links",
         "_lock",
@@ -59,7 +62,10 @@ class MemoryOAuthAccountStore:
                     raise ImproperConfigurationError(msg)
                 counts[account_id] = count
         self._method_counts: dict[str, int] = counts
+        self._account_ids: set[str] = set(counts)
         self._identity_index: dict[tuple[str, str, str], str] = {}
+        self._by_account_provider_subject: dict[tuple[str, str, str], str] = {}
+        self._by_account: dict[str, dict[str, None]] = {}
         self._links: dict[str, LinkedProviderAccount] = {}
         self._vault: dict[str, StoredProviderTokens] = {}
         self._retries: dict[str, OAuthRevocationFailure] = {}
@@ -90,23 +96,14 @@ class MemoryOAuthAccountStore:
                 resolved_protected = (
                     encrypt_tokens(existing.account_id) if encrypt_tokens is not None else protected_tokens
                 )
-                updated_scopes = scopes or existing.scopes
-                updated = msgspec.structs.replace(
+                updated = self._update_link_locked(
                     existing,
-                    scopes=updated_scopes,
-                    updated_at=now_utc,
-                    email=identity.email if identity.email is not None else existing.email,
-                    display_name=identity.display_name if identity.display_name is not None else existing.display_name,
+                    identity=identity,
+                    scopes=scopes,
+                    protected_tokens=resolved_protected,
+                    expires_at=expires_at,
+                    now=now_utc,
                 )
-                self._links[existing_id] = updated
-                if resolved_protected is not None:
-                    self._put_vault_locked(
-                        updated,
-                        protected=resolved_protected,
-                        scopes=updated_scopes,
-                        expires_at=expires_at,
-                        now=now_utc,
-                    )
                 return OAuthLoginOutcome(
                     linked=updated,
                     provisioned=False,
@@ -114,37 +111,20 @@ class MemoryOAuthAccountStore:
                 )
             if not provision_unknown:
                 raise OAuthAccountError("oauth_account_unknown", "No local account is linked to this OAuth identity")
-            existing_accounts = set(self._method_counts)
-            existing_accounts.update(existing.account_id for existing in self._links.values())
-            while f"account-{self._next_account}" in existing_accounts:
+            while f"account-{self._next_account}" in self._account_ids:
                 self._next_account += 1
             account_id = f"account-{self._next_account}"
             resolved_protected = encrypt_tokens(account_id) if encrypt_tokens is not None else protected_tokens
-            provider_account_id = _provider_account_id(provider, identity.issuer, identity.subject)
-            linked = LinkedProviderAccount(
-                provider_account_id=provider_account_id,
+            self._next_account += 1
+            linked = self._create_link_locked(
                 account_id=account_id,
                 provider=provider,
-                issuer=identity.issuer,
-                subject=identity.subject,
+                identity=identity,
                 scopes=scopes,
-                linked_at=now_utc,
-                updated_at=now_utc,
-                email=identity.email,
-                display_name=identity.display_name,
+                protected_tokens=resolved_protected,
+                expires_at=expires_at,
+                now=now_utc,
             )
-            self._next_account += 1
-            self._identity_index[key] = provider_account_id
-            self._links[provider_account_id] = linked
-            self._method_counts[account_id] = self._method_counts.get(account_id, 0) + 1
-            if resolved_protected is not None:
-                self._put_vault_locked(
-                    linked,
-                    protected=resolved_protected,
-                    scopes=scopes,
-                    expires_at=expires_at,
-                    now=now_utc,
-                )
             return OAuthLoginOutcome(
                 linked=linked,
                 provisioned=True,
@@ -166,48 +146,29 @@ class MemoryOAuthAccountStore:
         if not is_strict_text(account_id) or not is_strict_text(provider):
             raise OAuthAccountError("oauth_invalid_link", "Account ID and provider must be non-empty strict text")
         now_utc = aware_utc(now)
-        key = (provider, identity.issuer, identity.subject)
         with self._lock:
-            existing_id = self._identity_index.get(key)
+            existing_id = self._identity_index.get((provider, identity.issuer, identity.subject))
             if existing_id is not None:
                 existing = self._links[existing_id]
                 if existing.account_id != account_id:
                     raise AccountLinkError
-                updated_scopes = scopes or existing.scopes
-                linked = msgspec.structs.replace(
+                return self._update_link_locked(
                     existing,
-                    scopes=updated_scopes,
-                    updated_at=now_utc,
-                    email=identity.email if identity.email is not None else existing.email,
-                    display_name=identity.display_name if identity.display_name is not None else existing.display_name,
-                )
-                self._links[existing_id] = linked
-            else:
-                provider_account_id = _provider_account_id(provider, identity.issuer, identity.subject)
-                linked = LinkedProviderAccount(
-                    provider_account_id=provider_account_id,
-                    account_id=account_id,
-                    provider=provider,
-                    issuer=identity.issuer,
-                    subject=identity.subject,
+                    identity=identity,
                     scopes=scopes,
-                    linked_at=now_utc,
-                    updated_at=now_utc,
-                    email=identity.email,
-                    display_name=identity.display_name,
-                )
-                self._identity_index[key] = provider_account_id
-                self._links[provider_account_id] = linked
-                self._method_counts[account_id] = self._method_counts.get(account_id, 0) + 1
-            if protected_tokens is not None:
-                self._put_vault_locked(
-                    linked,
-                    protected=protected_tokens,
-                    scopes=linked.scopes,
+                    protected_tokens=protected_tokens,
                     expires_at=expires_at,
                     now=now_utc,
                 )
-            return linked
+            return self._create_link_locked(
+                account_id=account_id,
+                provider=provider,
+                identity=identity,
+                scopes=scopes,
+                protected_tokens=protected_tokens,
+                expires_at=expires_at,
+                now=now_utc,
+            )
 
     async def upgrade(
         self,
@@ -224,32 +185,21 @@ class MemoryOAuthAccountStore:
         if not is_strict_text(account_id) or not is_strict_text(provider):
             raise OAuthAccountError("oauth_invalid_upgrade", "Account ID and provider must be non-empty strict text")
         now_utc = aware_utc(now)
-        key = (provider, identity.issuer, identity.subject)
         with self._lock:
-            existing_id = self._identity_index.get(key)
+            existing_id = self._identity_index.get((provider, identity.issuer, identity.subject))
             if existing_id is None:
                 raise OAuthAccountError("oauth_account_not_found", "Linked OAuth provider account was not found")
             existing = self._links[existing_id]
             if existing.account_id != account_id:
                 raise AccountLinkError
-            updated_scopes = scopes or existing.scopes
-            updated = msgspec.structs.replace(
+            return self._update_link_locked(
                 existing,
-                scopes=updated_scopes,
-                updated_at=now_utc,
-                email=identity.email if identity.email is not None else existing.email,
-                display_name=identity.display_name if identity.display_name is not None else existing.display_name,
+                identity=identity,
+                scopes=scopes,
+                protected_tokens=protected_tokens,
+                expires_at=expires_at,
+                now=now_utc,
             )
-            self._links[existing_id] = updated
-            if protected_tokens is not None:
-                self._put_vault_locked(
-                    updated,
-                    protected=protected_tokens,
-                    scopes=updated_scopes,
-                    expires_at=expires_at,
-                    now=now_utc,
-                )
-            return updated
 
     async def unlink(
         self,
@@ -274,11 +224,14 @@ class MemoryOAuthAccountStore:
             self._vault.pop(linked.provider_account_id, None)
             del self._links[linked.provider_account_id]
             del self._identity_index[(linked.provider, linked.issuer, linked.subject)]
+            self._by_account_provider_subject.pop((linked.account_id, linked.provider, linked.subject), None)
+            account_links = self._by_account.get(account_id)
+            if account_links is not None:
+                account_links.pop(linked.provider_account_id, None)
+                if not account_links:
+                    del self._by_account[account_id]
             self._method_counts[account_id] = max(0, method_count - 1)
-            return UnlinkOutcome(
-                status=UnlinkStatus.UNLINKED,
-                provider_account_id=linked.provider_account_id,
-            )
+            return UnlinkOutcome(status=UnlinkStatus.UNLINKED, provider_account_id=linked.provider_account_id)
 
     async def get_tokens(
         self,
@@ -403,11 +356,10 @@ class MemoryOAuthAccountStore:
         with self._lock:
             if provider_subject is not None:
                 return self._find_link_locked(account_id, provider, provider_subject)
-            matches = [
-                linked
-                for linked in self._links.values()
-                if linked.account_id == account_id and linked.provider == provider
-            ]
+            link_ids = self._by_account.get(account_id)
+            if not link_ids:
+                return None
+            matches = [self._links[lid] for lid in link_ids if self._links[lid].provider == provider]
         if len(matches) > 1:
             raise OAuthAccountError(
                 "oauth_ambiguous_provider", "Multiple provider subjects are linked for this account"
@@ -419,7 +371,10 @@ class MemoryOAuthAccountStore:
         if not is_strict_text(account_id):
             raise OAuthAccountError("oauth_invalid_lookup", "Account ID must be non-empty strict text")
         with self._lock:
-            return tuple(linked for linked in self._links.values() if linked.account_id == account_id)
+            link_ids = self._by_account.get(account_id)
+            if not link_ids:
+                return ()
+            return tuple(self._links[lid] for lid in link_ids)
 
     def _find_link_locked(
         self,
@@ -427,10 +382,67 @@ class MemoryOAuthAccountStore:
         provider: str,
         provider_subject: str,
     ) -> LinkedProviderAccount | None:
-        for linked in self._links.values():
-            if linked.account_id == account_id and linked.provider == provider and linked.subject == provider_subject:
-                return linked
-        return None
+        provider_account_id = self._by_account_provider_subject.get((account_id, provider, provider_subject))
+        return self._links.get(provider_account_id) if provider_account_id is not None else None
+
+    def _create_link_locked(
+        self,
+        *,
+        account_id: str,
+        provider: str,
+        identity: OAuthIdentity,
+        scopes: frozenset[str],
+        protected_tokens: ProtectedSecret | None,
+        expires_at: datetime | None,
+        now: datetime,
+    ) -> LinkedProviderAccount:
+        provider_account_id = _provider_account_id(provider, identity.issuer, identity.subject)
+        linked = LinkedProviderAccount(
+            provider_account_id=provider_account_id,
+            account_id=account_id,
+            provider=provider,
+            issuer=identity.issuer,
+            subject=identity.subject,
+            scopes=scopes,
+            linked_at=now,
+            updated_at=now,
+            email=identity.email,
+            display_name=identity.display_name,
+        )
+        self._identity_index[(provider, identity.issuer, identity.subject)] = provider_account_id
+        self._by_account_provider_subject[(account_id, provider, identity.subject)] = provider_account_id
+        self._by_account.setdefault(account_id, {})[provider_account_id] = None
+        self._account_ids.add(account_id)
+        self._links[provider_account_id] = linked
+        self._method_counts[account_id] = self._method_counts.get(account_id, 0) + 1
+        if protected_tokens is not None:
+            self._put_vault_locked(linked, protected=protected_tokens, scopes=scopes, expires_at=expires_at, now=now)
+        return linked
+
+    def _update_link_locked(
+        self,
+        existing: LinkedProviderAccount,
+        *,
+        identity: OAuthIdentity,
+        scopes: frozenset[str],
+        protected_tokens: ProtectedSecret | None,
+        expires_at: datetime | None,
+        now: datetime,
+    ) -> LinkedProviderAccount:
+        updated_scopes = scopes or existing.scopes
+        updated = msgspec.structs.replace(
+            existing,
+            scopes=updated_scopes,
+            updated_at=now,
+            email=identity.email if identity.email is not None else existing.email,
+            display_name=identity.display_name if identity.display_name is not None else existing.display_name,
+        )
+        self._links[existing.provider_account_id] = updated
+        if protected_tokens is not None:
+            self._put_vault_locked(
+                updated, protected=protected_tokens, scopes=updated_scopes, expires_at=expires_at, now=now
+            )
+        return updated
 
     def _put_vault_locked(
         self,
