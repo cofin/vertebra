@@ -9,7 +9,7 @@ import time
 from collections.abc import AsyncGenerator, Awaitable
 from datetime import timedelta
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 import anyio.from_thread
 import jwt
@@ -36,6 +36,8 @@ from starlette.responses import Response
 from starlette.routing import Mount, Route
 from starlette.testclient import TestClient
 
+from tests._support.resp_server import Resp3FakeServer
+from tests._support.resp_server import resp3_server as resp3_server
 from vertebra._vertebra import AsgiProtocol, AsgiScope
 from vertebra._vertebra import Response as NativeResponse
 from vertebra.agent.mcp.client import mcp_request_headers
@@ -95,9 +97,6 @@ from vertebra.server.channels import ChannelBus
 from vertebra.server.routing.compiled import get_attached_fastpath
 from vertebra.server.routing.direct import attach_framework_fastpath
 from vertebra.utils.serializers import decode_json, encode_json_bytes
-
-if TYPE_CHECKING:
-    from tests.unit.conftest import Resp3FakeServer
 
 
 class _ItemPayload(msgspec.Struct, frozen=True, gc=False):

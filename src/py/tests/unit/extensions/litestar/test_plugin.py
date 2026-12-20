@@ -10,10 +10,7 @@ import warnings
 from collections.abc import AsyncIterator, Callable, Generator, Iterator
 from datetime import timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    from tests.unit.conftest import Resp3FakeServer
+from typing import Any
 
 import click
 import pytest
@@ -30,6 +27,8 @@ from litestar.static_files import create_static_files_router
 from litestar.stores.base import Store
 from litestar.testing import AsyncTestClient
 
+from tests._support.resp_server import Resp3FakeServer
+from tests._support.resp_server import resp3_server as resp3_server
 from vertebra._vertebra import Request as NativeRequest
 from vertebra.build import BuildOrchestrator
 from vertebra.cli import litestar as litestar_cli_mod

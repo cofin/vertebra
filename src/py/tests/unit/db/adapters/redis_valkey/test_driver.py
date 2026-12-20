@@ -12,7 +12,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import Any, Literal, cast
 
 import pytest
 
@@ -29,7 +29,9 @@ import vertebra.db.adapters.valkey.core as valkey_core_mod
 import vertebra.db.adapters.valkey.driver as valkey_async_mod
 import vertebra.db.adapters.valkey.driver as valkey_driver_mod
 import vertebra.db.adapters.valkey.driver as valkey_sync_mod
-from tests.unit.db._doubles import settle
+from tests._support import settle
+from tests._support.resp_server import Resp3FakeServer
+from tests._support.resp_server import resp3_server as resp3_server
 from vertebra.db import DatabaseError, DatabaseRegistry, ProgrammingError
 from vertebra.db.adapters.redis import (
     AsyncRedisDriver,
@@ -59,9 +61,6 @@ from vertebra.typing import (
     ImproperConfigurationError,
     VertebraError,
 )
-
-if TYPE_CHECKING:
-    from tests.unit.conftest import Resp3FakeServer
 
 
 class _FakeValkeyClientConfig:

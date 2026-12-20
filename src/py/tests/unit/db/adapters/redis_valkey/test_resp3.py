@@ -19,7 +19,10 @@ import vertebra.db.adapters.redis.core as redis_core_mod
 import vertebra.db.adapters.valkey._native as native_valkey
 import vertebra.db.adapters.valkey.core as valkey_core_mod
 import vertebra.db.driver.resp as shared_resp_mod
-from tests.unit.db._doubles import RecordingBroker, settle
+from tests._support import settle
+from tests._support.broker import RecordingBroker
+from tests._support.resp_server import Resp3FakeServer
+from tests._support.resp_server import resp3_server as resp3_server
 from vertebra.db.adapters.redis import (
     AsyncRedisDriver,
     AsyncRedisNotificationSource,
@@ -55,8 +58,6 @@ from vertebra.utils.module_loader import reset_dependency_cache
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-
-    from tests.unit.conftest import Resp3FakeServer
 
 
 class _FakeSyncValkeyListener:

@@ -1,4 +1,4 @@
-"""Shared unit-test fixtures including the threaded loopback RESP3 server."""
+"""Opt-in threaded loopback RESP3 fake server and pytest fixture for unit tests."""
 
 import contextlib
 import fnmatch
@@ -11,6 +11,13 @@ from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
 import pytest
+
+__all__ = (
+    "Resp3FakeServer",
+    "WireParseError",
+    "resp3_server",
+    "running_resp3_server",
+)
 
 
 class WireParseError(ValueError):
@@ -497,14 +504,21 @@ class Resp3FakeServer:
                 return _encode(_ErrorReply(f"ERR unknown command '{cmd}'"))
 
 
-@pytest.fixture
-def resp3_server() -> Iterator[Resp3FakeServer]:
-    """Yield a running loopback RESP3 server and stop it after the test."""
+@contextlib.contextmanager
+def running_resp3_server() -> Iterator[Resp3FakeServer]:
+    """Start a loopback RESP3 server and close it cleanly on exit."""
     server = Resp3FakeServer()
     try:
         yield server
     finally:
         server.close()
+
+
+@pytest.fixture
+def resp3_server() -> Iterator[Resp3FakeServer]:
+    """Yield a running loopback RESP3 server and stop it after the test."""
+    with running_resp3_server() as server:
+        yield server
 
 
 class _ErrorReply(str):
