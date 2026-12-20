@@ -255,7 +255,17 @@ impl serde::Serialize for OrderedObject {
 
 /// A non-negative exact integer; booleans, floats, and negatives give `None`.
 pub(crate) fn token_count(raw: Option<&RawValue>) -> Option<u64> {
-    raw.and_then(|r| serde_json::from_str::<u64>(r.get()).ok())
+    parse_raw(raw)
+}
+
+/// Deserialize an optional raw JSON slice, returning `None` when absent or malformed.
+pub(crate) fn parse_raw<'a, T: serde::Deserialize<'a>>(raw: Option<&'a RawValue>) -> Option<T> {
+    serde_json::from_str(raw?.get()).ok()
+}
+
+/// Deserialize an optional raw JSON object into a `serde_json::Map`, defaulting to empty.
+pub(crate) fn json_obj(raw: Option<&RawValue>) -> serde_json::Map<String, serde_json::Value> {
+    parse_raw(raw).unwrap_or_default()
 }
 
 /// A JSON string value, borrowed when it has no escapes.
@@ -268,6 +278,46 @@ pub(crate) fn raw_str(raw: Option<&RawValue>) -> Option<Cow<'_, str>> {
         return Some(Cow::Borrowed(borrowed));
     }
     serde_json::from_str::<String>(text).ok().map(Cow::Owned)
+}
+
+/// A non-empty JSON string value.
+pub(crate) fn non_empty_str(raw: Option<&RawValue>) -> Option<Cow<'_, str>> {
+    raw_str(raw).filter(|s| !s.is_empty())
+}
+
+/// Look up a string field on a JSON object.
+pub(crate) fn map_str<'a>(
+    map: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<&'a str> {
+    map.get(key).and_then(serde_json::Value::as_str)
+}
+
+/// Look up an exact unsigned integer field on a JSON object.
+pub(crate) fn map_u64(map: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<u64> {
+    map.get(key).and_then(serde_json::Value::as_u64)
+}
+
+/// Reject duplicate tool call IDs in a completed call list.
+pub(crate) fn ensure_unique_call_ids(
+    calls: &[ToolCall],
+    err: &'static str,
+) -> Result<(), ProviderError> {
+    let mut seen = std::collections::HashSet::with_capacity(calls.len());
+    if calls.iter().all(|c| seen.insert(c.call_id.as_str())) {
+        Ok(())
+    } else {
+        Err(ProviderError::Stream(err))
+    }
+}
+
+/// Validate that `text` is a JSON object and return its raw bytes.
+pub(crate) fn parse_object_args(text: &str, err: &'static str) -> Result<Vec<u8>, ProviderError> {
+    let parsed: &RawValue = serde_json::from_str(text).map_err(|_| ProviderError::Stream(err))?;
+    if !is_object(parsed.get().as_bytes()) {
+        return Err(ProviderError::Stream(err));
+    }
+    Ok(parsed.get().as_bytes().to_vec())
 }
 
 /// Whether a raw value is present and not JSON `null`.

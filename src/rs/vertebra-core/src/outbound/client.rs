@@ -513,7 +513,6 @@ impl OutboundClient {
         let http_version = response.http_version;
         let headers = std::mem::take(&mut response.headers);
         drop(response);
-        tokio::task::yield_now().await;
         Ok(BufferedResponse {
             status,
             http_version,
@@ -757,7 +756,6 @@ impl BodyChunks {
                     }
                     Ok(None) => {
                         drop(response);
-                        tokio::task::yield_now().await;
                         let mut state = reader.state.lock().unwrap_or_else(|e| e.into_inner());
                         state.done = Some(Ok(()));
                         drop(state);

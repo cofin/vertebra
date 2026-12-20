@@ -1,13 +1,14 @@
 //! `openai_chat`: Chat Completions streams for OpenAI-compatible endpoints.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 use super::{
-    Delta, DialectState, Flow, ProviderError, Summary, ToolCall, Usage, is_object, is_set,
+    Delta, DialectState, Flow, ProviderError, Summary, ToolCall, Usage, ensure_unique_call_ids,
+    is_object, is_set, map_str, map_u64, non_empty_str, parse_object_args, parse_raw,
     push_json_array, push_json_str, raw_str, token_count, truthy, truthy_raw,
 };
 
@@ -84,10 +85,6 @@ struct Call {
     native_arguments: Option<Box<RawValue>>,
 }
 
-fn exact_count(value: Option<&Value>) -> Option<u64> {
-    value.and_then(Value::as_u64)
-}
-
 impl Call {
     fn append(&mut self, item: &CallFragment<'_>, native: bool) -> Result<(), ProviderError> {
         if let Some(kind) = item.kind.filter(|k| k.get() != "null")
@@ -153,19 +150,16 @@ impl Call {
                 "Chat Completions returned an incomplete tool call",
             ));
         }
-        let not_object =
-            || ProviderError::Stream("Chat Completions tool arguments must be a JSON object");
         let (arguments, wire_arguments) = match self.native_arguments {
             Some(native) => (native.get().as_bytes().to_vec(), native.get().to_owned()),
             None => {
-                let parsed: &RawValue =
-                    serde_json::from_str(&self.fragments).map_err(|_| not_object())?;
-                if !is_object(parsed.get().as_bytes()) {
-                    return Err(not_object());
-                }
+                let bytes = parse_object_args(
+                    &self.fragments,
+                    "Chat Completions tool arguments must be a JSON object",
+                )?;
                 let mut wire = String::new();
                 push_json_str(&mut wire, &self.fragments);
-                (parsed.get().as_bytes().to_vec(), wire)
+                (bytes, wire)
             }
         };
         let mut json = String::from("{\"id\":");
@@ -264,7 +258,7 @@ impl OpenAiChatState {
     }
 
     fn consume(&mut self, frame: Frame<'_>, out: &mut Vec<Delta>) -> Result<(), ProviderError> {
-        if let Some(model) = raw_str(frame.model).filter(|m| !m.is_empty()) {
+        if let Some(model) = non_empty_str(frame.model) {
             self.response_model = Some(model.into_owned());
         }
         if self.reasoning_field == Some("reasoning")
@@ -273,15 +267,14 @@ impl OpenAiChatState {
             self.routed_provider = Some(provider.into_owned());
         }
         let accounting: Option<Map<String, Value>> = if truthy_raw(frame.usage) {
-            frame.usage.and_then(|u| serde_json::from_str(u.get()).ok())
+            parse_raw(frame.usage)
         } else {
-            frame
-                .x_groq
-                .and_then(|g| serde_json::from_str::<Map<String, Value>>(g.get()).ok())
-                .and_then(|mut g| match g.remove("usage") {
+            parse_raw::<Map<String, Value>>(frame.x_groq).and_then(|mut g| {
+                match g.remove("usage") {
                     Some(Value::Object(map)) => Some(map),
                     _ => None,
-                })
+                }
+            })
         };
         if let Some(map) = accounting {
             self.accounting.extend(map);
@@ -289,10 +282,8 @@ impl OpenAiChatState {
         if !truthy_raw(frame.choices) {
             return Ok(());
         }
-        let choices: Vec<Choice<'_>> = frame
-            .choices
-            .and_then(|c| serde_json::from_str(c.get()).ok())
-            .ok_or(ProviderError::Stream(STREAM_ERROR))?;
+        let choices: Vec<Choice<'_>> =
+            parse_raw(frame.choices).ok_or(ProviderError::Stream(STREAM_ERROR))?;
         let multiple =
             ProviderError::Stream("Chat Completions returned multiple choices for one agent step");
         if choices.len() != 1 {
@@ -328,12 +319,9 @@ impl OpenAiChatState {
             self.finish_reason = Some(reason.into_owned());
         }
         if truthy_raw(delta.tool_calls) {
-            let fragments: Vec<CallFragment<'_>> = delta
-                .tool_calls
-                .and_then(|c| serde_json::from_str(c.get()).ok())
-                .ok_or(ProviderError::Stream(
-                    "Chat Completions returned an unsupported tool call",
-                ))?;
+            let fragments: Vec<CallFragment<'_>> = parse_raw(delta.tool_calls).ok_or(
+                ProviderError::Stream("Chat Completions returned an unsupported tool call"),
+            )?;
             for (position, fragment) in fragments.iter().enumerate() {
                 let index = match fragment.index {
                     None if self.mistral => Some(position as u64),
@@ -390,10 +378,8 @@ impl OpenAiChatState {
                     })
                     .collect();
                 for part in &parts {
-                    if matches!(
-                        part.get("type").and_then(Value::as_str),
-                        Some("text" | "refusal")
-                    ) && let Some(Value::String(text)) = part.get("text")
+                    if matches!(map_str(part, "type"), Some("text" | "refusal"))
+                        && let Some(Value::String(text)) = part.get("text")
                     {
                         out.push(Delta::text(text.clone()));
                     }
@@ -406,7 +392,7 @@ impl OpenAiChatState {
                 }
             }
         }
-        if let Some(refusal) = raw_str(delta.refusal).filter(|r| !r.is_empty()) {
+        if let Some(refusal) = non_empty_str(delta.refusal) {
             out.push(Delta::text(refusal));
         }
         Ok(())
@@ -414,26 +400,27 @@ impl OpenAiChatState {
 
     fn usage(&self) -> Option<Usage> {
         let data = &self.accounting;
-        let input_tokens = exact_count(data.get("prompt_tokens"))?;
-        let completion = exact_count(data.get("completion_tokens"))?;
+        let input_tokens = map_u64(data, "prompt_tokens")?;
+        let completion = map_u64(data, "completion_tokens")?;
         let completion_details = data
             .get("completion_tokens_details")
             .and_then(Value::as_object);
         let prompt_details = data.get("prompt_tokens_details").and_then(Value::as_object);
         let thoughts = completion.min(
-            exact_count(completion_details.and_then(|d| d.get("reasoning_tokens"))).unwrap_or(0),
+            completion_details
+                .and_then(|d| map_u64(d, "reasoning_tokens"))
+                .unwrap_or(0),
         );
-        let cached = exact_count(prompt_details.and_then(|d| d.get("cached_tokens")))
-            .or_else(|| exact_count(data.get("prompt_cache_hit_tokens")))
+        let cached = prompt_details
+            .and_then(|d| map_u64(d, "cached_tokens"))
+            .or_else(|| map_u64(data, "prompt_cache_hit_tokens"))
             .unwrap_or(0);
         Some(Usage {
             input_tokens,
             output_tokens: completion - thoughts,
             thought_tokens: thoughts,
             cached_input_tokens: cached,
-            cache_write_input_tokens: exact_count(
-                prompt_details.and_then(|d| d.get("cache_write_tokens")),
-            ),
+            cache_write_input_tokens: prompt_details.and_then(|d| map_u64(d, "cache_write_tokens")),
         })
     }
 
@@ -486,12 +473,10 @@ impl DialectState for OpenAiChatState {
                 tool_calls.push(call);
                 wires.push(wire);
             }
-            let mut seen = HashSet::new();
-            if !tool_calls.iter().all(|c| seen.insert(c.call_id.clone())) {
-                return Err(ProviderError::Stream(
-                    "Chat Completions returned duplicate tool call IDs",
-                ));
-            }
+            ensure_unique_call_ids(
+                &tool_calls,
+                "Chat Completions returned duplicate tool call IDs",
+            )?;
         }
         let mut fields: Vec<(&str, String)> = Vec::new();
         if complete {

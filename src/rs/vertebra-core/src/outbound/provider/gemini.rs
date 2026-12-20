@@ -8,7 +8,8 @@ use serde_json::{Map, Value};
 
 use super::{
     Delta, DialectState, Flow, ProviderError, Summary, ToolCall, Usage, is_object, is_set, is_true,
-    push_json_str, random_hex16, raw_str, truthy_raw,
+    json_obj, map_str, map_u64, non_empty_str, parse_raw, push_json_str, random_hex16, raw_str,
+    truthy_raw,
 };
 
 #[derive(Deserialize)]
@@ -72,9 +73,7 @@ pub(super) struct GeminiGenerateContentState {
 }
 
 fn stream_error_status(raw: Option<&RawValue>, message: &'static str) -> ProviderError {
-    let code = raw
-        .and_then(|r| serde_json::from_str::<Map<String, Value>>(r.get()).ok())
-        .and_then(|m| m.get("code").and_then(Value::as_u64));
+    let code = parse_raw::<Map<String, Value>>(raw).and_then(|m| map_u64(&m, "code"));
     match code {
         Some(code @ 400..=599) => ProviderError::Status(code as u16),
         _ => ProviderError::Stream(message),
@@ -126,13 +125,12 @@ impl DialectState for GeminiGenerateContentState {
             ));
         }
         if let Some(usage) = chunk.usage_metadata.filter(|u| u.get() != "null") {
-            self.usage = serde_json::from_str(usage.get()).ok();
+            self.usage = parse_raw(Some(usage));
         }
-        if let Some(model) = raw_str(chunk.model_version).filter(|m| !m.is_empty()) {
+        if let Some(model) = non_empty_str(chunk.model_version) {
             self.model = Some(model.into_owned());
         }
-        if let Some(feedback) = chunk.prompt_feedback
-            && let Ok(feedback) = serde_json::from_str::<HashMap<&str, &RawValue>>(feedback.get())
+        if let Some(feedback) = parse_raw::<HashMap<&str, &RawValue>>(chunk.prompt_feedback)
             && let Some(reason) = raw_str(feedback.get("blockReason").copied())
         {
             self.finish_reason = Some(reason.into_owned());
@@ -140,23 +138,21 @@ impl DialectState for GeminiGenerateContentState {
         let Some(candidate) = chunk.candidates.as_ref().and_then(|c| c.first()) else {
             return Ok(Flow::Continue);
         };
-        let candidate: Candidate<'_> =
-            serde_json::from_str(candidate.get()).map_err(|_| invalid())?;
+        let candidate: Candidate<'_> = parse_raw(Some(*candidate)).ok_or_else(invalid)?;
         if let Some(reason) = raw_str(candidate.finish_reason) {
             self.finish_reason = Some(reason.into_owned());
         }
-        if let Some(token) = raw_str(candidate.continuation_token).filter(|t| !t.is_empty()) {
+        if let Some(token) = non_empty_str(candidate.continuation_token) {
             self.continuation_token = Some(token.into_owned());
         }
         let Some(content) = candidate.content.filter(|c| c.get() != "null") else {
             return Ok(Flow::Continue);
         };
-        let content: Content<'_> = serde_json::from_str(content.get()).map_err(|_| invalid())?;
+        let content: Content<'_> = parse_raw(Some(content)).ok_or_else(invalid)?;
         for raw in content.parts.unwrap_or_default() {
-            let fields: HashMap<&str, &RawValue> =
-                serde_json::from_str(raw.get()).map_err(|_| invalid())?;
+            let fields: HashMap<&str, &RawValue> = parse_raw(Some(raw)).ok_or_else(invalid)?;
             self.store_part(raw, &fields);
-            if let Some(text) = raw_str(fields.get("text").copied()).filter(|t| !t.is_empty()) {
+            if let Some(text) = non_empty_str(fields.get("text").copied()) {
                 out.push(if is_true(fields.get("thought").copied()) {
                     Delta::thought(text)
                 } else {
@@ -166,17 +162,12 @@ impl DialectState for GeminiGenerateContentState {
             if let Some(call) = fields.get("functionCall").filter(|c| c.get() != "null") {
                 let incomplete =
                     || ProviderError::Stream("Gemini returned an incomplete function call");
-                let call: FunctionCall<'_> =
-                    serde_json::from_str(call.get()).map_err(|_| incomplete())?;
-                let name = raw_str(call.name)
-                    .filter(|n| !n.is_empty())
-                    .ok_or_else(incomplete)?;
+                let call: FunctionCall<'_> = parse_raw(Some(*call)).ok_or_else(incomplete)?;
+                let name = non_empty_str(call.name).ok_or_else(incomplete)?;
                 if truthy_raw(call.partial_args) || truthy_raw(call.will_continue) {
                     return Err(incomplete());
                 }
-                let native_id = raw_str(call.id)
-                    .filter(|i| !i.is_empty())
-                    .map(|i| i.into_owned());
+                let native_id = non_empty_str(call.id).map(std::borrow::Cow::into_owned);
                 let call_id = native_id
                     .clone()
                     .unwrap_or_else(|| format!("google-{}", random_hex16()));
@@ -202,13 +193,13 @@ impl DialectState for GeminiGenerateContentState {
         let complete =
             self.finish_reason.as_deref() == Some("STOP") || continuation_token.is_some();
         let usage = self.usage.as_ref().and_then(|u| {
-            let count = |key: &str| u.get(key).and_then(Value::as_u64);
-            let input = count("promptTokenCount")? + count("toolUsePromptTokenCount").unwrap_or(0);
+            let input = map_u64(u, "promptTokenCount")?
+                + map_u64(u, "toolUsePromptTokenCount").unwrap_or(0);
             Some(Usage {
                 input_tokens: input,
-                output_tokens: count("candidatesTokenCount")?,
-                thought_tokens: count("thoughtsTokenCount").unwrap_or(0),
-                cached_input_tokens: count("cachedContentTokenCount").unwrap_or(0),
+                output_tokens: map_u64(u, "candidatesTokenCount")?,
+                thought_tokens: map_u64(u, "thoughtsTokenCount").unwrap_or(0),
+                cached_input_tokens: map_u64(u, "cachedContentTokenCount").unwrap_or(0),
                 cache_write_input_tokens: None,
             })
         });
@@ -355,12 +346,11 @@ impl GeminiInteractionsState {
         self.ordered.extend(hop.into_iter().map(Value::Object));
         let usage = interaction.get("usage").and_then(Value::as_object);
         self.usage_snapshots.push(usage.and_then(|u| {
-            let count = |key: &str| u.get(key).and_then(Value::as_u64);
             Some(Usage {
-                input_tokens: count("total_input_tokens")?,
-                output_tokens: count("total_output_tokens")?,
-                thought_tokens: count("total_thought_tokens").unwrap_or(0),
-                cached_input_tokens: count("total_cached_tokens").unwrap_or(0),
+                input_tokens: map_u64(u, "total_input_tokens")?,
+                output_tokens: map_u64(u, "total_output_tokens")?,
+                thought_tokens: map_u64(u, "total_thought_tokens").unwrap_or(0),
+                cached_input_tokens: map_u64(u, "total_cached_tokens").unwrap_or(0),
                 cache_write_input_tokens: None,
             })
         }));
@@ -391,14 +381,11 @@ impl DialectState for GeminiInteractionsState {
         match kind {
             "step.delta" => {
                 let index = parsed.index.ok_or_else(invalid)?;
-                let delta: StepDelta<'_> = parsed
-                    .delta
-                    .and_then(|d| serde_json::from_str(d.get()).ok())
-                    .ok_or_else(invalid)?;
+                let delta: StepDelta<'_> = parse_raw(parsed.delta).ok_or_else(invalid)?;
                 let step = self.steps.get_mut(&index).ok_or_else(invalid)?;
                 match raw_str(delta.kind).as_deref() {
                     Some("text") => {
-                        if let Some(text) = raw_str(delta.text).filter(|t| !t.is_empty()) {
+                        if let Some(text) = non_empty_str(delta.text) {
                             let fragments = match self.text_fragments.entry(index) {
                                 std::collections::btree_map::Entry::Occupied(entry) => {
                                     entry.into_mut()
@@ -436,10 +423,7 @@ impl DialectState for GeminiInteractionsState {
                         }
                     }
                     Some("thought_signature") => {
-                        let signature = delta
-                            .signature
-                            .and_then(|s| serde_json::from_str::<Value>(s.get()).ok())
-                            .unwrap_or(Value::Null);
+                        let signature = parse_raw(delta.signature).unwrap_or(Value::Null);
                         step.insert("signature".into(), signature);
                     }
                     Some("thought_summary") => {
@@ -469,10 +453,7 @@ impl DialectState for GeminiInteractionsState {
             }
             "step.start" => {
                 let index = parsed.index.ok_or_else(invalid)?;
-                let step: Map<String, Value> = parsed
-                    .step
-                    .and_then(|s| serde_json::from_str(s.get()).ok())
-                    .ok_or_else(invalid)?;
+                let step: Map<String, Value> = parse_raw(parsed.step).ok_or_else(invalid)?;
                 self.text_fragments.remove(&index);
                 self.open.insert(index);
                 let initial = interaction_text([&step]);
@@ -514,20 +495,12 @@ impl DialectState for GeminiInteractionsState {
                 }
             }
             "interaction.created" => {
-                let interaction: Map<String, Value> = parsed
-                    .interaction
-                    .and_then(|i| serde_json::from_str(i.get()).ok())
-                    .unwrap_or_default();
-                self.response_model = interaction
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
+                let interaction = json_obj(parsed.interaction);
+                self.response_model = map_str(&interaction, "model").map(str::to_owned);
             }
             "interaction.completed" => {
-                let interaction: Map<String, Value> = parsed
-                    .interaction
-                    .and_then(|i| serde_json::from_str(i.get()).ok())
-                    .ok_or_else(invalid)?;
+                let interaction: Map<String, Value> =
+                    parse_raw(parsed.interaction).ok_or_else(invalid)?;
                 self.completed(interaction, out)?;
             }
             "error" => return Err(invalid()),
@@ -547,18 +520,13 @@ impl DialectState for GeminiInteractionsState {
             .iter()
             .filter(|s| s.get("type").and_then(Value::as_str) == Some("function_call"))
             .collect();
-        let status = terminal
-            .get("status")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let status = map_str(&terminal, "status").map(str::to_owned);
         let expected = if calls.is_empty() {
             "completed"
         } else {
             "requires_action"
         };
-        let continuation_token = terminal
-            .get("continuation_token")
-            .and_then(Value::as_str)
+        let continuation_token = map_str(&terminal, "continuation_token")
             .filter(|t| !t.is_empty() && status.as_deref() == Some("requires_continuation"))
             .map(str::to_owned);
         let complete = self.open.is_empty()
@@ -605,9 +573,7 @@ impl DialectState for GeminiInteractionsState {
         });
         Ok(Summary {
             finish_reason: status,
-            response_model: terminal
-                .get("model")
-                .and_then(Value::as_str)
+            response_model: map_str(&terminal, "model")
                 .map(str::to_owned)
                 .or(self.response_model),
             usage,

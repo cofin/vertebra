@@ -17,8 +17,39 @@ use crate::shm::ShmRegion;
 #[cfg(any(unix, windows))]
 use crate::shm::{NamedAttach, ShmError};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+#[inline]
+fn map_live_owner_err(live_owner: Option<u32>, fallback: BrokerError) -> BrokerError {
+    live_owner.map_or(fallback, |owner_pid| BrokerError::SegmentInUse {
+        owner_pid,
+    })
+}
+
+fn try_increment_bounded(counter: &AtomicU32, limit: u32) -> Option<u32> {
+    let mut cur = counter.load(Ordering::SeqCst);
+    loop {
+        if cur >= limit {
+            return None;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return Some(cur),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn check_init_deadline(deadline: Instant, spin: bool) -> Result<(), BrokerError> {
+    if Instant::now() >= deadline {
+        return Err(BrokerError::InitTimeout);
+    }
+    if spin {
+        std::hint::spin_loop();
+    }
+    std::thread::yield_now();
+    Ok(())
+}
 
 pub struct ShmLeaseTable {
     region: Arc<ShmRegion>,
@@ -180,6 +211,70 @@ impl ShmLeaseTable {
         )
     }
 
+    fn validate_header_fields(
+        hdr: &ShmLeaseHeader,
+        live_owner: Option<u32>,
+    ) -> Result<(), BrokerError> {
+        if hdr.magic != BROKER_MAGIC {
+            return Err(map_live_owner_err(
+                live_owner,
+                BrokerError::InvalidMagic(hdr.magic),
+            ));
+        }
+        if hdr.abi_version != BROKER_ABI_VERSION {
+            return Err(map_live_owner_err(
+                live_owner,
+                BrokerError::UnsupportedAbi(hdr.abi_version),
+            ));
+        }
+        if Self::validate_capacities_with_partitions(
+            hdr.pool_size,
+            hdr.max_overflow,
+            hdr.stmt_capacity,
+            hdr.max_partitions,
+            false,
+        )
+        .is_err()
+        {
+            return Err(map_live_owner_err(live_owner, BrokerError::InvalidCapacity));
+        }
+        Ok(())
+    }
+
+    fn validate_slots_layout(
+        base: *const u8,
+        region_len: usize,
+        partition_offset: usize,
+        pool_size: u32,
+        max_overflow: u32,
+        max_partitions: u32,
+    ) -> Result<(*mut ShmPartitionEntry, *mut LeaseSlot, usize, usize), BrokerError> {
+        let partitions_bytes = (max_partitions as usize)
+            .checked_mul(std::mem::size_of::<ShmPartitionEntry>())
+            .ok_or(BrokerError::InvalidCapacity)?;
+        let partitions_ptr = checked_aligned_section::<ShmPartitionEntry>(
+            base,
+            partition_offset,
+            partitions_bytes,
+            region_len,
+        )?;
+        let total_slots = (pool_size as usize)
+            .checked_add(max_overflow as usize)
+            .ok_or(BrokerError::InvalidCapacity)?;
+        let slots_offset = partition_offset
+            .checked_add(partitions_bytes)
+            .ok_or(BrokerError::InvalidCapacity)?;
+        let slots_bytes = total_slots
+            .checked_mul(std::mem::size_of::<LeaseSlot>())
+            .ok_or(BrokerError::InvalidCapacity)?;
+        let slots_ptr =
+            checked_aligned_section::<LeaseSlot>(base, slots_offset, slots_bytes, region_len)?;
+        let slots_end = slots_offset
+            .checked_add(slots_bytes)
+            .ok_or(BrokerError::InvalidCapacity)?;
+        Ok((partitions_ptr, slots_ptr, total_slots, slots_end))
+    }
+
     fn init_region_slice_with_partitions(
         region: &mut ShmRegion,
         pool_size: u32,
@@ -214,26 +309,14 @@ impl ShmLeaseTable {
         let header_ptr =
             checked_aligned_section::<ShmLeaseHeader>(base, 0, lease_bytes, region_len)?;
         let partition_offset_usize = std::mem::size_of::<ShmLeaseHeader>();
-        let partitions_bytes = (max_partitions as usize)
-            .checked_mul(std::mem::size_of::<ShmPartitionEntry>())
-            .ok_or(BrokerError::InvalidCapacity)?;
-        let _partitions_ptr = checked_aligned_section::<ShmPartitionEntry>(
+        let (_partitions_ptr, slots_ptr, total_slots, _slots_end) = Self::validate_slots_layout(
             base,
-            partition_offset_usize,
-            partitions_bytes,
             region_len,
+            partition_offset_usize,
+            pool_size,
+            max_overflow,
+            max_partitions,
         )?;
-        let total_slots = (pool_size as usize)
-            .checked_add(max_overflow as usize)
-            .ok_or(BrokerError::InvalidCapacity)?;
-        let slots_offset = partition_offset_usize
-            .checked_add(partitions_bytes)
-            .ok_or(BrokerError::InvalidCapacity)?;
-        let slots_bytes = total_slots
-            .checked_mul(std::mem::size_of::<LeaseSlot>())
-            .ok_or(BrokerError::InvalidCapacity)?;
-        let slots_ptr =
-            checked_aligned_section::<LeaseSlot>(base, slots_offset, slots_bytes, region_len)?;
 
         let (eff_stmt_cap, stmt_offset_usize, stmt_bytes, stmt_hdr_ptr) =
             if eff_stmt_cap_checked > 0 {
@@ -340,32 +423,7 @@ impl ShmLeaseTable {
             channel_capacity,
         ) = unsafe {
             let hdr = &*header_ptr;
-            if hdr.magic != BROKER_MAGIC {
-                if let Some(owner_pid) = live_owner {
-                    return Err(BrokerError::SegmentInUse { owner_pid });
-                }
-                return Err(BrokerError::InvalidMagic(hdr.magic));
-            }
-            if hdr.abi_version != BROKER_ABI_VERSION {
-                if let Some(owner_pid) = live_owner {
-                    return Err(BrokerError::SegmentInUse { owner_pid });
-                }
-                return Err(BrokerError::UnsupportedAbi(hdr.abi_version));
-            }
-            if Self::validate_capacities_with_partitions(
-                hdr.pool_size,
-                hdr.max_overflow,
-                hdr.stmt_capacity,
-                hdr.max_partitions,
-                false,
-            )
-            .is_err()
-            {
-                if let Some(owner_pid) = live_owner {
-                    return Err(BrokerError::SegmentInUse { owner_pid });
-                }
-                return Err(BrokerError::InvalidCapacity);
-            }
+            Self::validate_header_fields(hdr, live_owner)?;
             (
                 hdr.pool_size,
                 hdr.max_overflow,
@@ -384,13 +442,13 @@ impl ShmLeaseTable {
             max_partitions,
         );
         if region_len < req_size {
-            if let Some(owner_pid) = live_owner {
-                return Err(BrokerError::SegmentInUse { owner_pid });
-            }
-            return Err(BrokerError::RegionTooSmall {
-                expected: req_size,
-                actual: region_len,
-            });
+            return Err(map_live_owner_err(
+                live_owner,
+                BrokerError::RegionTooSmall {
+                    expected: req_size,
+                    actual: region_len,
+                },
+            ));
         }
 
         let partition_offset =
@@ -398,30 +456,14 @@ impl ShmLeaseTable {
         if partition_offset != std::mem::size_of::<ShmLeaseHeader>() {
             return Err(BrokerError::InvalidCapacity);
         }
-        let partitions_bytes = (max_partitions as usize)
-            .checked_mul(std::mem::size_of::<ShmPartitionEntry>())
-            .ok_or(BrokerError::InvalidCapacity)?;
-        let partitions_ptr = checked_aligned_section::<ShmPartitionEntry>(
+        let (partitions_ptr, slots_ptr, _total_slots, slots_end) = Self::validate_slots_layout(
             base,
-            partition_offset,
-            partitions_bytes,
             region_len,
+            partition_offset,
+            pool_size,
+            max_overflow,
+            max_partitions,
         )?;
-
-        let total_slots = (pool_size as usize)
-            .checked_add(max_overflow as usize)
-            .ok_or(BrokerError::InvalidCapacity)?;
-        let slots_offset = partition_offset
-            .checked_add(partitions_bytes)
-            .ok_or(BrokerError::InvalidCapacity)?;
-        let slots_bytes = total_slots
-            .checked_mul(std::mem::size_of::<LeaseSlot>())
-            .ok_or(BrokerError::InvalidCapacity)?;
-        let slots_ptr =
-            checked_aligned_section::<LeaseSlot>(base, slots_offset, slots_bytes, region_len)?;
-        let slots_end = slots_offset
-            .checked_add(slots_bytes)
-            .ok_or(BrokerError::InvalidCapacity)?;
         let lease_bytes =
             Self::lease_section_size_with_partitions(pool_size, max_overflow, max_partitions);
         let min_channel_offset = if stmt_capacity > 0 {
@@ -561,47 +603,17 @@ impl ShmLeaseTable {
         // SAFETY: `header_ptr` was validated for bounds and alignment by `checked_aligned_section`.
         let total_size = unsafe {
             let hdr = &*header_ptr;
-            if hdr.magic != BROKER_MAGIC {
-                if let Some(owner_pid) = live_owner {
-                    return Err(BrokerError::SegmentInUse { owner_pid });
-                }
-                return Err(BrokerError::InvalidMagic(hdr.magic));
-            }
-            if hdr.abi_version != BROKER_ABI_VERSION {
-                if let Some(owner_pid) = live_owner {
-                    return Err(BrokerError::SegmentInUse { owner_pid });
-                }
-                return Err(BrokerError::UnsupportedAbi(hdr.abi_version));
-            }
-            if Self::validate_capacities_with_partitions(
-                hdr.pool_size,
-                hdr.max_overflow,
-                hdr.stmt_capacity,
-                hdr.max_partitions,
-                false,
-            )
-            .is_err()
-            {
-                if let Some(owner_pid) = live_owner {
-                    return Err(BrokerError::SegmentInUse { owner_pid });
-                }
-                return Err(BrokerError::InvalidCapacity);
-            }
-            let (exp_pool_opt, exp_ovf_opt, exp_stmt_opt, exp_part_opt) =
-                (pool_size, max_overflow, stmt_capacity, max_partitions);
-            if let Some(exp_pool) = exp_pool_opt {
+            Self::validate_header_fields(hdr, live_owner)?;
+            if let Some(exp_pool) = pool_size {
                 if exp_pool == 0 || exp_pool > MAX_BROKER_SLOTS {
                     return Err(BrokerError::InvalidCapacity);
                 }
                 if hdr.pool_size != exp_pool {
-                    if let Some(owner_pid) = live_owner {
-                        return Err(BrokerError::SegmentInUse { owner_pid });
-                    }
-                    return Err(BrokerError::InvalidCapacity);
+                    return Err(map_live_owner_err(live_owner, BrokerError::InvalidCapacity));
                 }
             }
-            if let Some(exp_ovf) = exp_ovf_opt {
-                if exp_pool_opt
+            if let Some(exp_ovf) = max_overflow {
+                if pool_size
                     .unwrap_or(hdr.pool_size)
                     .checked_add(exp_ovf)
                     .is_none_or(|t| t > MAX_BROKER_SLOTS)
@@ -609,35 +621,26 @@ impl ShmLeaseTable {
                     return Err(BrokerError::InvalidCapacity);
                 }
                 if hdr.max_overflow != exp_ovf {
-                    if let Some(owner_pid) = live_owner {
-                        return Err(BrokerError::SegmentInUse { owner_pid });
-                    }
-                    return Err(BrokerError::InvalidCapacity);
+                    return Err(map_live_owner_err(live_owner, BrokerError::InvalidCapacity));
                 }
             }
-            if let Some(exp_stmt) = exp_stmt_opt {
+            if let Some(exp_stmt) = stmt_capacity {
                 let eff_stmt = Self::validate_capacities(
-                    exp_pool_opt.unwrap_or(hdr.pool_size),
-                    exp_ovf_opt.unwrap_or(hdr.max_overflow),
+                    pool_size.unwrap_or(hdr.pool_size),
+                    max_overflow.unwrap_or(hdr.max_overflow),
                     exp_stmt,
                     false,
                 )?;
                 if eff_stmt > 0 && hdr.stmt_capacity != eff_stmt {
-                    if let Some(owner_pid) = live_owner {
-                        return Err(BrokerError::SegmentInUse { owner_pid });
-                    }
-                    return Err(BrokerError::InvalidCapacity);
+                    return Err(map_live_owner_err(live_owner, BrokerError::InvalidCapacity));
                 }
             }
-            if let Some(exp_parts) = exp_part_opt {
+            if let Some(exp_parts) = max_partitions {
                 if exp_parts == 0 || exp_parts > MAX_CONFIGURABLE_PARTITIONS {
                     return Err(BrokerError::InvalidCapacity);
                 }
                 if hdr.max_partitions != exp_parts {
-                    if let Some(owner_pid) = live_owner {
-                        return Err(BrokerError::SegmentInUse { owner_pid });
-                    }
-                    return Err(BrokerError::InvalidCapacity);
+                    return Err(map_live_owner_err(live_owner, BrokerError::InvalidCapacity));
                 }
             }
             let min_total = Self::required_size_with_partitions(
@@ -883,16 +886,12 @@ impl ShmLeaseTable {
                 }
             }
             if saw_init {
-                if Instant::now() >= deadline {
-                    return Err(BrokerError::InitTimeout);
-                }
-                std::thread::yield_now();
+                check_init_deadline(deadline, false)?;
                 continue;
             }
 
-            let mut claimed = None;
-            for (idx, entry) in partitions.iter().enumerate() {
-                if entry
+            let claimed = partitions.iter().enumerate().find(|(_, entry)| {
+                entry
                     .state
                     .compare_exchange(
                         PARTITION_EMPTY,
@@ -901,21 +900,14 @@ impl ShmLeaseTable {
                         Ordering::SeqCst,
                     )
                     .is_ok()
-                {
-                    claimed = Some((idx, entry));
-                    break;
-                }
-            }
+            });
 
             let Some((idx, entry)) = claimed else {
-                let pending = partitions
+                if partitions
                     .iter()
-                    .any(|e| e.state.load(Ordering::SeqCst) == PARTITION_INIT);
-                if pending {
-                    if Instant::now() >= deadline {
-                        return Err(BrokerError::InitTimeout);
-                    }
-                    std::thread::yield_now();
+                    .any(|e| e.state.load(Ordering::SeqCst) == PARTITION_INIT)
+                {
+                    check_init_deadline(deadline, false)?;
                     continue;
                 }
                 return Err(BrokerError::PartitionsExhausted);
@@ -925,22 +917,17 @@ impl ShmLeaseTable {
                 .any(|other| partitions[other].state.load(Ordering::SeqCst) == PARTITION_INIT)
             {
                 entry.state.store(PARTITION_EMPTY, Ordering::Release);
-                if Instant::now() >= deadline {
-                    return Err(BrokerError::InitTimeout);
-                }
-                std::thread::yield_now();
+                check_init_deadline(deadline, false)?;
                 continue 'outer;
             }
 
             while ((idx + 1)..partitions.len())
                 .any(|other| partitions[other].state.load(Ordering::SeqCst) == PARTITION_INIT)
             {
-                if Instant::now() >= deadline {
+                if check_init_deadline(deadline, true).is_err() {
                     entry.state.store(PARTITION_EMPTY, Ordering::Release);
                     return Err(BrokerError::InitTimeout);
                 }
-                std::hint::spin_loop();
-                std::thread::yield_now();
             }
 
             let duplicate = partitions
@@ -1047,42 +1034,18 @@ impl ShmLeaseTable {
 
         let part_overflow = if let (Some(entry), Some(cap)) = (part_entry, part_cap) {
             let p_size = entry.pool_size.load(Ordering::Relaxed);
-            let mut cur_part = entry.active_leases.load(Ordering::SeqCst);
-            loop {
-                if cur_part >= cap {
-                    return Err(BrokerError::PoolExhausted);
-                }
-                match entry.active_leases.compare_exchange_weak(
-                    cur_part,
-                    cur_part + 1,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                ) {
-                    Ok(_) => break cur_part >= p_size,
-                    Err(actual) => cur_part = actual,
-                }
-            }
+            let prev = try_increment_bounded(&entry.active_leases, cap)
+                .ok_or(BrokerError::PoolExhausted)?;
+            prev >= p_size
         } else {
             false
         };
 
-        let mut cur = hdr.active_leases.0.load(Ordering::SeqCst);
-        loop {
-            if cur >= total {
-                if let Some(entry) = part_entry {
-                    entry.active_leases.fetch_sub(1, Ordering::SeqCst);
-                }
-                return Err(BrokerError::PoolExhausted);
+        if try_increment_bounded(&hdr.active_leases.0, total).is_none() {
+            if let Some(entry) = part_entry {
+                entry.active_leases.fetch_sub(1, Ordering::SeqCst);
             }
-            match hdr.active_leases.0.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
+            return Err(BrokerError::PoolExhausted);
         }
 
         let pool_sz = self.pool_size();
@@ -1401,40 +1364,36 @@ impl ShmLeaseTable {
         Err(BrokerError::StaleGeneration)
     }
 
-    fn wake_waiters_seqcst(&self) {
+    fn wake_waiters(&self, force_all: bool) {
         let hdr = self.header();
         hdr.wake_seq.0.fetch_add_seqcst(1);
         let waiters = hdr.waiters.0.load(Ordering::SeqCst);
-        if waiters > 0 {
-            #[cfg(windows)]
-            if let Some(sem) = &self.wake_sem {
-                let count = waiters.clamp(1, 1024) as i32;
-                let _ = sem.release(count);
-            }
-            let _ = hdr.wake_seq.0.wake_all();
+        if waiters == 0 {
+            return;
         }
+        let wake_all = force_all || hdr.partition_count.0.load(Ordering::Acquire) > 1;
+        #[cfg(windows)]
+        if let Some(sem) = &self.wake_sem {
+            let count = if wake_all {
+                waiters.clamp(1, 1024) as i32
+            } else {
+                1
+            };
+            let _ = sem.release(count);
+        }
+        let _ = if wake_all {
+            hdr.wake_seq.0.wake_all()
+        } else {
+            hdr.wake_seq.0.wake_one()
+        };
+    }
+
+    fn wake_waiters_seqcst(&self) {
+        self.wake_waiters(true);
     }
 
     fn wake_one_waiter_seqcst(&self) {
-        let hdr = self.header();
-        hdr.wake_seq.0.fetch_add_seqcst(1);
-        let waiters = hdr.waiters.0.load(Ordering::SeqCst);
-        if waiters > 0 {
-            if hdr.partition_count.0.load(Ordering::Acquire) <= 1 {
-                #[cfg(windows)]
-                if let Some(sem) = &self.wake_sem {
-                    let _ = sem.release(1);
-                }
-                let _ = hdr.wake_seq.0.wake_one();
-            } else {
-                #[cfg(windows)]
-                if let Some(sem) = &self.wake_sem {
-                    let count = waiters.clamp(1, 1024) as i32;
-                    let _ = sem.release(count);
-                }
-                let _ = hdr.wake_seq.0.wake_all();
-            }
-        }
+        self.wake_waiters(false);
     }
 
     fn release_claimed_slot(
@@ -1448,63 +1407,44 @@ impl ShmLeaseTable {
     ) -> Result<bool, BrokerError> {
         let (_, pid) = unpack_state_pid(raw);
         let reclaiming_raw = pack_state_pid(SLOT_STATE_RECLAIMING, pid);
-        let active_claim_raw = match kind {
-            ReleaseKind::Release => {
-                let claim_raw = pack_state_pid(SLOT_STATE_CLAIMING, pid);
-                if slot
-                    .state_and_pid
-                    .compare_exchange(raw, claim_raw, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
-                {
-                    return Ok(false);
-                }
-                if let Some(exp_gen) = expected_gen
-                    && slot.generation.load(Ordering::Acquire) != exp_gen
-                {
-                    let _ = slot.state_and_pid.compare_exchange(
-                        claim_raw,
-                        raw,
-                        Ordering::Release,
-                        Ordering::Relaxed,
-                    );
-                    return Err(BrokerError::GenerationMismatch);
-                }
-                if slot
-                    .state_and_pid
-                    .compare_exchange(
-                        claim_raw,
-                        reclaiming_raw,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_err()
-                {
-                    return Err(BrokerError::GenerationMismatch);
-                }
-                reclaiming_raw
-            }
+        let initial_claim = match kind {
+            ReleaseKind::Release => pack_state_pid(SLOT_STATE_CLAIMING, pid),
             ReleaseKind::Expire | ReleaseKind::Reclaim | ReleaseKind::DisposeQuarantined => {
-                if slot
-                    .state_and_pid
-                    .compare_exchange(raw, reclaiming_raw, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
-                {
-                    return Ok(false);
-                }
-                if let Some(exp_gen) = expected_gen
-                    && slot.generation.load(Ordering::Acquire) != exp_gen
-                {
-                    let _ = slot.state_and_pid.compare_exchange(
-                        reclaiming_raw,
-                        raw,
-                        Ordering::Release,
-                        Ordering::Relaxed,
-                    );
-                    return Err(BrokerError::GenerationMismatch);
-                }
                 reclaiming_raw
             }
         };
+        if slot
+            .state_and_pid
+            .compare_exchange(raw, initial_claim, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(false);
+        }
+        if let Some(exp_gen) = expected_gen
+            && slot.generation.load(Ordering::Acquire) != exp_gen
+        {
+            let _ = slot.state_and_pid.compare_exchange(
+                initial_claim,
+                raw,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+            return Err(BrokerError::GenerationMismatch);
+        }
+        if initial_claim != reclaiming_raw
+            && slot
+                .state_and_pid
+                .compare_exchange(
+                    initial_claim,
+                    reclaiming_raw,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+        {
+            return Err(BrokerError::GenerationMismatch);
+        }
+        let active_claim_raw = reclaiming_raw;
 
         let part_id = slot.partition_id.load(Ordering::Acquire);
         if bump_generation {

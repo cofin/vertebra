@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 
 use super::{
     Delta, DialectState, Flow, OrderedObject, ProviderError, Summary, ToolCall, Usage, is_object,
-    raw_str,
+    json_obj, map_str, map_u64, parse_raw, raw_str,
 };
 
 const STREAM_ERROR: &str = "Anthropic returned a stream error";
@@ -115,29 +115,14 @@ pub(super) struct AnthropicState {
 }
 
 fn index_of(raw: Option<&RawValue>) -> Result<i64, ProviderError> {
-    raw.and_then(|r| serde_json::from_str::<i64>(r.get()).ok())
-        .ok_or(ProviderError::Stream(STREAM_ERROR))
-}
-
-fn object(raw: Option<&RawValue>) -> Map<String, Value> {
-    raw.and_then(|r| serde_json::from_str(r.get()).ok())
-        .unwrap_or_default()
-}
-
-fn merge_usage(target: &mut Map<String, Value>, raw: Option<&RawValue>) {
-    target.extend(object(raw));
+    parse_raw(raw).ok_or(ProviderError::Stream(STREAM_ERROR))
 }
 
 fn usage(data: &Map<String, Value>) -> Option<Usage> {
-    let input = data.get("input_tokens")?.as_u64()?;
-    let output = data.get("output_tokens")?.as_u64()?;
-    let cached = data
-        .get("cache_read_input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let created = data
-        .get("cache_creation_input_tokens")
-        .and_then(Value::as_u64);
+    let input = map_u64(data, "input_tokens")?;
+    let output = map_u64(data, "output_tokens")?;
+    let cached = map_u64(data, "cache_read_input_tokens").unwrap_or(0);
+    let created = map_u64(data, "cache_creation_input_tokens");
     Some(Usage {
         input_tokens: input + cached + created.unwrap_or(0),
         output_tokens: output,
@@ -165,10 +150,8 @@ impl DialectState for AnthropicState {
                         "Anthropic returned a delta for a closed or unknown block",
                     ));
                 }
-                let delta: BlockDelta<'_> = parsed
-                    .delta
-                    .and_then(|d| serde_json::from_str(d.get()).ok())
-                    .ok_or(ProviderError::Stream(STREAM_ERROR))?;
+                let delta: BlockDelta<'_> =
+                    parse_raw(parsed.delta).ok_or(ProviderError::Stream(STREAM_ERROR))?;
                 let block = self
                     .blocks
                     .get_mut(&index)
@@ -209,12 +192,10 @@ impl DialectState for AnthropicState {
                 }
             }
             "message_start" => {
-                let message: MessageStart = parsed
-                    .message
-                    .and_then(|m| serde_json::from_str(m.get()).ok())
-                    .ok_or(ProviderError::Stream(STREAM_ERROR))?;
+                let message: MessageStart =
+                    parse_raw(parsed.message).ok_or(ProviderError::Stream(STREAM_ERROR))?;
                 self.model = raw_str(message.model.as_deref()).map(Cow::into_owned);
-                merge_usage(&mut self.usage, message.usage.as_deref());
+                self.usage.extend(json_obj(message.usage.as_deref()));
                 for (index, fields) in message.content.unwrap_or_default().into_iter().enumerate() {
                     if fields.str("type").as_deref() == Some("text")
                         && let Some(text) = fields.str("text").filter(|t| !t.is_empty())
@@ -232,10 +213,7 @@ impl DialectState for AnthropicState {
             }
             "content_block_start" => {
                 let index = index_of(parsed.index)?;
-                let fields: OrderedObject = parsed
-                    .content_block
-                    .and_then(|b| serde_json::from_str(b.get()).ok())
-                    .unwrap_or_default();
+                let fields: OrderedObject = parse_raw(parsed.content_block).unwrap_or_default();
                 let kind = fields.str("type");
                 if self.blocks.contains_key(&index)
                     || !matches!(
@@ -274,23 +252,19 @@ impl DialectState for AnthropicState {
                 }
             }
             "message_delta" => {
-                let delta = object(parsed.delta);
-                if let Some(reason) = delta
-                    .get("stop_reason")
-                    .and_then(Value::as_str)
-                    .filter(|r| !r.is_empty())
-                {
+                let delta = json_obj(parsed.delta);
+                if let Some(reason) = map_str(&delta, "stop_reason").filter(|r| !r.is_empty()) {
                     self.stop_reason = Some(reason.to_owned());
                 }
-                merge_usage(&mut self.usage, parsed.usage);
+                self.usage.extend(json_obj(parsed.usage));
             }
             "message_stop" => {
                 self.stopped = true;
                 return Ok(Flow::Terminal);
             }
             "error" => {
-                let error = object(parsed.error);
-                let status = match error.get("type").and_then(Value::as_str) {
+                let error = json_obj(parsed.error);
+                let status = match map_str(&error, "type") {
                     Some("rate_limit_error") => 429,
                     Some("api_error") => 500,
                     Some("timeout_error") => 504,

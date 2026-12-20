@@ -35,6 +35,7 @@ multer = { workspace = true }
 chrono = { workspace = true, optional = true }
 jsonwebtoken = { workspace = true }
 lz4_flex = { workspace = true, optional = true }
+memchr = { version = "2", optional = true }
 pyo3 = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
@@ -58,6 +59,7 @@ outbound-http = [
     "dep:chrono",
     "dep:base64",
     "dep:crc32fast",
+    "dep:memchr",
     "tokio/time",
     "tokio/net",
     "tokio/rt",

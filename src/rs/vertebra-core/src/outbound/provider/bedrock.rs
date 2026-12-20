@@ -8,7 +8,10 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
-use super::{Delta, DialectState, Flow, ProviderError, Summary, ToolCall, Usage, raw_str};
+use super::{
+    Delta, DialectState, Flow, ProviderError, Summary, ToolCall, Usage, json_obj, map_str, map_u64,
+    parse_raw, raw_str,
+};
 
 const STREAM_ERROR: &str = "Bedrock returned a stream error";
 
@@ -71,14 +74,8 @@ impl Block {
         if let Some(tool) = &self.tool {
             let invalid = || ProviderError::Stream("Bedrock returned an invalid tool call");
             let arguments: Value = serde_json::from_str(&self.arguments).map_err(|_| invalid())?;
-            let call_id = tool
-                .get("toolUseId")
-                .and_then(Value::as_str)
-                .filter(|v| !v.is_empty());
-            let name = tool
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|v| !v.is_empty());
+            let call_id = map_str(tool, "toolUseId").filter(|v| !v.is_empty());
+            let name = map_str(tool, "name").filter(|v| !v.is_empty());
             let (Value::Object(_), Some(call_id), Some(name)) = (&arguments, call_id, name) else {
                 return Err(invalid());
             };
@@ -118,17 +115,14 @@ pub(super) struct BedrockState {
 }
 
 fn usage(raw: Option<&RawValue>) -> Option<Usage> {
-    let value: Map<String, Value> = serde_json::from_str(raw?.get()).ok()?;
+    let value: Map<String, Value> = parse_raw(raw)?;
     let usage = value.get("usage")?.as_object()?;
     Some(Usage {
-        input_tokens: usage.get("inputTokens")?.as_u64()?,
-        output_tokens: usage.get("outputTokens")?.as_u64()?,
+        input_tokens: map_u64(usage, "inputTokens")?,
+        output_tokens: map_u64(usage, "outputTokens")?,
         thought_tokens: 0,
-        cached_input_tokens: usage
-            .get("cacheReadInputTokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-        cache_write_input_tokens: usage.get("cacheWriteInputTokens").and_then(Value::as_u64),
+        cached_input_tokens: map_u64(usage, "cacheReadInputTokens").unwrap_or(0),
+        cache_write_input_tokens: map_u64(usage, "cacheWriteInputTokens"),
     })
 }
 
@@ -168,20 +162,14 @@ impl DialectState for BedrockState {
             }
             match name {
                 "contentBlockStart" => {
-                    let start: Map<String, Value> = value
-                        .start
-                        .and_then(|s| serde_json::from_str(s.get()).ok())
-                        .unwrap_or_default();
+                    let start = json_obj(value.start);
                     block.tool = match start.get("toolUse") {
                         Some(Value::Object(tool)) => Some(tool.clone()),
                         _ => None,
                     };
                 }
                 "contentBlockDelta" => {
-                    let delta: BlockDelta<'_> = value
-                        .delta
-                        .and_then(|d| serde_json::from_str(d.get()).ok())
-                        .ok_or_else(invalid)?;
+                    let delta: BlockDelta<'_> = parse_raw(value.delta).ok_or_else(invalid)?;
                     if let Some(text) = raw_str(delta.text) {
                         block.text.push_str(&text);
                         if !text.is_empty() {
@@ -225,9 +213,7 @@ impl DialectState for BedrockState {
                 let value: Map<String, Value> =
                     serde_json::from_slice(data).map_err(|_| invalid())?;
                 self.stop_reason = Some(
-                    value
-                        .get("stopReason")
-                        .and_then(Value::as_str)
+                    map_str(&value, "stopReason")
                         .ok_or_else(invalid)?
                         .to_owned(),
                 );
@@ -293,7 +279,7 @@ impl DialectState for BedrockState {
             .and_then(error_code);
         from_header.or_else(|| {
             let body: Map<String, Value> = serde_json::from_slice(body).ok()?;
-            let kind = body.get("__type")?.as_str()?;
+            let kind = map_str(&body, "__type")?;
             error_code(kind.rsplit('#').next().unwrap_or(kind))
         })
     }

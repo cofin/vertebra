@@ -2,14 +2,16 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
-use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::{Deserialize, Serialize};
 
 use super::aws_subject_token::{
     AwsImdsCredentials, build_aws_sigv4_subject_token, parse_aws_region_from_az,
 };
-use super::cache::ServiceAccountJwtClaims;
-use super::source::{extract_subject_token, load_certificate_material, url_is_link_local_metadata};
+use super::cache::sign_service_account_jwt;
+use super::source::{
+    env_non_empty, extract_subject_token, first_env_non_empty, load_certificate_material,
+    url_is_link_local_metadata,
+};
 use super::{
     AWS_IMDSV2_TTL_SECONDS, DEFAULT_GCP_SCOPES, DEFAULT_OAUTH_TOKEN_URI, DEFAULT_TOKEN_TTL_MS,
     ExternalSubjectTokenSource, GCLOUD_CLI_TIMEOUT, GcpAuthSource, GcpTokenCache,
@@ -58,6 +60,48 @@ pub(crate) struct ExternalAccountStsRequest<'a> {
 type TokenFetchResult = Result<(String, u64, Option<String>), String>;
 type TokenFetchFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = TokenFetchResult> + Send + 'a>>;
+
+fn oauth_expires_at(expires_in: Option<u64>, now_unix_ms: u64) -> u64 {
+    let ttl_ms = expires_in
+        .map(|s| s.saturating_mul(1_000))
+        .unwrap_or(DEFAULT_TOKEN_TTL_MS);
+    now_unix_ms.saturating_add(ttl_ms)
+}
+
+async fn send_checked_text(
+    req: reqwest::RequestBuilder,
+    req_label: &str,
+    status_label: &str,
+    body_label: &str,
+) -> Result<String, String> {
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("{req_label} failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("{status_label} returned HTTP {}", resp.status()));
+    }
+    resp.text()
+        .await
+        .map_err(|e| format!("failed to read {body_label}: {e}"))
+}
+
+async fn send_checked_json<T: serde::de::DeserializeOwned>(
+    req: reqwest::RequestBuilder,
+    req_label: &str,
+    json_label: &str,
+) -> Result<T, String> {
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("{req_label} failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("{req_label} returned HTTP {}", resp.status()));
+    }
+    resp.json()
+        .await
+        .map_err(|e| format!("invalid {json_label}: {e}"))
+}
 
 async fn fetch_token_from_gcloud_cli(
     binary: &Path,
@@ -197,36 +241,25 @@ impl GcpTokenCache {
                             }
                         }
                     }
-                    let ttl_ms = parsed
-                        .expires_in
-                        .map(|s| s.saturating_mul(1_000))
-                        .unwrap_or(DEFAULT_TOKEN_TTL_MS);
                     Ok((
                         parsed.access_token,
-                        now_unix_ms.saturating_add(ttl_ms),
+                        oauth_expires_at(parsed.expires_in, now_unix_ms),
                         quota_project_id.clone(),
                     ))
                 }
                 GcpAuthSource::ServiceAccount { key, scopes } => {
-                    let now_secs = now_unix_ms / 1_000;
                     let scope_str = if scopes.is_empty() {
                         DEFAULT_GCP_SCOPES.join(" ")
                     } else {
                         scopes.join(" ")
                     };
-                    let claims = ServiceAccountJwtClaims {
-                        iss: &key.client_email,
-                        sub: &key.client_email,
-                        scope: Some(scope_str),
-                        aud: &key.token_uri,
-                        iat: now_secs,
-                        exp: now_secs + 3600,
-                    };
-                    let encoding_key = EncodingKey::from_rsa_pem(key.private_key_pem.as_bytes())
-                        .map_err(|e| format!("invalid service account RSA private key PEM: {e}"))?;
-                    let header = Header::new(Algorithm::RS256);
-                    let assertion = encode(&header, &claims, &encoding_key)
-                        .map_err(|e| format!("failed to encode service account JWT: {e}"))?;
+                    let assertion = sign_service_account_jwt(
+                        key,
+                        &key.token_uri,
+                        Some(scope_str),
+                        now_unix_ms / 1_000,
+                        "service account JWT",
+                    )?;
                     let form_body = url::form_urlencoded::Serializer::new(String::new())
                         .append_pair("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer")
                         .append_pair("assertion", &assertion)
@@ -239,27 +272,15 @@ impl GcpTokenCache {
                     if let Some(ref qp) = key.quota_project_id {
                         req = req.header("x-goog-user-project", qp);
                     }
-                    let resp = req
-                        .send()
-                        .await
-                        .map_err(|e| format!("Service account OAuth2 token request failed: {e}"))?;
-                    if !resp.status().is_success() {
-                        return Err(format!(
-                            "Service account OAuth2 token request returned HTTP {}",
-                            resp.status()
-                        ));
-                    }
-                    let parsed: OAuthTokenResponse = resp
-                        .json()
-                        .await
-                        .map_err(|e| format!("invalid OAuth2 token JSON: {e}"))?;
-                    let ttl_ms = parsed
-                        .expires_in
-                        .map(|s| s.saturating_mul(1_000))
-                        .unwrap_or(DEFAULT_TOKEN_TTL_MS);
+                    let parsed: OAuthTokenResponse = send_checked_json(
+                        req,
+                        "Service account OAuth2 token request",
+                        "OAuth2 token JSON",
+                    )
+                    .await?;
                     Ok((
                         parsed.access_token,
-                        now_unix_ms.saturating_add(ttl_ms),
+                        oauth_expires_at(parsed.expires_in, now_unix_ms),
                         key.quota_project_id.clone(),
                     ))
                 }
@@ -269,24 +290,22 @@ impl GcpTokenCache {
                     endpoint,
                     scopes,
                 } => {
+                    let base = endpoint.trim_end_matches('/');
                     let url = if scopes.is_empty() {
                         format!(
-                            "{}/computeMetadata/v1/instance/service-accounts/{}/token",
-                            endpoint.trim_end_matches('/'),
-                            service_account
+                            "{base}/computeMetadata/v1/instance/service-accounts/{service_account}/token"
                         )
                     } else {
                         format!(
-                            "{}/computeMetadata/v1/instance/service-accounts/{}/token?scopes={}",
-                            endpoint.trim_end_matches('/'),
-                            service_account,
+                            "{base}/computeMetadata/v1/instance/service-accounts/{service_account}/token?scopes={}",
                             scopes.join(",")
                         )
                     };
-                    let resp = self
+                    let req = self
                         .metadata_client
                         .get(&url)
-                        .header("Metadata-Flavor", "Google")
+                        .header("Metadata-Flavor", "Google");
+                    let resp = req
                         .send()
                         .await
                         .map_err(|e| format!("metadata server request failed: {e}"))?;
@@ -297,13 +316,9 @@ impl GcpTokenCache {
                         .json()
                         .await
                         .map_err(|e| format!("invalid metadata token JSON: {e}"))?;
-                    let ttl_ms = parsed
-                        .expires_in
-                        .map(|s| s.saturating_mul(1_000))
-                        .unwrap_or(DEFAULT_TOKEN_TTL_MS);
                     Ok((
                         parsed.access_token,
-                        now_unix_ms.saturating_add(ttl_ms),
+                        oauth_expires_at(parsed.expires_in, now_unix_ms),
                         quota_project_id.clone(),
                     ))
                 }
@@ -326,53 +341,19 @@ impl GcpTokenCache {
                             target_service_account
                         )
                     });
-                    let default_scopes_owned: Vec<String>;
-                    let effective_scopes: &[String] = if !self.requested_scopes.is_empty() {
-                        &self.requested_scopes
-                    } else if !scopes.is_empty() {
-                        scopes
-                    } else {
-                        default_scopes_owned = DEFAULT_GCP_SCOPES
-                            .iter()
-                            .map(|s| (*s).to_string())
-                            .collect();
-                        &default_scopes_owned
-                    };
                     let effective_qp = quota_project_id.clone().or(base_qp);
-                    let mut req = self.client.post(&url).bearer_auth(&source_token).json(
-                        &IamGenerateTokenRequest {
-                            scope: effective_scopes,
+                    let (token, expires_at_unix_ms) = self
+                        .exchange_iam_generate_access_token(
+                            &url,
+                            &source_token,
+                            scopes,
                             delegates,
-                        },
-                    );
-                    if let Some(qp) = effective_qp
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        req = req.header("x-goog-user-project", qp);
-                    }
-                    let resp = req
-                        .send()
-                        .await
-                        .map_err(|e| format!("IAM generateAccessToken failed: {e}"))?;
-                    if !resp.status().is_success() {
-                        return Err(format!(
-                            "IAM generateAccessToken returned HTTP {}",
-                            resp.status()
-                        ));
-                    }
-                    let parsed: IamGenerateTokenResponse = resp
-                        .json()
-                        .await
-                        .map_err(|e| format!("invalid IAM generateAccessToken JSON: {e}"))?;
-                    let expires_at_unix_ms = parsed
-                        .expire_time
-                        .as_deref()
-                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                        .map(|dt| dt.timestamp_millis().max(0) as u64)
-                        .unwrap_or_else(|| now_unix_ms.saturating_add(DEFAULT_TOKEN_TTL_MS));
-                    Ok((parsed.access_token, expires_at_unix_ms, effective_qp))
+                            effective_qp.as_deref(),
+                            now_unix_ms,
+                            false,
+                        )
+                        .await?;
+                    Ok((token, expires_at_unix_ms, effective_qp))
                 }
                 GcpAuthSource::GcloudCli {
                     binary,
@@ -424,62 +405,82 @@ impl GcpTokenCache {
                     let Some(imp_url) = service_account_impersonation_url else {
                         return Ok((sts_token, sts_expires_at_unix_ms, quota_project_id.clone()));
                     };
-
-                    let default_scopes_owned: Vec<String>;
-                    let effective_scopes: &[String] = if !self.requested_scopes.is_empty() {
-                        &self.requested_scopes
-                    } else if !scopes.is_empty() {
-                        scopes
-                    } else {
-                        default_scopes_owned = DEFAULT_GCP_SCOPES
-                            .iter()
-                            .map(|s| (*s).to_string())
-                            .collect();
-                        &default_scopes_owned
-                    };
-                    let mut req = self.client.post(imp_url).bearer_auth(&sts_token).json(
-                        &IamGenerateTokenRequest {
-                            scope: effective_scopes,
-                            delegates: &[],
-                        },
-                    );
-                    if let Some(qp) = quota_project_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        req = req.header("x-goog-user-project", qp);
-                    }
-                    let resp = req
-                        .send()
-                        .await
-                        .map_err(|e| format!("IAM generateAccessToken failed: {e}"))?;
-                    if !resp.status().is_success() {
-                        return Err(format!(
-                            "IAM generateAccessToken returned HTTP {}",
-                            resp.status()
-                        ));
-                    }
-                    let parsed: IamGenerateTokenResponse = resp
-                        .json()
-                        .await
-                        .map_err(|e| format!("invalid IAM generateAccessToken JSON: {e}"))?;
-                    let token = parsed.access_token.trim().to_string();
-                    if token.is_empty() {
-                        return Err(
-                            "IAM generateAccessToken returned empty accessToken".to_string()
-                        );
-                    }
-                    let expires_at_unix_ms = parsed
-                        .expire_time
-                        .as_deref()
-                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                        .map(|dt| dt.timestamp_millis().max(0) as u64)
-                        .unwrap_or_else(|| now_unix_ms.saturating_add(DEFAULT_TOKEN_TTL_MS));
+                    let (token, expires_at_unix_ms) = self
+                        .exchange_iam_generate_access_token(
+                            imp_url,
+                            &sts_token,
+                            scopes,
+                            &[],
+                            quota_project_id.as_deref(),
+                            now_unix_ms,
+                            true,
+                        )
+                        .await?;
                     Ok((token, expires_at_unix_ms, quota_project_id.clone()))
                 }
             }
         })
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal IAM generateAccessToken helper unifying impersonated and external-account flows"
+    )]
+    async fn exchange_iam_generate_access_token(
+        &self,
+        url: &str,
+        bearer_token: &str,
+        scopes: &[String],
+        delegates: &[String],
+        quota_project_id: Option<&str>,
+        now_unix_ms: u64,
+        require_non_empty: bool,
+    ) -> Result<(String, u64), String> {
+        let default_scopes_owned: Vec<String>;
+        let effective_scopes: &[String] = if !self.requested_scopes.is_empty() {
+            &self.requested_scopes
+        } else if !scopes.is_empty() {
+            scopes
+        } else {
+            default_scopes_owned = DEFAULT_GCP_SCOPES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+            &default_scopes_owned
+        };
+        let mut req =
+            self.client
+                .post(url)
+                .bearer_auth(bearer_token)
+                .json(&IamGenerateTokenRequest {
+                    scope: effective_scopes,
+                    delegates,
+                });
+        if let Some(qp) = quota_project_id.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header("x-goog-user-project", qp);
+        }
+        let parsed: IamGenerateTokenResponse = send_checked_json(
+            req,
+            "IAM generateAccessToken",
+            "IAM generateAccessToken JSON",
+        )
+        .await?;
+        let token = if require_non_empty {
+            let trimmed = parsed.access_token.trim().to_string();
+            if trimmed.is_empty() {
+                return Err("IAM generateAccessToken returned empty accessToken".to_string());
+            }
+            trimmed
+        } else {
+            parsed.access_token
+        };
+        let expires_at_unix_ms = parsed
+            .expire_time
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.timestamp_millis().max(0) as u64)
+            .unwrap_or_else(|| now_unix_ms.saturating_add(DEFAULT_TOKEN_TTL_MS));
+        Ok((token, expires_at_unix_ms))
     }
 
     pub(crate) async fn fetch_external_sts_token(
@@ -590,11 +591,22 @@ impl GcpTokenCache {
         if token.is_empty() {
             return Err("GCP STS token exchange returned empty access_token".to_string());
         }
-        let ttl_ms = parsed
-            .expires_in
-            .map(|s| s.saturating_mul(1_000))
-            .unwrap_or(DEFAULT_TOKEN_TTL_MS);
-        Ok((token, now_unix_ms.saturating_add(ttl_ms)))
+        Ok((token, oauth_expires_at(parsed.expires_in, now_unix_ms)))
+    }
+
+    async fn imds_get_text(
+        &self,
+        url: &str,
+        imds_token: Option<&str>,
+        req_label: &str,
+        status_label: &str,
+        body_label: &str,
+    ) -> Result<String, String> {
+        let mut req = self.metadata_client.get(url);
+        if let Some(tok) = imds_token {
+            req = req.header("X-aws-ec2-metadata-token", tok);
+        }
+        send_checked_text(req, req_label, status_label, body_label).await
     }
 
     async fn fetch_external_subject_token(
@@ -627,18 +639,13 @@ impl GcpTokenCache {
                 for (k, v) in headers {
                     req = req.header(k.as_str(), v.as_str());
                 }
-                let resp = req.send().await.map_err(|e| {
-                    format!("external_account URL subject token request failed: {e}")
-                })?;
-                if !resp.status().is_success() {
-                    return Err(format!(
-                        "external_account URL subject token request returned HTTP {}",
-                        resp.status()
-                    ));
-                }
-                let raw = resp.text().await.map_err(|e| {
-                    format!("failed to read external_account URL subject token body: {e}")
-                })?;
+                let raw = send_checked_text(
+                    req,
+                    "external_account URL subject token request",
+                    "external_account URL subject token request",
+                    "external_account URL subject token body",
+                )
+                .await?;
                 extract_subject_token(&raw, format)
             }
             ExternalSubjectTokenSource::Aws {
@@ -648,44 +655,25 @@ impl GcpTokenCache {
                 imdsv2_session_token_url,
                 ..
             } => {
-                let env_region = std::env::var("AWS_REGION")
-                    .ok()
-                    .or_else(|| std::env::var("AWS_DEFAULT_REGION").ok())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                let env_ak = std::env::var("AWS_ACCESS_KEY_ID")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                let env_sk = std::env::var("AWS_SECRET_ACCESS_KEY")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                let env_tok = std::env::var("AWS_SESSION_TOKEN")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
+                let env_region = first_env_non_empty(&["AWS_REGION", "AWS_DEFAULT_REGION"]);
+                let env_ak = env_non_empty("AWS_ACCESS_KEY_ID");
+                let env_sk = env_non_empty("AWS_SECRET_ACCESS_KEY");
+                let env_tok = env_non_empty("AWS_SESSION_TOKEN");
 
                 let need_imds = env_region.is_none() || env_ak.is_none() || env_sk.is_none();
                 let imds_token = if need_imds && let Some(token_url) = imdsv2_session_token_url {
                     let ttl_secs = AWS_IMDSV2_TTL_SECONDS.clamp(1, 21_600);
-                    let resp = self
+                    let req = self
                         .metadata_client
                         .put(token_url)
-                        .header("X-aws-ec2-metadata-token-ttl-seconds", ttl_secs.to_string())
-                        .send()
-                        .await
-                        .map_err(|e| format!("AWS IMDSv2 session token request failed: {e}"))?;
-                    if !resp.status().is_success() {
-                        return Err(format!(
-                            "AWS IMDSv2 session token request returned HTTP {}",
-                            resp.status()
-                        ));
-                    }
-                    let tok = resp
-                        .text()
-                        .await
-                        .map_err(|e| format!("failed to read AWS IMDSv2 session token: {e}"))?;
+                        .header("X-aws-ec2-metadata-token-ttl-seconds", ttl_secs.to_string());
+                    let tok = send_checked_text(
+                        req,
+                        "AWS IMDSv2 session token request",
+                        "AWS IMDSv2 session token request",
+                        "AWS IMDSv2 session token",
+                    )
+                    .await?;
                     let trimmed = tok.trim().to_string();
                     if trimmed.is_empty() {
                         return Err("AWS IMDSv2 session token response was empty".to_string());
@@ -701,21 +689,15 @@ impl GcpTokenCache {
                         let r_url = region_url.as_deref().ok_or_else(|| {
                             "AWS region not set in AWS_REGION/AWS_DEFAULT_REGION and no region_url configured".to_string()
                         })?;
-                        let mut req = self.metadata_client.get(r_url);
-                        if let Some(ref tok) = imds_token {
-                            req = req.header("X-aws-ec2-metadata-token", tok);
-                        }
-                        let resp = req
-                            .send()
-                            .await
-                            .map_err(|e| format!("AWS region_url request failed: {e}"))?;
-                        if !resp.status().is_success() {
-                            return Err(format!("AWS region_url returned HTTP {}", resp.status()));
-                        }
-                        let body = resp
-                            .text()
-                            .await
-                            .map_err(|e| format!("failed to read AWS region_url response: {e}"))?;
+                        let body = self
+                            .imds_get_text(
+                                r_url,
+                                imds_token.as_deref(),
+                                "AWS region_url request",
+                                "AWS region_url",
+                                "AWS region_url response",
+                            )
+                            .await?;
                         parse_aws_region_from_az(&body)?
                     }
                 };
@@ -730,24 +712,15 @@ impl GcpTokenCache {
                     let creds_url = url.as_deref().ok_or_else(|| {
                             "AWS credentials not set in AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY and no IMDS url configured".to_string()
                         })?;
-                    let mut req = self.metadata_client.get(creds_url);
-                    if let Some(ref tok) = imds_token {
-                        req = req.header("X-aws-ec2-metadata-token", tok);
-                    }
-                    let resp = req
-                        .send()
-                        .await
-                        .map_err(|e| format!("AWS IMDS credentials request failed: {e}"))?;
-                    if !resp.status().is_success() {
-                        return Err(format!(
-                            "AWS IMDS credentials request returned HTTP {}",
-                            resp.status()
-                        ));
-                    }
-                    let first_body = resp
-                        .text()
-                        .await
-                        .map_err(|e| format!("failed to read AWS IMDS response: {e}"))?;
+                    let first_body = self
+                        .imds_get_text(
+                            creds_url,
+                            imds_token.as_deref(),
+                            "AWS IMDS credentials request",
+                            "AWS IMDS credentials request",
+                            "AWS IMDS response",
+                        )
+                        .await?;
                     let cred_json = if first_body.trim_start().starts_with('{') {
                         first_body
                     } else {
@@ -760,24 +733,14 @@ impl GcpTokenCache {
                                 "AWS IMDS role discovery returned empty role name".to_string()
                             })?;
                         let role_url = format!("{}/{}", creds_url.trim_end_matches('/'), role_name);
-                        let mut role_req = self.metadata_client.get(&role_url);
-                        if let Some(ref tok) = imds_token {
-                            role_req = role_req.header("X-aws-ec2-metadata-token", tok);
-                        }
-                        let role_resp = role_req
-                            .send()
-                            .await
-                            .map_err(|e| format!("AWS IMDS role credentials failed: {e}"))?;
-                        if !role_resp.status().is_success() {
-                            return Err(format!(
-                                "AWS IMDS role credentials returned HTTP {}",
-                                role_resp.status()
-                            ));
-                        }
-                        role_resp
-                            .text()
-                            .await
-                            .map_err(|e| format!("failed to read AWS IMDS role credentials: {e}"))?
+                        self.imds_get_text(
+                            &role_url,
+                            imds_token.as_deref(),
+                            "AWS IMDS role credentials",
+                            "AWS IMDS role credentials",
+                            "AWS IMDS role credentials",
+                        )
+                        .await?
                     };
                     let parsed: AwsImdsCredentials = serde_json::from_str(&cred_json)
                         .map_err(|e| format!("invalid AWS IMDS credentials JSON: {e}"))?;
@@ -846,25 +809,22 @@ fn build_certificate_mtls_client(
 static GCP_HTTP2_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
 static GCP_HTTP2_DIRECT_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
 
+fn build_shared_gcp_http_client(no_proxy: bool) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_nodelay(true);
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+}
+
 fn shared_gcp_http_client() -> &'static reqwest::Client {
-    GCP_HTTP2_CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .pool_idle_timeout(Duration::from_secs(90))
-            .tcp_nodelay(true)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
+    GCP_HTTP2_CLIENT.get_or_init(|| build_shared_gcp_http_client(false))
 }
 
 fn shared_gcp_direct_http_client() -> &'static reqwest::Client {
-    GCP_HTTP2_DIRECT_CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .no_proxy()
-            .pool_idle_timeout(Duration::from_secs(90))
-            .tcp_nodelay(true)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
+    GCP_HTTP2_DIRECT_CLIENT.get_or_init(|| build_shared_gcp_http_client(true))
 }
 
 fn parse_gcp_http_method(method: &str) -> Result<reqwest::Method, String> {

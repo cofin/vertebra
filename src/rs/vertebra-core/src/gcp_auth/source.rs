@@ -20,11 +20,92 @@ pub enum ProxyPolicy {
     Explicit(reqwest::Proxy),
 }
 
-pub fn default_gcloud_binary() -> PathBuf {
-    std::env::var("GCLOUD_BIN")
-        .ok()
-        .map(|s| s.trim().to_string())
+pub(super) fn trim_opt(val: Option<String>) -> Option<String> {
+    val.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+}
+
+pub(super) fn trim_opt_str(val: Option<&str>) -> Option<String> {
+    val.map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub(super) fn env_non_empty(key: &str) -> Option<String> {
+    trim_opt(std::env::var(key).ok())
+}
+
+pub(super) fn first_env_non_empty(keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| env_non_empty(key))
+}
+
+pub(super) fn resolve_override(
+    override_val: Option<&str>,
+    fallback: Option<String>,
+) -> Option<String> {
+    trim_opt_str(override_val).or_else(|| trim_opt(fallback))
+}
+
+fn find_gcloud_config_file(filename: &str) -> Option<PathBuf> {
+    let candidates = [
+        env_non_empty("CLOUDSDK_CONFIG").map(|d| Path::new(&d).join(filename)),
+        env_non_empty("HOME").map(|h| Path::new(&h).join(".config").join("gcloud").join(filename)),
+        env_non_empty("APPDATA").map(|a| Path::new(&a).join("gcloud").join(filename)),
+    ];
+    candidates.into_iter().flatten().find(|p| p.is_file())
+}
+
+pub(super) fn parse_sa_key_path_or_json(
+    path_or_json: &str,
+    quota_project_override: Option<&str>,
+    token_uri_override: Option<&str>,
+) -> Option<ServiceAccountKey> {
+    let trimmed = path_or_json.trim();
+    if trimmed.starts_with('{') {
+        parse_service_account_key_json(trimmed, quota_project_override, token_uri_override)
+    } else {
+        let raw = std::fs::read_to_string(trimmed).ok()?;
+        parse_service_account_key_json(&raw, quota_project_override, token_uri_override)
+    }
+}
+
+fn validate_universe_domain<'a>(
+    raw: Option<&'a str>,
+    override_domain: Option<&'a str>,
+    label: &str,
+) -> Result<&'a str, String> {
+    if let Some(raw_ud) = raw
+        && raw_ud.trim().is_empty()
+    {
+        return Err(format!("{label} universe_domain must not be empty"));
+    }
+    let cred_ud = raw.map(str::trim).unwrap_or(DEFAULT_UNIVERSE_DOMAIN);
+    let expected_ud = override_domain
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_UNIVERSE_DOMAIN);
+    if cred_ud != expected_ud {
+        return Err(format!(
+            "{label} universe_domain '{cred_ud}' does not match configured universe_domain '{expected_ud}'"
+        ));
+    }
+    Ok(expected_ud)
+}
+
+fn validate_optional_http_url(
+    raw: Option<String>,
+    field_name: &str,
+) -> Result<Option<String>, String> {
+    match raw {
+        Some(v) if !v.trim().is_empty() => Ok(Some(validate_http_url(&v, field_name)?)),
+        _ => Ok(None),
+    }
+}
+
+pub fn default_gcloud_binary() -> PathBuf {
+    env_non_empty("GCLOUD_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("gcloud"))
 }
@@ -316,57 +397,22 @@ pub(super) struct AdcCredentialFile {
 }
 
 pub fn discover_adc_file_path(explicit_path: Option<&str>, allow_ambient: bool) -> Option<PathBuf> {
-    if let Some(explicit) = explicit_path {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            let p = Path::new(trimmed);
-            if p.is_file() {
-                return Some(p.to_path_buf());
-            }
+    if let Some(trimmed) = trim_opt_str(explicit_path) {
+        let p = PathBuf::from(trimmed);
+        if p.is_file() {
+            return Some(p);
         }
     }
     if !allow_ambient {
         return None;
     }
-    if let Ok(env_p) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS") {
-        let trimmed = env_p.trim();
-        if !trimmed.is_empty() && Path::new(trimmed).is_file() {
-            return Some(PathBuf::from(trimmed));
+    if let Some(env_p) = env_non_empty("GOOGLE_APPLICATION_CREDENTIALS") {
+        let p = PathBuf::from(env_p);
+        if p.is_file() {
+            return Some(p);
         }
     }
-    if let Ok(cfg_dir) = std::env::var("CLOUDSDK_CONFIG") {
-        let trimmed = cfg_dir.trim();
-        if !trimmed.is_empty() {
-            let p = Path::new(trimmed).join("application_default_credentials.json");
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            let p = Path::new(trimmed)
-                .join(".config")
-                .join("gcloud")
-                .join("application_default_credentials.json");
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-    }
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let trimmed = appdata.trim();
-        if !trimmed.is_empty() {
-            let p = Path::new(trimmed)
-                .join("gcloud")
-                .join("application_default_credentials.json");
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-    }
-    None
+    find_gcloud_config_file("application_default_credentials.json")
 }
 
 pub fn parse_service_account_key_json(
@@ -378,25 +424,12 @@ pub fn parse_service_account_key_json(
     if parsed.cred_type != "service_account" {
         return None;
     }
-    let client_email = parsed
-        .client_email
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())?;
-    let private_key_pem = parsed
-        .private_key
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())?;
-    let token_uri = token_uri_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| parsed.token_uri.filter(|s| !s.trim().is_empty()))
+    let client_email = trim_opt(parsed.client_email)?;
+    let private_key_pem = trim_opt(parsed.private_key)?;
+    let token_uri = resolve_override(token_uri_override, parsed.token_uri)
         .unwrap_or_else(|| DEFAULT_OAUTH_TOKEN_URI.to_string());
     let project_id = parsed.project_id.filter(|s| !s.trim().is_empty());
-    let quota_project_id = quota_project_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    let quota_project_id = trim_opt_str(quota_project_override)
         .or_else(|| parsed.quota_project_id.filter(|s| !s.trim().is_empty()));
 
     Some(ServiceAccountKey {
@@ -631,48 +664,13 @@ fn resolve_certificate_config_path(cert_src: &CertificateSourceFile) -> Result<P
         );
     }
 
-    if let Ok(env_path) = std::env::var("GOOGLE_API_CERTIFICATE_CONFIG") {
-        let trimmed = env_path.trim();
-        if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed));
-        }
+    if let Some(env_path) = env_non_empty("GOOGLE_API_CERTIFICATE_CONFIG") {
+        return Ok(PathBuf::from(env_path));
     }
-    if let Ok(cfg_dir) = std::env::var("CLOUDSDK_CONFIG") {
-        let trimmed = cfg_dir.trim();
-        if !trimmed.is_empty() {
-            let candidate = Path::new(trimmed).join("certificate_config.json");
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            let candidate = Path::new(trimmed)
-                .join(".config")
-                .join("gcloud")
-                .join("certificate_config.json");
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let trimmed = appdata.trim();
-        if !trimmed.is_empty() {
-            let candidate = Path::new(trimmed)
-                .join("gcloud")
-                .join("certificate_config.json");
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-    Err(
+    find_gcloud_config_file("certificate_config.json").ok_or_else(|| {
         "external_account credential_source.certificate default certificate_config.json not found"
-            .to_string(),
-    )
+            .to_string()
+    })
 }
 
 fn parse_certificate_credential_source(
@@ -814,40 +812,17 @@ pub fn parse_external_account_json(
         ));
     }
 
-    if let Some(ref raw_ud) = parsed.universe_domain
-        && raw_ud.trim().is_empty()
-    {
-        return Err("external_account universe_domain must not be empty".to_string());
-    }
-    let cred_universe_domain = parsed
-        .universe_domain
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or(DEFAULT_UNIVERSE_DOMAIN);
-    let expected_universe_domain = universe_domain_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_UNIVERSE_DOMAIN);
-    if cred_universe_domain != expected_universe_domain {
-        return Err(format!(
-            "external_account universe_domain '{cred_universe_domain}' does not match configured universe_domain '{expected_universe_domain}'"
-        ));
-    }
+    let expected_universe_domain = validate_universe_domain(
+        parsed.universe_domain.as_deref(),
+        universe_domain_override,
+        "external_account",
+    )?;
 
-    let audience = parsed
-        .audience
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let audience = trim_opt(parsed.audience)
         .ok_or_else(|| "external_account requires a non-empty audience".to_string())?;
-    let subject_token_type = parsed
-        .subject_token_type
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let subject_token_type = trim_opt(parsed.subject_token_type)
         .ok_or_else(|| "external_account requires a non-empty subject_token_type".to_string())?;
-    let raw_token_url = token_uri_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    let raw_token_url = trim_opt_str(token_uri_override)
         .or(parsed.token_url)
         .ok_or_else(|| "external_account requires a non-empty token_url".to_string())?;
     let token_url = validate_https_or_loopback_url(&raw_token_url, "token_url")?;
@@ -861,28 +836,12 @@ pub fn parse_external_account_json(
         )?),
         None => None,
     };
-    let token_info_url = match parsed.token_info_url {
-        Some(raw) if !raw.trim().is_empty() => Some(validate_http_url(&raw, "token_info_url")?),
-        _ => None,
-    };
-    let client_id = parsed
-        .client_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let client_secret = parsed
-        .client_secret
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let quota_project_id = quota_project_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    let token_info_url = validate_optional_http_url(parsed.token_info_url, "token_info_url")?;
+    let client_id = trim_opt(parsed.client_id);
+    let client_secret = trim_opt(parsed.client_secret);
+    let quota_project_id = trim_opt_str(quota_project_override)
         .or_else(|| parsed.quota_project_id.filter(|s| !s.trim().is_empty()));
-
-    let project_id = parsed
-        .project_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let project_id = trim_opt(parsed.project_id);
 
     let cs = parsed
         .credential_source
@@ -921,25 +880,12 @@ pub fn parse_external_account_json(
             &probe_url,
             "credential_source.regional_cred_verification_url",
         )?;
-        let region_url = match cs.region_url {
-            Some(raw) if !raw.trim().is_empty() => {
-                Some(validate_http_url(&raw, "credential_source.region_url")?)
-            }
-            _ => None,
-        };
-        let url = match cs.url {
-            Some(raw) if !raw.trim().is_empty() => {
-                Some(validate_http_url(&raw, "credential_source.url")?)
-            }
-            _ => None,
-        };
-        let imdsv2_session_token_url = match cs.imdsv2_session_token_url {
-            Some(raw) if !raw.trim().is_empty() => Some(validate_http_url(
-                &raw,
-                "credential_source.imdsv2_session_token_url",
-            )?),
-            _ => None,
-        };
+        let region_url = validate_optional_http_url(cs.region_url, "credential_source.region_url")?;
+        let url = validate_optional_http_url(cs.url, "credential_source.url")?;
+        let imdsv2_session_token_url = validate_optional_http_url(
+            cs.imdsv2_session_token_url,
+            "credential_source.imdsv2_session_token_url",
+        )?;
         ExternalSubjectTokenSource::Aws {
             environment_id: env_id,
             region_url,
@@ -1357,48 +1303,19 @@ pub(super) fn parse_adc_source_value(
         }
         "authorized_user" => {
             let (Some(cid), Some(csec), Some(rtok)) = (
-                parsed
-                    .client_id
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty()),
-                parsed
-                    .client_secret
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty()),
-                parsed
-                    .refresh_token
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty()),
+                trim_opt(parsed.client_id),
+                trim_opt(parsed.client_secret),
+                trim_opt(parsed.refresh_token),
             ) else {
                 return Err(
                     "authorized_user ADC JSON missing client_id, client_secret, or refresh_token"
                         .to_string(),
                 );
             };
-            let project_id = parsed
-                .project_id
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let quota_project_id = quota_project_override
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| {
-                    parsed
-                        .quota_project_id
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                });
-            let token_uri = token_uri_override
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| {
-                    parsed
-                        .token_uri
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                })
+            let project_id = trim_opt(parsed.project_id);
+            let quota_project_id =
+                resolve_override(quota_project_override, parsed.quota_project_id);
+            let token_uri = resolve_override(token_uri_override, parsed.token_uri)
                 .unwrap_or_else(|| DEFAULT_OAUTH_TOKEN_URI.to_string());
             Ok(ParsedAdcSource {
                 source: GcpAuthSource::AuthorizedUser {
@@ -1428,27 +1345,11 @@ pub(super) fn parse_adc_source_value(
             Ok(ParsedAdcSource { source, project_id })
         }
         "impersonated_service_account" => {
-            if let Some(ref raw_ud) = parsed.universe_domain
-                && raw_ud.trim().is_empty()
-            {
-                return Err(
-                    "impersonated_service_account universe_domain must not be empty".to_string(),
-                );
-            }
-            let cred_universe_domain = parsed
-                .universe_domain
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or(DEFAULT_UNIVERSE_DOMAIN);
-            let expected_universe_domain = universe_domain_override
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(DEFAULT_UNIVERSE_DOMAIN);
-            if cred_universe_domain != expected_universe_domain {
-                return Err(format!(
-                    "impersonated_service_account universe_domain '{cred_universe_domain}' does not match configured universe_domain '{expected_universe_domain}'"
-                ));
-            }
+            let expected_universe_domain = validate_universe_domain(
+                parsed.universe_domain.as_deref(),
+                universe_domain_override,
+                "impersonated_service_account",
+            )?;
             if let Some(ref raw_lifetime) = parsed.lifetime
                 && raw_lifetime.trim().is_empty()
             {
@@ -1483,21 +1384,9 @@ pub(super) fn parse_adc_source_value(
             check_not_self_impersonation(&inner.source, &target_service_account)?;
             let delegates = normalize_delegates(parsed.delegates)?;
             check_delegates_exclude_target(&delegates, &target_service_account)?;
-            let quota_project_id = quota_project_override
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| {
-                    parsed
-                        .quota_project_id
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                });
-            let project_id = parsed
-                .project_id
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .or(inner.project_id);
+            let quota_project_id =
+                resolve_override(quota_project_override, parsed.quota_project_id);
+            let project_id = trim_opt(parsed.project_id).or(inner.project_id);
             Ok(ParsedAdcSource {
                 source: GcpAuthSource::ImpersonatedServiceAccount {
                     base: Box::new(inner.source),
@@ -1579,16 +1468,11 @@ pub fn discover_ambient_quota_project(allow_ambient: bool) -> Option<String> {
     if !allow_ambient {
         return None;
     }
-    for env_key in [
+    if let Some(val) = first_env_non_empty(&[
         "GOOGLE_CLOUD_QUOTA_PROJECT",
         "CLOUDSDK_BILLING_QUOTA_PROJECT",
-    ] {
-        if let Ok(val) = std::env::var(env_key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
+    ]) {
+        return Some(val);
     }
     let config_dir = std::env::var("CLOUDSDK_CONFIG")
         .ok()
@@ -1613,21 +1497,12 @@ pub fn discover_ambient_quota_project(allow_ambient: bool) -> Option<String> {
 }
 
 pub fn discover_ambient_impersonated_service_account(allow_ambient: bool) -> Option<String> {
-    if !allow_ambient {
-        return None;
-    }
-    for env_key in [
-        "GOOGLE_IMPERSONATE_SERVICE_ACCOUNT",
-        "CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT",
-    ] {
-        if let Ok(val) = std::env::var(env_key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    None
+    allow_ambient.then(|| {
+        first_env_non_empty(&[
+            "GOOGLE_IMPERSONATE_SERVICE_ACCOUNT",
+            "CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT",
+        ])
+    })?
 }
 
 pub fn extract_adc_service_account_key(
@@ -1654,20 +1529,10 @@ pub fn extract_adc_service_account_key(
     if let Some(sa_path_or_json) = opts
         .get("service_account_path")
         .or_else(|| opts.get("service_account"))
+        && let Some(key) =
+            parse_sa_key_path_or_json(sa_path_or_json, quota_override, token_uri_override)
     {
-        let trimmed = sa_path_or_json.trim();
-        if trimmed.starts_with('{') {
-            if let Some(key) =
-                parse_service_account_key_json(trimmed, quota_override, token_uri_override)
-            {
-                return Some(key);
-            }
-        } else if let Ok(raw) = std::fs::read_to_string(trimmed)
-            && let Some(key) =
-                parse_service_account_key_json(&raw, quota_override, token_uri_override)
-        {
-            return Some(key);
-        }
+        return Some(key);
     }
 
     let effective_ambient = allow_ambient

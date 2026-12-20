@@ -114,6 +114,13 @@ unsafe extern "C" fn capsule_invalidate(ctx: *const c_void, failed_generation: u
     cache.invalidate(failed_generation);
 }
 
+fn opt_str_ptr_len(opt: Option<&str>) -> (*const u8, usize) {
+    match opt {
+        Some(s) => (s.as_ptr(), s.len()),
+        None => (std::ptr::null(), 0),
+    }
+}
+
 unsafe extern "C" fn capsule_try_cached(
     ctx: *const c_void,
     now_unix_ms: u64,
@@ -128,10 +135,7 @@ unsafe extern "C" fn capsule_try_cached(
     let Some(snap) = cache.get_cached(now_unix_ms) else {
         return false;
     };
-    let (qp_ptr, qp_len) = match snap.quota_project_id.as_deref() {
-        Some(qp) => (qp.as_ptr(), qp.len()),
-        None => (std::ptr::null(), 0),
-    };
+    let (qp_ptr, qp_len) = opt_str_ptr_len(snap.quota_project_id.as_deref());
     // SAFETY: All byte pointers borrow `snap` synchronously for the duration of `visit_cb`.
     unsafe {
         visit_cb(
@@ -160,14 +164,8 @@ unsafe extern "C" fn capsule_service_account_key(
     let Some(key) = cache.service_account_key() else {
         return false;
     };
-    let (proj_ptr, proj_len) = match key.project_id.as_deref() {
-        Some(p) => (p.as_ptr(), p.len()),
-        None => (std::ptr::null(), 0),
-    };
-    let (qp_ptr, qp_len) = match key.quota_project_id.as_deref() {
-        Some(qp) => (qp.as_ptr(), qp.len()),
-        None => (std::ptr::null(), 0),
-    };
+    let (proj_ptr, proj_len) = opt_str_ptr_len(key.project_id.as_deref());
+    let (qp_ptr, qp_len) = opt_str_ptr_len(key.quota_project_id.as_deref());
     // SAFETY: All byte slices borrow `key` synchronously for the duration of `visit_cb`.
     unsafe {
         visit_cb(
@@ -254,10 +252,7 @@ pub unsafe fn invoke_capsule_refresh_on_runtime(
         let out_ptr = send_out;
         match cache.get_or_refresh_with_force(force_refresh).await {
             Ok(snap) => {
-                let (qp_ptr, qp_len) = match snap.quota_project_id.as_deref() {
-                    Some(qp) => (qp.as_ptr(), qp.len()),
-                    None => (std::ptr::null(), 0),
-                };
+                let (qp_ptr, qp_len) = opt_str_ptr_len(snap.quota_project_id.as_deref());
                 // SAFETY: `snap` stays alive across `complete_cb`, and `out_ptr.0` is consumed once.
                 unsafe {
                     complete_cb(
