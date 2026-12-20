@@ -23,7 +23,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use vertebra_db::arrow_ffi::decode_arrow_ipc_or_vtbarrow;
 
-use crate::server::{GOLDEN_SELECT_SQL, LoopbackConfig, LoopbackServer, MockAuthMode};
+use super::server::{GOLDEN_SELECT_SQL, LoopbackConfig, LoopbackServer, MockAuthMode};
 
 fn plain_cfg(port: u16, cache_cap: usize) -> SybaseClientConfig {
     SybaseClientConfig {

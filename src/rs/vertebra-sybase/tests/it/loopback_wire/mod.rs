@@ -8,7 +8,7 @@ use _sybase::client::SybaseClient;
 use _sybase::config::{SybaseClientConfig, SybasePasswordEncryption};
 use _sybase::session::SESSION_BOOTSTRAP_SQL;
 
-use crate::server::{LoopbackConfig, LoopbackServer, MockAuthMode};
+use self::server::{LoopbackConfig, LoopbackServer, MockAuthMode};
 
 #[tokio::test]
 async fn smoke_plain_login_runs_bootstrap_and_select_one() {

@@ -6,7 +6,7 @@ use _sybase::errors::SybaseErrorKind;
 use _sybase::session::SESSION_BOOTSTRAP_SQL;
 use vertebra_core::tls::TlsProfile;
 
-use crate::server::{LoopbackConfig, LoopbackServer, MockAuthMode};
+use super::server::{LoopbackConfig, LoopbackServer, MockAuthMode};
 
 #[tokio::test]
 async fn plain_login_executes_session_bootstrap_sql_first() {

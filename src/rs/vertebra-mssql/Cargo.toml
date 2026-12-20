@@ -40,6 +40,7 @@ pyo3 = { workspace = true, features = ["auto-initialize"] }
 rcgen = { workspace = true }
 tokio-rustls = { workspace = true }
 vertebra-db = { path = "../vertebra-db", default-features = false, features = ["test-support"] }
+vertebra-test-support = { path = "../vertebra-test-support", features = ["broker", "loopback", "tls"] }
 
 [lints]
 workspace = true
