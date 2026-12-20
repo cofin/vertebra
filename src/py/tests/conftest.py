@@ -6,7 +6,6 @@ by ``vertebra.utils.concurrency.create_event_loop`` (honoring ``VERTEBRA_LOOP``)
 
 import asyncio
 import glob
-import importlib.util
 import inspect
 import os
 import uuid
@@ -21,37 +20,6 @@ from vertebra.utils.concurrency import create_runner
 _SHM_ROOT: Final[Path] = Path("/dev/shm")
 _BROAD_SHM_PATTERNS: Final[tuple[str, ...]] = ("test-*", "vtb-*", "*vertebra*")
 _ASYNC_RUNNER_KEY: Final[pytest.StashKey[asyncio.Runner]] = pytest.StashKey()
-
-_CANDIDATE_DB_PLUGINS = (
-    "pytest_databases.docker.postgres",
-    "pytest_databases.embedded.postgres",
-    "pytest_databases.docker.pgbouncer",
-    "pytest_databases.docker.cockroachdb",
-    "pytest_databases.docker.mysql",
-    "pytest_databases.docker.mariadb",
-    "pytest_databases.docker.oracle",
-    "pytest_databases.docker.mssql",
-    "pytest_databases.docker.db2",
-    "pytest_databases.docker.mongodb",
-    "pytest_databases.docker.sybase",
-    "pytest_databases.docker.redis",
-    "pytest_databases.docker.valkey",
-    "pytest_databases.docker.rustfs",
-    "pytest_databases.docker.seaweedfs",
-    "pytest_databases.docker.garage",
-    "pytest_databases.docker.floci",
-    "pytest_databases.docker.azure_blob",
-    "pytest_databases.docker.maildotnull",
-    "pytest_databases.docker.mailpit",
-    "pytest_databases.docker.spanner",
-    "pytest_databases.docker.bigquery",
-)
-
-pytest_plugins = [
-    plugin
-    for plugin in _CANDIDATE_DB_PLUGINS
-    if importlib.util.find_spec("pytest_databases") is not None and importlib.util.find_spec(plugin) is not None
-]
 
 
 type _ScopeNode = pytest.Item | pytest.Collector

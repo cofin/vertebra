@@ -1,10 +1,11 @@
 """Clientless pytest-databases Docker harnesses for database, cache, and storage integration tests."""
 
+import importlib.util
 import os
 import platform
 from collections.abc import Generator, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import quote
 
 import pytest
@@ -39,10 +40,47 @@ if TYPE_CHECKING:
 _ZERO_SKIP_ENV = "VERTEBRA_CONFORMANCE_POSTGRES_REQUIRE_ZERO_SKIPS"
 _INTEGRATION_ROOT = Path(__file__).resolve().parent
 _GATE_STASH_KEY = pytest.StashKey[ConformanceGate]()
+_CANDIDATE_DB_PLUGINS: Final[tuple[str, ...]] = (
+    "pytest_databases.docker.postgres",
+    "pytest_databases.embedded.postgres",
+    "pytest_databases.docker.pgbouncer",
+    "pytest_databases.docker.cockroachdb",
+    "pytest_databases.docker.mysql",
+    "pytest_databases.docker.mariadb",
+    "pytest_databases.docker.oracle",
+    "pytest_databases.docker.mssql",
+    "pytest_databases.docker.db2",
+    "pytest_databases.docker.mongodb",
+    "pytest_databases.docker.sybase",
+    "pytest_databases.docker.redis",
+    "pytest_databases.docker.valkey",
+    "pytest_databases.docker.rustfs",
+    "pytest_databases.docker.seaweedfs",
+    "pytest_databases.docker.garage",
+    "pytest_databases.docker.floci",
+    "pytest_databases.docker.azure_blob",
+    "pytest_databases.docker.maildotnull",
+    "pytest_databases.docker.mailpit",
+    "pytest_databases.docker.spanner",
+    "pytest_databases.docker.bigquery",
+)
+
+
+def _register_database_plugins(config: pytest.Config) -> None:
+    """Register installed ``pytest_databases`` plugins on ``config`` during integration runs."""
+    if importlib.util.find_spec("pytest_databases") is None:
+        return
+    for plugin in _CANDIDATE_DB_PLUGINS:
+        if config.pluginmanager.has_plugin(plugin):
+            continue
+        if importlib.util.find_spec(plugin) is None:
+            continue
+        config.pluginmanager.import_plugin(plugin)
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Register conformance markers and initialize the active ``ConformanceGate``."""
+    """Register database plugins, conformance markers, and the active ``ConformanceGate``."""
+    _register_database_plugins(config)
     config.addinivalue_line(
         "markers",
         "driver_engine(engine): mark integration test with its target database driver engine",
