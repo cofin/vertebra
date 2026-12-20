@@ -3,6 +3,7 @@
 import contextlib
 import os
 import platform
+from collections.abc import Callable
 from datetime import timedelta
 from decimal import Decimal
 from typing import Any
@@ -288,14 +289,18 @@ def sybase_config(request: pytest.FixtureRequest) -> SybaseConfig:
 
 @pytest.mark.driver_engine("db2")
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-async def test_db2_sqlalchemy_dialect_live(db2_config: DB2Config, asynchronous: bool) -> None:
+async def test_db2_sqlalchemy_dialect_live(
+    db2_config: DB2Config,
+    asynchronous: bool,
+    unique_table_name: Callable[..., str],
+) -> None:
     """Exercise Db2 sync and async SQLAlchemy DDL, identity/FINAL TABLE, reflection, and isolation levels."""
-    suffix = "async" if asynchronous else "sync"
-    parent_name = f"vtb_ext_db2_parent_{suffix}"
-    child_name = f"vtb_ext_db2_child_{suffix}"
-    uq_name = f"uq_vtb_ext_db2_tag_{suffix}"
-    idx_name = f"ix_vtb_ext_db2_pid_{suffix}"
-    fk_name = f"fk_vtb_ext_db2_parent_{suffix}"
+    suffix = "a" if asynchronous else "s"
+    parent_name = unique_table_name(f"db2p_{suffix}", max_len=30)
+    child_name = unique_table_name(f"db2c_{suffix}", max_len=30)
+    uq_name = unique_table_name(f"uq_{suffix}", max_len=30)
+    idx_name = unique_table_name(f"ix_{suffix}", max_len=30)
+    fk_name = unique_table_name(f"fk_{suffix}", max_len=30)
 
     metadata = MetaData()
     parent_tbl = Table(parent_name, metadata, Column("id", Integer, primary_key=True, autoincrement=False))
@@ -396,10 +401,14 @@ async def test_db2_sqlalchemy_dialect_live(db2_config: DB2Config, asynchronous: 
 
 @pytest.mark.driver_engine("db2")
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-async def test_db2_sqlspec_driver_arrow_and_data_dictionary_live(db2_config: DB2Config, asynchronous: bool) -> None:
+async def test_db2_sqlspec_driver_arrow_and_data_dictionary_live(
+    db2_config: DB2Config,
+    asynchronous: bool,
+    unique_table_name: Callable[..., str],
+) -> None:
     """Exercise Db2 SQLSpec sync and async queries, savepoints, Arrow export, and data dictionary."""
-    suffix = "ASYNC" if asynchronous else "SYNC"
-    table_name = f"VTB_EXT_DB2_SPEC_{suffix}"
+    suffix = "a" if asynchronous else "s"
+    table_name = unique_table_name(f"db2sp_{suffix}", max_len=30, uppercase=True)
     ddl = f"CREATE TABLE {table_name} (ID INT NOT NULL PRIMARY KEY, LABEL VARCHAR(64) NOT NULL)"
 
     if asynchronous:
@@ -492,10 +501,13 @@ async def test_db2_sqlspec_driver_arrow_and_data_dictionary_live(db2_config: DB2
 
 
 @pytest.mark.driver_engine("db2")
-async def test_db2_sqlspec_events_and_litestar_store_live(db2_config: DB2Config) -> None:
+async def test_db2_sqlspec_events_and_litestar_store_live(
+    db2_config: DB2Config,
+    unique_table_name: Callable[..., str],
+) -> None:
     """Exercise Db2 ``DB2EventQueueStore`` / ``SyncEventChannel`` and ``DB2LitestarStore`` roundtrips."""
-    queue_table = "vtb_ext_db2_events"
-    session_table = "vtb_ext_db2_sessions"
+    queue_table = unique_table_name("db2_ev", max_len=30)
+    session_table = unique_table_name("db2_ss", max_len=30)
     cfg = DB2SyncConfig(
         db2_config,
         extension_config={
@@ -546,14 +558,18 @@ async def test_db2_sqlspec_events_and_litestar_store_live(db2_config: DB2Config)
 
 @pytest.mark.driver_engine("sybase")
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-async def test_sybase_sqlalchemy_dialect_live(sybase_config: SybaseConfig, asynchronous: bool) -> None:
+async def test_sybase_sqlalchemy_dialect_live(
+    sybase_config: SybaseConfig,
+    asynchronous: bool,
+    unique_table_name: Callable[..., str],
+) -> None:
     """Exercise Sybase sync and async SQLAlchemy DDL, ``@@identity``, ``TOP``, reflection, and isolation levels."""
-    suffix = "async" if asynchronous else "sync"
-    table_name = f"vtb_ext_syb_{suffix}"
-    pk_name = f"pk_vtb_ext_syb_{suffix}"
-    uq_name = f"uq_vtb_ext_syb_tag_{suffix}"
-    ck_name = f"ck_vtb_ext_syb_amt_{suffix}"
-    idx_name = f"ix_vtb_ext_syb_amt_{suffix}"
+    suffix = "a" if asynchronous else "s"
+    table_name = unique_table_name(f"syb_{suffix}", max_len=30)
+    pk_name = unique_table_name(f"pk_{suffix}", max_len=30)
+    uq_name = unique_table_name(f"uq_{suffix}", max_len=30)
+    ck_name = unique_table_name(f"ck_{suffix}", max_len=30)
+    idx_name = unique_table_name(f"ix_{suffix}", max_len=30)
 
     metadata = MetaData()
     tbl = Table(
@@ -636,10 +652,11 @@ async def test_sybase_sqlalchemy_dialect_live(sybase_config: SybaseConfig, async
 async def test_sybase_sqlspec_driver_savepoints_and_data_dictionary_live(
     sybase_config: SybaseConfig,
     asynchronous: bool,
+    unique_table_name: Callable[..., str],
 ) -> None:
     """Exercise Sybase SQLSpec sync and async queries, ``SAVE TRANSACTION`` savepoints, and data dictionary."""
-    suffix = "async" if asynchronous else "sync"
-    table_name = f"vtb_ext_syb_spec_{suffix}"
+    suffix = "a" if asynchronous else "s"
+    table_name = unique_table_name(f"sybsp_{suffix}", max_len=30)
     drop_sql = f"IF OBJECT_ID('{table_name}') IS NOT NULL DROP TABLE {table_name}"
     ddl = f"CREATE TABLE {table_name} (id INT PRIMARY KEY, label VARCHAR(64) NOT NULL)"
 
@@ -717,15 +734,20 @@ async def test_sybase_sqlspec_driver_savepoints_and_data_dictionary_live(
 
 
 @pytest.mark.driver_engine("sybase")
-async def test_sybase_sqlspec_events_and_litestar_store_live(sybase_config: SybaseConfig) -> None:
+async def test_sybase_sqlspec_events_and_litestar_store_live(
+    sybase_config: SybaseConfig,
+    unique_table_name: Callable[..., str],
+) -> None:
     """Exercise Sybase ``SybaseEventQueueStore`` schema/publish and ``SybaseLitestarStore`` CRUD roundtrip.
 
     Note: ``SyncEventChannel.iter_events`` is omitted here because upstream
     ``sqlspec.extensions.events.primitives`` currently emits ``LIMIT 1`` instead
     of ``TOP 1`` for ``dialect='sybase'``.
     """
-    queue_table = "dbo.vtb_ext_syb_events"
-    session_table = "dbo.vtb_ext_syb_sessions"
+    queue_bare = unique_table_name("syb_ev", max_len=30)
+    session_bare = unique_table_name("syb_ss", max_len=30)
+    queue_table = f"dbo.{queue_bare}"
+    session_table = f"dbo.{session_bare}"
     cfg = SybaseSyncConfig(
         sybase_config,
         extension_config={
@@ -746,7 +768,7 @@ async def test_sybase_sqlspec_events_and_litestar_store_live(sybase_config: Syba
             event_id = channel.publish("orders", {"order_id": 99}, metadata={"source": "live-test"})
             with cfg.provide_session() as driver:
                 stored = driver.select_one(
-                    "SELECT event_id, channel, status FROM [dbo].[vtb_ext_syb_events] WHERE event_id = ?",
+                    f"SELECT event_id, channel, status FROM [dbo].[{queue_bare}] WHERE event_id = ?",
                     event_id,
                 )
                 assert _row_value(stored, "event_id") == event_id
