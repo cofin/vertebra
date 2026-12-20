@@ -2,8 +2,6 @@
 
 import dataclasses
 import gc
-import itertools
-import os
 import struct
 import subprocess
 import sys
@@ -21,6 +19,7 @@ from django.db.models.fields.related_descriptors import ForwardManyToOneDescript
 from django.db.models.query_utils import DeferredAttribute
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, selectinload
 
+from tests.unit.shm_test_support import unique_shm_name
 from vertebra._typing import LazyLoadError as InternalLazyLoadError
 from vertebra._typing import VertebraError
 from vertebra._vertebra import (
@@ -55,8 +54,6 @@ from vertebra.server.routing.direct import (
 from vertebra.storage import AsyncObjectStore, StreamingStorageResponse
 from vertebra.storage._native import StorageBuffer
 from vertebra.typing import LazyLoadError
-
-_COUNTER = itertools.count(1)
 
 
 def test_request_body_view_returns_readonly_memoryview() -> None:
@@ -355,7 +352,7 @@ def test_serialize_fastpath_special_result_returns_zero_copy_arrow_memoryview() 
     assert isinstance(raw_view, memoryview)
     assert raw_view.obj is backing
 
-    shm_name = f"/vtb-test-zc-arrow-{os.getpid()}-{next(_COUNTER)}"
+    shm_name = unique_shm_name("zcarrow")
     shm_cursor = RustArrowCursor.write_ipc_to_shm(shm_name, bytes(backing), 1)
     try:
         shm_serialized = serialize_fastpath_special_result(shm_cursor)

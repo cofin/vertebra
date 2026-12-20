@@ -5,6 +5,7 @@ by ``vertebra.utils.concurrency.create_event_loop`` (honoring ``VERTEBRA_LOOP``)
 """
 
 import asyncio
+import contextlib
 import glob
 import inspect
 import os
@@ -15,6 +16,7 @@ from typing import Any, Final
 
 import pytest
 
+from tests.unit.shm_test_support import bind_shm_name_sink, reset_shm_name_sink, unlink_shm
 from vertebra.utils.concurrency import create_runner
 
 _SHM_ROOT: Final[Path] = Path("/dev/shm")
@@ -150,7 +152,7 @@ def _is_xdist_worker(environ: Mapping[str, str] | None = None) -> bool:
 def _post_test_patterns(issued: Sequence[str], *, is_worker: bool) -> tuple[str, ...]:
     """Return shared-memory glob patterns to sweep after a single test."""
     if is_worker:
-        return tuple(f"{glob.escape(name)}*" for name in issued)
+        return tuple(f"{glob.escape(stripped)}*" for name in issued if (stripped := name.lstrip("/")))
     return _BROAD_SHM_PATTERNS
 
 
@@ -200,11 +202,25 @@ def _isolate_offload_env() -> Any:
                 os.environ[key] = value
 
 
+def _teardown_shm(issued: Sequence[str], *, root: Path = _SHM_ROOT, is_worker: bool | None = None) -> int:
+    """Sweep issued shared-memory segments under ``root`` or unlink directly when ``root`` is absent."""
+    worker = _is_xdist_worker() if is_worker is None else is_worker
+    if root.is_dir():
+        return _sweep_shm(root, _post_test_patterns(issued, is_worker=worker))
+    unlinked = 0
+    for name in issued:
+        with contextlib.suppress(OSError):
+            unlink_shm(name)
+            unlinked += 1
+    return unlinked
+
+
 @pytest.fixture(autouse=True)
-def _cleanup_shm(_issued_shm_names: list[str]) -> Any:
+def _cleanup_shm(_issued_shm_names: list[str]) -> Generator[None, None, None]:
     """Clean up stale shared memory after each test."""
-    yield
-    _sweep_shm(
-        _SHM_ROOT,
-        _post_test_patterns(_issued_shm_names, is_worker=_is_xdist_worker()),
-    )
+    token = bind_shm_name_sink(_issued_shm_names)
+    try:
+        yield
+    finally:
+        reset_shm_name_sink(token)
+        _teardown_shm(_issued_shm_names)

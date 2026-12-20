@@ -13,11 +13,13 @@ import mmap
 import os
 import sys
 import uuid
+from contextvars import ContextVar, Token
 from typing import Any, Final
 
 _POSIXSHMEM: Final[Any | None] = importlib.import_module("_posixshmem") if sys.platform != "win32" else None
 _WIN32_FILE_MAP_READ: Final = 0x0004
 _WIN32_HELD_SECTIONS: dict[str, mmap.mmap] = {}
+_SHM_NAME_SINK: Final[ContextVar[list[str] | None]] = ContextVar("_shm_name_sink", default=None)
 
 
 def _release_win32_held_sections() -> None:
@@ -92,6 +94,16 @@ def _win32_kernel32() -> Any:
     raise RuntimeError(msg)
 
 
+def bind_shm_name_sink(sink: list[str]) -> Token[list[str] | None]:
+    """Bind a list sink to record names issued by ``unique_shm_name`` during a test."""
+    return _SHM_NAME_SINK.set(sink)
+
+
+def reset_shm_name_sink(token: Token[list[str] | None]) -> None:
+    """Restore the previous shared-memory name sink binding."""
+    _SHM_NAME_SINK.reset(token)
+
+
 def unique_shm_name(tag: str) -> str:
     """Return a unique POSIX shared-memory name that fits the 31-byte macOS limit.
 
@@ -108,6 +120,9 @@ def unique_shm_name(tag: str) -> str:
     if len(name.encode()) > 31:
         msg = f"shared-memory test tag {tag!r} is too long for the macOS 31-byte name limit"
         raise ValueError(msg)
+    sink = _SHM_NAME_SINK.get()
+    if sink is not None:
+        sink.append(name)
     return name
 
 

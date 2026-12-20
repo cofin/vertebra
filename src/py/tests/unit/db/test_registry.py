@@ -10,6 +10,7 @@ from typing import Any, cast
 import pytest
 
 import vertebra
+from tests.unit.shm_test_support import unique_shm_name
 from vertebra._vertebra import LeaseBroker
 from vertebra.db import (
     AlloyDBConfig,
@@ -469,7 +470,7 @@ def test_spawned_process_draws_on_the_parent_segment(clean_env: pytest.MonkeyPat
 
 def test_named_segment_in_the_environment_is_attached(clean_env: pytest.MonkeyPatch) -> None:
     """``VERTEBRA_BROKER_SHM_NAME`` attaches to an existing segment instead of creating one."""
-    name = f"/vtb-pool-t{os.getpid()}"
+    name = unique_shm_name("pool")
     owner = LeaseBroker.create_named(name, pool_size=1, max_overflow=0)
     try:
         clean_env.setenv(BROKER_NAME_ENV, name)

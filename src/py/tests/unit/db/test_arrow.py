@@ -6,7 +6,6 @@ import mmap
 import os
 import struct
 import sys
-import time
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Literal
@@ -25,7 +24,7 @@ import vertebra.db.adapters.postgres as db_postgres_mod
 import vertebra.db.adapters.sqlite as db_sqlite_mod
 import vertebra.db.arrow as db_arrow_mod
 from tests._support import settle
-from tests.unit.shm_test_support import shm_exists
+from tests.unit.shm_test_support import shm_exists, unique_shm_name
 from vertebra._vertebra import ArrowCursor as NativeArrowCursor
 from vertebra.db import (
     ArrowCursor,
@@ -61,7 +60,7 @@ def test_native_arrow_cursor_pep3118_zero_copy_survives_shm_unlink() -> None:
         writer.write_batch(batch_b)
     ipc_bytes = sink.getvalue().to_pybytes()
 
-    shm_name = f"/vtb-test-pep3118-{os.getpid()}"
+    shm_name = unique_shm_name("pep3118")
     cursor = NativeArrowCursor.write_ipc_to_shm(shm_name, ipc_bytes, 4)
     assert cursor.row_count == 4
     assert cursor.byte_len == len(ipc_bytes)
@@ -111,7 +110,7 @@ def test_unified_db_arrow_cursor_identity_and_native_delegation() -> None:
         writer.write_table(tbl)
     raw_ipc = sink.getvalue().to_pybytes()
 
-    native_cur = NativeArrowCursor.write_ipc_to_shm(f"/vtb-test-wrap-{os.getpid()}", raw_ipc, 3)
+    native_cur = NativeArrowCursor.write_ipc_to_shm(unique_shm_name("wrap"), raw_ipc, 3)
     with db_pkg.ArrowCursor(native_cur) as wrapped:
         assert wrapped.used_shm is True
         assert len(wrapped) == 3
@@ -532,7 +531,7 @@ def test_is_arrow_bulk_input_classification(kind: str, expected: bool) -> None:
 def test_arrow_cursor_from_shm_capsule_zero_copy_and_unlink_on_release() -> None:
     """Verify ArrowCursor._from_shm_capsule transfers zero-copy SHM ownership and unlinks on release."""
     payload = b"VTBARROW-CAPSULE-IPC-PAYLOAD-0123456789"
-    shm_raw_name = f"/vtb-cap-test-{int(time.time_ns() % 1_000_000_000)}"
+    shm_raw_name = unique_shm_name("cap")
     norm_name, byte_len, capsule = native_vertebra.ArrowCursor._allocate_shm_capsule(
         shm_raw_name,
         payload,
@@ -718,9 +717,9 @@ def test_native_arrow_shm_writes_contiguous_buffers() -> None:
         cursor.buffer_view(),
         pa.py_buffer(data),
     ):
-        with NativeArrowCursor.write_ipc_to_shm(f"/vtb-{os.getpid()}-{time.time_ns():x}", payload, 1) as result:
+        with NativeArrowCursor.write_ipc_to_shm(unique_shm_name("contig"), payload, 1) as result:
             assert result.read_bytes() == data
             assert result.row_count == 1
             assert bytes(result.to_json_buffer()) == b'[{"id":7}]'
     with pytest.raises(BufferError):
-        NativeArrowCursor.write_ipc_to_shm("/vtb-strided", memoryview(data)[::2])
+        NativeArrowCursor.write_ipc_to_shm(unique_shm_name("strided"), memoryview(data)[::2])

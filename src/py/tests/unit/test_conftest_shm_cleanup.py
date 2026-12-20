@@ -1,5 +1,6 @@
 """Tests for role-scoped shared-memory cleanup and native asyncio fixtures in tests.conftest."""
 
+import ast
 import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -7,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from tests import conftest as tests_conftest
+from tests.unit.shm_test_support import bind_shm_name_sink, reset_shm_name_sink, unique_shm_name
 
 _SAMPLE_SHM_NAMES = (
     "test-aaaa1111",
@@ -81,6 +83,148 @@ def test_sweep_missing_root_returns_zero(tmp_path: Path) -> None:
 def test_shm_name_is_recorded_for_cleanup(shm_name: str, _issued_shm_names: list[str]) -> None:
     """Requesting shm_name records the generated name in _issued_shm_names."""
     assert _issued_shm_names == [shm_name]
+
+
+def test_worker_sweep_normalizes_leading_slash_posix_names(tmp_path: Path) -> None:
+    """Worker patterns strip leading slashes so Path.glob sweeps POSIX /vtb-* names without raising."""
+    _touch_entries(tmp_path, ("vtb-vec-abcdef123456", "vtb-other-999999999999"))
+
+    patterns = tests_conftest._post_test_patterns(["/vtb-vec-abcdef123456", "/"], is_worker=True)
+    removed = tests_conftest._sweep_shm(tmp_path, patterns)
+
+    assert patterns == ("vtb-vec-abcdef123456*",)
+    assert removed == 1
+    assert not (tmp_path / "vtb-vec-abcdef123456").exists()
+    assert (tmp_path / "vtb-other-999999999999").exists()
+
+
+def test_unique_shm_name_enforces_uniqueness_and_macos_length_cap() -> None:
+    """unique_shm_name produces distinct /vtb-* names within 31 bytes and rejects over-length tags."""
+    names = [unique_shm_name("shorttag") for _ in range(50)]
+    assert len(set(names)) == 50
+    for name in names:
+        assert name.startswith("/vtb-shorttag-")
+        assert len(name.encode()) <= 31
+
+    max_len_name = unique_shm_name("a" * 13)
+    assert len(max_len_name.encode()) == 31
+
+    with pytest.raises(ValueError, match="31-byte"):
+        unique_shm_name("a" * 14)
+
+
+def test_unique_shm_name_contextvar_sink_and_non_dev_shm_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _issued_shm_names: list[str],
+) -> None:
+    """Autouse sink records unique_shm_name calls and _teardown_shm unlinks directly when /dev/shm is absent."""
+    auto_name = unique_shm_name("vec")
+    assert auto_name in _issued_shm_names
+
+    isolated_sink: list[str] = []
+    token = bind_shm_name_sink(isolated_sink)
+    try:
+        tracked_ok = unique_shm_name("ok")
+        tracked_err = unique_shm_name("err")
+    finally:
+        reset_shm_name_sink(token)
+
+    assert isolated_sink == [tracked_ok, tracked_err]
+
+    unlinked: list[str] = []
+
+    def _fake_unlink(name: str) -> None:
+        unlinked.append(name)
+        if name == tracked_err:
+            raise OSError("simulated unlink error")
+
+    monkeypatch.setattr(tests_conftest, "unlink_shm", _fake_unlink)
+    missing_root = tmp_path / "no-dev-shm"
+    removed = tests_conftest._teardown_shm(isolated_sink, root=missing_root, is_worker=True)
+
+    assert unlinked == [tracked_ok, tracked_err]
+    assert removed == 1
+
+
+_SHM_CREATOR_METHODS = frozenset({"create_named", "open_or_create_named", "write_ipc_to_shm", "create_shm"})
+
+
+def _literal_vtb_name(node: ast.AST, const_bindings: dict[str, str]) -> str | None:
+    """Return a hardcoded /vtb-* literal string if node resolves directly or via local constant binding."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.startswith("/vtb-"):
+        return node.value
+    if isinstance(node, ast.Name) and node.id in const_bindings:
+        return const_bindings[node.id]
+    return None
+
+
+def _collect_hardcoded_shm_calls(path: Path) -> list[str]:
+    """Return violation descriptions for any hardcoded /vtb-* literal passed to real SHM creators."""
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    violations: list[str] = []
+
+    def _scan_scope(stmts: list[ast.stmt], inherited: dict[str, str]) -> None:
+        bindings = dict(inherited)
+        for stmt in stmts:
+            if (
+                isinstance(stmt, ast.Assign)
+                and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, str)
+            ):
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name):
+                        if stmt.value.value.startswith("/vtb-"):
+                            bindings[target.id] = stmt.value.value
+                        else:
+                            bindings.pop(target.id, None)
+            elif (
+                isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, str)
+            ):
+                if stmt.value.value.startswith("/vtb-"):
+                    bindings[stmt.target.id] = stmt.value.value
+                else:
+                    bindings.pop(stmt.target.id, None)
+
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                _scan_scope(stmt.body, bindings)
+                continue
+
+            for node in ast.walk(stmt):
+                if not isinstance(node, ast.Call):
+                    continue
+                func_name = (
+                    node.func.attr
+                    if isinstance(node.func, ast.Attribute)
+                    else (node.func.id if isinstance(node.func, ast.Name) else None)
+                )
+                if func_name in _SHM_CREATOR_METHODS:
+                    arg_node = (
+                        node.args[0]
+                        if node.args
+                        else next((kw.value for kw in node.keywords if kw.arg in {"name", "shm_name"}), None)
+                    )
+                    if arg_node is not None and (literal := _literal_vtb_name(arg_node, bindings)) is not None:
+                        violations.append(f"{path}:{node.lineno}: {func_name}({literal!r})")
+                elif func_name == "BrokerConfig":
+                    shm_kw = next((kw.value for kw in node.keywords if kw.arg == "shm_name"), None)
+                    if shm_kw is not None and (literal := _literal_vtb_name(shm_kw, bindings)) is not None:
+                        violations.append(f"{path}:{node.lineno}: BrokerConfig(shm_name={literal!r})")
+
+    _scan_scope(tree.body, {})
+    return violations
+
+
+def test_no_hardcoded_vtb_shm_literals_in_test_suite() -> None:
+    """Static AST audit ensures no test passes a hardcoded /vtb-* literal to a real SHM creator."""
+    tests_root = Path(__file__).resolve().parent.parent
+    violations: list[str] = []
+    for py_file in sorted(tests_root.rglob("*.py")):
+        violations.extend(_collect_hardcoded_shm_calls(py_file))
+    assert violations == []
 
 
 @pytest.fixture
