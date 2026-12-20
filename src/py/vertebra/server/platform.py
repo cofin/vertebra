@@ -25,6 +25,7 @@ import msgspec
 from vertebra.framework.di import Provider
 from vertebra.framework.plugins import InitPlugin, RouteLabels
 from vertebra.framework.routing.router import Route
+from vertebra.server.dispatch.exceptions import mark_observation_before_send
 from vertebra.utils.lifecycle import LameDuckController
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_bytes
@@ -57,6 +58,8 @@ __all__ = (
 )
 
 _PROMETHEUS_CONTENT_TYPE: Final[str] = "text/plain; version=0.0.4; charset=utf-8"
+_RPC_SHARD_COUNT: Final[int] = 32
+_RPC_SHARD_MASK: Final[int] = _RPC_SHARD_COUNT - 1
 
 _HTTP_REASON_PHRASES: Final[dict[int, str]] = {
     200: "OK",
@@ -229,7 +232,9 @@ class ZPagesRegistry:
         self._enable_heap_capture = enable_heap_capture
         self._lock = threading.Lock()
         self._vars: dict[str, Any] = {}
-        self._rpc_stats: dict[str, dict[str, int]] = {}
+        self._rpc_shards: tuple[tuple[threading.Lock, dict[str, list[int]]], ...] = tuple(
+            (threading.Lock(), {}) for _ in range(_RPC_SHARD_COUNT)
+        )
         self._broker_providers: dict[str, collections.abc.Callable[[], dict[str, object]]] = {}
         self._event_loops: dict[str, tuple[asyncio.AbstractEventLoop, int | None]] = {}
         self._loop_pools: dict[str, EventLoopPool] = {}
@@ -313,12 +318,16 @@ class ZPagesRegistry:
             self._vars[name] = value
 
     def record_rpc(self, method: str, *, ok: bool = True) -> None:
-        """Record an RPC or route invocation for /rpcz."""
-        with self._lock:
-            stats = self._rpc_stats.setdefault(method, {"count": 0, "errors": 0})
-            stats["count"] += 1
-            if not ok:
-                stats["errors"] += 1
+        """Record an RPC or route invocation for /rpcz using thread-striped shard locks."""
+        shard_lock, shard_stats = self._rpc_shards[(threading.get_ident() >> 4) & _RPC_SHARD_MASK]
+        with shard_lock:
+            counts = shard_stats.get(method)
+            if counts is None:
+                shard_stats[method] = [1, 0 if ok else 1]
+            else:
+                counts[0] += 1
+                if not ok:
+                    counts[1] += 1
 
     def get_vars_payload(self) -> dict[str, Any]:
         """Build the /varz payload, adding lazy worker stats and loop_telemetry when registered."""
@@ -542,8 +551,16 @@ class ZPagesRegistry:
         if clean_path == "/varz":
             return 200, encode_json_bytes(self.get_vars_payload())
         if clean_path == "/rpcz":
-            with self._lock:
-                rpc_snapshot = {method: dict(stats) for method, stats in self._rpc_stats.items()}
+            rpc_snapshot: dict[str, dict[str, int]] = {}
+            for shard_lock, shard_stats in self._rpc_shards:
+                with shard_lock:
+                    for method, counts in shard_stats.items():
+                        entry = rpc_snapshot.get(method)
+                        if entry is None:
+                            rpc_snapshot[method] = {"count": counts[0], "errors": counts[1]}
+                        else:
+                            entry["count"] += counts[0]
+                            entry["errors"] += counts[1]
             return 200, encode_json_bytes(rpc_snapshot)
         if clean_path in ("/brokerz", "/debug/zpages/broker"):
             with self._lock:
@@ -996,18 +1013,12 @@ class ZPagesPlugin(InitPlugin):
         return app_config
 
     def _make_rpc_tracker(self) -> collections.abc.Callable[[Any, Any], None]:
-        """Build a before_send hook counting requests and 5xx responses per route label in /rpcz.
+        """Build an observation-only before_send hook counting requests and 5xx responses per route label in /rpcz.
 
         Requests that matched no indexed route share the ``"unmatched"`` key, so the number of
         /rpcz keys never exceeds the number of routes plus one.
         """
-        record_rpc = self._zpages.record_rpc
-        label_for = self._route_labels.label_for
-
-        def record_response(response: Any, request: Any) -> None:
-            record_rpc(label_for(request) or "unmatched", ok=response.status < 500)
-
-        return record_response
+        return mark_observation_before_send(_ZPagesRpcTracker(self._zpages.record_rpc, self._route_labels.label_for))
 
     def _append_zpage_routes(self, app_config: "AppConfig") -> None:
         """Mount diagnostic GET routes directly on the application when mount_routes is enabled."""
@@ -1041,6 +1052,29 @@ class ZPagesPlugin(InitPlugin):
                 return 200, dict(headers), encode_json_bytes(payload)
 
             app_config.route_handlers.append(Route(method="GET", path="/taskz", handler=serve_taskz, tags=("zpages",)))
+
+
+class _ZPagesRpcTracker:
+    """Observation-only before_send hook recording route RPC counts and 5xx errors in /rpcz."""
+
+    __slots__ = ("__vertebra_observation_only__", "_label_for", "_record_rpc")
+
+    def __init__(
+        self,
+        record_rpc: collections.abc.Callable[..., None],
+        label_for: collections.abc.Callable[[Any], str | None],
+    ) -> None:
+        self._record_rpc = record_rpc
+        self._label_for = label_for
+        self.__vertebra_observation_only__ = True
+
+    def __call__(self, response: Any, request: Any) -> None:
+        """Record RPC outcome from a buffered Response."""
+        self._record_rpc(self._label_for(request) or "unmatched", ok=response.status < 500)
+
+    def on_direct_submit(self, request: Any, status_code: int) -> None:
+        """Record RPC outcome from a direct-submit status code without allocating a Response."""
+        self._record_rpc(self._label_for(request) or "unmatched", ok=status_code < 500)
 
 
 def _escape_prom_label(value: str) -> str:

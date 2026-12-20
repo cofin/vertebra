@@ -1,8 +1,6 @@
 """Zero-overhead W3C Trace Context, SpanExporter, and GenAI telemetry histograms."""
 
 import math
-import os
-import secrets
 import sys
 import threading
 import time
@@ -14,7 +12,7 @@ from typing import Any, Literal
 
 import msgspec
 
-from vertebra._vertebra import SpanBuffer, format_traceparent, parse_traceparent
+from vertebra._vertebra import SpanBuffer, format_traceparent, new_span_id, new_trace_ids, parse_traceparent
 from vertebra.utils.module_loader import import_optional
 
 __all__ = (
@@ -70,11 +68,11 @@ class TraceContext(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_ha
 
     @classmethod
     def generate(cls, *, sampled: bool = True) -> "TraceContext":
-        """Generate a new root TraceContext from one draw of operating-system randomness."""
-        entropy = os.urandom(24).hex()
+        """Generate a new root TraceContext using the native Rust trace and span ID generator."""
+        trace_id, span_id = new_trace_ids()
         return cls(
-            trace_id=entropy[:32],
-            span_id=entropy[32:],
+            trace_id=trace_id,
+            span_id=span_id,
             trace_flags=1 if sampled else 0,
         )
 
@@ -97,7 +95,7 @@ class TraceContext(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_ha
         """Create a child span context sharing trace_id."""
         return TraceContext(
             trace_id=self.trace_id,
-            span_id=secrets.token_hex(8),
+            span_id=new_span_id(),
             trace_flags=self.trace_flags,
             version=self.version,
         )
@@ -453,12 +451,13 @@ class DbPoolMetricSample(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
 
 class DbPoolRecorder:
-    """Records database connection pool and statement cache telemetry metrics."""
+    """Records bounded database connection pool and statement cache telemetry metrics."""
 
-    __slots__ = ("_lock", "_samples")
+    __slots__ = ("_lock", "_samples", "max_samples")
 
-    def __init__(self) -> None:
-        self._samples: list[DbPoolMetricSample] = []
+    def __init__(self, *, max_samples: int = 1024) -> None:
+        self.max_samples = max(1, max_samples)
+        self._samples: deque[DbPoolMetricSample] = deque(maxlen=self.max_samples)
         self._lock = threading.Lock()
 
     @property

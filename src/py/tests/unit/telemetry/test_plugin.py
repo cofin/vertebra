@@ -1398,3 +1398,60 @@ async def test_telemetry_plugin_streaming_through_middleware_lifecycle(
         return
     assert frames[-1][2] == (STREAM_FLAG_STREAMING | STREAM_FLAG_FINAL)
     assert spans[0].status_code == 200
+
+
+def test_telemetry_unindexed_route_does_not_leak_open_spans() -> None:
+    """Finalizing an unindexed route pops its open span entry so capacity evictions stay at zero."""
+    evictions: list[tuple[int, OpenSpanInfo]] = []
+    capacity = 8
+    plugin = TelemetryPlugin(
+        TelemetryConfig(open_span_capacity=capacity, propagate_trace_headers=True),
+        on_open_span_evicted=lambda key, info: evictions.append((key, info)),
+    )
+    hook = plugin._make_before_send_hook()
+
+    for idx in range(capacity + 10):
+        req = _unrouted_request(f"/unindexed/{idx}", request_id=idx + 1)
+        assert plugin._open_request_span(req) is True
+        assert len(plugin._open_spans) == 1
+        header_bytes = hook.on_direct_submit(req, 404)
+        assert header_bytes is not None
+        assert header_bytes.startswith(b"\x0btraceparent\x37\x00")
+        assert len(plugin._open_spans) == 0
+
+    assert evictions == []
+    spans = plugin.span_exporter.drain_spans()
+    assert len(spans) == capacity + 10
+
+
+def test_telemetry_request_span_hook_direct_submit_matches_span_id_and_preserves_existing_header() -> None:
+    """Unified on_direct_submit emits compact traceparent bytes matching the recorded span_id and preserves set_header_if_absent."""
+    plugin = TelemetryPlugin(TelemetryConfig(propagate_trace_headers=True))
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/items")
+    def items() -> dict[str, bool]:
+        return {"ok": True}
+
+    hook = plugin._make_before_send_hook()
+    req = _route_request("GET", "/items", request_id=101, headers=[("traceparent", _INBOUND_TRACEPARENT)])
+    assert plugin._open_request_span(req) is True
+    compact = hook.on_direct_submit(req, 200)
+    assert compact is not None
+    assert compact[:14] == b"\x0btraceparent\x37\x00"
+    emitted_traceparent = compact[14:].decode("ascii")
+    assert len(emitted_traceparent) == 55
+
+    spans = plugin.span_exporter.drain_spans()
+    assert len(spans) == 1
+    assert emitted_traceparent == f"00-{spans[0].trace_id}-{spans[0].span_id}-01"
+    assert spans[0].parent_span_id == _INBOUND_SPAN_ID
+    assert len(plugin._open_spans) == 0
+
+    custom_tp = f"00-{'c' * 32}-{'d' * 16}-01"
+    req_buffered = _route_request("GET", "/items", request_id=102)
+    assert plugin._open_request_span(req_buffered) is True
+    resp = NativeResponse(200, b"ok", [("traceparent", custom_tp)], 102)
+    hook(resp, req_buffered)
+    header_map = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in resp.headers}
+    assert header_map["traceparent"] == custom_tp

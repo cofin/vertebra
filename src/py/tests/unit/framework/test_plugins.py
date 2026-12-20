@@ -1014,3 +1014,48 @@ def test_autowire_plugin_empty_domain_packages(state_key: str) -> None:
     assert app.state[state_key] is plugin.loader
     assert plugin in app.plugins.init
     assert app.plugins.get(AutowirePlugin) is plugin
+
+
+def test_route_labels_thread_safe_concurrent_bind_and_label_for() -> None:
+    """RouteLabels handles concurrent bind and label_for calls safely across threads."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from vertebra.framework.plugins import RouteLabels
+
+    labels = RouteLabels()
+    apps = [Vertebra() for _ in range(4)]
+    for idx, app in enumerate(apps):
+
+        @app.get(f"/svc-{idx}/items")
+        def _handler() -> dict[str, bool]:
+            return {"ok": True}
+
+    handler_ids = [next(iter(app.handler_index.keys())) for app in apps]
+    requests = [
+        Request.from_parts("GET", f"/svc-{idx}/items", b"", handler_id=hid) for idx, hid in enumerate(handler_ids)
+    ]
+    unindexed_req = Request.from_parts("GET", "/unknown", b"", handler_id=999_999)
+    barrier = threading.Barrier(8)
+
+    def _binder(app_idx: int) -> None:
+        barrier.wait(timeout=5.0)
+        for _ in range(50):
+            labels.bind(apps[app_idx])
+
+    def _reader() -> None:
+        barrier.wait(timeout=5.0)
+        for _ in range(200):
+            for idx, req in enumerate(requests):
+                resolved = labels.label_for(req)
+                assert resolved is None or resolved == f"GET /svc-{idx}/items"
+            assert labels.label_for(unindexed_req) is None
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [pool.submit(_binder, idx) for idx in range(4)] + [pool.submit(_reader) for _ in range(4)]
+        for fut in futs:
+            fut.result(timeout=10.0)
+
+    for idx, req in enumerate(requests):
+        assert labels.label_for(req) == f"GET /svc-{idx}/items"
+    assert labels.label_for(unindexed_req) is None
