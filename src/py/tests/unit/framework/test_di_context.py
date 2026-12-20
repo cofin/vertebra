@@ -1462,7 +1462,7 @@ async def test_outer_scope_seed_resolution_and_missing_or_mismatched_scope_error
 
 @pytest.mark.parametrize("close_mode", ["sync", "async"])
 async def test_lazy_child_context_allocation_and_unused_close(close_mode: str) -> None:
-    """Root DIContext allocates _lock eagerly; unused child request scope skips _lock, _cells, _teardown, and empty _missing_seeds."""
+    """Root DIContext allocates _lock eagerly; unused child request scope skips _lock, _cells, _values, and _teardown."""
 
     def make_req() -> str:
         return "req-val"
@@ -1472,8 +1472,8 @@ async def test_lazy_child_context_allocation_and_unused_close(close_mode: str) -
     with DIContext(registry, "app") as app_ctx:
         assert app_ctx._lock is not None
         assert app_ctx._cells is None
+        assert app_ctx._values is None
         assert app_ctx._teardown is None
-        assert app_ctx._missing_seeds is None
         assert app_ctx.missing_seeds == frozenset()
         assert app_ctx.has_solved("req_dep") is False
         assert app_ctx.get("req_dep", "fallback") == "fallback"
@@ -1481,8 +1481,8 @@ async def test_lazy_child_context_allocation_and_unused_close(close_mode: str) -
         req_ctx = DIContext(registry, "request", parent=app_ctx)
         assert req_ctx._lock is None
         assert req_ctx._cells is None
+        assert req_ctx._values is None
         assert req_ctx._teardown is None
-        assert req_ctx._missing_seeds is None
         assert req_ctx.missing_seeds == frozenset()
         assert req_ctx.has_solved("req_dep") is False
         assert req_ctx.get("req_dep", "fallback") == "fallback"
@@ -1495,8 +1495,8 @@ async def test_lazy_child_context_allocation_and_unused_close(close_mode: str) -
         assert req_ctx.closed is True
         assert req_ctx._lock is None
         assert req_ctx._cells is None
+        assert req_ctx._values is None
         assert req_ctx._teardown is None
-        assert req_ctx._missing_seeds is None
 
         with pytest.raises(DIContextClosedError):
             req_ctx.solve_sync("req_dep")
@@ -1509,8 +1509,8 @@ def _raw_attr(ctx: DIContext, name: str) -> Any:
     return getattr(ctx, name)
 
 
-def test_seed_drain_and_rebind_registry_reset_missing_seeds_to_none() -> None:
-    """Completing all lazy seeds via seed() or rebind_registry() resets _missing_seeds to None."""
+def test_seed_drain_and_rebind_registry_compute_missing_seeds_lazily() -> None:
+    """Lazy missing_seeds updates after seed() and rebind_registry() and blocks enter_nested(allow_lazy_seeds=False)."""
     registry_v1 = DIRegistry()
     registry_v1.register_seed(AppSeed, scope="app")
     registry_v1.register_seed(SamplePrincipal, scope="request")
@@ -1523,36 +1523,36 @@ def test_seed_drain_and_rebind_registry_reset_missing_seeds_to_none() -> None:
     registry_v2.freeze()
 
     with DIContext(registry_v1, "app", allow_lazy_seeds=True) as app_ctx:
-        assert _raw_attr(app_ctx, "_missing_seeds") == {AppSeed}
         assert app_ctx.missing_seeds == frozenset({AppSeed})
+        with pytest.raises(MissingSeedError):
+            app_ctx.enter_nested(allow_lazy_seeds=False)
 
         app_ctx.seed({AppSeed: AppSeed("prod")})
-        assert _raw_attr(app_ctx, "_missing_seeds") is None
         assert app_ctx.missing_seeds == frozenset()
 
         with DIContext(registry_v1, "request", parent=app_ctx, allow_lazy_seeds=True) as req_ctx:
             assert _raw_attr(req_ctx, "_lock") is None
-            assert _raw_attr(req_ctx, "_missing_seeds") == {SamplePrincipal}
+            assert req_ctx.missing_seeds == frozenset({SamplePrincipal})
+            with pytest.raises(MissingSeedError):
+                req_ctx.enter_nested(allow_lazy_seeds=False)
 
             req_ctx.seed({SamplePrincipal: SamplePrincipal("test-token-placeholder")})
             assert _raw_attr(req_ctx, "_lock") is not None
-            assert _raw_attr(req_ctx, "_missing_seeds") is None
             assert req_ctx.missing_seeds == frozenset()
 
             req_ctx.rebind_registry(registry_v2)
-            assert _raw_attr(req_ctx, "_missing_seeds") is None
             assert req_ctx.missing_seeds == frozenset()
             assert req_ctx.solve_sync("extra_dep") == "extra"
 
 
 @pytest.mark.parametrize("scope_kind", ["root", "child"])
 def test_concurrent_solve_sync_initializes_once_on_root_and_child(scope_kind: str) -> None:
-    """Concurrent solve_sync calls across threads lazily initialize lock/cells once on root and child scopes."""
+    """Concurrent solve_sync calls across threads lazily initialize lock/cells once on root and shared child scopes."""
     thread_count = 8
     barrier = threading.Barrier(thread_count)
     init_calls = 0
     count_lock = threading.Lock()
-    target_scope = "app" if scope_kind == "root" else "request"
+    target_scope = "app" if scope_kind == "root" else "session"
 
     def make_dep() -> AppConfig:
         nonlocal init_calls
@@ -1560,9 +1560,12 @@ def test_concurrent_solve_sync_initializes_once_on_root_and_child(scope_kind: st
             init_calls += 1
         return AppConfig(f"{scope_kind}-shared")
 
-    registry = DIRegistry([Provider(make_dep, key="shared_dep", scope=target_scope)]).freeze()
+    registry = DIRegistry(
+        [Provider(make_dep, key="shared_dep", scope=target_scope)],
+        scopes=("app", "session", "request", "handler"),
+    ).freeze()
     app_ctx = DIContext(registry, "app")
-    target_ctx = app_ctx if scope_kind == "root" else DIContext(registry, "request", parent=app_ctx)
+    target_ctx = app_ctx if scope_kind == "root" else DIContext(registry, "session", parent=app_ctx)
     results: list[Any] = [None] * thread_count
 
     def worker(idx: int) -> None:
@@ -1824,3 +1827,81 @@ def test_compiled_scope_owns_request_seeds_and_isolates_lazy_seeding() -> None:
         second.seed(seeds)
         assert second.seeds[SamplePrincipal] is principal
         assert SamplePrincipal not in third.seeds
+
+
+async def test_single_request_scopes_use_plain_dict_without_provider_cells() -> None:
+    """Request and handler scopes store values in _values without allocating _ProviderCell and dedup async gathers."""
+    async_calls = 0
+    flaky_calls = 0
+
+    def make_app() -> AppConfig:
+        return AppConfig("app-cell")
+
+    def make_req_sync() -> str:
+        return "req-sync"
+
+    async def make_req_async() -> object:
+        nonlocal async_calls
+        async_calls += 1
+        await asyncio.sleep(0.01)
+        return object()
+
+    async def make_hdl_async() -> str:
+        return "hdl-async"
+
+    async def make_flaky() -> str:
+        nonlocal flaky_calls
+        flaky_calls += 1
+        if flaky_calls == 1:
+            msg = "transient"
+            raise RuntimeError(msg)
+        return "recovered"
+
+    registry = DIRegistry(
+        [
+            Provider(make_app, key="app_dep", scope="app"),
+            Provider(make_req_sync, key="req_sync", scope="request"),
+            Provider(make_req_async, key="req_async", scope="request"),
+            Provider(make_flaky, key="req_flaky", scope="request"),
+            Provider(make_hdl_async, key="hdl_async", scope="handler"),
+        ]
+    ).freeze()
+
+    async with (
+        DIContext(registry, "app") as app_ctx,
+        DIContext(registry, "request", parent=app_ctx) as req_ctx,
+        DIContext(registry, "handler", parent=req_ctx) as hdl_ctx,
+    ):
+        assert app_ctx.solve_sync("app_dep").label == "app-cell"
+        assert _raw_attr(app_ctx, "_cells") is not None
+        assert _raw_attr(app_ctx, "_values") is None
+
+        assert req_ctx.solve_sync("req_sync") == "req-sync"
+        assert _raw_attr(req_ctx, "_cells") is None
+        assert _raw_attr(req_ctx, "_values") == {"req_sync": "req-sync"}
+        assert req_ctx.has_solved("req_sync") is True
+        assert req_ctx.get("req_sync") == "req-sync"
+
+        first, second, third = await asyncio.gather(
+            req_ctx.solve("req_async"),
+            req_ctx.solve("req_async"),
+            req_ctx.solve("req_async"),
+        )
+        assert first is second is third
+        assert async_calls == 1
+        assert _raw_attr(req_ctx, "_cells") is None
+        assert req_ctx.has_solved("req_async") is True
+        assert req_ctx.get("req_async") is first
+
+        assert await hdl_ctx.solve("hdl_async") == "hdl-async"
+        assert _raw_attr(hdl_ctx, "_cells") is None
+        assert _raw_attr(hdl_ctx, "_values") == {"hdl_async": "hdl-async"}
+
+        with pytest.raises(RuntimeError, match="transient"):
+            await req_ctx.solve("req_flaky")
+        assert req_ctx.has_solved("req_flaky") is False
+        assert await req_ctx.solve("req_flaky") == "recovered"
+        assert flaky_calls == 2
+
+    assert _raw_attr(req_ctx, "_values") is None
+    assert _raw_attr(hdl_ctx, "_values") is None

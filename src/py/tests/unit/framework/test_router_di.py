@@ -1400,3 +1400,63 @@ def test_generic_controller_constructor_di_and_procedures(use_async: bool) -> No
     )
     rpc_result = asyncio.run(rpc_router.call("save_item", {"username": "linus", "active": False}, request=rpc_req))
     assert rpc_result == _UserModel(username="linus", active=False)
+
+
+def test_procedure_router_caches_bindings_rebinds_guards_and_concurrent_register_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ProcedureRouter caches callable bindings, atomically rebinds guards, and supports concurrent register/call."""
+    import concurrent.futures
+    import threading
+
+    from vertebra.framework.di import DIRegistry
+
+    router = ProcedureRouter()
+
+    @router.query()
+    def ping(value: str = "pong") -> str:
+        return value
+
+    assert asyncio.run(router.call("ping")) == "pong"
+    assert "ping" in router._registry_cache
+    assert len(router._registry_cache["ping"]) == 6
+
+    orig_resolve = DIRegistry.resolve_callable_bindings
+    resolve_calls = 0
+
+    def _counting_resolve(self: DIRegistry, fn: Any) -> Any:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return orig_resolve(self, fn)
+
+    monkeypatch.setattr(DIRegistry, "resolve_callable_bindings", _counting_resolve)
+    assert asyncio.run(router.call("ping")) == "pong"
+    assert resolve_calls == 0
+
+    router.rebind_guards([lambda: False])
+    assert router._registry_cache == {}
+    with pytest.raises(PermissionDeniedError, match="rejected procedure 'ping'"):
+        asyncio.run(router.call("ping"))
+
+    router.rebind_guards([lambda: True])
+    assert asyncio.run(router.call("ping")) == "pong"
+
+    barrier = threading.Barrier(4)
+
+    def _writer(idx: int) -> None:
+        barrier.wait(timeout=5.0)
+        for step in range(25):
+
+            @router.mutation(name=f"w_{idx}_{step}")
+            def _proc() -> int:
+                return idx
+
+    def _reader() -> None:
+        barrier.wait(timeout=5.0)
+        for _ in range(40):
+            assert asyncio.run(router.call("ping")) == "pong"
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(_writer, 0), pool.submit(_writer, 1), pool.submit(_reader), pool.submit(_reader)]
+        for fut in futs:
+            fut.result(timeout=10.0)

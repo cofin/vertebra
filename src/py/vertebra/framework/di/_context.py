@@ -113,8 +113,8 @@ class DIContext:
         "_cells",
         "_closed",
         "_declared_seeds",
+        "_is_single_request",
         "_lock",
-        "_missing_seeds",
         "_parent",
         "_registry",
         "_request_params",
@@ -125,6 +125,7 @@ class DIContext:
         "_seeds_view",
         "_teardown",
         "_teardown_callbacks",
+        "_values",
     )
 
     def __init__(
@@ -146,8 +147,10 @@ class DIContext:
             if parent._closed:
                 msg = f"Cannot create child scope {resolved_scope!r} from closed parent scope {parent._scope!r}"
                 raise DIContextClosedError(msg)
-            if parent._missing_seeds and not allow_lazy_seeds:
-                raise MissingSeedError(tuple(parent._missing_seeds), scope=parent._scope)
+            if not allow_lazy_seeds:
+                parent_missing = parent._compute_missing_seeds()
+                if parent_missing:
+                    raise MissingSeedError(tuple(parent_missing), scope=parent._scope)
 
         seed_dict: dict[DependencyKey, Any] = dict(seeds) if seeds else _EMPTY_SEEDS_MAP
         if scope_index is None:
@@ -189,20 +192,17 @@ class DIContext:
     ) -> None:
         """Set up scope state shared by public and compiled construction."""
         declared_seeds = registry.scope_seeds(resolved_index)
-        missing_seeds: set[DependencyKey] | None = None
-        if declared_seeds:
-            missing_set = {key for key in declared_seeds if key not in seed_dict}
+        if declared_seeds and not allow_lazy_seeds:
+            missing_set = declared_seeds - seed_dict.keys()
             if missing_set:
-                if not allow_lazy_seeds:
-                    raise MissingSeedError(tuple(missing_set), scope=resolved_scope)
-                missing_seeds = missing_set
+                raise MissingSeedError(tuple(missing_set), scope=resolved_scope)
 
         self._registry: DIRegistry = registry
         self._scope: str = resolved_scope
         self._scope_index: int = resolved_index
         self._parent: DIContext | None = parent
         self._declared_seeds: frozenset[DependencyKey] = declared_seeds
-        self._missing_seeds: set[DependencyKey] | None = missing_seeds
+        self._is_single_request: bool = resolved_scope in _SINGLE_REQUEST_SCOPES
         self._seeds: dict[DependencyKey, Any] = seed_dict
         self._seeds_view: MappingProxyType[DependencyKey, Any] | None = (
             _EMPTY_SEEDS_VIEW if seed_dict is _EMPTY_SEEDS_MAP else None
@@ -210,6 +210,7 @@ class DIContext:
         self._request_params: Mapping[ParamKey, Any] = request_params if request_params is not None else _EMPTY_PARAMS
         self._lock: threading.Lock | None = threading.Lock() if parent is None else None
         self._cells: dict[DependencyKey, _ProviderCell] | None = None
+        self._values: dict[DependencyKey, Any] | None = None
         self._teardown: list[_TeardownEntry] | None = None
         self._attachments: dict[Any, Any] | None = None
         self._response_status: int | None = None
@@ -272,7 +273,15 @@ class DIContext:
     @property
     def missing_seeds(self) -> frozenset[DependencyKey]:
         """Declared seed keys for this scope not yet supplied."""
-        return frozenset(self._missing_seeds) if self._missing_seeds else _EMPTY_FROZEN_SEEDS
+        return self._compute_missing_seeds()
+
+    def _compute_missing_seeds(self) -> frozenset[DependencyKey]:
+        """Compute unsupplied declared seed keys lazily from ``_declared_seeds`` and ``_seeds``."""
+        if not self._declared_seeds:
+            return _EMPTY_FROZEN_SEEDS
+        if not self._seeds:
+            return self._declared_seeds
+        return self._declared_seeds - self._seeds.keys()
 
     def get_attachment(self, key: Any, default: Any = None) -> Any:
         """Return the value attached to this scope or the supplied default."""
@@ -331,10 +340,6 @@ class DIContext:
                 self._seeds_view = None
             else:
                 self._seeds.update(seeds)
-            if self._missing_seeds is not None:
-                self._missing_seeds.difference_update(seeds.keys())
-                if not self._missing_seeds:
-                    self._missing_seeds = None
 
     def update_request_params(self, params: "Mapping[ParamKey, Any]") -> None:
         """Merge additional validated request parameters into this context after deferred extraction."""
@@ -366,8 +371,10 @@ class DIContext:
         if self._closed:
             msg = f"Cannot enter nested scope from closed DIContext for scope {self._scope!r}"
             raise DIContextClosedError(msg)
-        if self._missing_seeds and not allow_lazy_seeds:
-            raise MissingSeedError(tuple(self._missing_seeds), scope=self._scope)
+        if not allow_lazy_seeds:
+            missing = self._compute_missing_seeds()
+            if missing:
+                raise MissingSeedError(tuple(missing), scope=self._scope)
         target_registry = registry if registry is not None else self._registry
         return DIContext(
             target_registry,
@@ -500,6 +507,11 @@ class DIContext:
                 return False
             if key in ctx._seeds:
                 return True
+            values = ctx._values
+            if values is not None:
+                cached = values.get(key, _MISSING)
+                if cached is not _MISSING and not isinstance(cached, _InFlightFuture):
+                    return True
             cells = ctx._cells
             cell = cells.get(key) if cells is not None else None
             if cell is not None and cell._state == _CELL_READY:
@@ -521,6 +533,11 @@ class DIContext:
                 raise DIContextClosedError(msg)
             if key in ctx._seeds:
                 return ctx._seeds[key]
+            values = ctx._values
+            if values is not None:
+                cached = values.get(key, _MISSING)
+                if cached is not _MISSING and not isinstance(cached, _InFlightFuture):
+                    return cached
             cells = ctx._cells
             cell = cells.get(key) if cells is not None else None
             if cell is not None and cell._state == _CELL_READY:
@@ -548,8 +565,6 @@ class DIContext:
             self._registry = registry
             self._scope_index = new_scope_index
             self._declared_seeds = new_declared
-            missing = {key for key in new_declared if key not in self._seeds}
-            self._missing_seeds = missing or None
 
     def solve_sync(self, key: DependencyKey) -> Any:
         """Resolve ``key`` synchronously within this context or its owning enclosing scope."""
@@ -826,6 +841,21 @@ class DIContext:
             msg = f"Cannot resolve async dependency {format_dependency_key(plan.key)} synchronously"
             raise DIScopeError(msg)
 
+        if owner._is_single_request:
+            values = owner._values
+            if values is not None:
+                cached = values.get(plan.key, _MISSING)
+                if cached is not _MISSING and not isinstance(cached, _InFlightFuture):
+                    return cached
+            value = owner._instantiate_sync(plan, registry)
+            if not owner._closed:
+                values = owner._values
+                if values is None:
+                    values = {}
+                    owner._values = values
+                values[plan.key] = value
+            return value
+
         cells = owner._cells
         cell = cells.get(plan.key) if cells is not None else None
         if cell is not None and cell._state == _CELL_READY:
@@ -844,6 +874,51 @@ class DIContext:
             if plan.key in owner._seeds:
                 return owner._seeds[plan.key]
             raise MissingSeedError(plan.key, scope=owner._scope)
+
+        if owner._is_single_request:
+            while True:
+                values = owner._values
+                entry = values.get(plan.key, _MISSING) if values is not None else _MISSING
+                if entry is not _MISSING:
+                    if isinstance(entry, _InFlightFuture):
+                        entry.has_waiters = True
+                        resolved = await asyncio.shield(entry.future)
+                        if resolved is _MISSING:
+                            continue
+                        return resolved
+                    return entry
+
+                if owner._closed:
+                    msg = (
+                        f"Cannot resolve dependency {format_dependency_key(plan.key)} "
+                        f"in closed DIContext for scope {owner._scope!r}"
+                    )
+                    raise DIContextClosedError(msg)
+
+                if values is None:
+                    values = {}
+                    owner._values = values
+                fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+                inflight = _InFlightFuture(fut)
+                values[plan.key] = inflight
+                try:
+                    value = await owner._instantiate_async(plan, registry)
+                except BaseException as exc:
+                    if values.get(plan.key) is inflight:
+                        values.pop(plan.key, None)
+                    if inflight.has_waiters and not fut.done():
+                        if isinstance(exc, asyncio.CancelledError):
+                            fut.set_result(_MISSING)
+                        else:
+                            fut.set_exception(exc)
+                    raise
+                if owner._values is values and values.get(plan.key) is inflight:
+                    values[plan.key] = value
+                elif values.get(plan.key) is inflight:
+                    values.pop(plan.key, None)
+                if not fut.done():
+                    fut.set_result(value)
+                return value
 
         cells = owner._cells
         cell = cells.get(plan.key) if cells is not None else None
@@ -1002,6 +1077,8 @@ class DIContext:
                 if lock is None:
                     self._closed = True
             if lock is None:
+                values, self._values = self._values, None
+                del values
                 self._clear_scope_data()
                 return None
         with lock:
@@ -1011,7 +1088,8 @@ class DIContext:
             entries, self._teardown = self._teardown, None
             callbacks, self._teardown_callbacks = self._teardown_callbacks, None
             cells, self._cells = self._cells, None
-        del cells
+            values, self._values = self._values, None
+        del cells, values
         if not entries and not callbacks:
             self._clear_scope_data()
             return None
@@ -1096,6 +1174,7 @@ class DIContext:
 
 
 _LOCK_INIT_GUARDS: Final[tuple[threading.Lock, ...]] = tuple(threading.Lock() for _ in range(64))
+_SINGLE_REQUEST_SCOPES: Final[frozenset[str]] = frozenset({"request", "handler"})
 _EMPTY_FROZEN_SEEDS: Final[frozenset[DependencyKey]] = frozenset()
 _CELL_UNSET: Final[int] = 0
 _CELL_RESOLVING: Final[int] = 1
@@ -1103,6 +1182,16 @@ _CELL_READY: Final[int] = 2
 _EMPTY_SEEDS_MAP: Final[dict[DependencyKey, Any]] = {}
 _EMPTY_SEEDS_VIEW: Final[MappingProxyType[DependencyKey, Any]] = MappingProxyType(_EMPTY_SEEDS_MAP)
 _EMPTY_PARAMS: "Final[Mapping[ParamKey, Any]]" = MappingProxyType({})
+
+
+class _InFlightFuture:
+    """Lightweight sentinel tracking an in-flight async solve inside a single-request DI scope."""
+
+    __slots__ = ("future", "has_waiters")
+
+    def __init__(self, future: asyncio.Future[Any]) -> None:
+        self.future: asyncio.Future[Any] = future
+        self.has_waiters: bool = False
 
 
 class _TeardownEntry(msgspec.Struct, frozen=True):

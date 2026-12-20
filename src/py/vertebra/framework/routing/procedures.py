@@ -35,7 +35,6 @@ from vertebra.framework.params import (
 from vertebra.framework.params.request import _lookup_request_content_type
 from vertebra.framework.security import (
     Guard,
-    PermissionDeniedError,
     Principal,
     SecurityContext,
     collect_guard_security_keys,
@@ -234,7 +233,14 @@ class ProcedureRouter:
         self._procedures: dict[str, Procedure] = {}
         self._registry_cache: dict[
             str,
-            tuple[Procedure, DIRegistry | None, DIRegistry, tuple[_ProcGuardPlan, ...], RequestParams | None],
+            tuple[
+                Procedure,
+                DIRegistry | None,
+                DIRegistry,
+                tuple[_ProcGuardPlan, ...],
+                RequestParams | None,
+                tuple[DependencyBinding, ...],
+            ],
         ] = {}
 
     @property
@@ -306,12 +312,41 @@ class ProcedureRouter:
         with self._lock:
             own_offset = len(self._guards)
             self._guards = rebound_guards
-            for name, proc in self._procedures.items():
-                self._procedures[name] = msgspec.structs.replace(
+            self._procedures = {
+                name: msgspec.structs.replace(
                     proc,
                     guards=(*rebound_guards, *proc.guards[own_offset:]),
                 )
-            self._registry_cache.clear()
+                for name, proc in self._procedures.items()
+            }
+            self._registry_cache = {}
+
+    def _register_decorator(
+        self,
+        kind: ProcedureKind,
+        *,
+        name: str | None = None,
+        input_type: type[Any] | None = None,
+        output_type: type[Any] | None = None,
+        dependencies: DependencyInput = None,
+        guards: "Sequence[Callable[..., Any]] | None" = None,
+        opt: "Mapping[str, Any] | None" = None,
+    ) -> "Callable[[Callable[..., Any]], Procedure]":
+        """Construct a decorator defining and registering a procedure of ``kind`` on this router."""
+        build_proc = Procedure.decorator(
+            kind,
+            name=name,
+            input_type=input_type,
+            output_type=output_type,
+            dependencies=dependencies,
+            guards=guards,
+            opt=opt,
+        )
+
+        def _decorator(fn: "Callable[..., Any]") -> Procedure:
+            return self._register_procedure(build_proc(fn))
+
+        return _decorator
 
     def query(
         self,
@@ -324,20 +359,15 @@ class ProcedureRouter:
         opt: "Mapping[str, Any] | None" = None,
     ) -> "Callable[[Callable[..., Any]], Procedure]":
         """Decorator defining and registering a query procedure on this router."""
-
-        def _decorator(fn: "Callable[..., Any]") -> Procedure:
-            proc = Procedure.decorator(
-                "query",
-                name=name,
-                input_type=input_type,
-                output_type=output_type,
-                dependencies=dependencies,
-                guards=guards,
-                opt=opt,
-            )(fn)
-            return self._register_procedure(proc)
-
-        return _decorator
+        return self._register_decorator(
+            "query",
+            name=name,
+            input_type=input_type,
+            output_type=output_type,
+            dependencies=dependencies,
+            guards=guards,
+            opt=opt,
+        )
 
     def mutation(
         self,
@@ -350,20 +380,15 @@ class ProcedureRouter:
         opt: "Mapping[str, Any] | None" = None,
     ) -> "Callable[[Callable[..., Any]], Procedure]":
         """Decorator defining and registering a mutation procedure on this router."""
-
-        def _decorator(fn: "Callable[..., Any]") -> Procedure:
-            proc = Procedure.decorator(
-                "mutation",
-                name=name,
-                input_type=input_type,
-                output_type=output_type,
-                dependencies=dependencies,
-                guards=guards,
-                opt=opt,
-            )(fn)
-            return self._register_procedure(proc)
-
-        return _decorator
+        return self._register_decorator(
+            "mutation",
+            name=name,
+            input_type=input_type,
+            output_type=output_type,
+            dependencies=dependencies,
+            guards=guards,
+            opt=opt,
+        )
 
     def subscription(
         self,
@@ -376,20 +401,15 @@ class ProcedureRouter:
         opt: "Mapping[str, Any] | None" = None,
     ) -> "Callable[[Callable[..., Any]], Procedure]":
         """Decorator defining and registering a subscription procedure on this router."""
-
-        def _decorator(fn: "Callable[..., Any]") -> Procedure:
-            proc = Procedure.decorator(
-                "subscription",
-                name=name,
-                input_type=input_type,
-                output_type=output_type,
-                dependencies=dependencies,
-                guards=guards,
-                opt=opt,
-            )(fn)
-            return self._register_procedure(proc)
-
-        return _decorator
+        return self._register_decorator(
+            "subscription",
+            name=name,
+            input_type=input_type,
+            output_type=output_type,
+            dependencies=dependencies,
+            guards=guards,
+            opt=opt,
+        )
 
     async def call(
         self,
@@ -401,10 +421,10 @@ class ProcedureRouter:
         app_di_context: DIContext | None = None,
     ) -> Any:
         """Invoke a registered procedure by name with DI-backed guard enforcement before payload coercion."""
-        if name not in self._procedures:
+        proc = self._procedures.get(name)
+        if proc is None:
             msg = f"Unknown RPC procedure: {name!r}"
             raise KeyError(msg)
-        proc = self._procedures[name]
 
         provided_app_ctx = app_di_context if app_di_context is not None else self._app_di_context
         base_registry = (
@@ -416,8 +436,7 @@ class ProcedureRouter:
                 else (provided_app_ctx.registry if provided_app_ctx is not None else None)
             )
         )
-        proc_registry, guard_plans, guard_params = self._compile_procedure_plan(proc, base_registry)
-        bindings = proc_registry.resolve_callable_bindings(proc.fn)
+        proc_registry, guard_plans, guard_params, bindings = self._compile_procedure_plan(proc, base_registry)
 
         active_app_ctx: DIContext | None
         if provided_app_ctx is not None:
@@ -590,24 +609,29 @@ class ProcedureRouter:
         return router
 
     def _register_procedure(self, proc: Procedure) -> Procedure:
-        """Bind router-level dependencies, guards, and metadata to a Procedure and store it."""
-        bound = proc.with_context(dependencies=self._dependencies, guards=self._guards, opt=self._opt)
-        self._procedures[bound.name] = bound
+        """Bind router-level dependencies, guards, and metadata to a Procedure and publish it atomically."""
         with self._lock:
-            self._registry_cache.pop(bound.name, None)
+            bound = proc.with_context(dependencies=self._dependencies, guards=self._guards, opt=self._opt)
+            next_procedures = dict(self._procedures)
+            next_procedures[bound.name] = bound
+            self._procedures = next_procedures
+            if bound.name in self._registry_cache:
+                next_cache = dict(self._registry_cache)
+                next_cache.pop(bound.name, None)
+                self._registry_cache = next_cache
         return bound
 
     def _compile_procedure_plan(
         self,
         proc: Procedure,
         base_registry: DIRegistry | None,
-    ) -> "tuple[DIRegistry, tuple[_ProcGuardPlan, ...], RequestParams | None]":
-        """Build or retrieve the cached frozen DIRegistry and compiled guard plans for ``proc``."""
+    ) -> "tuple[DIRegistry, tuple[_ProcGuardPlan, ...], RequestParams | None, tuple[DependencyBinding, ...]]":
+        """Build or retrieve the cached frozen DIRegistry, compiled guard plans, and callable bindings for ``proc``."""
         cacheable = base_registry is None or base_registry.is_frozen
         if cacheable:
             cached = self._registry_cache.get(proc.name)
             if cached is not None and cached[0] is proc and cached[1] is base_registry:
-                return cached[2], cached[3], cached[4]
+                return cached[2], cached[3], cached[4], cached[5]
 
         merged = (
             base_registry.merge(name=f"procedure:{proc.name}")
@@ -629,11 +653,14 @@ class ProcedureRouter:
         provider_param_decls = merged.collect_request_param_declarations(guard_di_keys) if guard_di_keys else ()
         all_guard_decls = [*guard_param_decls, *provider_param_decls]
         guard_params = compile_request_params(all_guard_decls) if all_guard_decls else None
+        bindings = merged.resolve_callable_bindings(proc.fn)
 
         if cacheable:
             with self._lock:
-                self._registry_cache[proc.name] = (proc, base_registry, merged, guard_plans, guard_params)
-        return merged, guard_plans, guard_params
+                next_cache = dict(self._registry_cache)
+                next_cache[proc.name] = (proc, base_registry, merged, guard_plans, guard_params, bindings)
+                self._registry_cache = next_cache
+        return merged, guard_plans, guard_params, bindings
 
     def _ensure_owned_app_context(self, registry: DIRegistry) -> DIContext:
         """Lazily initialize and return the router-owned app-scoped DIContext."""
@@ -928,8 +955,14 @@ class _ProcGuardPlan(msgspec.Struct, frozen=True):
     """Underlying guard callable or ``Guard`` RBAC evaluator instance."""
     is_security_guard: bool = False
     """True when ``guard`` is a ``Guard`` RBAC evaluator."""
+    is_authorization_predicate: bool = False
+    """Unused for procedure guards; aligns structure with route ``_GuardPlan``."""
+    bound_route: Any = None
+    """Unused for procedure guards; aligns structure with route ``_GuardPlan``."""
     args: tuple[_ProcGuardArg, ...] = ()
     """Compiled positional argument descriptors for callable guards."""
+    keyword_names: tuple[str, ...] = ()
+    """Unused for procedure guards; aligns structure with route ``_GuardPlan``."""
 
 
 @functools.cache
@@ -937,6 +970,12 @@ def _app_seed_types() -> tuple[type[Any], type[Any]]:
     """Return ``(Vertebra, State)`` lazily to avoid a module-load cycle with ``_app``."""
     app_mod = ensure_module("vertebra.framework.app")
     return app_mod.Vertebra, app_mod.State
+
+
+@functools.cache
+def _dispatch_guards() -> Any:
+    """Return ``vertebra.server.dispatch.guards`` lazily to avoid a module-load cycle with ``router``."""
+    return ensure_module("vertebra.server.dispatch.guards")
 
 
 def _build_proc_request_seeds(request: Request | None, registry: DIRegistry) -> dict[DependencyKey, Any]:
@@ -949,30 +988,6 @@ def _build_proc_request_seeds(request: Request | None, registry: DIRegistry) -> 
     return {}
 
 
-async def _resolve_proc_security_context(req_ctx: DIContext) -> SecurityContext:
-    """Resolve ``SecurityContext`` for a procedure guard from ``req_ctx``."""
-    providers = req_ctx.registry.providers
-    sec_provider = providers.get(SecurityContext)
-    if sec_provider is not None and (not sec_provider.is_seed or req_ctx.has_seed(SecurityContext)):
-        ctx = await req_ctx.solve(SecurityContext)
-        if isinstance(ctx, SecurityContext):
-            return ctx
-    elif "security_context" in providers:
-        ctx = await req_ctx.solve("security_context")
-        if isinstance(ctx, SecurityContext):
-            return ctx
-    else:
-        prin_provider = providers.get(Principal)
-        if prin_provider is not None and (not prin_provider.is_seed or req_ctx.has_seed(Principal)):
-            principal = await req_ctx.solve(Principal)
-            return SecurityContext(principal=principal if isinstance(principal, Principal) else None)
-        if "principal" in providers:
-            principal = await req_ctx.solve("principal")
-            return SecurityContext(principal=principal if isinstance(principal, Principal) else None)
-
-    return SecurityContext(principal=None)
-
-
 async def _enforce_proc_guards(
     plans: tuple[_ProcGuardPlan, ...],
     proc: Procedure,
@@ -980,77 +995,15 @@ async def _enforce_proc_guards(
     req_ctx: DIContext,
     validated: "Mapping[ParamKey, Any]",
 ) -> None:
-    """Evaluate compiled procedure guard plans inside ``req_ctx``."""
-    sec_ctx: SecurityContext | None = None
-    for plan in plans:
-        guard = plan.guard
-        if plan.is_security_guard:
-            if sec_ctx is None:
-                sec_ctx = await _resolve_proc_security_context(req_ctx)
-            sec_ctx.enforce(cast("Guard", guard))
-            continue
-        if not plan.args:
-            res = guard()
-        else:
-            call_args: list[Any] = []
-            for arg in plan.args:
-                kind = arg.kind
-                if kind == "request":
-                    call_args.append(request)
-                elif kind == "procedure":
-                    call_args.append(arg.key)
-                elif kind == "di_context":
-                    call_args.append(req_ctx)
-                elif kind == "param":
-                    if arg.key in validated:
-                        call_args.append(validated[arg.key])
-                    else:
-                        call_args.append(arg.default if arg.has_default else None)
-                elif kind == "di":
-                    if arg.key is None:
-                        call_args.append(arg.default)
-                    elif arg.is_seed and not req_ctx.has_seed(arg.key):
-                        if arg.has_default:
-                            call_args.append(arg.default)
-                        elif arg.allows_none:
-                            call_args.append(None)
-                        else:
-                            call_args.append(await req_ctx.solve(arg.key))
-                    else:
-                        call_args.append(await req_ctx.solve(arg.key))
-                elif kind in {"security_context", "principal"}:
-                    if sec_ctx is None:
-                        sec_ctx = await _resolve_proc_security_context(req_ctx)
-                    if kind == "security_context":
-                        call_args.append(sec_ctx)
-                    else:
-                        principal = sec_ctx.principal
-                        if principal is not None or arg.allows_none:
-                            call_args.append(principal)
-                        elif arg.has_default:
-                            call_args.append(arg.default)
-                        else:
-                            guard_name = getattr(guard, "__name__", repr(guard))
-                            msg = f"Guard {guard_name} rejected procedure {proc.name!r}"
-                            raise PermissionDeniedError(msg)
-                elif req_ctx.has_seed(arg.key):
-                    call_args.append(req_ctx.solve_sync(arg.key))
-                elif arg.has_default:
-                    call_args.append(arg.default)
-                elif arg.allows_none:
-                    call_args.append(None)
-                else:
-                    guard_name = getattr(guard, "__name__", repr(guard))
-                    msg = f"Guard {guard_name} argument {arg.key!r} of kind {arg.kind!r} was not provided"
-                    raise DIScopeError(msg)
-            res = guard(*call_args)
-
-        if inspect.isawaitable(res):
-            res = await res
-        if res is False:
-            guard_name = getattr(guard, "__name__", repr(guard))
-            msg = f"Guard {guard_name} rejected procedure {proc.name!r}"
-            raise PermissionDeniedError(msg)
+    """Evaluate compiled procedure guard plans inside ``req_ctx`` using shared dispatch guard enforcement."""
+    await _dispatch_guards()._enforce_guards_async(
+        plans,
+        request,
+        req_ctx,
+        validated,
+        target=f"procedure {proc.name!r}",
+        solve_missing_seed=True,
+    )
 
 
 def _coerce_procedure_payload(
