@@ -327,12 +327,7 @@ class ObjectStoreBackend(ObjectStoreBase):
         qualified = self._qualify(prefix_str).rstrip("/")
         if not qualified:
             return self._has_prefix_sync(self._base_path)
-        list_page: Any = getattr(self._sync_store, "list_page", None)
-        if callable(list_page):
-            items, _ = cast("Any", list_page)(f"{qualified}/", limit=1)
-            return bool(items)
-        probe = f"{prefix_str}/"
-        return any(item.startswith(probe) for item in self.list_objects_sync(prefix_str, recursive=True))
+        return self._has_prefix_sync(f"{qualified}/")
 
     def get_metadata_sync(self, path: str | Path, **kwargs: Any) -> dict[str, object]:
         """Return metadata dictionary for a stored object synchronously."""
@@ -708,20 +703,14 @@ class ObjectStoreBackend(ObjectStoreBase):
         return rel_path
 
     def _has_prefix_sync(self, prefix: str) -> bool:
-        """Return True when at least one object exists under `prefix` using O(1) paging when available."""
-        list_page: Any = getattr(self._sync_store, "list_page", None)
-        if callable(list_page):
-            items, _ = cast("Any", list_page)(prefix, limit=1)
-            return bool(items)
-        return bool(self._sync_store.list(prefix))
+        """Return True when at least one object exists under `prefix` using single-item paging."""
+        items, _ = self._sync_store.list_page(prefix, limit=1)
+        return bool(items)
 
     async def _has_prefix_async(self, prefix: str) -> bool:
-        """Return True when at least one object exists under `prefix` asynchronously using O(1) paging."""
-        list_page: Any = getattr(self._async_store, "list_page", None)
-        if callable(list_page):
-            items, _ = await cast("Any", list_page)(prefix, limit=1)
-            return bool(items)
-        return bool(await self._async_store.list(prefix))
+        """Return True when at least one object exists under `prefix` asynchronously using single-item paging."""
+        items, _ = await self._async_store.list_page(prefix, limit=1)
+        return bool(items)
 
     def _list_prefix(self, prefix: str) -> str:
         """Resolve a listing prefix against `base_path`."""

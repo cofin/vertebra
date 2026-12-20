@@ -14,7 +14,7 @@ use pyo3::types::{
 use rusqlite::ToSql;
 use rusqlite::types::{ToSqlOutput, ValueRef};
 
-use vertebra_db::py_cursor::{encode_json_param, rows_to_structs};
+use vertebra_db::py_cursor::{encode_json_param, rows_to_structs_or_raw};
 use vertebra_db::wire_encode::{
     RowWireEncoder, WireCell, WireCellSink, validate_json, write_json_cell,
 };
@@ -438,12 +438,14 @@ impl SqliteRowsWireEncoder {
         &self,
         py: Python<'py>,
         schema: &Bound<'py, PyAny>,
-    ) -> PyResult<Bound<'py, PyList>> {
-        rows_to_structs(
+        return_raw_on_mismatch: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        rows_to_structs_or_raw(
             py,
             self.column_names(),
             &self.outcome.rows,
             schema,
+            return_raw_on_mismatch,
             |py, col, value| value.to_py_with_raw_json(py, self.json_column(col)),
         )
     }

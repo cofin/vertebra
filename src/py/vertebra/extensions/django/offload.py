@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 
 from vertebra.extensions.web.wsgi_offload import (
-    build_compression_offload_spec,
     build_cors_offload_spec,
     build_static_mount_spec,
     build_wsgi_offload_plan,
@@ -63,12 +62,15 @@ def offload_middlewares(
     compression_backend = _resolve_compression_backend(settings, middlewares)
     if compression_backend is not None:
         raw_min_size = getattr(settings, "COMPRESSION_MINIMUM_SIZE", getattr(settings, "GZIP_MINIMUM_SIZE", 200))
-        compression_spec = build_compression_offload_spec(
+        compression_spec = CompressionOffloadSpec(
             backend=compression_backend,
             minimum_size=int(raw_min_size),
             gzip_compress_level=int(getattr(settings, "GZIP_COMPRESS_LEVEL", 6)),
             brotli_quality=int(getattr(settings, "BROTLI_QUALITY", 4)),
             zstd_level=int(getattr(settings, "ZSTD_LEVEL", 3)),
+            exclude_patterns=(),
+            exclude_opt_key=None,
+            excluded_paths=(),
         )
 
     raw_origins = getattr(settings, "CORS_ALLOWED_ORIGINS", ()) or ()

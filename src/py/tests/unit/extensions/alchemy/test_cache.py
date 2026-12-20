@@ -1214,8 +1214,10 @@ def test_msgspec_model_serializer_non_orm_msgpack_preserves_ext_types(payload_ki
     assert decoded_raw["artifact_path"] == artifact_path
 
 
+@pytest.mark.parametrize("fmt", ["msgpack", "json"])
 def test_msgspec_model_deserializer_reuses_cached_model_columns_and_primitive_fastpath(
     monkeypatch: pytest.MonkeyPatch,
+    fmt: Literal["msgpack", "json"],
 ) -> None:
     """Verify primitive fast-path roundtrips identically and deserialization avoids repeat sa_inspect calls."""
     inspect_calls = 0
@@ -1230,13 +1232,12 @@ def test_msgspec_model_deserializer_reuses_cached_model_columns_and_primitive_fa
     monkeypatch.setattr(alchemy_cache_mod, "sa_inspect", _counting_inspect)
 
     item = _CachedUser(id=42, name="Fastpath")
-    for fmt in ("msgpack", "json"):
-        encoded = msgspec_model_serializer(item, format=fmt)
-        first = msgspec_model_deserializer(encoded, _CachedUser, format=fmt)
-        second = msgspec_model_deserializer(encoded, _CachedUser, format=fmt)
-        assert isinstance(first, _CachedUser)
-        assert isinstance(second, _CachedUser)
-        assert (first.id, first.name) == (42, "Fastpath")
-        assert (second.id, second.name) == (42, "Fastpath")
+    encoded = msgspec_model_serializer(item, format=fmt)
+    first = msgspec_model_deserializer(encoded, _CachedUser, format=fmt)
+    second = msgspec_model_deserializer(encoded, _CachedUser, format=fmt)
+    assert isinstance(first, _CachedUser)
+    assert isinstance(second, _CachedUser)
+    assert (first.id, first.name) == (42, "Fastpath")
+    assert (second.id, second.name) == (42, "Fastpath")
 
     assert inspect_calls == 1

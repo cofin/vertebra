@@ -730,3 +730,12 @@ async def test_duckdb_raw_select_executor_dynamic_secrets_and_subclass_overrides
         assert execute_calls == 2
     finally:
         await settle(mode, plain_native.close())
+
+
+@pytest.mark.parametrize("cfg_cls", [DuckDBSyncConfig, DuckDBAsyncConfig])
+def test_duckdb_prebuilt_config_share_pool_defaults(cfg_cls: type[Any]) -> None:
+    """Pre-built DuckDBConfig(':memory:') defaults share_pool to False while file-backed and explicit True stay True."""
+    assert cfg_cls(DuckDBConfig(database=":memory:")).share_pool is False
+    assert cfg_cls(DuckDBConfig(database=":memory:"), share_pool=True).share_pool is True
+    assert cfg_cls(DuckDBConfig(database="/tmp/x.duckdb")).share_pool is True
+    assert cfg_cls(DuckDBConfig(path="/tmp/x.duckdb")).share_pool is True

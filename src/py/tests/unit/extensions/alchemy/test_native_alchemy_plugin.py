@@ -1,5 +1,6 @@
 """End-to-end unit tests for native AlchemyPlugin, providers, RFC 9457 errors, OpenAPI, and vtb db CLI."""
 
+import asyncio
 import sys
 import types
 from collections.abc import Sequence
@@ -1010,8 +1011,6 @@ async def test_commit_modes_direct_submit_user_exc_handler_and_filter_variants()
 
 async def test_alchemy_route_scoped_teardown_cancelled_and_cached_session_maker() -> None:
     """Verify ADR-011 route_requires_session_teardown, di_context teardown on 2xx/5xx/CancelledError, and cached sessionmaker."""
-    import asyncio
-
     async_cfg = _make_async_sqlite_config(commit_mode="autocommit")
     sync_cfg = _make_sync_sqlite_config(commit_mode="autocommit")
     async_plugin = AlchemyPlugin(config=async_cfg)

@@ -1,8 +1,10 @@
 """Tests for the Vite subprocess manager and neutral framework Vite/storage/channel/queue modules."""
 
 import asyncio
+import gc
 import importlib
 import importlib.util
+import socket
 import sys
 import weakref
 from pathlib import Path
@@ -402,45 +404,56 @@ def test_vite_dev_server_drains_large_stdout_and_stderr_without_deadlock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """DevServerProcess continuously drains >128 KiB from stdout and stderr pipes and joins threads on stop."""
-    import time
+    with socket.create_server(("127.0.0.1", 0)) as ready_server:
+        ready_port = ready_server.getsockname()[1]
+        script = tmp_path / "noisy_vite.py"
+        script.write_text(
+            "import socket, sys\n"
+            "payload = 'x' * 1024\n"
+            "for i in range(160):\n"
+            "    sys.stdout.write(f'stdout-line-{i}: {payload}\\n')\n"
+            "    sys.stderr.write(f'stderr-line-{i}: {payload}\\n')\n"
+            "sys.stdout.flush()\n"
+            "sys.stderr.flush()\n"
+            f"with socket.create_connection(('127.0.0.1', {ready_port}), timeout=10.0) as sock:\n"
+            "    sock.sendall(b'ready')\n"
+            "    sock.recv(1)\n",
+            encoding="utf-8",
+        )
+        accepted: list[socket.socket] = []
 
-    ready_marker = tmp_path / "vite_ready"
-    script = tmp_path / "noisy_vite.py"
-    script.write_text(
-        "from pathlib import Path\n"
-        "import sys\n"
-        "payload = 'x' * 1024\n"
-        "for i in range(160):\n"
-        "    sys.stdout.write(f'stdout-line-{i}: {payload}\\n')\n"
-        "    sys.stderr.write(f'stderr-line-{i}: {payload}\\n')\n"
-        "sys.stdout.flush()\n"
-        "sys.stderr.flush()\n"
-        f"Path({str(ready_marker)!r}).write_text('ready', encoding='utf-8')\n"
-        "sys.stdin.read()\n",
-        encoding="utf-8",
-    )
-
-    def _wait_marker(self: DevServerProcess, timeout: float = 10.0) -> bool:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if self._process is not None and self._process.poll() is not None:
+        def _wait_ready(self: DevServerProcess, timeout: float = 10.0) -> bool:
+            _ = self
+            ready_server.settimeout(timeout)
+            try:
+                conn, _addr = ready_server.accept()
+            except TimeoutError:
                 return False
-            if ready_marker.exists():
-                return True
-            time.sleep(0.02)
-        return False
+            conn.settimeout(10.0)
+            accepted.append(conn)
+            received = bytearray()
+            while len(received) < 5:
+                chunk = conn.recv(5 - len(received))
+                if not chunk:
+                    break
+                received.extend(chunk)
+            return bytes(received) == b"ready"
 
-    monkeypatch.setattr(DevServerProcess, "_resolve_argv", lambda _self: [sys.executable, str(script)])
-    monkeypatch.setattr(DevServerProcess, "_wait_for_ready", _wait_marker)
+        monkeypatch.setattr(DevServerProcess, "_resolve_argv", lambda _self: [sys.executable, str(script)])
+        monkeypatch.setattr(DevServerProcess, "_wait_for_ready", _wait_ready)
 
-    server = DevServerProcess(tmp_path, 5173)
-    server.start()
-    try:
-        assert server.is_running
-        assert server._stdout_thread is not None
-        assert server._stderr_thread is not None
-    finally:
-        server.stop()
+        server = DevServerProcess(tmp_path, ready_port)
+        try:
+            server.start()
+            assert server.is_running
+            assert server._stdout_thread is not None
+            assert server._stderr_thread is not None
+        finally:
+            try:
+                server.stop()
+            finally:
+                for conn in accepted:
+                    conn.close()
 
     stopped: DevServerProcess = server
     assert not stopped.is_running
@@ -524,3 +537,65 @@ async def test_vite_bridge_early_hints_isolated_per_concurrent_task() -> None:
     assert not any("b-22222222.js" in link for link in links_a)
     assert any("b-22222222.js" in link for link in links_b)
     assert not any("a-11111111.js" in link for link in links_b)
+    assert bridge.early_hints.links == ()
+
+    async def _fresh_reader() -> tuple[str, ...]:
+        return bridge.early_hints.links
+
+    assert await asyncio.create_task(_fresh_reader()) == ()
+
+
+def test_asset_manifest_resolve_entry_invalidates_on_in_place_mutation() -> None:
+    """Mutating AssetManifest.entries in place invalidates cached entry and imported-chunk resolutions."""
+    entries = {
+        "main.ts": ManifestEntry(file="assets/main-1.js", is_entry=True, imports=("chunk.ts",)),
+        "chunk.ts": ManifestEntry(file="assets/chunk-1.js"),
+    }
+    manifest = AssetManifest(entries=entries)
+    first = manifest.resolve_entry("main.ts", asset_url="/static/")
+    assert "assets/main-1.js" in first.to_html()
+    assert "assets/chunk-1.js" in first.to_html()
+
+    entries["chunk.ts"] = ManifestEntry(file="assets/chunk-2.js")
+    second = manifest.resolve_entry("main.ts", asset_url="/static/")
+    assert "assets/chunk-2.js" in second.to_html()
+    assert "assets/chunk-1.js" not in second.to_html()
+
+
+def test_vite_bridge_asset_tags_preserves_early_hints_tuple_and_prunes_dead_refs() -> None:
+    """ViteBridge.asset_tags keeps tuple identity on unchanged early_hints and prunes dead bridge weakrefs on write."""
+    manifest = AssetManifest(
+        entries={
+            "a.ts": ManifestEntry(file="assets/a-11111111.js", is_entry=True, css=("assets/a.css",)),
+            "b.ts": ManifestEntry(file="assets/b-22222222.js", is_entry=True, css=("assets/b.css",)),
+        }
+    )
+    token = vite_module._VITE_EARLY_HINTS.set(())
+    try:
+        ephemeral = ViteBridge(ViteConfig(asset_url="/static/", dev_mode=False), manifest=manifest)
+        ephemeral_ref = weakref.ref(ephemeral)
+        ephemeral.asset_tags("a.ts")
+        first = vite_module._VITE_EARLY_HINTS.get()
+        assert len(first) == 1
+
+        ephemeral.asset_tags("a.ts")
+        assert vite_module._VITE_EARLY_HINTS.get() is first
+
+        live = ViteBridge(ViteConfig(asset_url="/static/", dev_mode=False), manifest=manifest)
+        live.asset_tags("a.ts")
+        second = vite_module._VITE_EARLY_HINTS.get()
+        assert len(second) == 2
+
+        live.asset_tags("a.ts")
+        assert vite_module._VITE_EARLY_HINTS.get() is second
+
+        del ephemeral
+        gc.collect()
+        assert ephemeral_ref() is None
+
+        live.asset_tags("b.ts")
+        third = vite_module._VITE_EARLY_HINTS.get()
+        assert len(third) == 1
+        assert third[0][0]() is live
+    finally:
+        vite_module._VITE_EARLY_HINTS.reset(token)

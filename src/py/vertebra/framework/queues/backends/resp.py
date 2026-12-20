@@ -237,6 +237,39 @@ class SyncRESPStreamClient(Protocol):
         ...
 
 
+@runtime_checkable
+class _EvalShaCapable(Protocol):
+    async def evalsha(self, sha: str, numkeys: int, *keys_and_args: Any) -> Any: ...
+
+
+@runtime_checkable
+class _ScriptLoadCapable(Protocol):
+    async def script_load(self, script: str) -> Any: ...
+
+
+@runtime_checkable
+class _AckCleanupCapable(Protocol):
+    async def ack_cleanup(self, stream: str, entry_id: str, cancel_key: str) -> None: ...
+
+
+@runtime_checkable
+class _PipelineCapable(Protocol):
+    def pipeline(self) -> Any: ...
+
+
+@runtime_checkable
+class _StreamDeletePipeline(Protocol):
+    def xdel(self, stream: str, *ids: str) -> Any: ...
+    def delete(self, *keys: str) -> Any: ...
+    async def execute(self) -> Any: ...
+
+
+@runtime_checkable
+class _CommandResultsPipeline(Protocol):
+    def execute_command(self, args: list[str]) -> Any: ...
+    async def results(self) -> Any: ...
+
+
 class RESPStreamQueueBackend:
     """Shared distributed task queue backend powered by RESP3 Streams and Sorted Sets."""
 
@@ -724,11 +757,6 @@ class RESPStreamQueueBackend:
 
         return result
 
-    def _record_scheduled_due(self, due_at: float) -> None:
-        """Track the earliest locally scheduled timestamp so due retries bypass promotion throttling."""
-        if self._next_scheduled_due is None or due_at < self._next_scheduled_due:
-            self._next_scheduled_due = due_at
-
     async def promote_scheduled(self, *, now: float | None = None, batch_size: int = 100) -> int:
         """Promote due items from ZSET into respective lane streams via atomic Lua."""
         current_time = now if now is not None else time.time()
@@ -1019,12 +1047,19 @@ class RESPStreamQueueBackend:
 
     async def close(self) -> None:
         """Close client connections."""
-        await self._client.aclose()
-        if self._sync_client is not None:
-            self._sync_client.close()
+        try:
+            await self._client.aclose()
+        finally:
+            if self._sync_client is not None:
+                self._sync_client.close()
+
+    def _record_scheduled_due(self, due_at: float) -> None:
+        """Track the earliest locally scheduled timestamp so due retries bypass promotion throttling."""
+        if self._next_scheduled_due is None or due_at < self._next_scheduled_due:
+            self._next_scheduled_due = due_at
 
     def _maintenance_interval(self) -> float:
-        vis = float(getattr(self._config, "visibility_timeout_seconds", 60.0))
+        vis = float(self._config.visibility_timeout_seconds)
         if vis <= 0.25:
             return 0.0
         return min(1.0, vis / 4.0)
@@ -1046,49 +1081,43 @@ class RESPStreamQueueBackend:
         self._created_groups.add(pair)
 
     async def _eval_lua(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
-        evalsha_fn: Callable[..., Any] | None = getattr(self._client, "evalsha", None)
-        if callable(evalsha_fn):
+        client = self._client
+        if isinstance(client, _EvalShaCapable):
             sha = self._script_shas.get(script)
             if sha is None:
                 sha = hashlib.sha1(script.encode("utf-8"), usedforsecurity=False).hexdigest()
                 self._script_shas[script] = sha
             try:
-                return await evalsha_fn(sha, numkeys, *keys_and_args)
+                return await client.evalsha(sha, numkeys, *keys_and_args)
             except DatabaseError as exc:
                 if "NOSCRIPT" not in str(exc):
                     raise
-                script_load_fn: Callable[..., Any] | None = getattr(self._client, "script_load", None)
-                if callable(script_load_fn):
-                    loaded_sha = _decode_str(await script_load_fn(script))
+                if isinstance(client, _ScriptLoadCapable):
+                    loaded_sha = _decode_str(await client.script_load(script))
                     if loaded_sha:
                         self._script_shas[script] = loaded_sha
-                        return await evalsha_fn(loaded_sha, numkeys, *keys_and_args)
-        return await self._client.eval(script, numkeys, *keys_and_args)
+                        return await client.evalsha(loaded_sha, numkeys, *keys_and_args)
+        return await client.eval(script, numkeys, *keys_and_args)
 
     async def _cleanup_acked_entry(self, stream_key: str, entry_id: str, task_id: str) -> None:
         cancel_key = self._cancel_key(task_id)
-        ack_cleanup_fn: Callable[..., Any] | None = getattr(self._client, "ack_cleanup", None)
-        if callable(ack_cleanup_fn):
-            await ack_cleanup_fn(stream_key, entry_id, cancel_key)
+        client = self._client
+        if isinstance(client, _AckCleanupCapable):
+            await client.ack_cleanup(stream_key, entry_id, cancel_key)
             return
-        pipeline_fn: Callable[..., Any] | None = getattr(self._client, "pipeline", None)
-        if callable(pipeline_fn):
-            pipe = pipeline_fn()
-            if (
-                callable(getattr(pipe, "xdel", None))
-                and callable(getattr(pipe, "delete", None))
-                and callable(getattr(pipe, "execute", None))
-            ):
+        if isinstance(client, _PipelineCapable):
+            pipe = client.pipeline()
+            if isinstance(pipe, _StreamDeletePipeline):
                 pipe.xdel(stream_key, entry_id)
                 pipe.delete(cancel_key)
                 await pipe.execute()
                 return
-            if callable(getattr(pipe, "execute_command", None)) and callable(getattr(pipe, "results", None)):
+            if isinstance(pipe, _CommandResultsPipeline):
                 pipe.execute_command(["XDEL", stream_key, entry_id])
                 pipe.execute_command(["DEL", cancel_key])
                 await pipe.results()
                 return
-        await self._client.xdel(stream_key, entry_id)
+        await client.xdel(stream_key, entry_id)
         await self._clear_cancel_marker(task_id)
 
     @staticmethod
@@ -1489,8 +1518,11 @@ class _BaseAsyncRESPStreamAdapter:
 
     async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
         """Evaluate Lua script."""
-        eval_fn = getattr(self._client, self._EVAL_ATTR)
-        return await eval_fn(script, list(keys_and_args[:numkeys]), list(keys_and_args[numkeys:]))
+        keys = list(keys_and_args[:numkeys])
+        args = list(keys_and_args[numkeys:])
+        if self._EVAL_ATTR == "eval_script":
+            return await self._client.eval_script(script, keys, args)
+        return await self._client.eval(script, keys, args)
 
     async def evalsha(self, sha: str, numkeys: int, *keys_and_args: Any) -> Any:
         """Evaluate cached Lua script by SHA1 digest."""

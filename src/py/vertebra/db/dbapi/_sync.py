@@ -482,9 +482,6 @@ class SyncDBAPIConnection(_BaseDBAPIConnection[SyncSQLDriverProtocol]):
         cur.execute(operation, parameters)
         return cur
 
-    def _raw_sqlite_client(self) -> Any:
-        return getattr(self._driver, "_client", None) or getattr(self._driver, "raw_connection", None)
-
     def create_function(
         self,
         name: str,
@@ -572,6 +569,9 @@ class SyncDBAPIConnection(_BaseDBAPIConnection[SyncSQLDriverProtocol]):
             self.rollback()
         else:
             self.commit()
+
+    def _raw_sqlite_client(self) -> Any:
+        return getattr(self._driver, "_client", None) or getattr(self._driver, "raw_connection", None)
 
     def _set_autocommit_value(self, value: bool) -> None:
         if value and self._transaction_open():

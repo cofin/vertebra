@@ -126,12 +126,7 @@ class JSONSerializer:
                 return cast("bytes", pydantic_ser.to_json(data))
             encoder = _THREAD_ENCODER_POOL.default_json_encoder
             if encoder is None:
-                encoder = Encoder(
-                    enc_hook=_normalize_json_bytes_value,
-                    decimal_format="string",
-                    uuid_format="canonical",
-                )
-                _THREAD_ENCODER_POOL.default_json_encoder = encoder
+                encoder = _init_default_json_encoder()
             return encoder.encode(data)
         encoder = get_thread_json_encoder(
             enc_hook=self._bytes_enc_hook,
@@ -168,12 +163,7 @@ class JSONSerializer:
                 return
             encoder = _THREAD_ENCODER_POOL.default_json_encoder
             if encoder is None:
-                encoder = Encoder(
-                    enc_hook=_normalize_json_bytes_value,
-                    decimal_format="string",
-                    uuid_format="canonical",
-                )
-                _THREAD_ENCODER_POOL.default_json_encoder = encoder
+                encoder = _init_default_json_encoder()
             encoder.encode_into(data, buffer, offset)
             return
         encoder = get_thread_json_encoder(
@@ -188,12 +178,7 @@ class JSONSerializer:
         if self._bytes_enc_hook is _normalize_json_bytes_value:
             encoder = _THREAD_ENCODER_POOL.default_json_encoder
             if encoder is None:
-                encoder = Encoder(
-                    enc_hook=_normalize_json_bytes_value,
-                    decimal_format="string",
-                    uuid_format="canonical",
-                )
-                _THREAD_ENCODER_POOL.default_json_encoder = encoder
+                encoder = _init_default_json_encoder()
             return encoder.encode_lines(items)
         encoder = get_thread_json_encoder(
             enc_hook=self._bytes_enc_hook,
@@ -422,6 +407,17 @@ def to_json_builtins(data: Any) -> Any:
 def format_json(value: Any, *, indent: int = 2) -> str:
     """Format Python data into a pretty-printed JSON string."""
     return msgspec.json.format(encode_json_bytes(value), indent=indent).decode("utf-8")
+
+
+def _init_default_json_encoder() -> Encoder:
+    """Create and cache the calling thread's default msgspec JSON encoder."""
+    encoder = Encoder(
+        enc_hook=_normalize_json_bytes_value,
+        decimal_format="string",
+        uuid_format="canonical",
+    )
+    _THREAD_ENCODER_POOL.default_json_encoder = encoder
+    return encoder
 
 
 def _write_bytes_into(buffer: bytearray, raw: bytes, offset: int) -> None:

@@ -2,14 +2,17 @@
 
 import asyncio
 import base64
+import contextlib
 import threading
 from collections.abc import AsyncIterator, Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 
 import pytest
 
 import vertebra.framework.realtime.channels as channels_mod
 from tests._support.sql import ConformingAsyncChangeSource, ConformingNotificationSource
+from tests.async_helpers import wait_all_tasks_blocked
 from vertebra.db import (
     CDCConfig,
     ChangeEvent,
@@ -476,7 +479,7 @@ async def test_channel_bus_on_shutdown_evicts_full_subscriber_queue_without_cras
     await bus.subscribe(["orders"])
     stream = bus.stream_events()
     first_task = asyncio.create_task(anext(stream))
-    await asyncio.sleep(0)
+    await wait_all_tasks_blocked()
     await bus.publish(b"first", ["orders"])
     assert await first_task == ("orders", b"first")
 
@@ -494,7 +497,7 @@ async def test_channel_bus_publish_sync_from_worker_thread_delivers_to_async_sub
     await bus.subscribe(["orders"])
     stream = bus.stream_events()
     consumer = asyncio.create_task(anext(stream))
-    await asyncio.sleep(0)
+    await wait_all_tasks_blocked()
 
     def _publisher() -> None:
         bus.publish_sync(b"from-thread", ["orders"])
@@ -508,3 +511,51 @@ async def test_channel_bus_publish_sync_from_worker_thread_delivers_to_async_sub
     assert received == ("orders", b"from-thread")
     await stream.aclose()
     await bus.on_shutdown()
+
+
+async def test_channel_bus_cross_thread_close_subscriber_and_publish_are_safe() -> None:
+    """Closing a subscriber queue from another thread unregisters it and terminates the stream cleanly."""
+    bus = ChannelBus(maxsize=8)
+    await bus.on_startup()
+    stream: Any = None
+    consumer: asyncio.Task[Any] | None = None
+    try:
+        await bus.subscribe(["orders"])
+        stream = bus.stream_events()
+        consumer = asyncio.create_task(anext(stream))
+        await asyncio.wait_for(wait_all_tasks_blocked(), timeout=5.0)
+
+        assert len(bus._queues) == 1
+        queue = next(iter(bus._queues))
+        barrier = threading.Barrier(2, timeout=5.0)
+
+        def _closer() -> None:
+            barrier.wait(timeout=5.0)
+            bus.close_subscriber(queue)
+
+        def _publisher() -> None:
+            barrier.wait(timeout=5.0)
+            for idx in range(20):
+                bus.publish_sync(f"msg-{idx}".encode(), ["orders"])
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_close = pool.submit(_closer)
+            fut_pub = pool.submit(_publisher)
+            fut_close.result(timeout=5.0)
+            fut_pub.result(timeout=5.0)
+        assert queue not in bus._queues
+
+        with contextlib.suppress(StopAsyncIteration):
+            item = await asyncio.wait_for(consumer, timeout=5.0)
+            while item is not None:
+                item = await asyncio.wait_for(anext(stream), timeout=5.0)
+    finally:
+        if consumer is not None and not consumer.done():
+            consumer.cancel()
+            with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration):
+                await asyncio.wait_for(consumer, timeout=5.0)
+        try:
+            if stream is not None:
+                await asyncio.wait_for(stream.aclose(), timeout=5.0)
+        finally:
+            await asyncio.wait_for(bus.on_shutdown(), timeout=5.0)

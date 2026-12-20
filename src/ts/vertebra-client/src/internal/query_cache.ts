@@ -543,14 +543,9 @@ export class QueryCache {
   }
 
   private evictOne(excludeKey?: string): void {
-    const maxProbes = this.entries.size;
     let fallbackKey: string | undefined;
-    for (let i = 0; i < maxProbes; i += 1) {
-      const first = this.entries.entries().next();
-      if (first.done) return;
-      const [candidate, entry] = first.value;
+    for (const candidate of this.entries.keys()) {
       if (candidate === excludeKey) {
-        this.touchEntry(candidate, entry);
         continue;
       }
       if (!this.keyListeners.has(candidate)) {
@@ -558,10 +553,9 @@ export class QueryCache {
         return;
       }
       fallbackKey ??= candidate;
-      this.touchEntry(candidate, entry);
     }
     if (fallbackKey !== undefined) {
-      this.evictKey(fallbackKey, !this.keyListeners.has(fallbackKey));
+      this.evictKey(fallbackKey, false);
     }
   }
 

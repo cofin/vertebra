@@ -88,7 +88,7 @@ class OnefileBuilder:
         tmp_path: Path | None = None
         try:
             with NamedTemporaryFile(prefix=f".{out.name}-", suffix=".payload", dir=out.parent) as payload:
-                digest, length = self._write_payload(payload, dereference=False)
+                digest, length = self._write_payload(payload, dereference=False, staging_dir=out.parent)
                 payload.seek(0)
                 stub = self._launcher_stub(digest.hex()[:16])
                 trailer = TRAILER_STRUCT.pack(ONEFILE_MAGIC, length, digest)
@@ -142,7 +142,7 @@ class OnefileBuilder:
             shutil.copytree(_LAUNCHER_SOURCE, crate, ignore=shutil.ignore_patterns("target"))
             payload = workspace / "payload.bin"
             with payload.open("wb") as stream:
-                payload_digest, _ = self._write_payload(stream, dereference=True)
+                payload_digest, _ = self._write_payload(stream, dereference=True, staging_dir=workspace)
             digest = payload_digest.hex()
             tree = workspace / "tree.bin"
             manifest = _tree_manifest(self.dist_dir)
@@ -223,7 +223,9 @@ class OnefileBuilder:
         for path, label in zip(executables, ("Python runtime", "Vertebra server"), strict=True):
             _check_native_binary(path, self.target, label)
 
-    def _write_payload(self, sink: IO[bytes], *, dereference: bool) -> tuple[bytes, int]:
+    def _write_payload(
+        self, sink: IO[bytes], *, dereference: bool, staging_dir: Path | None = None
+    ) -> tuple[bytes, int]:
         """Stream the tagged, compressed tar of ``dist_dir`` into ``sink`` and return its SHA-256 digest and length.
 
         The payload is the 4-byte tag ``ZLIB`` or ``ZSTD`` followed by the compressed tar stream. zstd runs
@@ -233,6 +235,7 @@ class OnefileBuilder:
         Args:
             sink: Binary output that receives the payload.
             dereference: Archive the targets of symbolic links instead of the links.
+            staging_dir: Optional directory for the staged uncompressed tar file during zstd builds.
 
         Returns:
             The payload SHA-256 digest and byte length.
@@ -240,7 +243,7 @@ class OnefileBuilder:
         writer = _DigestWriter(sink)
         if self.compression == "zstd":
             zstd = ensure_module("zstandard", package="zstandard")
-            with NamedTemporaryFile(prefix=".vtb-tar-", suffix=".tar") as tar_tmp:
+            with NamedTemporaryFile(prefix=".vtb-tar-", suffix=".tar", dir=staging_dir) as tar_tmp:
                 self._write_tar(tar_tmp, dereference=dereference)
                 tar_size = tar_tmp.tell()
                 tar_tmp.seek(0)

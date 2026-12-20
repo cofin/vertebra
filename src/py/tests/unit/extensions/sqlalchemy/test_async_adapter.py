@@ -611,19 +611,14 @@ async def test_async_adapter_enabling_autocommit_commits_open_transaction() -> N
 
 
 async def test_async_cursor_close_outside_greenlet_uses_sync_fallback() -> None:
-    """Verify SQLAlchemyAsyncCursor.close() outside greenlet invokes close_sync/terminate and clears _cursor."""
+    """Verify SQLAlchemyAsyncCursor.close() retains _cursor metadata, avoids warnings outside greenlet, and closes inside."""
     events: list[str] = []
 
-    class _SyncCloseCursor:
-        def close_sync(self) -> None:
-            events.append("close_sync")
-
-        async def close(self) -> None:
-            events.append("async_close")
-
-    class _TerminateCursor:
-        def terminate(self) -> None:
-            events.append("terminate")
+    class _AsyncCursor:
+        description = (("id", None, None, None, None, None, None),)
+        rowcount = 3
+        arraysize = 16
+        lastrowid = 42
 
         async def close(self) -> None:
             events.append("async_close")
@@ -635,13 +630,30 @@ async def test_async_cursor_close_outside_greenlet_uses_sync_fallback() -> None:
         def cursor(self) -> Any:
             return self._cur
 
+    raw_cur = _AsyncCursor()
     dbapi = AsyncSQLAlchemyDBAPI(dialect="sqlite")
-    for raw_cur, expected_event in ((_SyncCloseCursor(), "close_sync"), (_TerminateCursor(), "terminate")):
-        adapted = SQLAlchemyAsyncConnection(dbapi, cast("Any", _FakeConn(raw_cur)))
-        cur = await greenlet_spawn(adapted.cursor)
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always", RuntimeWarning)
-            cur.close()
-        assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
-        assert cast("object", cur._cursor) is None
-        assert events[-1] == expected_event
+    adapted = SQLAlchemyAsyncConnection(dbapi, cast("Any", _FakeConn(raw_cur)))
+    cur = await greenlet_spawn(adapted.cursor)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        cur.close()
+    assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
+    assert cast("object", cur._cursor) is raw_cur
+    assert bool(cast("Any", cur)._closed) is False
+    assert events == []
+    assert cur.description == raw_cur.description
+    assert cur.rowcount == 3
+    assert cur.arraysize == 16
+    assert cur.lastrowid == 42
+
+    await greenlet_spawn(cur.close)
+    assert bool(cast("Any", cur)._closed) is True
+    assert cast("object", cur._cursor) is raw_cur
+    assert events == ["async_close"]
+    assert cur.description == raw_cur.description
+    assert cur.rowcount == 3
+    assert cur.arraysize == 16
+    assert cur.lastrowid == 42
+
+    await greenlet_spawn(cur.close)
+    assert events == ["async_close"]

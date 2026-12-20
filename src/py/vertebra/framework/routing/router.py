@@ -9,7 +9,7 @@ import types
 import typing
 import urllib.parse
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, Literal, cast
 from uuid import UUID
 
 import msgspec
@@ -1103,109 +1103,364 @@ def route(
     return decorator
 
 
-class _HttpVerbDecorator(Protocol):
-    """Typed signature for module-level HTTP verb route decorators."""
-
-    def __call__(
-        self,
-        path: str = "/",
-        *,
-        name: str | None = None,
-        include_in_schema: bool = True,
-        sync_to_thread: bool = False,
-        dependencies: DependencyInput = None,
-        guards: Sequence[Callable[..., Any]] | None = None,
-        middleware: "MiddlewareInput" = None,
-        tags: Sequence[str] = (),
-        status_code: int = 200,
-        media_type: str | None = None,
-        responses: ResponsesInput = None,
-        exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
-        opt: Mapping[str, Any] | None = None,
-        parameters: ParametersInput = None,
-        type_encoders: TypeEncodersInput = None,
-        auth: "AuthenticationPolicy | None" = None,
-        cache: CacheExpiration = False,
-        cache_key_builder: Callable[[Any], str] | None = None,
-    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]: ...
-
-
-def _make_http_verb_decorator(method: str, func_name: str, doc: str) -> _HttpVerbDecorator:
-    """Build a module-level HTTP verb route decorator bound to ``method``."""
-
-    def _verb_decorator(
-        path: str = "/",
-        *,
-        name: str | None = None,
-        include_in_schema: bool = True,
-        sync_to_thread: bool = False,
-        dependencies: DependencyInput = None,
-        guards: Sequence[Callable[..., Any]] | None = None,
-        middleware: "MiddlewareInput" = None,
-        tags: Sequence[str] = (),
-        status_code: int = 200,
-        media_type: str | None = None,
-        responses: ResponsesInput = None,
-        exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
-        opt: Mapping[str, Any] | None = None,
-        parameters: ParametersInput = None,
-        type_encoders: TypeEncodersInput = None,
-        auth: "AuthenticationPolicy | None" = None,
-        cache: CacheExpiration = False,
-        cache_key_builder: Callable[[Any], str] | None = None,
-    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-        return route(
-            path,
-            http_method=method,
-            name=name,
-            include_in_schema=include_in_schema,
-            sync_to_thread=sync_to_thread,
-            dependencies=dependencies,
-            guards=guards,
-            middleware=middleware,
-            tags=tags,
-            status_code=status_code,
-            media_type=media_type,
-            responses=responses,
-            exception_handlers=exception_handlers,
-            opt=opt,
-            parameters=parameters,
-            type_encoders=type_encoders,
-            auth=auth,
-            cache=cache,
-            cache_key_builder=cache_key_builder,
-        )
-
-    _verb_decorator.__name__ = func_name
-    _verb_decorator.__qualname__ = func_name
-    _verb_decorator.__doc__ = doc
-    return _verb_decorator
+def get(
+    path: str = "/",
+    *,
+    name: str | None = None,
+    include_in_schema: bool = True,
+    sync_to_thread: bool = False,
+    dependencies: DependencyInput = None,
+    guards: Sequence[Callable[..., Any]] | None = None,
+    middleware: "MiddlewareInput" = None,
+    tags: Sequence[str] = (),
+    status_code: int = 200,
+    media_type: str | None = None,
+    responses: ResponsesInput = None,
+    exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
+    opt: Mapping[str, Any] | None = None,
+    parameters: ParametersInput = None,
+    type_encoders: TypeEncodersInput = None,
+    auth: "AuthenticationPolicy | None" = None,
+    cache: CacheExpiration = False,
+    cache_key_builder: Callable[[Any], str] | None = None,
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Decorate a function or Controller method as an HTTP GET route."""
+    return route(
+        path,
+        http_method="GET",
+        name=name,
+        include_in_schema=include_in_schema,
+        sync_to_thread=sync_to_thread,
+        dependencies=dependencies,
+        guards=guards,
+        middleware=middleware,
+        tags=tags,
+        status_code=status_code,
+        media_type=media_type,
+        responses=responses,
+        exception_handlers=exception_handlers,
+        opt=opt,
+        parameters=parameters,
+        type_encoders=type_encoders,
+        auth=auth,
+        cache=cache,
+        cache_key_builder=cache_key_builder,
+    )
 
 
-get: _HttpVerbDecorator = _make_http_verb_decorator(
-    "GET", "get", "Decorate a function or Controller method as an HTTP GET route."
-)
-post: _HttpVerbDecorator = _make_http_verb_decorator(
-    "POST", "post", "Decorate a function or Controller method as an HTTP POST route."
-)
-put: _HttpVerbDecorator = _make_http_verb_decorator(
-    "PUT", "put", "Decorate a function or Controller method as an HTTP PUT route."
-)
-delete: _HttpVerbDecorator = _make_http_verb_decorator(
-    "DELETE", "delete", "Decorate a function or Controller method as an HTTP DELETE route."
-)
-patch: _HttpVerbDecorator = _make_http_verb_decorator(
-    "PATCH", "patch", "Decorate a function or Controller method as an HTTP PATCH route."
-)
-head: _HttpVerbDecorator = _make_http_verb_decorator(
-    "HEAD", "head", "Decorate a function or Controller method as an HTTP HEAD route."
-)
-options: _HttpVerbDecorator = _make_http_verb_decorator(
-    "OPTIONS", "options", "Decorate a function or Controller method as an HTTP OPTIONS route."
-)
-http_query: _HttpVerbDecorator = _make_http_verb_decorator(
-    "QUERY", "http_query", "Decorate a function or Controller method as an HTTP QUERY route."
-)
+def post(
+    path: str = "/",
+    *,
+    name: str | None = None,
+    include_in_schema: bool = True,
+    sync_to_thread: bool = False,
+    dependencies: DependencyInput = None,
+    guards: Sequence[Callable[..., Any]] | None = None,
+    middleware: "MiddlewareInput" = None,
+    tags: Sequence[str] = (),
+    status_code: int = 200,
+    media_type: str | None = None,
+    responses: ResponsesInput = None,
+    exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
+    opt: Mapping[str, Any] | None = None,
+    parameters: ParametersInput = None,
+    type_encoders: TypeEncodersInput = None,
+    auth: "AuthenticationPolicy | None" = None,
+    cache: CacheExpiration = False,
+    cache_key_builder: Callable[[Any], str] | None = None,
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Decorate a function or Controller method as an HTTP POST route."""
+    return route(
+        path,
+        http_method="POST",
+        name=name,
+        include_in_schema=include_in_schema,
+        sync_to_thread=sync_to_thread,
+        dependencies=dependencies,
+        guards=guards,
+        middleware=middleware,
+        tags=tags,
+        status_code=status_code,
+        media_type=media_type,
+        responses=responses,
+        exception_handlers=exception_handlers,
+        opt=opt,
+        parameters=parameters,
+        type_encoders=type_encoders,
+        auth=auth,
+        cache=cache,
+        cache_key_builder=cache_key_builder,
+    )
+
+
+def put(
+    path: str = "/",
+    *,
+    name: str | None = None,
+    include_in_schema: bool = True,
+    sync_to_thread: bool = False,
+    dependencies: DependencyInput = None,
+    guards: Sequence[Callable[..., Any]] | None = None,
+    middleware: "MiddlewareInput" = None,
+    tags: Sequence[str] = (),
+    status_code: int = 200,
+    media_type: str | None = None,
+    responses: ResponsesInput = None,
+    exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
+    opt: Mapping[str, Any] | None = None,
+    parameters: ParametersInput = None,
+    type_encoders: TypeEncodersInput = None,
+    auth: "AuthenticationPolicy | None" = None,
+    cache: CacheExpiration = False,
+    cache_key_builder: Callable[[Any], str] | None = None,
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Decorate a function or Controller method as an HTTP PUT route."""
+    return route(
+        path,
+        http_method="PUT",
+        name=name,
+        include_in_schema=include_in_schema,
+        sync_to_thread=sync_to_thread,
+        dependencies=dependencies,
+        guards=guards,
+        middleware=middleware,
+        tags=tags,
+        status_code=status_code,
+        media_type=media_type,
+        responses=responses,
+        exception_handlers=exception_handlers,
+        opt=opt,
+        parameters=parameters,
+        type_encoders=type_encoders,
+        auth=auth,
+        cache=cache,
+        cache_key_builder=cache_key_builder,
+    )
+
+
+def delete(
+    path: str = "/",
+    *,
+    name: str | None = None,
+    include_in_schema: bool = True,
+    sync_to_thread: bool = False,
+    dependencies: DependencyInput = None,
+    guards: Sequence[Callable[..., Any]] | None = None,
+    middleware: "MiddlewareInput" = None,
+    tags: Sequence[str] = (),
+    status_code: int = 200,
+    media_type: str | None = None,
+    responses: ResponsesInput = None,
+    exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
+    opt: Mapping[str, Any] | None = None,
+    parameters: ParametersInput = None,
+    type_encoders: TypeEncodersInput = None,
+    auth: "AuthenticationPolicy | None" = None,
+    cache: CacheExpiration = False,
+    cache_key_builder: Callable[[Any], str] | None = None,
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Decorate a function or Controller method as an HTTP DELETE route."""
+    return route(
+        path,
+        http_method="DELETE",
+        name=name,
+        include_in_schema=include_in_schema,
+        sync_to_thread=sync_to_thread,
+        dependencies=dependencies,
+        guards=guards,
+        middleware=middleware,
+        tags=tags,
+        status_code=status_code,
+        media_type=media_type,
+        responses=responses,
+        exception_handlers=exception_handlers,
+        opt=opt,
+        parameters=parameters,
+        type_encoders=type_encoders,
+        auth=auth,
+        cache=cache,
+        cache_key_builder=cache_key_builder,
+    )
+
+
+def patch(
+    path: str = "/",
+    *,
+    name: str | None = None,
+    include_in_schema: bool = True,
+    sync_to_thread: bool = False,
+    dependencies: DependencyInput = None,
+    guards: Sequence[Callable[..., Any]] | None = None,
+    middleware: "MiddlewareInput" = None,
+    tags: Sequence[str] = (),
+    status_code: int = 200,
+    media_type: str | None = None,
+    responses: ResponsesInput = None,
+    exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
+    opt: Mapping[str, Any] | None = None,
+    parameters: ParametersInput = None,
+    type_encoders: TypeEncodersInput = None,
+    auth: "AuthenticationPolicy | None" = None,
+    cache: CacheExpiration = False,
+    cache_key_builder: Callable[[Any], str] | None = None,
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Decorate a function or Controller method as an HTTP PATCH route."""
+    return route(
+        path,
+        http_method="PATCH",
+        name=name,
+        include_in_schema=include_in_schema,
+        sync_to_thread=sync_to_thread,
+        dependencies=dependencies,
+        guards=guards,
+        middleware=middleware,
+        tags=tags,
+        status_code=status_code,
+        media_type=media_type,
+        responses=responses,
+        exception_handlers=exception_handlers,
+        opt=opt,
+        parameters=parameters,
+        type_encoders=type_encoders,
+        auth=auth,
+        cache=cache,
+        cache_key_builder=cache_key_builder,
+    )
+
+
+def head(
+    path: str = "/",
+    *,
+    name: str | None = None,
+    include_in_schema: bool = True,
+    sync_to_thread: bool = False,
+    dependencies: DependencyInput = None,
+    guards: Sequence[Callable[..., Any]] | None = None,
+    middleware: "MiddlewareInput" = None,
+    tags: Sequence[str] = (),
+    status_code: int = 200,
+    media_type: str | None = None,
+    responses: ResponsesInput = None,
+    exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
+    opt: Mapping[str, Any] | None = None,
+    parameters: ParametersInput = None,
+    type_encoders: TypeEncodersInput = None,
+    auth: "AuthenticationPolicy | None" = None,
+    cache: CacheExpiration = False,
+    cache_key_builder: Callable[[Any], str] | None = None,
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Decorate a function or Controller method as an HTTP HEAD route."""
+    return route(
+        path,
+        http_method="HEAD",
+        name=name,
+        include_in_schema=include_in_schema,
+        sync_to_thread=sync_to_thread,
+        dependencies=dependencies,
+        guards=guards,
+        middleware=middleware,
+        tags=tags,
+        status_code=status_code,
+        media_type=media_type,
+        responses=responses,
+        exception_handlers=exception_handlers,
+        opt=opt,
+        parameters=parameters,
+        type_encoders=type_encoders,
+        auth=auth,
+        cache=cache,
+        cache_key_builder=cache_key_builder,
+    )
+
+
+def options(
+    path: str = "/",
+    *,
+    name: str | None = None,
+    include_in_schema: bool = True,
+    sync_to_thread: bool = False,
+    dependencies: DependencyInput = None,
+    guards: Sequence[Callable[..., Any]] | None = None,
+    middleware: "MiddlewareInput" = None,
+    tags: Sequence[str] = (),
+    status_code: int = 200,
+    media_type: str | None = None,
+    responses: ResponsesInput = None,
+    exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
+    opt: Mapping[str, Any] | None = None,
+    parameters: ParametersInput = None,
+    type_encoders: TypeEncodersInput = None,
+    auth: "AuthenticationPolicy | None" = None,
+    cache: CacheExpiration = False,
+    cache_key_builder: Callable[[Any], str] | None = None,
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Decorate a function or Controller method as an HTTP OPTIONS route."""
+    return route(
+        path,
+        http_method="OPTIONS",
+        name=name,
+        include_in_schema=include_in_schema,
+        sync_to_thread=sync_to_thread,
+        dependencies=dependencies,
+        guards=guards,
+        middleware=middleware,
+        tags=tags,
+        status_code=status_code,
+        media_type=media_type,
+        responses=responses,
+        exception_handlers=exception_handlers,
+        opt=opt,
+        parameters=parameters,
+        type_encoders=type_encoders,
+        auth=auth,
+        cache=cache,
+        cache_key_builder=cache_key_builder,
+    )
+
+
+def http_query(
+    path: str = "/",
+    *,
+    name: str | None = None,
+    include_in_schema: bool = True,
+    sync_to_thread: bool = False,
+    dependencies: DependencyInput = None,
+    guards: Sequence[Callable[..., Any]] | None = None,
+    middleware: "MiddlewareInput" = None,
+    tags: Sequence[str] = (),
+    status_code: int = 200,
+    media_type: str | None = None,
+    responses: ResponsesInput = None,
+    exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
+    opt: Mapping[str, Any] | None = None,
+    parameters: ParametersInput = None,
+    type_encoders: TypeEncodersInput = None,
+    auth: "AuthenticationPolicy | None" = None,
+    cache: CacheExpiration = False,
+    cache_key_builder: Callable[[Any], str] | None = None,
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Decorate a function or Controller method as an HTTP QUERY route."""
+    return route(
+        path,
+        http_method="QUERY",
+        name=name,
+        include_in_schema=include_in_schema,
+        sync_to_thread=sync_to_thread,
+        dependencies=dependencies,
+        guards=guards,
+        middleware=middleware,
+        tags=tags,
+        status_code=status_code,
+        media_type=media_type,
+        responses=responses,
+        exception_handlers=exception_handlers,
+        opt=opt,
+        parameters=parameters,
+        type_encoders=type_encoders,
+        auth=auth,
+        cache=cache,
+        cache_key_builder=cache_key_builder,
+    )
 
 
 def websocket(

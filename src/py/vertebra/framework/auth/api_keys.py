@@ -1,14 +1,16 @@
 """Opaque API-key codec, digest-only store, coalesced usage buffering, lifecycle service, and mechanism."""
 
+import asyncio
 import hashlib
 import hmac
 import logging
 import secrets
 import threading
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import suppress
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
-from weakref import WeakKeyDictionary
+from typing import Any, Protocol, runtime_checkable
 
 import msgspec
 
@@ -19,9 +21,7 @@ from vertebra.framework.auth._common import (
     decode_b64url,
     emit_auth_event,
     encode_b64url,
-    get_loop_lock,
     is_strict_text,
-    maybe_await,
     new_event_id,
     utc_now,
 )
@@ -38,10 +38,8 @@ from vertebra.framework.security.principal import (
     NoCredentials,
     Principal,
 )
+from vertebra.framework.store_utils import maybe_await
 from vertebra.typing import ImproperConfigurationError
-
-if TYPE_CHECKING:
-    import asyncio
 
 __all__ = (
     "APIKeyClaims",
@@ -381,7 +379,16 @@ class APIKeyUsageSink(Protocol):
 class BufferedAPIKeyUsage:
     """Bounded coalescing buffer that keeps usage persistence off the request authentication hot path."""
 
-    __slots__ = ("_capacity", "_flush_locks", "_interval", "_last_written", "_lock", "_pending", "_sink")
+    __slots__ = (
+        "_capacity",
+        "_flush_waiters",
+        "_flushing",
+        "_interval",
+        "_last_written",
+        "_lock",
+        "_pending",
+        "_sink",
+    )
 
     def __init__(
         self,
@@ -396,7 +403,8 @@ class BufferedAPIKeyUsage:
         self._interval = interval
         self._capacity = capacity
         self._lock = threading.Lock()
-        self._flush_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
+        self._flushing = False
+        self._flush_waiters: deque[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = deque()
         self._pending: dict[str, datetime] = {}
         self._last_written: dict[str, datetime] = {}
 
@@ -421,7 +429,8 @@ class BufferedAPIKeyUsage:
 
     async def flush(self, *, force: bool = False) -> int:
         """Flush eligible observations to the sink without propagating sink failures."""
-        async with get_loop_lock(self._flush_locks, self._lock):
+        await self._acquire_flush()
+        try:
             with self._lock:
                 snapshot = tuple(self._pending.items())
                 last_written_map = dict(self._last_written)
@@ -436,7 +445,9 @@ class BufferedAPIKeyUsage:
                     _logger.exception("API-key usage sink failed for key_id %r", key_id)
                 else:
                     with self._lock:
-                        self._last_written[key_id] = used_at
+                        previous = self._last_written.get(key_id)
+                        if previous is None or used_at > previous:
+                            self._last_written[key_id] = used_at
                         if self._pending.get(key_id) == used_at:
                             self._pending.pop(key_id, None)
                     flushed += 1
@@ -454,10 +465,43 @@ class BufferedAPIKeyUsage:
                     for key in oldest_keys:
                         del self._last_written[key]
             return flushed
+        finally:
+            self._release_flush()
 
     async def close(self) -> None:
         """Force-flush every pending observation during shutdown."""
         await self.flush(force=True)
+
+    async def _acquire_flush(self) -> None:
+        while True:
+            with self._lock:
+                if not self._flushing:
+                    self._flushing = True
+                    return
+                loop = asyncio.get_running_loop()
+                waiter: asyncio.Future[None] = loop.create_future()
+                self._flush_waiters.append((loop, waiter))
+            try:
+                await waiter
+            except BaseException:
+                with self._lock, suppress(ValueError):
+                    self._flush_waiters.remove((loop, waiter))
+                raise
+
+    def _release_flush(self) -> None:
+        with self._lock:
+            self._flushing = False
+            waiters = tuple(self._flush_waiters)
+            self._flush_waiters.clear()
+        for waiter_loop, waiter in waiters:
+            if not waiter_loop.is_closed():
+                with suppress(RuntimeError):
+                    waiter_loop.call_soon_threadsafe(self._wake_waiter, waiter)
+
+    @staticmethod
+    def _wake_waiter(waiter: asyncio.Future[None]) -> None:
+        if not waiter.done():
+            waiter.set_result(None)
 
 
 class APIKeyConfig(msgspec.Struct, frozen=True, kw_only=True):

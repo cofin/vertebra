@@ -63,6 +63,7 @@ from vertebra.typing import (
     ImproperConfigurationError,
     VertebraError,
 )
+from vertebra.utils.concurrency import checkpoint
 
 
 class _FakeValkeyClientConfig:
@@ -2627,6 +2628,12 @@ def test_sync_resp_concurrent_auth_retry_serializes_apply_token(
         async def resolve_async(self, *, force_refresh: bool = False) -> str:
             return self.resolve_sync(force_refresh=force_refresh)
 
+    worker_count = 4
+    wrongpass_barrier = threading.Barrier(worker_count, timeout=5.0)
+    reconnect_lock = threading.Lock()
+    active_reconnects = 0
+    max_active_reconnects = 0
+
     class _ConcurrentFakeSyncClient:
         def __init__(self, **kwargs: Any) -> None:
             self.password: str | None = kwargs.get("password")
@@ -2635,14 +2642,22 @@ def test_sync_resp_concurrent_auth_retry_serializes_apply_token(
 
         def get(self, key: str) -> bytes | None:
             if self.password == "tok-1":
+                wrongpass_barrier.wait()
                 msg = "WRONGPASS invalid username-password pair"
                 raise DatabaseError(msg)
             return f"{key}:{self.password}".encode()
 
         def reconnect(self, password: str | None = None) -> None:
-            time.sleep(0.02)
-            self.reconnect_calls.append(password)
-            self.password = password
+            nonlocal active_reconnects, max_active_reconnects
+            with reconnect_lock:
+                active_reconnects += 1
+                max_active_reconnects = max(max_active_reconnects, active_reconnects)
+            try:
+                self.reconnect_calls.append(password)
+                self.password = password
+            finally:
+                with reconnect_lock:
+                    active_reconnects -= 1
 
         def close(self) -> None:
             self.closed = True
@@ -2655,7 +2670,6 @@ def test_sync_resp_concurrent_auth_retry_serializes_apply_token(
     driver = SyncRedisDriver(RedisConfig(url="redis://127.0.0.1:6379/0", username="u", token_provider=provider))
     assert driver._client_token == "tok-1"
 
-    worker_count = 4
     barrier = threading.Barrier(worker_count)
     results: list[bytes | None] = [None] * worker_count
     errors: list[BaseException] = []
@@ -2678,6 +2692,7 @@ def test_sync_resp_concurrent_auth_retry_serializes_apply_token(
     assert provider.force_refresh_calls == 1
     assert provider.invalidate_calls == 1
     assert cast("Any", driver._client).reconnect_calls == ["tok-2"]
+    assert max_active_reconnects == 1
     assert driver._client_token == "tok-2"
     driver.close()
 
@@ -2703,10 +2718,11 @@ async def test_async_resp_concurrent_auth_retry_serializes_apply_token(
             return self._token
 
         async def resolve_async(self, *, force_refresh: bool = False) -> str:
-            await asyncio.sleep(0)
+            await checkpoint()
             return self.resolve_sync(force_refresh=force_refresh)
 
     created_clients: list[Any] = []
+    wrongpass_barrier = asyncio.Barrier(4)
 
     class _ConcurrentFakeAsyncValkeyClient:
         def __init__(self, cfg: Any) -> None:
@@ -2715,14 +2731,14 @@ async def test_async_resp_concurrent_auth_retry_serializes_apply_token(
             created_clients.append(self)
 
         async def get(self, key: str) -> bytes | None:
-            await asyncio.sleep(0)
             if self.password != "tok-2":
+                await asyncio.wait_for(wrongpass_barrier.wait(), timeout=5.0)
                 msg = "WRONGPASS invalid username-password pair"
                 raise DatabaseError(msg)
             return f"{key}:{self.password}".encode()
 
         async def close(self) -> None:
-            await asyncio.sleep(0.01)
+            await checkpoint()
             self.close_calls += 1
 
     class _FakeMod:

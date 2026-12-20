@@ -17,7 +17,7 @@ from vertebra._vertebra import (
     pack_grpc_lpm_frame,
 )
 from vertebra.typing import PYDANTIC_INSTALLED
-from vertebra.utils.serializers._json import _normalize_json_bytes_value, _write_bytes_into
+from vertebra.utils.serializers._json import _init_default_json_encoder, _write_bytes_into
 from vertebra.utils.serializers._msgpack import _normalize_msgpack_enc_value
 from vertebra.utils.serializers._schema import (
     _THREAD_ENCODER_POOL,
@@ -81,12 +81,7 @@ def encode_json_into_arena(
             return memoryview(buf)
         enc = _THREAD_ENCODER_POOL.default_json_encoder
         if enc is None:
-            enc = msgspec.json.Encoder(
-                enc_hook=_normalize_json_bytes_value,
-                decimal_format="string",
-                uuid_format="canonical",
-            )
-            _THREAD_ENCODER_POOL.default_json_encoder = enc
+            enc = _init_default_json_encoder()
     else:
         enc = get_thread_json_encoder(enc_hook=enc_hook)
     enc.encode_into(value, buf, offset)

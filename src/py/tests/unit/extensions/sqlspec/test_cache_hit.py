@@ -204,13 +204,15 @@ class _SingleCallSyncClient:
     def __init__(self, driver: "_SingleCallSyncNative") -> None:
         self._driver = driver
 
-    def fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+    def fetch_rows(
+        self, sql: str, params: Any = (), *, list_names: bool = False
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
         self._driver.calls.append(("fetch_rows", sql, params))
         if self._driver.fail_with is not None:
             raise self._driver.fail_with
         cols = self._driver._columns or (list(self._driver._rows[0].keys()) if self._driver._rows else [])
         tuple_rows = [tuple(r.get(c) for c in cols) for r in self._driver._rows]
-        return tuple_rows, tuple(cols)
+        return tuple_rows, list(cols) if list_names else tuple(cols)
 
     def execute_dml(self, sql: str, params: Any = ()) -> tuple[int, int | None]:
         self._driver.calls.append(("client_execute_dml", sql, params))
@@ -294,14 +296,16 @@ class _SingleCallAsyncClient:
     def __init__(self, driver: "_SingleCallAsyncNative") -> None:
         self._driver = driver
 
-    async def fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+    async def fetch_rows(
+        self, sql: str, params: Any = (), *, list_names: bool = False
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
         self._driver.awaited += 1
         self._driver.calls.append(("fetch_rows", sql, params))
         if self._driver.fail_with is not None:
             raise self._driver.fail_with
         cols = self._driver._columns or (list(self._driver._rows[0].keys()) if self._driver._rows else [])
         tuple_rows = [tuple(r.get(c) for c in cols) for r in self._driver._rows]
-        return tuple_rows, tuple(cols)
+        return tuple_rows, list(cols) if list_names else tuple(cols)
 
     async def execute_dml(self, sql: str, params: Any = ()) -> tuple[int, int | None]:
         self._driver.awaited += 1
@@ -617,7 +621,7 @@ async def test_cache_hit_executor_registration_follows_hook_overrides(
     base_driver_cls = _BASE_DRIVER_BY_MODE[mode]
     accepted = adapter.set_cached_statement_executor(
         base_driver_cls._run_cached_statement,
-        state=(probe_fetch, probe_dml, adapter._map_exception),
+        state=(probe_fetch, probe_dml, adapter._map_exception, False, None, adapter.connection),
         owner=base_driver_cls,
     )
     assert accepted is base_hooks_unchanged
@@ -1451,11 +1455,11 @@ async def test_projection_wire_and_arrow_stmt_cache_fast_paths(
         raw_val = await settle(mode, driver.select_raw_json_value(json_val_sql, 1))
         assert bytes(raw_val.buffer_view()) == b'{"ok":true}'
         wire_json = await settle(mode, driver.execute(select_sql, 1, return_format="json_bytes"))
-        assert msgspec.json.decode(wire_json.buffer_view()) == [{"id": 1, "name": "alpha"}]
+        assert decode_json(wire_json.buffer_view()) == [{"id": 1, "name": "alpha"}]
         wire_mp = await settle(mode, driver.execute(select_sql, 1, return_format="msgpack_bytes"))
         assert msgspec.msgpack.decode(wire_mp.buffer_view()) == [{"id": 1, "name": "alpha"}]
         wire_write = await settle(mode, driver.execute(write_sql, (2, "beta"), return_format="json_bytes"))
-        assert msgspec.json.decode(wire_write.buffer_view()) == []
+        assert decode_json(wire_write.buffer_view()) == []
         arrow_first = await settle(mode, driver.select_to_arrow(select_sql, 1))
         assert arrow_first.rows_affected == 1
 
@@ -1482,11 +1486,11 @@ async def test_projection_wire_and_arrow_stmt_cache_fast_paths(
         raw_val_2 = await settle(mode, driver.select_raw_json_value(json_val_sql, 1))
         assert bytes(raw_val_2.buffer_view()) == b'{"ok":true}'
         wire_json_2 = await settle(mode, driver.execute(select_sql, 1, return_format="json_bytes"))
-        assert msgspec.json.decode(wire_json_2.buffer_view()) == [{"id": 1, "name": "alpha"}]
+        assert decode_json(wire_json_2.buffer_view()) == [{"id": 1, "name": "alpha"}]
         wire_mp_2 = await settle(mode, driver.execute(select_sql, 1, return_format="msgpack_bytes"))
         assert msgspec.msgpack.decode(wire_mp_2.buffer_view()) == [{"id": 1, "name": "alpha"}]
         wire_write_2 = await settle(mode, driver.execute(write_sql, (3, "gamma"), return_format="json_bytes"))
-        assert msgspec.json.decode(wire_write_2.buffer_view()) == []
+        assert decode_json(wire_write_2.buffer_view()) == []
         arrow_second = await settle(mode, driver.select_to_arrow(select_sql, 1))
         assert arrow_second.rows_affected == 1
 

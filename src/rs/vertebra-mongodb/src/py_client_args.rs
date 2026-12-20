@@ -7,7 +7,9 @@ use pyo3::types::PyList;
 
 use crate::arrow_schema::parse_schema_specs;
 use crate::bson_decode::{DecodeOptions, document_to_py_dict, parse_uuid_representation};
-use crate::bson_encode::{py_mapping_to_document, py_seq_to_documents};
+use crate::bson_encode::{
+    py_mapping_to_document, py_mapping_to_raw_document_buf, py_seq_to_documents,
+};
 use crate::config::{
     DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_SERVER_SELECTION_TIMEOUT_MS, MongoClientConfig,
 };
@@ -136,9 +138,9 @@ pub(crate) fn build_engine(py: Python<'_>, args: ClientArgs<'_>) -> PyResult<Arc
     Ok(Arc::new(engine))
 }
 
-/// Convert a required Python mapping into an owned [`bson::Document`].
-pub(crate) fn required_document(obj: &Bound<'_, PyAny>) -> PyResult<bson::Document> {
-    py_mapping_to_document(obj).map_err(|e| e.to_py_err(obj.py()))
+/// Convert a required Python mapping directly into a [`bson::RawDocumentBuf`].
+pub(crate) fn required_raw_document(obj: &Bound<'_, PyAny>) -> PyResult<bson::RawDocumentBuf> {
+    py_mapping_to_raw_document_buf(obj).map_err(|e| e.to_py_err(obj.py()))
 }
 
 /// Convert an optional Python mapping into an owned [`bson::Document`], defaulting `None` to `{}`.
@@ -213,10 +215,6 @@ pub(crate) fn build_aggregate_params(
 }
 
 /// Build [`FindParams`] from Python arguments.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors the public Python find/find_arrow parameter list"
-)]
 pub(crate) fn build_find_params(
     collection: String,
     filter: Option<&Bound<'_, PyAny>>,
@@ -331,10 +329,6 @@ macro_rules! impl_mongo_client {
                 gssapi_service_realm = None,
                 gssapi_canonicalize_host_name = None
             ))]
-            #[allow(
-                clippy::too_many_arguments,
-                reason = "PyO3 constructor exposes flat keyword arguments matching MongoDB URI options"
-            )]
             pub fn new(
                 py: Python<'_>,
                 uri: String,
@@ -442,13 +436,13 @@ macro_rules! impl_mongo_client {
                 command: &Bound<'_, PyAny>,
                 database: Option<String>,
             ) -> PyResult<$ret_dict> {
-                let doc = $crate::py_client_args::required_document(command)?;
+                let raw_cmd = $crate::py_client_args::required_raw_document(command)?;
                 let engine = Arc::clone(&self.engine);
                 let opts = self.engine.decode_options();
                 $crate::py_client_args::mongo_client_dispatch!(
                     $mode,
                     py,
-                    async move { engine.run_command(database.as_deref(), doc).await },
+                    async move { engine.run_raw_command_doc(database.as_deref(), raw_cmd).await },
                     |py, reply| Ok($crate::bson_decode::document_to_py_dict(py, &reply, opts)?.unbind())
                 )
             }
@@ -481,7 +475,7 @@ macro_rules! impl_mongo_client {
                 batch_size: Option<u32>,
                 raw: bool,
             ) -> PyResult<$ret_any> {
-                let doc = $crate::py_client_args::required_document(command)?;
+                let raw_cmd = $crate::py_client_args::required_raw_document(command)?;
                 let engine = Arc::clone(&self.engine);
                 let opts = self.engine.decode_options();
                 $crate::py_client_args::mongo_client_dispatch!(
@@ -489,7 +483,7 @@ macro_rules! impl_mongo_client {
                     py,
                     async move {
                         engine
-                            .run_cursor_command(database.as_deref(), doc, batch_size)
+                            .run_raw_cursor_command(database.as_deref(), raw_cmd, batch_size)
                             .await
                     },
                     |py, handle| {
@@ -504,10 +498,6 @@ macro_rules! impl_mongo_client {
             }
 
             #[pyo3(signature = (collection, pipeline, database = None, max_time_ms = None, allow_disk_use = None, batch_size = None, raw = false))]
-            #[allow(
-                clippy::too_many_arguments,
-                reason = "matches MongoDB aggregate keyword signature"
-            )]
             pub fn aggregate(
                 &self,
                 py: Python<'_>,
@@ -545,10 +535,6 @@ macro_rules! impl_mongo_client {
             }
 
             #[pyo3(signature = (collection, pipeline, database = None, schema = None, max_time_ms = None, allow_disk_use = None, batch_size = None))]
-            #[allow(
-                clippy::too_many_arguments,
-                reason = "matches MongoDB aggregate_arrow keyword signature"
-            )]
             pub fn aggregate_arrow(
                 &self,
                 py: Python<'_>,
@@ -584,10 +570,6 @@ macro_rules! impl_mongo_client {
             }
 
             #[pyo3(signature = (collection, filter = None, database = None, projection = None, sort = None, limit = None, skip = None, max_time_ms = None, batch_size = None, raw = false))]
-            #[allow(
-                clippy::too_many_arguments,
-                reason = "matches MongoDB find keyword signature"
-            )]
             pub fn find(
                 &self,
                 py: Python<'_>,
@@ -631,10 +613,6 @@ macro_rules! impl_mongo_client {
             }
 
             #[pyo3(signature = (collection, filter = None, database = None, projection = None, schema = None, sort = None, limit = None, skip = None, max_time_ms = None, batch_size = None))]
-            #[allow(
-                clippy::too_many_arguments,
-                reason = "matches MongoDB find_arrow keyword signature"
-            )]
             pub fn find_arrow(
                 &self,
                 py: Python<'_>,

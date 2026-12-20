@@ -1,6 +1,7 @@
 """Tests for HMR event routing and file classification."""
 
 import asyncio
+import gc
 import os
 import threading
 from pathlib import Path
@@ -208,9 +209,6 @@ async def test_hmr_event_router_broadcast_sends_to_clients() -> None:
 
 async def test_hmr_event_router_broadcast_from_thread_tracks_pending_tasks_across_gc() -> None:
     """Broadcast tasks scheduled from a background thread stay referenced across gc.collect and discard when done."""
-    import gc
-    import threading
-
     started = asyncio.Event()
     release = asyncio.Event()
 
@@ -240,7 +238,9 @@ async def test_hmr_event_router_broadcast_from_thread_tracks_pending_tasks_acros
 
     release.set()
     await asyncio.gather(*tuple(router._pending_tasks))
-    await asyncio.sleep(0)
+    drained: asyncio.Future[None] = loop.create_future()
+    loop.call_soon(drained.set_result, None)
+    await drained
 
     assert len(router._pending_tasks) == 0
     assert len(client.messages) == 1

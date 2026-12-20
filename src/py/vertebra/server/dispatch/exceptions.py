@@ -82,7 +82,13 @@ def mark_observation_before_send[F: Callable[..., Any]](hook: F, *, emits_header
 
     Returns:
         The tagged ``hook`` instance.
+
+    Raises:
+        TypeError: If ``hook`` does not define a callable ``on_direct_submit`` method.
     """
+    if not callable(getattr(hook, "on_direct_submit", None)):
+        msg = "Observation-only before_send hooks must define a callable on_direct_submit(request, status) method"
+        raise TypeError(msg)
     if not getattr(hook, _OBSERVATION_BEFORE_SEND_ATTR, False):
         setattr(hook, _OBSERVATION_BEFORE_SEND_ATTR, True)
     if emits_headers and not getattr(hook, _OBSERVATION_EMITS_HEADERS_ATTR, False):
@@ -384,11 +390,10 @@ def apply_observation_before_send_sync(
     single_header: bytes | None = None
     header_chunks: list[bytes] | None = None
     for hook in hooks:
-        on_direct = getattr(hook, "on_direct_submit", None)
-        if on_direct is None:
+        result = cast("Any", hook).on_direct_submit(request, status)
+        if result is None:
             continue
-        result = on_direct(request, status)
-        if inspect.isawaitable(result):
+        if type(result) is not bytes and inspect.isawaitable(result):
             result = _resolve_sync_awaitable(result, "before_send observation hook")
         if isinstance(result, bytes) and result:
             if single_header is None:
@@ -417,11 +422,10 @@ async def apply_observation_before_send_async(
     single_header: bytes | None = None
     header_chunks: list[bytes] | None = None
     for hook in hooks:
-        on_direct = getattr(hook, "on_direct_submit", None)
-        if on_direct is None:
+        result = cast("Any", hook).on_direct_submit(request, status)
+        if result is None:
             continue
-        result = on_direct(request, status)
-        if inspect.isawaitable(result):
+        if type(result) is not bytes and inspect.isawaitable(result):
             result = await result
         if isinstance(result, bytes) and result:
             if single_header is None:

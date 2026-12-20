@@ -5,7 +5,7 @@ from functools import cached_property
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from vertebra.db.adapters.bigquery.config import BigQueryConfig
-from vertebra.db.dbapi import SyncDBAPIConnection, SyncDBAPIModule
+from vertebra.db.dbapi import SyncDBAPIModule
 from vertebra.extensions.django.db.backends import (
     DatabaseWrapperMixin,
     _NamedFormatCursorWrapper,
@@ -26,7 +26,7 @@ from vertebra.extensions.django.db.backends.bigquery.schema import BigQuerySchem
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Iterable
 
 __all__ = (
     "BigQueryClient",
@@ -267,12 +267,6 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
 
         cfg = BigQueryConfig.from_dsn(dsn, **overrides) if dsn else BigQueryConfig(**overrides)
         return {"config": cfg}
-
-    def get_new_connection(self, conn_params: "Mapping[str, Any]") -> SyncDBAPIConnection:
-        """Open a native ``SyncDBAPIConnection`` using ``BigQueryConfig``."""
-        conn = SyncDBAPIConnection(conn_params["config"])
-        conn.autocommit = True
-        return conn
 
     def create_cursor(self, name: str | None = None) -> Any:
         """Create and return a ``BigQueryCursorWrapper`` translating ``%s`` binds to ``@p0``."""

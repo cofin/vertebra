@@ -512,7 +512,12 @@ impl MpmcRing {
         }
     }
 
-    pub fn try_recv(&self, out: &mut [u8]) -> Result<usize, ChannelError> {
+    /// Claim the next non-aborted, bounds-checked readable slot.
+    ///
+    /// On `Ok`, the caller exclusively owns slot `index` and must store `release_sequence`
+    /// with `Ordering::Release` into `self.sequence(index)` on every exit path.
+    #[inline]
+    fn try_claim_read_slot(&self) -> Result<(usize, u64, usize, u32, *mut u8), ChannelError> {
         let mut head = self.head().load(Ordering::Relaxed);
         loop {
             let index = (head & self.mask) as usize;
@@ -527,27 +532,34 @@ impl MpmcRing {
                     Ordering::Relaxed,
                 ) {
                     Ok(_) => {
+                        let release_sequence = head + self.mask + 1;
                         // SAFETY: `index` is masked by `self.mask` inside the validated ring region.
-                        let slot = unsafe { self.slot_ptr(index) };
-                        // SAFETY: Acquire load of `sequence` synchronized producer writes and CAS
-                        // granted exclusive consumer ownership of `SlotHeader` until release below.
-                        let header = unsafe { &*slot.cast::<SlotHeader>() };
-                        if (header.flags & SLOT_FLAG_ABORTED) != 0 {
+                        // Acquire load of `sequence` synchronized producer writes and CAS granted
+                        // exclusive consumer ownership of slot `index` until `release_sequence`.
+                        let (len, flags, payload_ptr) = unsafe {
+                            let slot = self.slot_ptr(index);
+                            let header = &*slot.cast::<SlotHeader>();
+                            (
+                                header.len as usize,
+                                header.flags,
+                                slot.add(core::mem::size_of::<SlotHeader>()),
+                            )
+                        };
+                        if (flags & SLOT_FLAG_ABORTED) != 0 {
                             self.sequence(index)
-                                .store(head + self.mask + 1, Ordering::Release);
+                                .store(release_sequence, Ordering::Release);
                             head = self.head().load(Ordering::Relaxed);
                             continue;
                         }
-                        // SAFETY: Slot `index` is exclusively claimed by this consumer until
-                        // `sequence.store(Release)` advances the slot's cycle.
-                        let res = unsafe { self.read_slot(index, out) };
-                        self.sequence(index)
-                            .store(head + self.mask + 1, Ordering::Release);
-                        return res;
+                        if len > self.payload_capacity() {
+                            self.sequence(index)
+                                .store(release_sequence, Ordering::Release);
+                            return Err(ChannelError::CorruptedSlot);
+                        }
+                        return Ok((index, release_sequence, len, flags, payload_ptr));
                     }
                     Err(actual) => {
                         head = actual;
-                        continue;
                     }
                 }
             } else if diff < 0 {
@@ -558,50 +570,37 @@ impl MpmcRing {
         }
     }
 
-    pub fn try_recv_with_flags(&self, out: &mut [u8]) -> Result<(usize, u32), ChannelError> {
-        let mut head = self.head().load(Ordering::Relaxed);
-        loop {
-            let index = (head & self.mask) as usize;
-            let seq = self.sequence(index).load(Ordering::Acquire);
-            let diff = seq as i64 - (head + 1) as i64;
+    #[inline]
+    fn try_recv_slot<R>(
+        &self,
+        f: impl FnOnce(&[u8], u32) -> Result<R, ChannelError>,
+    ) -> Result<R, ChannelError> {
+        let (index, release_sequence, len, flags, payload_ptr) = self.try_claim_read_slot()?;
+        // SAFETY: `try_claim_read_slot` verified `len <= self.payload_capacity()` and granted
+        // exclusive consumer ownership of `len` initialized bytes until `sequence` is released.
+        let payload = unsafe { core::slice::from_raw_parts(payload_ptr, len) };
+        let res = f(payload, flags);
+        self.sequence(index)
+            .store(release_sequence, Ordering::Release);
+        res
+    }
 
-            if diff == 0 {
-                match self.head().compare_exchange(
-                    head,
-                    head + 1,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => {
-                        // SAFETY: `index` is masked by `self.mask` inside the validated ring region.
-                        let slot = unsafe { self.slot_ptr(index) };
-                        // SAFETY: Acquire load of `sequence` synchronized producer writes and CAS
-                        // granted exclusive consumer ownership of `SlotHeader` until release below.
-                        let header = unsafe { &*slot.cast::<SlotHeader>() };
-                        if (header.flags & SLOT_FLAG_ABORTED) != 0 {
-                            self.sequence(index)
-                                .store(head + self.mask + 1, Ordering::Release);
-                            head = self.head().load(Ordering::Relaxed);
-                            continue;
-                        }
-                        // SAFETY: Slot `index` is exclusively claimed by this consumer until
-                        // `sequence.store(Release)` advances the slot's cycle.
-                        let res = unsafe { self.read_slot_with_flags(index, out) };
-                        self.sequence(index)
-                            .store(head + self.mask + 1, Ordering::Release);
-                        return res;
-                    }
-                    Err(actual) => {
-                        head = actual;
-                        continue;
-                    }
-                }
-            } else if diff < 0 {
-                return Err(ChannelError::Empty);
-            } else {
-                head = self.head().load(Ordering::Relaxed);
+    pub fn try_recv(&self, out: &mut [u8]) -> Result<usize, ChannelError> {
+        self.try_recv_with_flags(out).map(|(len, _)| len)
+    }
+
+    pub fn try_recv_with_flags(&self, out: &mut [u8]) -> Result<(usize, u32), ChannelError> {
+        self.try_recv_slot(|payload, flags| {
+            let len = payload.len();
+            if len > out.len() {
+                return Err(ChannelError::BufferTooSmall {
+                    len,
+                    capacity: out.len(),
+                });
             }
-        }
+            out[..len].copy_from_slice(payload);
+            Ok((len, flags))
+        })
     }
 
     pub fn recv(&self, out: &mut [u8]) -> Result<usize, ChannelError> {
@@ -641,64 +640,16 @@ impl MpmcRing {
     /// Multiple `MpmcSlotView`s for distinct slots may coexist simultaneously; each slot's
     /// sequence counter is released independently when its view is dropped.
     pub fn try_recv_view(self: &Arc<Self>) -> Result<MpmcSlotView, ChannelError> {
-        let mut head = self.head().load(Ordering::Relaxed);
-        loop {
-            let index = (head & self.mask) as usize;
-            let seq = self.sequence(index).load(Ordering::Acquire);
-            let diff = seq as i64 - (head + 1) as i64;
-
-            if diff == 0 {
-                match self.head().compare_exchange(
-                    head,
-                    head + 1,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => {
-                        let release_sequence = head + self.mask + 1;
-                        // SAFETY: Acquire load of `sequence` synchronized producer writes and CAS
-                        // granted exclusive consumer ownership of slot `index` until `release_sequence`.
-                        let (len, flags, payload_ptr) = unsafe {
-                            let slot = self.slot_ptr(index);
-                            let header = &*slot.cast::<SlotHeader>();
-                            (
-                                header.len as usize,
-                                header.flags,
-                                slot.add(core::mem::size_of::<SlotHeader>()),
-                            )
-                        };
-                        if (flags & SLOT_FLAG_ABORTED) != 0 {
-                            self.sequence(index)
-                                .store(release_sequence, Ordering::Release);
-                            head = self.head().load(Ordering::Relaxed);
-                            continue;
-                        }
-                        if len > self.payload_capacity() {
-                            self.sequence(index)
-                                .store(release_sequence, Ordering::Release);
-                            return Err(ChannelError::CorruptedSlot);
-                        }
-                        return Ok(MpmcSlotView {
-                            ring: Arc::clone(self),
-                            slot_index: index,
-                            release_sequence,
-                            data_ptr: payload_ptr,
-                            length: len,
-                            flags,
-                            released: false,
-                        });
-                    }
-                    Err(actual) => {
-                        head = actual;
-                        continue;
-                    }
-                }
-            } else if diff < 0 {
-                return Err(ChannelError::Empty);
-            } else {
-                head = self.head().load(Ordering::Relaxed);
-            }
-        }
+        let (index, release_sequence, len, flags, payload_ptr) = self.try_claim_read_slot()?;
+        Ok(MpmcSlotView {
+            ring: Arc::clone(self),
+            slot_index: index,
+            release_sequence,
+            data_ptr: payload_ptr,
+            length: len,
+            flags,
+            released: false,
+        })
     }
 
     unsafe fn slot_ptr(&self, index: usize) -> *mut u8 {
@@ -721,96 +672,8 @@ impl MpmcRing {
         }
     }
 
-    unsafe fn read_slot(&self, index: usize, out: &mut [u8]) -> Result<usize, ChannelError> {
-        // SAFETY: Caller guarantees slot `index` was synchronized via Acquire load of `sequence`
-        // and exclusively claimed until release; `len` is bounds-checked before copy.
-        unsafe { self.read_slot_with_flags(index, out).map(|(len, _)| len) }
-    }
-
-    unsafe fn read_slot_with_flags(
-        &self,
-        index: usize,
-        out: &mut [u8],
-    ) -> Result<(usize, u32), ChannelError> {
-        // SAFETY: Caller guarantees slot `index` was synchronized via Acquire load of `sequence`
-        // and exclusively claimed until release; `len` is bounds-checked before copy.
-        unsafe {
-            let slot = self.slot_ptr(index);
-            let header = &*slot.cast::<SlotHeader>();
-            let len = header.len as usize;
-            if len > self.payload_capacity() {
-                return Err(ChannelError::CorruptedSlot);
-            }
-            if len > out.len() {
-                return Err(ChannelError::BufferTooSmall {
-                    len,
-                    capacity: out.len(),
-                });
-            }
-            let payload_ptr = slot.add(core::mem::size_of::<SlotHeader>());
-            ptr::copy_nonoverlapping(payload_ptr, out.as_mut_ptr(), len);
-            Ok((len, header.flags))
-        }
-    }
-
     fn try_recv_vec_with_flags(&self) -> Result<(Vec<u8>, u32), ChannelError> {
-        let mut head = self.head().load(Ordering::Relaxed);
-        loop {
-            let index = (head & self.mask) as usize;
-            let seq = self.sequence(index).load(Ordering::Acquire);
-            let diff = seq as i64 - (head + 1) as i64;
-
-            if diff == 0 {
-                match self.head().compare_exchange(
-                    head,
-                    head + 1,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => {
-                        let release_sequence = head + self.mask + 1;
-                        // SAFETY: `index` is masked by `self.mask` inside the validated ring region.
-                        let slot = unsafe { self.slot_ptr(index) };
-                        // SAFETY: Acquire load of `sequence` synchronized producer writes and CAS
-                        // granted exclusive consumer ownership of `SlotHeader` until release below.
-                        let header = unsafe { &*slot.cast::<SlotHeader>() };
-                        if (header.flags & SLOT_FLAG_ABORTED) != 0 {
-                            self.sequence(index)
-                                .store(release_sequence, Ordering::Release);
-                            head = self.head().load(Ordering::Relaxed);
-                            continue;
-                        }
-                        let len = header.len as usize;
-                        let flags = header.flags;
-                        if len > self.payload_capacity() {
-                            self.sequence(index)
-                                .store(release_sequence, Ordering::Release);
-                            return Err(ChannelError::CorruptedSlot);
-                        }
-                        let mut payload = Vec::with_capacity(len);
-                        // SAFETY: `len <= self.payload_capacity()` was checked above, `payload_ptr`
-                        // points to `len` initialized bytes in the exclusively claimed slot, and
-                        // `payload` has capacity `len`.
-                        unsafe {
-                            let payload_ptr = slot.add(core::mem::size_of::<SlotHeader>());
-                            ptr::copy_nonoverlapping(payload_ptr, payload.as_mut_ptr(), len);
-                            payload.set_len(len);
-                        }
-                        self.sequence(index)
-                            .store(release_sequence, Ordering::Release);
-                        return Ok((payload, flags));
-                    }
-                    Err(actual) => {
-                        head = actual;
-                        continue;
-                    }
-                }
-            } else if diff < 0 {
-                return Err(ChannelError::Empty);
-            } else {
-                head = self.head().load(Ordering::Relaxed);
-            }
-        }
+        self.try_recv_slot(|payload, flags| Ok((payload.to_vec(), flags)))
     }
 
     /// Drain up to `max` messages without blocking.

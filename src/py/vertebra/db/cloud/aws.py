@@ -1,7 +1,6 @@
 """AWS RDS, Aurora, and Aurora DSQL IAM token providers and zero-sidecar TLS dialers."""
 
 import configparser
-import functools
 import hashlib
 import hmac
 import inspect
@@ -99,22 +98,24 @@ class _BaseAWSSigV4TokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict
     def resolve_sync(self, *, force_refresh: bool = False) -> str:
         """Synchronously return a cached or freshly signed AWS IAM database token."""
         slot: _TokenCacheSlot = self.__dict__["_cache_slot"]
+        fetch_fn = self._acquire_sync_forced if force_refresh else self._acquire_sync
         return _resolve_snapshot_sync(
             slot,
             self.clock,
             self.refresh_margin_seconds,
-            self._acquire_sync,
+            fetch_fn,
             force_refresh=force_refresh,
         )
 
     async def resolve_async(self, *, force_refresh: bool = False) -> str:
         """Asynchronously return a cached or freshly signed AWS IAM database token without blocking the loop."""
         slot: _TokenCacheSlot = self.__dict__["_cache_slot"]
+        fetch_fn = self._acquire_async_forced if force_refresh else self._acquire_async
         return await _resolve_snapshot_async(
             slot,
             self.clock,
             self.refresh_margin_seconds,
-            self._acquire_async,
+            fetch_fn,
             force_refresh=force_refresh,
         )
 
@@ -178,11 +179,14 @@ class _BaseAWSSigV4TokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict
     def _sigv4_params(self) -> tuple[str, str, str, str | None]:
         raise NotImplementedError
 
-    def _resolve_cached_credentials(self, now_ts: float) -> "_ResolvedAWSCredentials":
+    def _resolve_cached_credentials(self, now_ts: float, *, force_refresh: bool = False) -> "_ResolvedAWSCredentials":
         creds_slot: _AWSCredentialCacheSlot = self.__dict__["_creds_slot"]
-        cached = creds_slot.fresh(now_ts, self.refresh_margin_seconds)
-        if cached is not None:
-            return cached
+        if force_refresh:
+            creds_slot.clear()
+        else:
+            cached = creds_slot.fresh(now_ts, self.refresh_margin_seconds)
+            if cached is not None:
+                return cached
         region = self.region
         assert region is not None
         creds = _resolve_aws_credentials(
@@ -197,13 +201,14 @@ class _BaseAWSSigV4TokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict
             allow_credential_process=self.allow_credential_process,
             now_ts=now_ts,
         )
-        creds_slot.store(creds, now_ts=now_ts)
+        if creds.expires_at is not None:
+            creds_slot.store(creds, now_ts=now_ts)
         return creds
 
-    def _mint_sigv4_snapshot(self, now_ts: float) -> TokenSnapshot:
+    def _mint_sigv4_snapshot(self, now_ts: float, force_refresh: bool = False) -> TokenSnapshot:
         region = self.region
         assert region is not None
-        creds = self._resolve_cached_credentials(now_ts)
+        creds = self._resolve_cached_credentials(now_ts, force_refresh=force_refresh)
         host_header, service, action, db_user = self._sigv4_params()
         token = _sign_sigv4_presigned_token(
             host_header=host_header,
@@ -222,7 +227,7 @@ class _BaseAWSSigV4TokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict
             expires_at = min(expires_at, creds.expires_at)
         return TokenSnapshot(token=token, expires_at=expires_at)
 
-    def _acquire_sync(self, now_ts: float) -> TokenSnapshot:
+    def _acquire_sync(self, now_ts: float, *, force_refresh: bool = False) -> TokenSnapshot:
         if self.signer is not None:
             raw = _invoke_custom_signer(
                 self.signer,
@@ -231,9 +236,12 @@ class _BaseAWSSigV4TokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict
             )
             _reject_awaitable(raw, "Async token signer cannot be used with resolve_sync(); use resolve_async()")
             return TokenSnapshot(token=_normalize_signed_token(raw), expires_at=now_ts + self.token_ttl_seconds)
-        return self._mint_sigv4_snapshot(now_ts)
+        return self._mint_sigv4_snapshot(now_ts, force_refresh)
 
-    async def _acquire_async(self, now_ts: float) -> TokenSnapshot:
+    def _acquire_sync_forced(self, now_ts: float) -> TokenSnapshot:
+        return self._acquire_sync(now_ts, force_refresh=True)
+
+    async def _acquire_async(self, now_ts: float, *, force_refresh: bool = False) -> TokenSnapshot:
         if self.signer is not None:
             raw = _invoke_custom_signer(
                 self.signer,
@@ -243,7 +251,10 @@ class _BaseAWSSigV4TokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict
             if inspect.isawaitable(raw):
                 raw = await raw
             return TokenSnapshot(token=_normalize_signed_token(raw), expires_at=now_ts + self.token_ttl_seconds)
-        return await run_sync(self._mint_sigv4_snapshot, now_ts)
+        return await run_sync(self._mint_sigv4_snapshot, now_ts, force_refresh)
+
+    async def _acquire_async_forced(self, now_ts: float) -> TokenSnapshot:
+        return await self._acquire_async(now_ts, force_refresh=True)
 
 
 class AWSRDSIAMTokenProvider(_BaseAWSSigV4TokenProvider, frozen=True, kw_only=True, dict=True):
@@ -357,10 +368,8 @@ class _AWSCredentialCacheSlot:
         with self._lock:
             creds = self._creds
             issued_at = self._issued_at
-        if creds is None:
+        if creds is None or creds.expires_at is None:
             return None
-        if creds.expires_at is None:
-            return creds
         if issued_at is None:
             effective_margin = refresh_margin_seconds
         else:
@@ -989,22 +998,6 @@ def _validate_timing_bounds(
     return normalized_region
 
 
-def _open_aws_http_bytes(
-    req: urllib.request.Request,
-    *,
-    timeout: float,
-    bypass_proxy: bool,
-    endpoint_label: str,
-) -> bytes:
-    """Execute an AWS credential HTTP request with optional proxy bypass and secret-redacted errors."""
-    return _fetch_credential_http_bytes(
-        req,
-        timeout=timeout,
-        bypass_proxy=bypass_proxy,
-        endpoint_label=endpoint_label,
-    )
-
-
 def _parse_aws_credentials_json_bytes(
     raw_bytes: bytes,
     *,
@@ -1221,7 +1214,7 @@ def _fetch_sts_assume_role_credentials(
     )
     req = urllib.request.Request(validated_url, data=body, headers=headers, method="POST")
     host = (urlsplit(validated_url).hostname or "").lower()
-    raw_xml = _open_aws_http_bytes(
+    raw_xml = _fetch_credential_http_bytes(
         req,
         timeout=_DEFAULT_AWS_HTTP_TIMEOUT_SECONDS,
         bypass_proxy=_should_bypass_proxy(host),
@@ -1260,7 +1253,7 @@ def _fetch_sts_web_identity_credentials(
         method="POST",
     )
     host = (urlsplit(validated_url).hostname or "").lower()
-    raw_xml = _open_aws_http_bytes(
+    raw_xml = _fetch_credential_http_bytes(
         req,
         timeout=_DEFAULT_AWS_HTTP_TIMEOUT_SECONDS,
         bypass_proxy=_should_bypass_proxy(host),
@@ -1393,7 +1386,7 @@ def _fetch_aws_sso_credentials(
         method="GET",
     )
     host = (parsed_base.hostname or "").lower()
-    raw_creds = _open_aws_http_bytes(
+    raw_creds = _fetch_credential_http_bytes(
         req,
         timeout=_DEFAULT_AWS_HTTP_TIMEOUT_SECONDS,
         bypass_proxy=_should_bypass_proxy(host),
@@ -1478,7 +1471,7 @@ def _fetch_ecs_container_credentials(
         headers["Authorization"] = auth_token_env
 
     req = urllib.request.Request(validated_url, headers=headers, method="GET")
-    raw_bytes = _open_aws_http_bytes(
+    raw_bytes = _fetch_credential_http_bytes(
         req,
         timeout=_DEFAULT_AWS_HTTP_TIMEOUT_SECONDS,
         bypass_proxy=bypass_proxy,
@@ -1507,7 +1500,7 @@ def _fetch_ec2_imdsv2_credentials(*, imds_endpoint: str | None) -> _ResolvedAWSC
         method="PUT",
     )
     try:
-        imds_token_bytes = _open_aws_http_bytes(
+        imds_token_bytes = _fetch_credential_http_bytes(
             token_req,
             timeout=_DEFAULT_AWS_IMDS_TIMEOUT_SECONDS,
             bypass_proxy=True,
@@ -1529,7 +1522,7 @@ def _fetch_ec2_imdsv2_credentials(*, imds_endpoint: str | None) -> _ResolvedAWSC
         headers={"X-aws-ec2-metadata-token": imds_token},
         method="GET",
     )
-    role_list_bytes = _open_aws_http_bytes(
+    role_list_bytes = _fetch_credential_http_bytes(
         role_list_req,
         timeout=_DEFAULT_AWS_IMDS_TIMEOUT_SECONDS,
         bypass_proxy=True,
@@ -1554,7 +1547,7 @@ def _fetch_ec2_imdsv2_credentials(*, imds_endpoint: str | None) -> _ResolvedAWSC
         },
         method="GET",
     )
-    creds_bytes = _open_aws_http_bytes(
+    creds_bytes = _fetch_credential_http_bytes(
         creds_req,
         timeout=_DEFAULT_AWS_IMDS_TIMEOUT_SECONDS,
         bypass_proxy=True,
@@ -1847,23 +1840,13 @@ def _build_signer_dispatch_plan(signer: Callable[..., Any]) -> _SignerDispatchPl
     )
 
 
-@functools.lru_cache(maxsize=64)
-def _cached_signer_dispatch_plan(signer: Callable[..., Any]) -> _SignerDispatchPlan:
-    return _build_signer_dispatch_plan(signer)
-
-
 def _invoke_custom_signer(
     signer: Callable[..., Any],
     context: dict[str, Any],
     *,
-    plan: _SignerDispatchPlan | None = None,
+    plan: _SignerDispatchPlan,
 ) -> Any:
     """Invoke a custom signer callable adapting cleanly to zero-arg, keyword, or dict signatures."""
-    if plan is None:
-        try:
-            plan = _cached_signer_dispatch_plan(signer)
-        except TypeError:
-            plan = _build_signer_dispatch_plan(signer)
     if plan.mode == "var_kw":
         return signer(**context)
     if plan.mode == "no_args":

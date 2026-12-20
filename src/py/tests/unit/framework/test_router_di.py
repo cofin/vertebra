@@ -1,7 +1,9 @@
 """Unit tests for DI v3 integration across Route, Router, Controller, and ProcedureRouter."""
 
 import asyncio
+import concurrent.futures
 import inspect
+import threading
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, Callable, Generator
 from types import MappingProxyType
@@ -1406,11 +1408,6 @@ def test_procedure_router_caches_bindings_rebinds_guards_and_concurrent_register
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """ProcedureRouter caches callable bindings, atomically rebinds guards, and supports concurrent register/call."""
-    import concurrent.futures
-    import threading
-
-    from vertebra.framework.di import DIRegistry
-
     router = ProcedureRouter()
 
     @router.query()

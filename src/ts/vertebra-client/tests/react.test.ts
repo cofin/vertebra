@@ -1042,8 +1042,8 @@ describe("React adapter", () => {
     // Active bindings across all 4 helpers
     const wsReceived: Array<[unknown, unknown]> = [];
     const sseReceived: Array<[unknown, unknown]> = [];
-    const liveReceived: Array<Readonly<{ count: number }>> = [];
-    const acpReceived: Array<[unknown, string]> = [];
+    const liveReceived: Array<[number, Readonly<{ count: number }>]> = [];
+    const acpReceived: Array<[number, unknown, string]> = [];
 
     const synthAbort = createSyntheticAbortController();
     const comp = reactRuntime.createInstance();
@@ -1057,28 +1057,34 @@ describe("React adapter", () => {
         sseClient,
         "message",
         (data, meta) => {
-          sseReceived.push([data, meta]);
+          sseReceived.push([`${currentVersion}:${String(data)}`, meta]);
         },
         synthAbort.signal,
       );
       const stopLive = reactAdapter.useLiveState(liveClient, (state) => {
-        liveReceived.push(state);
+        liveReceived.push([currentVersion, state]);
       });
       const stopAcp = reactAdapter.useACP(acpClient, (update, sessionId) => {
-        acpReceived.push([update, sessionId]);
+        acpReceived.push([currentVersion, update, sessionId]);
       });
       return { stopWs, stopSse, stopLive, stopAcp };
     };
 
     const stops = comp.run(renderAll);
     expect(mocks.wsClient.subscribeOptions[0]).toEqual({ autoConnect: false, autoClose: false });
-    expect(liveReceived).toEqual([{ count: 1 }]);
+    expect(liveReceived).toEqual([[1, { count: 1 }]]);
 
     // Re-render with a new handler closure does NOT re-subscribe
     handlerVersion = 2;
     comp.run(renderAll);
     expect(mocks.wsClient.listenerCount("room:1")).toBe(1);
-    expect(liveReceived).toEqual([{ count: 1 }]);
+    expect(liveReceived).toEqual([[1, { count: 1 }]]);
+
+    // A discarded render whose effects do not commit keeps the committed handler.
+    reactRuntime.setSkipEffects(true);
+    handlerVersion = 3;
+    comp.run(renderAll);
+    reactRuntime.setSkipEffects(false);
 
     // Deliver events
     const frame = { type: "event", topic: "room:1", data: "hi" };
@@ -1090,11 +1096,14 @@ describe("React adapter", () => {
 
     expect(wsReceived).toEqual([["2:hi", frame]]);
     expect(sseReceived).toEqual([
-      ["m1", { id: "evt-1", event: "message" }],
-      ["m2", { id: "evt-1", event: "message" }],
+      ["2:m1", { id: "evt-1", event: "message" }],
+      ["2:m2", { id: "evt-1", event: "message" }],
     ]);
-    expect(liveReceived).toEqual([{ count: 1 }, { count: 2 }]);
-    expect(acpReceived).toEqual([[{ sessionUpdate: "agent_message_chunk" }, "sess-9"]]);
+    expect(liveReceived).toEqual([
+      [1, { count: 1 }],
+      [2, { count: 2 }],
+    ]);
+    expect(acpReceived).toEqual([[2, { sessionUpdate: "agent_message_chunk" }, "sess-9"]]);
 
     // Dispose one consumer, abort another, teardown twice
     stops.stopWs();
@@ -1137,7 +1146,9 @@ describe("React adapter", () => {
 
     const deferred1 = createDeferred<Response>();
     const deferred2 = createDeferred<Response>();
+    const deferred3 = createDeferred<Response>();
     const signals: AbortSignal[] = [];
+    const flushMicrotasks = () => new Promise<void>((resolve) => queueMicrotask(resolve));
     vi.mocked(fetch)
       .mockImplementationOnce((_url, init) => {
         if (init?.signal) signals.push(init.signal);
@@ -1146,6 +1157,10 @@ describe("React adapter", () => {
       .mockImplementationOnce((_url, init) => {
         if (init?.signal) signals.push(init.signal);
         return deferred2.promise;
+      })
+      .mockImplementationOnce((_url, init) => {
+        if (init?.signal) signals.push(init.signal);
+        return deferred3.promise;
       });
 
     await withReactContext(ctx, client, async () => {
@@ -1155,18 +1170,28 @@ describe("React adapter", () => {
         // Simulate a discarded concurrent render where useEffect never commits.
         reactRuntime.setSkipEffects(true);
         const discarded = reactRuntime.createInstance();
-        expect(() =>
-          discarded.run(() =>
-            reactAdapter.useQuery<undefined, { ok: boolean }>("GET", "/strict", undefined, {
-              signal: synthAbort.signal,
-            }),
-          ),
-        ).toThrow();
+        let suspendedPromise: unknown;
+        expect(() => {
+          try {
+            discarded.run(() =>
+              reactAdapter.useQuery<undefined, { ok: boolean }>("GET", "/strict", undefined, {
+                signal: synthAbort.signal,
+              }),
+            );
+          } catch (thrown: unknown) {
+            suspendedPromise = thrown;
+            throw thrown;
+          }
+        }).toThrow();
+        expect(suspendedPromise).toBeInstanceOf(Promise);
+        // Listener attachment is deferred out of render onto a microtask.
         expect(synthAbort.activeListeners()).toBe(0);
+        await flushMicrotasks();
+        expect(synthAbort.activeListeners()).toBe(1);
         expect(signals).toHaveLength(1);
         expect(signals[0]?.aborted).toBe(false);
 
-        // Second render (StrictMode double-render) dedupes via QueryCache with zero abort listeners.
+        // Second render (StrictMode double-render) reuses the same consumer and single abort listener.
         const committed = reactRuntime.createInstance();
         expect(() =>
           committed.run(() =>
@@ -1175,12 +1200,18 @@ describe("React adapter", () => {
             }),
           ),
         ).toThrow();
-        expect(synthAbort.activeListeners()).toBe(0);
+        await flushMicrotasks();
+        expect(synthAbort.activeListeners()).toBe(1);
         expect(signals).toHaveLength(1);
+
+        // Settlement detaches the deferred listener even before any effect commits.
+        deferred1.resolve(jsonResponse({ ok: true }));
+        await (suspendedPromise as Promise<unknown>);
+        await flushMicrotasks();
+        expect(synthAbort.activeListeners()).toBe(0);
         reactRuntime.setSkipEffects(false);
 
-        // Resolve Suspense and simulate StrictMode mount -> cleanup -> remount effect cycle.
-        deferred1.resolve(jsonResponse({ ok: true }));
+        // Simulate StrictMode mount -> cleanup -> remount effect cycle on the settled query.
         const settled = await committed.renderWithSuspense(() =>
           reactAdapter.useQuery<undefined, { ok: boolean }>("GET", "/strict", undefined, {
             signal: synthAbort.signal,
@@ -1202,7 +1233,7 @@ describe("React adapter", () => {
         expect(afterStrictRemount.data).toEqual({ ok: true });
         expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
 
-        // Unmount while a new fetch is in-flight aborts it and cleans up external abort listeners.
+        // Unmount while a new fetch is in-flight aborts it and prevents the queued microtask from re-attaching.
         const inFlightAbort = createSyntheticAbortController();
         const inFlightInstance = reactRuntime.createInstance();
         expect(() =>
@@ -1217,8 +1248,39 @@ describe("React adapter", () => {
         expect(inFlightAbort.activeListeners()).toBe(1);
 
         inFlightInstance.reset();
+        await flushMicrotasks();
         expect(signals[1]?.aborted).toBe(true);
         expect(inFlightAbort.activeListeners()).toBe(0);
+
+        // Aborting the caller signal on an uncommitted render cancels the fetch and detaches the listener.
+        reactRuntime.setSkipEffects(true);
+        const abandonedAbort = createSyntheticAbortController();
+        const abandoned = reactRuntime.createInstance();
+        let abandonedPromise: unknown;
+        expect(() => {
+          try {
+            abandoned.run(() =>
+              reactAdapter.useQuery<undefined, { ok: boolean }>("GET", "/strict-aborted", undefined, {
+                signal: abandonedAbort.signal,
+              }),
+            );
+          } catch (thrown: unknown) {
+            abandonedPromise = thrown;
+            throw thrown;
+          }
+        }).toThrow();
+        expect(abandonedAbort.activeListeners()).toBe(0);
+        await flushMicrotasks();
+        expect(abandonedAbort.activeListeners()).toBe(1);
+        expect(signals).toHaveLength(3);
+
+        abandonedAbort.abort(new DOMException("Cancelled", "AbortError"));
+        await (abandonedPromise as Promise<unknown>).catch(() => undefined);
+        await flushMicrotasks();
+        expect(signals[2]?.aborted).toBe(true);
+        expect(abandonedAbort.activeListeners()).toBe(0);
+        expect(cache.has(reactAdapter.QueryCache.stableKey("GET", "/strict-aborted", undefined))).toBe(false);
+        reactRuntime.setSkipEffects(false);
       });
     });
   });

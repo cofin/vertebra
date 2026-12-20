@@ -28,7 +28,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use rusqlite::types::ValueRef;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_ffi::{ArrowFfiInput, resolve_column_indices};
-use vertebra_db::arrow_shm::{ArrowIpcDelivery, write_batches_to_shm_ipc};
+use vertebra_db::arrow_shm::ShmArrowBatchWriter;
 use vertebra_db::civil::{
     days_from_civil as shared_days_from_civil, format_iso_date, format_iso_time_us,
     format_iso_timestamp_us,
@@ -518,6 +518,29 @@ pub fn execute_select_to_arrow(
     batch_size: usize,
     schema_hints: Option<&[(String, DataType)]>,
 ) -> Result<ArrowResultPayload, SqliteClientError> {
+    execute_select_to_arrow_inner(conn, sql, params, batch_size, schema_hints, false)
+}
+
+/// Execute a query and stream its results into a named-only `VTBARROW` shared-memory region,
+/// failing before allocating an anonymous fallback region.
+pub(crate) fn execute_select_to_arrow_named(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    params: &BoundParams,
+    batch_size: usize,
+    schema_hints: Option<&[(String, DataType)]>,
+) -> Result<ArrowResultPayload, SqliteClientError> {
+    execute_select_to_arrow_inner(conn, sql, params, batch_size, schema_hints, true)
+}
+
+fn execute_select_to_arrow_inner(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    params: &BoundParams,
+    batch_size: usize,
+    schema_hints: Option<&[(String, DataType)]>,
+    named_only: bool,
+) -> Result<ArrowResultPayload, SqliteClientError> {
     let mut stmt = conn
         .prepare(sql)
         .map_err(SqliteClientError::from_rusqlite)?;
@@ -550,9 +573,8 @@ pub fn execute_select_to_arrow(
         })
     };
 
-    let build_res: Result<(SchemaRef, Vec<RecordBatch>), SqliteClientError> = (|| {
+    let build_res: Result<ArrowResultPayload, SqliteClientError> = (|| {
         let mut rows = stmt.raw_query();
-        let mut batches = Vec::new();
         let mut current_batch_len = 0;
 
         let (schema, mut builders) = if let Some(row) =
@@ -589,8 +611,17 @@ pub fn execute_select_to_arrow(
             (schema, Vec::new())
         };
 
+        let shm_name = next_shm_name("/vtb_sqlite", '_');
+        let mut writer = if named_only {
+            ShmArrowBatchWriter::create_named(&shm_name, 64 * 1024, schema.as_ref())
+        } else {
+            ShmArrowBatchWriter::create(&shm_name, 64 * 1024, schema.as_ref())
+        }
+        .map_err(SqliteClientError::ShmArrow)?;
+
         if current_batch_len >= target_batch_size && current_batch_len > 0 {
-            batches.push(flush_batch(&schema, &mut builders)?);
+            let batch = flush_batch(&schema, &mut builders)?;
+            writer.write(&batch).map_err(SqliteClientError::ShmArrow)?;
             current_batch_len = 0;
         }
 
@@ -602,41 +633,32 @@ pub fn execute_select_to_arrow(
             current_batch_len += 1;
 
             if current_batch_len >= target_batch_size {
-                batches.push(flush_batch(&schema, &mut builders)?);
+                let batch = flush_batch(&schema, &mut builders)?;
+                writer.write(&batch).map_err(SqliteClientError::ShmArrow)?;
                 current_batch_len = 0;
             }
         }
 
         if current_batch_len > 0 {
-            batches.push(flush_batch(&schema, &mut builders)?);
-        } else if batches.is_empty() {
-            batches.push(RecordBatch::new_empty(Arc::clone(&schema)));
+            let batch = flush_batch(&schema, &mut builders)?;
+            writer.write(&batch).map_err(SqliteClientError::ShmArrow)?;
+        } else if writer.batch_count() == 0 {
+            let empty = RecordBatch::new_empty(Arc::clone(&schema));
+            writer.write(&empty).map_err(SqliteClientError::ShmArrow)?;
         }
 
-        Ok((schema, batches))
+        let (shm_name, byte_len, row_count, region) = writer
+            .finish_unregistered()
+            .map_err(SqliteClientError::ShmArrow)?;
+        Ok(ArrowResultPayload::Shm {
+            shm_name,
+            byte_len,
+            row_count,
+            region,
+        })
     })();
     stmt.clear_bindings();
-    let (schema, batches) = build_res?;
-
-    let shm_name = next_shm_name("/vtb_sqlite", '_');
-    match write_batches_to_shm_ipc(&shm_name, &schema, &batches, 0)
-        .map_err(SqliteClientError::ShmArrow)?
-    {
-        ArrowIpcDelivery::Shm {
-            shm_name,
-            byte_len,
-            row_count,
-            region,
-        } => Ok(ArrowResultPayload::Shm {
-            shm_name,
-            byte_len,
-            row_count,
-            region,
-        }),
-        ArrowIpcDelivery::Inline { .. } => {
-            unreachable!("inline_threshold == 0 always delivers Shm")
-        }
-    }
+    build_res
 }
 
 fn format_date_days(days: i32, buf: &mut String) {

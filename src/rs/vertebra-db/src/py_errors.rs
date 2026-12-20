@@ -332,22 +332,6 @@ impl SqlStateCategory {
             Self::Database => &types.database,
         }
     }
-
-    /// Canonical Python exception class name for structured broker DBRPC error responses.
-    #[must_use]
-    pub const fn class_name(self) -> &'static str {
-        match self {
-            Self::SerializationFailure => "SerializationFailure",
-            Self::QueryCancelled => "QueryCancelledError",
-            Self::NotSupported => "NotSupportedError",
-            Self::ConnectionFailure => "ConnectionFailure",
-            Self::Data => "DataError",
-            Self::Integrity => "IntegrityError",
-            Self::Programming => "ProgrammingError",
-            Self::Operational => "OperationalError",
-            Self::Database => "DatabaseError",
-        }
-    }
 }
 
 /// Classify a 5-character SQLSTATE code into a canonical [`SqlStateCategory`].

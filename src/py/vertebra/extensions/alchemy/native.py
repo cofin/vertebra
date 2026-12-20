@@ -3,6 +3,7 @@
 import copy
 import inspect
 import logging
+import threading
 from collections.abc import Callable, Iterable, MutableMapping, Sequence
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast, get_args, get_origin
 
@@ -417,21 +418,26 @@ def _make_type_alias(
 
 def _make_session_provider(cfg: AlchemyConfig) -> Provider:
     """Create a request-scoped session provider using ADR-011 teardown and cached sessionmaker."""
-    cached_maker: Any = None
-    cached_source: Any = None
+    cached: tuple[Any, Any] | None = None
+    maker_lock = threading.Lock()
 
     def _get_session_maker() -> Any:
-        nonlocal cached_maker, cached_source
+        nonlocal cached
         current = cfg.session_maker
-        if current is not None:
-            if current is not cached_source:
-                cached_maker = current
-                cached_source = current
-            return cached_maker
-        if cached_maker is None or cached_source is not None:
-            cached_maker = cfg.create_session_maker()
-            cached_source = cfg.session_maker
-        return cached_maker
+        snapshot = cached
+        if snapshot is not None and snapshot[0] is current:
+            return snapshot[1]
+        with maker_lock:
+            current = cfg.session_maker
+            snapshot = cached
+            if snapshot is not None and snapshot[0] is current:
+                return snapshot[1]
+            if current is not None:
+                cached = (current, current)
+                return current
+            maker = cfg.create_session_maker()
+            cached = (cfg.session_maker, maker)
+            return maker
 
     if isinstance(cfg, AsyncAlchemyConfig):
 

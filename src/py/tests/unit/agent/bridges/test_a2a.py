@@ -8,6 +8,7 @@ import pytest
 from a2a.types import a2a_pb2 as proto
 from google.protobuf.json_format import MessageToDict, ParseDict
 
+import vertebra.agent.bridges.a2a as a2a_bridge_mod
 from tests.unit._wire import StubRequester, WireRequest, WireResponse, WireServer
 from vertebra.agent.a2a.config import A2AConfig
 from vertebra.agent.a2a.models import (
@@ -535,9 +536,7 @@ async def test_a2a_to_tools_blocks_private_endpoints_by_default_and_supports_acl
 async def test_a2a_to_tools_sets_http_client_address_policy_public_by_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """a2a_to_tools constructs AsyncHttpClient with address_policy='public' by default and 'any' when opted in."""
-    import vertebra.agent.bridges.a2a as a2a_bridge_mod
-
+    """a2a_to_tools constructs AsyncHttpClient with address_policy='public' by default and 'private' when opted in."""
     captured_kwargs: list[dict[str, Any]] = []
 
     class _FakeResp:
@@ -579,5 +578,5 @@ async def test_a2a_to_tools_sets_http_client_address_policy_public_by_default(
 
     assert captured_kwargs == [
         {"follow_redirects": False, "address_policy": "public"},
-        {"follow_redirects": False, "address_policy": "any"},
+        {"follow_redirects": False, "address_policy": "private"},
     ]

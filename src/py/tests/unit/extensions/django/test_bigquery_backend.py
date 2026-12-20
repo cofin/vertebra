@@ -166,7 +166,7 @@ def test_bigquery_wrapper_config_mapping_and_broker(monkeypatch: pytest.MonkeyPa
             return _RecordingCursor()
 
     monkeypatch.setattr(
-        "vertebra.extensions.django.db.backends.bigquery.base.SyncDBAPIConnection",
+        "vertebra.extensions.django.db.backends.SyncDBAPIConnection",
         _FakeSyncDBAPIConnection,
     )
     conn = wrapper.get_new_connection(params)

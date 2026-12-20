@@ -7,7 +7,7 @@ import inspect
 import random
 import uuid
 from collections.abc import Mapping
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from typing import TYPE_CHECKING, Any, Final
 from zoneinfo import ZoneInfo
 
@@ -53,6 +53,23 @@ class CronExpression(msgspec.Struct, frozen=True, kw_only=True, cache_hash=True)
             return _parse_cron_expression(raw)
         return cls._parse_uncached(raw)
 
+    def matches(self, dt: datetime, tz_name: str = "UTC") -> bool:
+        """Evaluate if the provided datetime matches this cron expression in the target timezone."""
+        if not dt.tzinfo:
+            localized = dt.replace(tzinfo=UTC)
+        elif tz_name == "UTC":
+            localized = dt if dt.tzinfo is UTC else dt.astimezone(UTC)
+        else:
+            localized = dt.astimezone(_get_zoneinfo(tz_name))
+        dow = localized.isoweekday() % 7
+        return (
+            localized.minute in self.minutes
+            and localized.hour in self.hours
+            and localized.day in self.days_of_month
+            and localized.month in self.months
+            and dow in self.days_of_week
+        )
+
     @classmethod
     def _parse_uncached(cls, raw: str) -> "CronExpression":
         """Parse a stripped 5-field cron expression or alias without cache lookup."""
@@ -74,21 +91,6 @@ class CronExpression(msgspec.Struct, frozen=True, kw_only=True, cache_hash=True)
             days_of_month=dom,
             months=mon,
             days_of_week=dow,
-        )
-
-    def matches(self, dt: datetime, tz_name: str = "UTC") -> bool:
-        """Evaluate if the provided datetime matches this cron expression in the target timezone."""
-        instant = dt if dt.tzinfo else dt.replace(tzinfo=UTC)
-        localized = (
-            instant if tz_name == "UTC" and instant.tzinfo is UTC else instant.astimezone(_get_zoneinfo(tz_name))
-        )
-        dow = localized.isoweekday() % 7
-        return (
-            localized.minute in self.minutes
-            and localized.hour in self.hours
-            and localized.day in self.days_of_month
-            and localized.month in self.months
-            and dow in self.days_of_week
         )
 
     @staticmethod
@@ -365,9 +367,9 @@ class CronScheduler:
         for sched in self._schedules.values():
             if sched.interval_seconds is not None and sched.interval_seconds < interval:
                 interval = sched.interval_seconds
-        for tdef in self._queue_service.registered_tasks.values():
-            if tdef.interval_seconds is not None and tdef.interval_seconds < interval:
-                interval = tdef.interval_seconds
+        task_interval = self._queue_service._min_task_interval_seconds
+        if task_interval is not None and task_interval < interval:
+            interval = task_interval
         return max(0.001, interval)
 
     async def run(
@@ -445,7 +447,9 @@ class _RegisteredSchedule(msgspec.Struct, frozen=True, kw_only=True):
 
 
 @functools.lru_cache(maxsize=128)
-def _get_zoneinfo(tz_name: str) -> ZoneInfo:
+def _get_zoneinfo(tz_name: str) -> tzinfo:
+    if tz_name == "UTC":
+        return UTC
     return ZoneInfo(tz_name)
 
 

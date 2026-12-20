@@ -177,7 +177,7 @@ class OIDCProxy(OAuthProxy):
                     allow_insecure_localhost=self._oidc_config.allow_insecure_localhost,
                     dns_resolver=self._dns_resolver,
                     enforce_os_dns=self._uses_native_client,
-                    native_public_client=self._native_public_client,
+                    native_public_client=False,
                     label=f"OIDC {label}",
                 )
 

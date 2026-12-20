@@ -359,11 +359,7 @@ impl SyncPostgresPool {
         timeout: Option<&Bound<'_, PyAny>>,
         list_names: bool,
     ) -> PyResult<Py<PyAny>> {
-        let builder = if list_names {
-            crate::cursor::rows_builder_with_options(json_decode_mode, true)?
-        } else {
-            crate::cursor::rows_builder(json_decode_mode)?
-        };
+        let builder = crate::cursor::rows_builder_with_options(json_decode_mode, list_names)?;
         crate::cursor::run_single_call(
             py,
             crate::cursor::CursorSource::Pool(Arc::clone(self.pool())),
@@ -456,8 +452,8 @@ impl SyncPostgresPool {
 
     /// Hydrate the result into instances of the requested msgspec struct.
     #[pyo3(
-        signature = (sql, params, schema_type, *, parameter_oids = None, json_decode_mode = Some("decode"), timeout = None),
-        text_signature = "($self, sql, params, schema_type, *, parameter_oids=None, json_decode_mode='decode', timeout=None)"
+        signature = (sql, params, schema_type, *, parameter_oids = None, json_decode_mode = Some("decode"), timeout = None, return_raw_on_mismatch = false),
+        text_signature = "($self, sql, params, schema_type, *, parameter_oids=None, json_decode_mode='decode', timeout=None, return_raw_on_mismatch=False)"
     )]
     pub fn fetch_structs(
         &self,
@@ -468,6 +464,7 @@ impl SyncPostgresPool {
         parameter_oids: Option<&Bound<'_, PyAny>>,
         json_decode_mode: Option<&str>,
         timeout: Option<&Bound<'_, PyAny>>,
+        return_raw_on_mismatch: bool,
     ) -> PyResult<Py<PyAny>> {
         crate::cursor::run_single_call(
             py,
@@ -477,7 +474,7 @@ impl SyncPostgresPool {
             params,
             parameter_oids,
             timeout,
-            crate::cursor::struct_builder(schema_type, json_decode_mode)?,
+            crate::cursor::struct_builder(schema_type, json_decode_mode, return_raw_on_mismatch)?,
         )
     }
 
@@ -897,11 +894,7 @@ impl AsyncPostgresPool {
         timeout: Option<&Bound<'py, PyAny>>,
         list_names: bool,
     ) -> PyResult<Py<PyAny>> {
-        let builder = if list_names {
-            crate::cursor::rows_builder_with_options(json_decode_mode, true)?
-        } else {
-            crate::cursor::rows_builder(json_decode_mode)?
-        };
+        let builder = crate::cursor::rows_builder_with_options(json_decode_mode, list_names)?;
         crate::cursor::spawn_pool_single_call(
             py,
             Arc::clone(self.pool()),
@@ -994,8 +987,8 @@ impl AsyncPostgresPool {
 
     /// Hydrate the result into instances of the requested msgspec struct.
     #[pyo3(
-        signature = (sql, params, schema_type, *, parameter_oids = None, json_decode_mode = Some("decode"), timeout = None),
-        text_signature = "($self, sql, params, schema_type, *, parameter_oids=None, json_decode_mode='decode', timeout=None)"
+        signature = (sql, params, schema_type, *, parameter_oids = None, json_decode_mode = Some("decode"), timeout = None, return_raw_on_mismatch = false),
+        text_signature = "($self, sql, params, schema_type, *, parameter_oids=None, json_decode_mode='decode', timeout=None, return_raw_on_mismatch=False)"
     )]
     pub fn fetch_structs<'py>(
         &self,
@@ -1006,6 +999,7 @@ impl AsyncPostgresPool {
         parameter_oids: Option<&Bound<'py, PyAny>>,
         json_decode_mode: Option<&str>,
         timeout: Option<&Bound<'py, PyAny>>,
+        return_raw_on_mismatch: bool,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
         crate::cursor::spawn_single_call(
             py,
@@ -1015,7 +1009,7 @@ impl AsyncPostgresPool {
             params,
             parameter_oids,
             timeout,
-            crate::cursor::struct_builder(schema_type, json_decode_mode)?,
+            crate::cursor::struct_builder(schema_type, json_decode_mode, return_raw_on_mismatch)?,
         )
     }
 

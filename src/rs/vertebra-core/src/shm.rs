@@ -120,6 +120,44 @@ pub enum ShmError {
     MapFailed,
 }
 
+impl ShmError {
+    /// Return `true` when shared-memory creation or mapping failed due to OS
+    /// permission or sandbox restrictions (`EPERM`, `EACCES`, `EROFS`, or
+    /// `ENOSYS` on Unix; `ERROR_ACCESS_DENIED` on Windows).
+    #[must_use]
+    pub fn is_permission_error(&self) -> bool {
+        let Self::Sys(io_err) = self else {
+            return false;
+        };
+        if matches!(
+            io_err.kind(),
+            io::ErrorKind::PermissionDenied
+                | io::ErrorKind::ReadOnlyFilesystem
+                | io::ErrorKind::Unsupported
+        ) {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            matches!(
+                io_err.raw_os_error(),
+                Some(libc::EPERM | libc::EACCES | libc::EROFS | libc::ENOSYS)
+            )
+        }
+        #[cfg(windows)]
+        {
+            matches!(
+                io_err.raw_os_error(),
+                Some(code) if code == windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32
+            )
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            false
+        }
+    }
+}
+
 /// Represents a mapped shared memory region.
 #[derive(Debug)]
 pub struct ShmRegion {
@@ -248,10 +286,12 @@ impl ShmRegion {
         Err(ShmError::InvalidSize)
     }
 
-    /// Create an anonymous process-local memory region mapped into the current process without
+    /// Create an anonymous memory region mapped into the current process without
     /// touching `/dev/shm` or POSIX `shm_open`.
     ///
-    /// On Unix this allocates page-aligned anonymous memory via `MAP_PRIVATE | MAP_ANONYMOUS`.
+    /// On Unix this allocates page-aligned anonymous memory via `MAP_SHARED | MAP_ANONYMOUS`
+    /// so writes and atomics remain shared across `fork()`, without allocating a file descriptor
+    /// or named-segment ownership trailer.
     /// On Windows it delegates to `create_windows_region` (anonymous pagefile-backed section).
     pub fn create_in_process(size: usize) -> Result<Self, ShmError> {
         if size == 0 {
@@ -260,14 +300,14 @@ impl ShmRegion {
         let size = align_to_page(size)?;
         #[cfg(unix)]
         {
-            // SAFETY: Anonymous private mapping takes `fd = -1` and `offset = 0`; the result is
+            // SAFETY: Anonymous shared mapping takes `fd = -1` and `offset = 0`; the result is
             // checked against `MAP_FAILED` and `NonNull::new` before constructing `ShmRegion`.
             let ptr = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
                     size,
                     libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    libc::MAP_SHARED | libc::MAP_ANONYMOUS,
                     -1,
                     0,
                 )
@@ -706,5 +746,76 @@ mod in_process_tests {
             (capsule.drop_fn)(ctx);
         }
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn shm_error_is_permission_error_classifies_os_codes() {
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::ReadOnlyFilesystem,
+            io::ErrorKind::Unsupported,
+        ] {
+            assert!(ShmError::Sys(io::Error::new(kind, "denied")).is_permission_error());
+        }
+        #[cfg(unix)]
+        {
+            for code in [libc::EPERM, libc::EACCES, libc::EROFS, libc::ENOSYS] {
+                assert!(ShmError::Sys(io::Error::from_raw_os_error(code)).is_permission_error());
+            }
+            for code in [libc::EIO, libc::ENOENT, libc::ENOMEM] {
+                assert!(
+                    !ShmError::Sys(io::Error::from_raw_os_error(code)).is_permission_error(),
+                    "unexpected permission match for errno {code}"
+                );
+            }
+        }
+        #[cfg(windows)]
+        {
+            let access_denied = windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32;
+            assert!(
+                ShmError::Sys(io::Error::from_raw_os_error(access_denied)).is_permission_error()
+            );
+        }
+        assert!(!ShmError::InvalidSize.is_permission_error());
+        assert!(!ShmError::MapFailed.is_permission_error());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_in_process_is_shared_across_fork() {
+        let region = ShmRegion::create_in_process(64).expect("create in-process region");
+        assert!(region.owner_pid().is_none());
+        let word_ptr = region.as_ptr().cast::<AtomicU64>();
+        // SAFETY: `region` is page-aligned and at least 64 bytes, so `word_ptr` is aligned and valid.
+        let word = unsafe { &*word_ptr };
+        word.store(1, Ordering::SeqCst);
+
+        // SAFETY: The child performs only an atomic store and async-signal-safe `_exit(0)`
+        // without allocating, unwinding, or acquiring any mutex inherited from other threads.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed: {}", io::Error::last_os_error());
+        if pid == 0 {
+            word.store(0xCAFE_BABE_DEAD_BEEF, Ordering::Release);
+            // SAFETY: Terminate the forked child immediately without running destructors.
+            unsafe { libc::_exit(0) };
+        }
+
+        let mut status = 0;
+        loop {
+            // SAFETY: `pid` is the live child returned by `fork` and `status` is valid writable storage.
+            let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+            if rc == pid {
+                break;
+            }
+            let err = io::Error::last_os_error();
+            assert_eq!(
+                err.raw_os_error(),
+                Some(libc::EINTR),
+                "waitpid failed: {err}"
+            );
+        }
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 0);
+        assert_eq!(word.load(Ordering::Acquire), 0xCAFE_BABE_DEAD_BEEF);
     }
 }

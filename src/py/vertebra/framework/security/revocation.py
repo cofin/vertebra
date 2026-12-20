@@ -73,7 +73,15 @@ class MemoryAccessTokenRevocationStore:
         clock: Callable[[], datetime] | None = None,
         max_entries: int | None = None,
     ) -> None:
-        """Initialize an empty in-memory revocation store."""
+        """Initialize an empty in-memory revocation store.
+
+        Args:
+            clock: Callable returning timezone-aware UTC ``datetime``; defaults to ``datetime.now(UTC)``.
+            max_entries: Optional upper bound on retained live revocations.
+
+        Raises:
+            ImproperConfigurationError: When ``max_entries`` is non-positive.
+        """
         if max_entries is not None and (type(max_entries) is not int or max_entries < 1):
             msg = "MemoryAccessTokenRevocationStore.max_entries must be a positive integer"
             raise ImproperConfigurationError(msg)
@@ -90,7 +98,17 @@ class MemoryAccessTokenRevocationStore:
         subject: str,
         expires_at: datetime | None = None,
     ) -> None:
-        """Record ``jti`` as revoked for ``subject`` until ``expires_at`` (or indefinitely when None)."""
+        """Record ``jti`` as revoked for ``subject`` until ``expires_at`` (or indefinitely when None).
+
+        Args:
+            jti: Unique access-token identifier (``jti`` claim).
+            subject: Subject identifier (``sub`` claim) bound to the token.
+            expires_at: Optional timezone-aware expiration timestamp matching the token's ``exp``.
+
+        Raises:
+            ValueError: When ``jti`` or ``subject`` is blank or ``expires_at`` is naive.
+            RuntimeError: When ``max_entries`` is configured and full after pruning expired entries.
+        """
         if not _is_strict_text(jti) or not _is_strict_text(subject):
             msg = "Both jti and subject must be non-empty strings without control characters"
             raise ValueError(msg)
@@ -248,7 +266,15 @@ class SQLSpecAccessTokenRevocationStore(KVAccessTokenRevocationStore):
         default_ttl: timedelta | None = timedelta(hours=1),
         clock: Callable[[], datetime] | None = None,
     ) -> None:
-        """Initialize a SQLSpec-backed revocation store."""
+        """Initialize a SQLSpec-backed revocation store.
+
+        Args:
+            config: Sync or async SQLSpec configuration object.
+            table_name: Database table storing revocation entries.
+            key_prefix: Keyspace prefix for hashed ``(subject, jti)`` keys.
+            default_ttl: Fallback TTL applied when ``revoke`` omits ``expires_at``.
+            clock: Callable returning timezone-aware UTC ``datetime``.
+        """
         backing_store: TableBackedStoreProtocol = _resolve_sqlspec_store(config, table_name=table_name)
         super().__init__(
             backing_store,

@@ -27,42 +27,6 @@ const BRIDGE_SHARDS: usize = 8;
 const BRIDGE_SHARD_MASK: usize = BRIDGE_SHARDS - 1;
 pub(super) const DEFAULT_BRIDGE_MAX_INFLIGHT: usize = 65_536;
 
-#[inline]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal helper builds InProcessRequest directly from PendingRequest fields without intermediate wrapper"
-)]
-fn build_inprocess_request(
-    method_tag: u8,
-    http_version_tag: u8,
-    handler_id: u64,
-    correlation_id: u64,
-    flags: u32,
-    path_and_query: http::uri::PathAndQuery,
-    headers_mp: Bytes,
-    body: Bytes,
-    path_params: Bytes,
-    peer_addr: Option<std::net::SocketAddr>,
-    custom_method: Bytes,
-) -> InProcessRequest {
-    let mut inproc_req = InProcessRequest::from_path_and_query(
-        method_tag,
-        http_version_tag,
-        handler_id,
-        correlation_id,
-        path_and_query,
-        headers_mp,
-        body,
-        path_params,
-    )
-    .with_peer_addr(peer_addr);
-    if method_tag == METHOD_TAG_CUSTOM {
-        inproc_req = inproc_req.with_custom_method(custom_method);
-    }
-    inproc_req.node.request_flags = node_request_flags(flags);
-    inproc_req
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingProbe {
     Open,
@@ -262,19 +226,21 @@ impl BridgeCorrelation {
             self.register_pending(req.reply)?
         };
 
-        let inproc_req = build_inprocess_request(
+        let mut inproc_req = InProcessRequest::from_path_and_query(
             req.method_tag,
             req.http_version_tag,
             req.handler_id,
             correlation_id,
-            req.flags,
             req.path_and_query,
             req.headers_mp,
             req.body,
             req.path_params,
-            req.peer_addr,
-            req.custom_method,
-        );
+        )
+        .with_peer_addr(req.peer_addr);
+        if req.method_tag == METHOD_TAG_CUSTOM {
+            inproc_req = inproc_req.with_custom_method(req.custom_method);
+        }
+        inproc_req.node.request_flags = node_request_flags(req.flags);
 
         if let Err(e) = bridge.submit_inprocess_batch(vec![inproc_req]) {
             error!(error = %e, "in-process single request submit failed");
@@ -311,9 +277,9 @@ impl BridgeCorrelation {
     }
 
     /// Complete a batch of `BridgeResponse` items directly from `BatchResponseSink`.
-    pub fn complete_bridge_batch(&self, responses: Vec<BridgeResponse>) {
+    pub fn complete_bridge_batch(&self, mut responses: Vec<BridgeResponse>) {
         self.complete_many_inner(
-            responses,
+            &mut responses,
             |r| r.request_id,
             |r| PendingResponse {
                 status: r.status,
@@ -324,8 +290,9 @@ impl BridgeCorrelation {
         );
     }
 
-    /// Complete a batch of responses grouped by shard, releasing each shard lock before `oneshot::send`.
-    pub fn complete_many(&self, responses: Vec<(u64, PendingResponse)>) {
+    /// Complete a batch of responses grouped by shard, draining `responses` while preserving
+    /// its allocation and releasing each shard lock before `oneshot::send`.
+    pub fn complete_many(&self, responses: &mut Vec<(u64, PendingResponse)>) {
         self.complete_many_inner(responses, |r| r.0, |r| r.1);
     }
 
@@ -364,8 +331,12 @@ impl BridgeCorrelation {
     }
 
     #[inline]
-    fn complete_many_inner<T, FId, FResp>(&self, responses: Vec<T>, get_id: FId, into_resp: FResp)
-    where
+    fn complete_many_inner<T, FId, FResp>(
+        &self,
+        responses: &mut Vec<T>,
+        get_id: FId,
+        into_resp: FResp,
+    ) where
         FId: Fn(&T) -> u64,
         FResp: Fn(T) -> PendingResponse,
     {
@@ -373,9 +344,10 @@ impl BridgeCorrelation {
             return;
         }
         if responses.len() == 1 {
-            let item = responses.into_iter().next().unwrap();
-            let raw_id = get_id(&item);
-            let _ = self.complete(raw_id, into_resp(item));
+            if let Some(item) = responses.pop() {
+                let raw_id = get_id(&item);
+                let _ = self.complete(raw_id, into_resp(item));
+            }
             return;
         }
 
@@ -390,7 +362,7 @@ impl BridgeCorrelation {
             self.drain_shard_bucket(
                 first_shard,
                 responses
-                    .into_iter()
+                    .drain(..)
                     .map(|item| (CorrelationId::from_raw(get_id(&item)), into_resp(item))),
                 &mut ready,
             );
@@ -399,7 +371,7 @@ impl BridgeCorrelation {
 
         let mut buckets: [Vec<(CorrelationId, PendingResponse)>; BRIDGE_SHARDS] =
             std::array::from_fn(|_| Vec::new());
-        for item in responses {
+        for item in responses.drain(..) {
             let cid = CorrelationId::from_raw(get_id(&item));
             buckets[cid.shard() & BRIDGE_SHARD_MASK].push((cid, into_resp(item)));
         }
@@ -545,19 +517,22 @@ pub(super) fn dispatch_bridge_vec(
             }
         };
 
-        inproc_reqs.push(build_inprocess_request(
+        let mut inproc_req = InProcessRequest::from_path_and_query(
             req.method_tag,
             req.http_version_tag,
             req.handler_id,
             correlation_id,
-            req.flags,
             req.path_and_query,
             req.headers_mp,
             req.body,
             req.path_params,
-            req.peer_addr,
-            req.custom_method,
-        ));
+        )
+        .with_peer_addr(req.peer_addr);
+        if req.method_tag == METHOD_TAG_CUSTOM {
+            inproc_req = inproc_req.with_custom_method(req.custom_method);
+        }
+        inproc_req.node.request_flags = node_request_flags(req.flags);
+        inproc_reqs.push(inproc_req);
     }
 
     drop(current_guard);
@@ -785,7 +760,7 @@ pub(super) mod tests {
         }
         assert_eq!(rejected_503, 8);
 
-        let resps = ok_ids
+        let mut resps = ok_ids
             .into_iter()
             .map(|id| {
                 (
@@ -799,7 +774,7 @@ pub(super) mod tests {
                 )
             })
             .collect();
-        corr.complete_many(resps);
+        corr.complete_many(&mut resps);
         assert_eq!(corr.in_flight(), 0);
     }
 
@@ -843,7 +818,7 @@ pub(super) mod tests {
                 stream_rx: None,
             },
         ));
-        corr.complete_many(single_batch);
+        corr.complete_many(&mut single_batch);
         assert_eq!(corr.in_flight(), 0);
         for mut rx in rxs_s0 {
             assert_eq!(rx.try_recv().unwrap().body.as_ref(), b"s0");
@@ -870,7 +845,7 @@ pub(super) mod tests {
             ));
             mixed_rxs.push((shard_idx, rx));
         }
-        corr.complete_many(mixed_batch);
+        corr.complete_many(&mut mixed_batch);
         assert_eq!(corr.in_flight(), 0);
         for (s, mut rx) in mixed_rxs {
             let resp = rx.try_recv().unwrap();

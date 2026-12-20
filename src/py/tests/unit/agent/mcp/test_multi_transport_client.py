@@ -1,6 +1,8 @@
 """Unit tests for multi-transport MCPClient, CallToolResult, InMemory, Stdio, StreamableHTTP, and MultiServer transports."""
 
 import asyncio
+import inspect
+import logging
 import sys
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
@@ -32,6 +34,7 @@ from vertebra.agent.mcp.transports import (
     StdioServerConfig,
     parse_mcp_servers_config,
 )
+from vertebra.agent.mcp.transports._mixin import MAX_SERVER_REQUEST_TASKS
 from vertebra.utils.concurrency import MemoryReceiveStream, MemorySendStream, TaskGroup, create_memory_channel
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -1363,13 +1366,20 @@ async def test_multi_server_transport_paginates_with_cursor_and_fans_out_concurr
         {"mcpServers": {"alpha": _PagedTransport("t", 35), "beta": _PagedTransport("t", 30)}}
     )
     async with transport:
-        page1 = await transport.list_tools()
+        full = await transport.list_tools()
+        assert len(full["tools"]) == 65
+        assert "nextCursor" not in full
+
+        entered = 0
+        both_entered.clear()
+        page1 = await transport.list_tools(page_size=50)
         assert len(page1["tools"]) == 50
         assert "nextCursor" in page1
 
         entered = 0
         both_entered.clear()
-        page2 = await transport.list_tools(cursor=page1["nextCursor"])
+        page2 = await transport.list_tools(cursor=page1["nextCursor"], page_size=50)
+        assert entered == 0
         assert len(page2["tools"]) == 15
         assert "nextCursor" not in page2
 
@@ -1382,3 +1392,137 @@ async def test_multi_server_transport_paginates_with_cursor_and_fans_out_concurr
         both_entered.clear()
         with pytest.raises(MCPClientError):
             await transport.list_tools(cursor="not-a-valid-cursor!!!")
+        assert entered == 0
+
+
+async def test_in_memory_transport_caps_server_requests_and_ignores_post_close_enqueue(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """InMemoryMCPTransport caps concurrent relay callbacks, closes dropped coroutines, and ignores post-close enqueue."""
+    server = MCPServer("mem-cap")
+    seen: list[dict[str, Any]] = []
+    transport = InMemoryMCPTransport(server, on_notification=seen.append)
+    gate = asyncio.Event()
+
+    async def _hold() -> None:
+        await asyncio.wait_for(gate.wait(), timeout=5.0)
+
+    try:
+        with caplog.at_level(logging.WARNING, logger="vertebra.agent.mcp.transports.memory"):
+            for _ in range(MAX_SERVER_REQUEST_TASKS):
+                transport._spawn_relay_callback(_hold())
+            assert len(transport._relay_callback_tasks) == MAX_SERVER_REQUEST_TASKS
+
+            overflow = _hold()
+            transport._spawn_relay_callback(overflow)
+            assert inspect.getcoroutinestate(overflow) == inspect.CORO_CLOSED
+            assert len(transport._relay_callback_tasks) == MAX_SERVER_REQUEST_TASKS
+            assert "server-request limit reached" in caplog.text
+    finally:
+        gate.set()
+        await asyncio.wait_for(transport.aclose(), timeout=5.0)
+
+    transport._notifications.enqueue({"jsonrpc": "2.0", "method": "notifications/message", "params": {}})
+    assert transport._notifications._task is None
+    assert transport._notifications._queue.empty()
+    assert seen == []
+
+    after_close = _hold()
+    transport._spawn_relay_callback(after_close)
+    assert inspect.getcoroutinestate(after_close) == inspect.CORO_CLOSED
+
+
+async def test_multi_server_pagination_isolation_lru_cap_and_close_race(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MultiServerMCPTransport isolates concurrent paginators, keeps snapshots on unpaginated calls, caps LRU, and skips closed writes."""
+    child = InMemoryMCPTransport(MCPServer("paginated"))
+    current_names = ["a0", "a1", "a2"]
+    fetch_count = 0
+    gate_fetch = False
+    fetch_started = asyncio.Event()
+    release_fetch = asyncio.Event()
+
+    async def _fake_list_tools(cursor: str | None = None, **_kwargs: Any) -> dict[str, Any]:
+        nonlocal fetch_count
+        _ = cursor
+        fetch_count += 1
+        if gate_fetch:
+            fetch_started.set()
+            await asyncio.wait_for(release_fetch.wait(), timeout=5.0)
+        return {"tools": [{"name": name, "inputSchema": {"type": "object"}} for name in current_names]}
+
+    monkeypatch.setattr(child, "list_tools", _fake_list_tools)
+    transport = MultiServerMCPTransport({"mcpServers": {"srv": child}})
+    async with transport:
+        page_a1 = await transport.list_tools(page_size=2)
+        assert [item["name"] for item in page_a1["tools"]] == ["srv_a0", "srv_a1"]
+        cursor_a = page_a1["nextCursor"]
+        plain_offset = cursor_a.split(".", 1)[1]
+
+        current_names = ["b0", "b1", "b2"]
+        page_b1 = await transport.list_tools(page_size=2)
+        assert [item["name"] for item in page_b1["tools"]] == ["srv_b0", "srv_b1"]
+        cursor_b = page_b1["nextCursor"]
+        assert cursor_a != cursor_b
+
+        unpaginated = await transport.list_tools()
+        assert [item["name"] for item in unpaginated["tools"]] == ["srv_b0", "srv_b1", "srv_b2"]
+
+        before_resume = fetch_count
+        with pytest.raises(MCPClientError):
+            await transport.list_tools(cursor=plain_offset)
+        assert fetch_count == before_resume
+
+        page_a2 = await transport.list_tools(cursor=cursor_a, page_size=2)
+        page_b2 = await transport.list_tools(cursor=cursor_b, page_size=2)
+        assert fetch_count == before_resume
+        assert [item["name"] for item in page_a2["tools"]] == ["srv_a2"]
+        assert [item["name"] for item in page_b2["tools"]] == ["srv_b2"]
+        assert not transport._page_snapshots
+
+        tokens: list[str] = []
+        for _ in range(35):
+            page = await transport.list_tools(page_size=1)
+            tokens.append(page["nextCursor"].split(".", 1)[0])
+        assert len(transport._page_snapshots) == 32
+        assert list(transport._page_snapshots.keys()) == [("tools", token) for token in tokens[3:]]
+
+        gate_fetch = True
+        in_flight = asyncio.create_task(transport.list_tools(page_size=1))
+        try:
+            await asyncio.wait_for(fetch_started.wait(), timeout=5.0)
+            await asyncio.wait_for(transport.aclose(), timeout=5.0)
+            release_fetch.set()
+            await asyncio.wait_for(in_flight, timeout=5.0)
+        finally:
+            release_fetch.set()
+            if not in_flight.done():
+                in_flight.cancel()
+            await asyncio.gather(in_flight, return_exceptions=True)
+        assert not transport._page_snapshots
+
+
+@pytest.mark.parametrize(
+    "bad_cursor",
+    ["offset:1", "1", "deadbeef.0", "0123456789abcdef.!!!", "ZZZZZZZZZZZZZZZZ.0"],
+)
+async def test_multi_server_pagination_rejects_malformed_cursor_without_fetching(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_cursor: str,
+) -> None:
+    """Malformed or plain-offset cursors raise MCPClientError before invoking child list_tools."""
+    child = InMemoryMCPTransport(MCPServer("bad-cursor"))
+    calls = 0
+
+    async def _fail_list_tools(cursor: str | None = None, **_kwargs: Any) -> dict[str, Any]:
+        nonlocal calls
+        _ = cursor
+        calls += 1
+        return {"tools": []}
+
+    monkeypatch.setattr(child, "list_tools", _fail_list_tools)
+    async with MultiServerMCPTransport({"mcpServers": {"srv": child}}) as transport:
+        with pytest.raises(MCPClientError):
+            await transport.list_tools(cursor=bad_cursor)
+    assert calls == 0

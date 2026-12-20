@@ -1,21 +1,26 @@
-"""Shared MCP client transport method mixin and pagination helpers."""
+"""Shared MCP client transport method mixin and notification worker helpers."""
 
-from collections.abc import Awaitable, Callable, Mapping
-from typing import Any
+import asyncio
+import logging
+from collections.abc import Mapping
+from typing import Any, Final
 
 from vertebra.agent.mcp.client.models import (
-    _MAX_PAGINATION_PAGES,
     MAX_OUTPUT_SCHEMA_CHARS,
-    MCPClientError,
+    _dispatch_client_notification,
+    _Observer,
     sanitize_tools_list_result,
 )
 from vertebra.agent.mcp.models import MCP_LOG_LEVELS
 
 __all__ = (
+    "MAX_SERVER_REQUEST_TASKS",
     "_MCPTransportMethodsMixin",
-    "collect_paginated_items",
+    "_NotificationQueue",
     "validate_mcp_log_level",
 )
+
+MAX_SERVER_REQUEST_TASKS: Final = 64
 
 
 def validate_mcp_log_level(level: str) -> None:
@@ -25,58 +30,82 @@ def validate_mcp_log_level(level: str) -> None:
         raise ValueError(msg)
 
 
-async def collect_paginated_items(
-    lister: Callable[[str | None], Awaitable[dict[str, Any]]],
-    field: str,
-    *,
-    max_pages: int = _MAX_PAGINATION_PAGES,
-    cycle_error: str = "Cyclic pagination cursor detected",
-    limit_error: str | None = None,
-) -> list[Any]:
-    """Exhaust cursor-paginated MCP catalog pages into a single list."""
-    collected: list[Any] = []
-    cursor: str | None = None
-    seen_cursors: set[str] = set()
-    for _ in range(max_pages):
-        page = await lister(cursor)
-        items = page.get(field)
-        if isinstance(items, list):
-            collected.extend(items)
-        next_cursor = page.get("nextCursor")
-        if not isinstance(next_cursor, str) or not next_cursor:
-            return collected
-        if next_cursor in seen_cursors:
-            raise MCPClientError(cycle_error)
-        seen_cursors.add(next_cursor)
-        cursor = next_cursor
-    raise MCPClientError(limit_error or f"Pagination exceeded maximum of {max_pages} pages")
+class _NotificationQueue:
+    """Bounded FIFO queue and lazy background worker for MCP client notification callbacks."""
+
+    __slots__ = (
+        "_closed",
+        "_label",
+        "_log_handler",
+        "_logger",
+        "_on_notification",
+        "_progress_handler",
+        "_queue",
+        "_task",
+    )
+
+    def __init__(
+        self,
+        *,
+        maxsize: int,
+        label: str,
+        logger: logging.Logger,
+        log_handler: _Observer | None,
+        progress_handler: _Observer | None,
+        on_notification: _Observer | None,
+    ) -> None:
+        self._queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=maxsize)
+        self._label = label
+        self._logger = logger
+        self._log_handler = log_handler
+        self._progress_handler = progress_handler
+        self._on_notification = on_notification
+        self._task: asyncio.Task[None] | None = None
+        self._closed = False
+
+    def enqueue(self, frame: dict[str, Any]) -> None:
+        """Enqueue ``frame`` for ordered callback delivery unless closed or unsubscribed."""
+        if self._closed:
+            return
+        if self._log_handler is None and self._progress_handler is None and self._on_notification is None:
+            return
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._run())
+        try:
+            self._queue.put_nowait(frame)
+        except asyncio.QueueFull:
+            self._logger.warning(
+                "%s notification queue full; dropping notification %s",
+                self._label,
+                frame.get("method"),
+            )
+
+    def close_and_take_task(self) -> asyncio.Task[None] | None:
+        """Mark the queue closed so no new worker spawns and return the active task, if any."""
+        self._closed = True
+        task, self._task = self._task, None
+        return task
+
+    async def _run(self) -> None:
+        while not self._closed:
+            frame = await self._queue.get()
+            try:
+                await _dispatch_client_notification(
+                    frame,
+                    log_handler=self._log_handler,
+                    progress_handler=self._progress_handler,
+                    on_notification=self._on_notification,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self._logger.warning("%s notification callback failed", self._label, exc_info=True)
 
 
 class _MCPTransportMethodsMixin:
     """Shared typed MCP RPC methods implemented over a transport's ``_transport_rpc`` hook."""
 
     __slots__ = ()
-
-    async def _transport_rpc(
-        self,
-        method: str,
-        params: dict[str, Any],
-        *,
-        enable_progress: bool = False,
-    ) -> dict[str, Any]:
-        raise NotImplementedError
-
-    def _default_include_output_schema(self) -> bool | None:
-        return None
-
-    def _max_output_schema_chars_limit(self) -> int:
-        return MAX_OUTPUT_SCHEMA_CHARS
-
-    def _prepare_tool_call_meta(self, _meta: dict[str, Any] | None) -> dict[str, Any] | None:
-        return dict(_meta) if _meta else None
-
-    async def _after_subscribe_resource(self) -> None:
-        return None
 
     async def list_tools(
         self,
@@ -154,3 +183,24 @@ class _MCPTransportMethodsMixin:
         """Set the minimum MCP log severity emitted by the connected server via ``logging/setLevel``."""
         validate_mcp_log_level(level)
         return await self._transport_rpc("logging/setLevel", {"level": level})
+
+    async def _transport_rpc(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        enable_progress: bool = False,
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def _default_include_output_schema(self) -> bool | None:
+        return None
+
+    def _max_output_schema_chars_limit(self) -> int:
+        return MAX_OUTPUT_SCHEMA_CHARS
+
+    def _prepare_tool_call_meta(self, _meta: dict[str, Any] | None) -> dict[str, Any] | None:
+        return dict(_meta) if _meta else None
+
+    async def _after_subscribe_resource(self) -> None:
+        return None

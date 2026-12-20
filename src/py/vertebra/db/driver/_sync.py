@@ -2,7 +2,7 @@
 
 from collections.abc import Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Self, cast
+from typing import TYPE_CHECKING, Any, Self
 
 from vertebra._vertebra import NotFoundError
 from vertebra.db.arrow import (
@@ -12,7 +12,6 @@ from vertebra.db.arrow import (
 from vertebra.db.driver._common import (
     BaseDatabaseConfig,
     CommonDriverMixin,
-    is_msgspec_struct_type,
     prepare_tabular_insert,
 )
 from vertebra.utils.schema import to_value_type
@@ -147,13 +146,6 @@ class SyncDatabaseDriver[ConfigT: BaseDatabaseConfig](CommonDriverMixin[ConfigT]
         **kwargs: Any,
     ) -> list[Any]:
         """Execute a `SELECT` query and hydrate rows into dictionaries or `schema_type` instances."""
-        if is_msgspec_struct_type(schema_type):
-            fetch_structs = getattr(self, "fetch_structs", None)
-            if callable(fetch_structs):
-                try:
-                    return cast("list[Any]", fetch_structs(sql, parameters, schema_type, **kwargs))
-                except (TypeError, AttributeError):
-                    pass
         rows, cols = self.execute_with_description(sql, parameters, **kwargs)
         return self.hydrate_rows(rows, cols, schema_type)
 

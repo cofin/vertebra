@@ -2364,3 +2364,35 @@ async def test_proxy_end_to_end_eperm_inline_fallback(
     finally:
         await settle(mode, provider.close())
         await settle(mode, cfg.close_pool())
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_proxy_driver_rejects_acquire_lease_and_begin_after_close(mode: Literal["sync", "async"]) -> None:
+    """Closed ProxySyncDriver and ProxyAsyncDriver reject acquire_lease() and begin()."""
+    cfg: Any = make_sync_items_config() if mode == "sync" else await make_async_items_config()
+    provider: Any = SQLSpecSyncProvider(cfg) if mode == "sync" else SQLSpecAsyncProvider(cfg)
+    proxy: Any = ProxySyncDriver(provider) if mode == "sync" else ProxyAsyncDriver(provider)
+    try:
+        await settle(mode, proxy.close())
+        with pytest.raises(SQLSpecImproperConfigurationError):
+            await settle(mode, proxy.acquire_lease())
+        with pytest.raises(SQLSpecImproperConfigurationError):
+            await settle(mode, proxy.begin())
+    finally:
+        await settle(mode, provider.close())
+        await settle(mode, cfg.close_pool())
+
+
+def test_proxy_projection_normalizes_mixed_tuple_and_list_rows() -> None:
+    """_Projection converts list rows even when the first row is already a tuple."""
+    resp = BrokerRPCResponse(
+        request_id=1,
+        ok=True,
+        columns=["id", "name"],
+        rows=cast("Any", [(1, "alpha"), [2, "beta"], (3, "gamma")]),
+        rowcount=3,
+    )
+    rows, cols = _TUPLE_ROWS.inline(resp)
+    assert cols == ["id", "name"]
+    assert rows == [(1, "alpha"), (2, "beta"), (3, "gamma")]
+    assert all(type(row) is tuple for row in rows)

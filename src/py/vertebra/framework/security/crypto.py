@@ -233,7 +233,17 @@ class AESGCMSecretProtector:
         *,
         entropy: Callable[[int], bytes] = os.urandom,
     ) -> None:
-        """Initialize an AES-256-GCM protector with cached per-version ciphers."""
+        """Initialize an AES-256-GCM protector with an active key and optional retained decryption keys.
+
+        Args:
+            active_key: Key used for new encryptions and decryption of matching versions.
+            retained_keys: Previously active keys retained solely for decryption during rotation.
+            entropy: Cryptographic random byte generator producing 12-byte GCM nonces.
+
+        Raises:
+            ImproperConfigurationError: On duplicate ``key_version`` values.
+            MissingDependencyError: When ``cryptography`` is not installed.
+        """
         entries = (active_key, *retained_keys)
         seen_versions: set[str] = set()
         for entry in entries:
@@ -259,7 +269,18 @@ class AESGCMSecretProtector:
         return tuple(self._ciphers)
 
     def protect(self, secret: bytes, *, associated_data: bytes) -> ProtectedSecret:
-        """Encrypt ``secret`` with AES-256-GCM using a fresh 12-byte nonce and ``associated_data``."""
+        """Encrypt ``secret`` with AES-256-GCM using a fresh 12-byte nonce and ``associated_data``.
+
+        Args:
+            secret: Plaintext secret bytes to protect.
+            associated_data: Non-secret binding context authenticated with the ciphertext.
+
+        Returns:
+            A ``ProtectedSecret`` carrying ``active_key_version``, nonce, and authenticated ciphertext.
+
+        Raises:
+            ValueError: When the configured entropy source does not return a 12-byte nonce.
+        """
         nonce = self._entropy(_AES_GCM_NONCE_BYTES)
         if type(nonce) is not bytes or len(nonce) != _AES_GCM_NONCE_BYTES:
             msg = f"AESGCMSecretProtector entropy must return {_AES_GCM_NONCE_BYTES} bytes"
@@ -272,7 +293,19 @@ class AESGCMSecretProtector:
         )
 
     def unprotect(self, protected: ProtectedSecret, *, associated_data: bytes) -> bytes:
-        """Decrypt and authenticate ``protected`` across the active and retained key ring."""
+        """Decrypt and authenticate ``protected`` across the active and retained key ring.
+
+        Args:
+            protected: Envelope previously produced by ``protect``.
+            associated_data: Exact associated data passed during protection.
+
+        Returns:
+            Authenticated plaintext bytes.
+
+        Raises:
+            ValueError: When ``protected.key_version`` is unknown or the nonce length is invalid.
+            cryptography.exceptions.InvalidTag: When authentication fails due to tampering or wrong AAD.
+        """
         cipher = self._ciphers.get(protected.key_version)
         if cipher is None:
             msg = f"Unknown secret protector key version: {protected.key_version!r}"

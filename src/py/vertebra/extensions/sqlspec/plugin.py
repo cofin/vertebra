@@ -106,9 +106,6 @@ class _BaseProxyConfig:
         """Return configured DSN."""
         return str(getattr(self.config, "dsn", self._DEFAULT_DSN))
 
-    def _litestar_key(self, key: str, default: str) -> str:
-        return str(self.extension_config.get("litestar", {}).get(key, getattr(self.config, key, default)))
-
     @property
     def session_key(self) -> str:
         """Return configured session key."""
@@ -155,13 +152,6 @@ class _BaseProxyConfig:
         """Delegate connection provision to the wrapped configuration."""
         fn = getattr(self.config, "provide_connection", None)
         return fn(*args, **kwargs) if callable(fn) else None
-
-    def _delegate_or_super(self, method: str, use_super: bool, *args: Any, **kwargs: Any) -> Any:
-        if not use_super:
-            fn = getattr(self.config, method, None)
-            if callable(fn):
-                return fn(*args, **kwargs)
-        return getattr(super(), method)(*args, **kwargs)
 
     def provide_replica_session(
         self,
@@ -241,6 +231,16 @@ class _BaseProxyConfig:
     def __getattr__(self, name: str) -> Any:
         """Forward attribute lookups to the underlying configuration instance."""
         return getattr(self.config, name)
+
+    def _litestar_key(self, key: str, default: str) -> str:
+        return str(self.extension_config.get("litestar", {}).get(key, getattr(self.config, key, default)))
+
+    def _delegate_or_super(self, method: str, use_super: bool, *args: Any, **kwargs: Any) -> Any:
+        if not use_super:
+            fn = getattr(self.config, method, None)
+            if callable(fn):
+                return fn(*args, **kwargs)
+        return getattr(super(), method)(*args, **kwargs)
 
     @classmethod
     def _deep_merge_dicts(cls, base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:

@@ -1,6 +1,7 @@
 """Caller-scoped continuation grants for MCP multi-round-trip requests."""
 
 import base64
+import copy
 import dataclasses
 import functools
 import hashlib
@@ -263,12 +264,6 @@ class CacheMRTRStore:
         self._relative_prefix = resolve_relative_key_prefix(self._store, key_prefix, owns_store=False)
         self._clock = clock
 
-    async def _call_store(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
-        fn = getattr(self._store, method_name)
-        if not inspect.iscoroutinefunction(fn) and getattr(self._store, "scheme", None) not in ("memory", "shm", None):
-            return await run_sync(functools.partial(fn, *args, **kwargs))
-        return await maybe_await(fn(*args, **kwargs))
-
     async def issue(self, identifier: str, record: MCPContinuationRecord, ttl_seconds: float) -> bool:
         """Insert a continuation record only if absent with the requested TTL."""
         record_key = f"{self._relative_prefix}{identifier}"
@@ -282,7 +277,11 @@ class CacheMRTRStore:
         if raw is None:
             return None
         record = decode_json(raw, type=MCPContinuationRecord)
-        return record if record.expires_at > self._clock() else None
+        if record.expires_at <= self._clock():
+            return None
+        if await self._call_store("get", f"{record_key}:consumed") is not None:
+            return None
+        return record
 
     async def consume(self, identifier: str) -> MCPContinuationRecord | None:
         """Atomically remove and return an unexpired continuation record, or None."""
@@ -306,6 +305,12 @@ class CacheMRTRStore:
             return None
         await self._call_store("delete", record_key)
         return record
+
+    async def _call_store(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
+        fn = getattr(self._store, method_name)
+        if not inspect.iscoroutinefunction(fn) and getattr(self._store, "scheme", None) not in ("memory", "shm", None):
+            return await run_sync(functools.partial(fn, *args, **kwargs))
+        return await maybe_await(fn(*args, **kwargs))
 
 
 def normalize_elicit_schema(
@@ -822,7 +827,7 @@ class MRTRManager:
         record = MCPContinuationRecord(
             digest=_request_digest(method, params, context),
             expires_at=now + self._ttl_seconds,
-            input_required=requested,
+            input_required=_clone_input_required(requested),
         )
         return identifier, record, now
 
@@ -859,17 +864,21 @@ class MRTRManager:
         if not isinstance(incoming, dict):
             raise _invalid("MCP inputResponses must be an object")
         requested = record.input_required
-        received = dict(requested.received_responses)
+        received: dict[str, dict[str, Any]] = _clone_value(requested.received_responses)
         missing: dict[str, MCPInputRequest] = {}
         for name, request in requested.input_requests.items():
             check_request(request, capabilities)
             if name in incoming:
                 received[name] = check_response(request, incoming[name])
             else:
-                missing[name] = request
+                missing[name] = MCPInputRequest(
+                    method=request.method,
+                    params=None if request.params is None else _clone_value(request.params),
+                )
+        cloned_state = None if requested.state is None else _clone_value(requested.state)
         if missing:
-            return MCPInputRequired(input_requests=missing, state=requested.state, received_responses=received)
-        return MCPStepContinuation(state=requested.state, input_responses=received)
+            return MCPInputRequired(input_requests=missing, state=cloned_state, received_responses=received)
+        return MCPStepContinuation(state=cloned_state, input_responses=received)
 
     def _storage_key(self, identifier: str) -> str:
         return f"{self._key_prefix}{identifier}"
@@ -988,6 +997,36 @@ def _missing_capability(capability: str, settings: dict[str, Any] | None = None)
             message=f"MCP client did not declare {capability} capability",
             data={"requiredCapabilities": {capability: settings or {}}},
         )
+    )
+
+
+_SCALAR_CLONE_TYPES = (str, int, float, bool, bytes, type(None))
+
+
+def _clone_value(value: Any) -> Any:
+    val_type = type(value)
+    if val_type in _SCALAR_CLONE_TYPES:
+        return value
+    if val_type is dict:
+        return {key: _clone_value(item) for key, item in value.items()}
+    if val_type is list:
+        return [_clone_value(item) for item in value]
+    if val_type is tuple:
+        return tuple(_clone_value(item) for item in value)
+    return copy.deepcopy(value)
+
+
+def _clone_input_required(requested: MCPInputRequired) -> MCPInputRequired:
+    return MCPInputRequired(
+        input_requests={
+            name: MCPInputRequest(
+                method=request.method,
+                params=None if request.params is None else _clone_value(request.params),
+            )
+            for name, request in requested.input_requests.items()
+        },
+        state=None if requested.state is None else _clone_value(requested.state),
+        received_responses=_clone_value(requested.received_responses),
     )
 
 

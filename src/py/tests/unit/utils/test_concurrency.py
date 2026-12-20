@@ -947,15 +947,28 @@ async def test_conftest_shared_runner_survives_parametrized_module_fixture_teard
 async def test_async_loop_sharded_resource_single_flight_and_error_recovery() -> None:
     """Concurrent cold-start get() calls invoke the async factory once and recover cleanly after errors."""
     calls = 0
+    started = asyncio.Event()
+    release = asyncio.Event()
 
     async def _factory() -> object:
         nonlocal calls
         calls += 1
-        await asyncio.sleep(0)
+        started.set()
+        await asyncio.wait_for(release.wait(), timeout=5.0)
         return object()
 
     resource: AsyncLoopShardedResource[object] = AsyncLoopShardedResource(_factory)
-    results = await asyncio.gather(*(resource.get() for _ in range(16)))
+    tasks = [asyncio.create_task(resource.get()) for _ in range(16)]
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=5.0)
+    finally:
+        release.set()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
     assert calls == 1
     assert all(item is results[0] for item in results)
     assert resource.shard_count == 1
@@ -965,7 +978,6 @@ async def test_async_loop_sharded_resource_single_flight_and_error_recovery() ->
     async def _flaky_factory() -> str:
         nonlocal attempts
         attempts += 1
-        await asyncio.sleep(0)
         if attempts == 1:
             msg = "transient cold-start failure"
             raise RuntimeError(msg)

@@ -1,6 +1,9 @@
 """CLI smoke tests."""
 
 import importlib
+import os
+import stat
+import subprocess
 import sys
 import types
 from typing import TYPE_CHECKING, Any
@@ -11,6 +14,8 @@ from click.testing import CliRunner
 
 from vertebra import Vertebra
 from vertebra.cli import _build_cli, cli
+from vertebra.cli.launch import write_text_atomic
+from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -784,8 +789,6 @@ def test_lazy_cli_startup_avoids_unrelated_subcommands_and_user_app(
     forbidden_modules: tuple[str, ...],
 ) -> None:
     """Verify fresh Python subprocess CLI invocations load subcommands lazily and skip user app.py."""
-    import subprocess
-
     (tmp_path / "app.py").write_text("raise RuntimeError('user app must not be imported')\n", encoding="utf-8")
     probe = (
         "import json, sys\n"
@@ -801,11 +804,24 @@ def test_lazy_cli_startup_avoids_unrelated_subcommands_and_user_app(
         text=True,
         check=True,
     )
-    import json
-
-    payload = json.loads(proc.stdout.splitlines()[-1])
+    payload = decode_json(proc.stdout.splitlines()[-1])
     assert payload["exit_code"] == 0, proc.stdout + proc.stderr
     loaded = set(payload["loaded"])
     assert "app" not in loaded
     for forbidden in forbidden_modules:
         assert forbidden not in loaded, f"Unexpected eager import of {forbidden!r} for {argv!r}"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits are not enforced on Windows")
+@pytest.mark.parametrize("mode", [0o600, 0o644, 0o750])
+def test_write_text_atomic_preserves_existing_file_mode(tmp_path: "Path", mode: int) -> None:
+    """Verify write_text_atomic keeps existing target permission bits and leaves no temp files."""
+    target = tmp_path / "config.txt"
+    target.write_text("initial", encoding="utf-8")
+    target.chmod(mode)
+
+    write_text_atomic(target, "updated")
+
+    assert target.read_text(encoding="utf-8") == "updated"
+    assert stat.S_IMODE(target.stat().st_mode) == mode
+    assert list(tmp_path.glob(".config.txt.*.tmp")) == []

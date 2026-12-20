@@ -191,7 +191,6 @@ class _BigQueryConfigMixin(_AdapterLifecycleMixin):
         )
         if self._user_connection_hook is not None:
             self.driver_features["on_connection_create"] = self._user_connection_hook
-            self._init_cached_feature_flags()
 
     @property
     def project_id(self) -> str | None:

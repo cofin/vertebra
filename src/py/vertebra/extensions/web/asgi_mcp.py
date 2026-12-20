@@ -29,11 +29,9 @@ def mount_asgi_mcp_routes(
     """Discover MCP decorators on ``app`` routes and mount ``AsgiMCPApp`` onto Starlette/FastAPI."""
     if required_module is not None:
         ensure_module(required_module, package=required_package or required_module)
-    resolved_config = config or MCPConfig(webmcp=webmcp_config)
-    resolved_webmcp = webmcp_config or (
-        resolved_config.webmcp if isinstance(resolved_config.webmcp, WebMCPConfig) else None
-    )
-    resolved_registry = registry if isinstance(registry, ToolRegistry) else ToolRegistry()
+    resolved_config = config if config is not None else MCPConfig(webmcp=webmcp_config)
+    resolved_webmcp = webmcp_config if webmcp_config is not None else resolved_config.webmcp
+    resolved_registry = registry if registry is not None else ToolRegistry()
     resolved_registry.discover_app_routes(app)
 
     resolved_skills = SkillCatalog.coerce(skills)

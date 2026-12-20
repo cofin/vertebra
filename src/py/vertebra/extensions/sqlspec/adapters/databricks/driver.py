@@ -48,10 +48,6 @@ class DatabricksSyncDriver(_DatabricksDriverMixin, BaseSyncDriver):
 
     _data_dictionary_cls = DatabricksSyncDataDictionary
 
-    def _cache_hit_owner(self) -> type[BaseSyncDriver]:
-        """Return `DatabricksSyncDriver` because it overrides `resolve_last_inserted_id`."""
-        return DatabricksSyncDriver
-
     def begin(self) -> None:
         """Begin a Databricks transaction, mapping stateless REST `NotSupportedError` to `DialectNotSupportedError`."""
         try:
@@ -62,6 +58,10 @@ class DatabricksSyncDriver(_DatabricksDriverMixin, BaseSyncDriver):
                 raise mapped from exc
             raise
 
+    def _cache_hit_owner(self) -> type[BaseSyncDriver]:
+        """Return `DatabricksSyncDriver` because it overrides `resolve_last_inserted_id`."""
+        return DatabricksSyncDriver
+
 
 class DatabricksAsyncDriver(_DatabricksDriverMixin, BaseAsyncDriver):
     """Asynchronous Databricks SQL SQLSpec driver backed by Vertebra `AsyncDatabricksDriver`."""
@@ -69,10 +69,6 @@ class DatabricksAsyncDriver(_DatabricksDriverMixin, BaseAsyncDriver):
     __slots__ = ()
 
     _data_dictionary_cls = DatabricksAsyncDataDictionary
-
-    def _cache_hit_owner(self) -> type[BaseAsyncDriver]:
-        """Return `DatabricksAsyncDriver` because it overrides `resolve_last_inserted_id`."""
-        return DatabricksAsyncDriver
 
     async def begin(self) -> None:
         """Begin a Databricks transaction asynchronously, mapping `NotSupportedError` to `DialectNotSupportedError`."""
@@ -83,3 +79,7 @@ class DatabricksAsyncDriver(_DatabricksDriverMixin, BaseAsyncDriver):
             if mapped is not None:
                 raise mapped from exc
             raise
+
+    def _cache_hit_owner(self) -> type[BaseAsyncDriver]:
+        """Return `DatabricksAsyncDriver` because it overrides `resolve_last_inserted_id`."""
+        return DatabricksAsyncDriver

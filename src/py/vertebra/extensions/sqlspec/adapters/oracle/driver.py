@@ -50,6 +50,7 @@ class _OracleDriverMixin:
     __slots__ = ()
 
     dialect: Any = "oracle"
+    _cache_hit_supports_list_names: ClassVar[bool] = True
     _enable_raw_select_executor: ClassVar[bool] = True
     _execution_parameter_style: ClassVar[ParameterStyle | None] = ParameterStyle.NAMED_COLON
 
@@ -448,15 +449,20 @@ class OracleSyncDriver(_OracleDriverMixin, BaseSyncDriver):
         """Return `OracleSyncDriver` because it overrides `with_cursor` for `checkout_cursor()`."""
         return OracleSyncDriver
 
-    def _cached_fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+    def _cached_fetch_rows(
+        self, sql: str, params: Any = (), *, list_names: bool = False
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
         """Run a cached row-returning statement on one checked-out cursor and return `(rows, names)`."""
         with self.connection.checkout_cursor() as cursor:
             cursor.execute(sql, params)
             self._record_out_binds(cursor)
             description = cursor.description
             if description is None:
-                return [], ()
-            return cursor.fetchall(), tuple(column[0] for column in description)
+                return [], [] if list_names else ()
+            names: tuple[str, ...] | list[str] = (
+                [column[0] for column in description] if list_names else tuple(column[0] for column in description)
+            )
+            return cursor.fetchall(), names
 
     def _cached_run_dml(self, sql: str, params: Any = ()) -> tuple[int, Any]:
         """Run a cached statement without rows on one checked-out cursor and return `(rowcount, lastrowid)`."""
@@ -746,15 +752,20 @@ class OracleAsyncDriver(_OracleDriverMixin, BaseAsyncDriver):
         """Return `OracleAsyncDriver` because it overrides `with_cursor` for async `checkout_cursor()`."""
         return OracleAsyncDriver
 
-    async def _cached_fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+    async def _cached_fetch_rows(
+        self, sql: str, params: Any = (), *, list_names: bool = False
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
         """Run a cached row-returning statement on one checked-out async cursor and return `(rows, names)`."""
         async with self.connection.checkout_cursor() as cursor:
             await cursor.execute(sql, params)
             self._record_out_binds(cursor)
             description = cursor.description
             if description is None:
-                return [], ()
-            return await cursor.fetchall(), tuple(column[0] for column in description)
+                return [], [] if list_names else ()
+            names: tuple[str, ...] | list[str] = (
+                [column[0] for column in description] if list_names else tuple(column[0] for column in description)
+            )
+            return await cursor.fetchall(), names
 
     async def _cached_run_dml(self, sql: str, params: Any = ()) -> tuple[int, Any]:
         """Run a cached statement without rows on one checked-out async cursor and return `(rowcount, lastrowid)`."""
@@ -782,20 +793,31 @@ def _oracle_cache_hit_callables(
     out_var = import_optional_attr("vertebra.db.adapters.oracle._native", "OracleOutBindVar", ())
     tracks_out_binds = hasattr(connection, "_last_out_binds")
 
-    def bind(native: Callable[..., Any], cursor: Callable[..., Any]) -> Callable[..., Any]:
-        def run(sql: str, params: Any = ()) -> Any:
-            if params:
-                values = params.values() if isinstance(params, Mapping) else params
-                for value in values:
-                    if isinstance(value, out_var):
-                        return cursor(sql, params)
-            if tracks_out_binds:
-                connection._last_out_binds = None
-            return native(sql, params)
+    native_fetch, native_dml = pair
+    cursor_fetch = driver._cached_fetch_rows
+    cursor_dml = driver._cached_run_dml
 
-        return run
+    def has_out_bind(params: Any) -> bool:
+        if not params:
+            return False
+        values = params.values() if isinstance(params, Mapping) else params
+        return any(isinstance(value, out_var) for value in values)
 
-    return bind(pair[0], driver._cached_fetch_rows), bind(pair[1], driver._cached_run_dml)
+    def run_fetch(sql: str, params: Any = (), *, list_names: bool = False) -> Any:
+        if has_out_bind(params):
+            return cursor_fetch(sql, params, list_names=True) if list_names else cursor_fetch(sql, params)
+        if tracks_out_binds:
+            connection._last_out_binds = None
+        return native_fetch(sql, params, list_names=True) if list_names else native_fetch(sql, params)
+
+    def run_dml(sql: str, params: Any = ()) -> Any:
+        if has_out_bind(params):
+            return cursor_dml(sql, params)
+        if tracks_out_binds:
+            connection._last_out_binds = None
+        return native_dml(sql, params)
+
+    return run_fetch, run_dml
 
 
 _SESSIONLESS_UNSUPPORTED_MSG = (

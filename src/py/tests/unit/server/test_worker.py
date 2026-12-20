@@ -26,6 +26,7 @@ from vertebra.framework.di import Provider
 from vertebra.framework.frontend.static import StaticFilesConfig, StaticFilesPlugin
 from vertebra.framework.middleware import CORSConfig, NextHandler
 from vertebra.framework.routing.router import get, handler_id
+from vertebra.framework.telemetry import TelemetryConfig, TelemetryPlugin
 from vertebra.server import responses, worker
 from vertebra.server import worker as server_worker_module
 from vertebra.server.dispatch.batch import (
@@ -37,8 +38,16 @@ from vertebra.server.dispatch.batch import (
 from vertebra.server.loops import _TASKZ_PROBE_TASK_NAME, EventLoopPool
 from vertebra.server.mounts.middleware import MiddlewareMountRunner
 from vertebra.server.mounts.spec import _AsgiMountRunner, _instantiate_mount_runners
-from vertebra.server.platform import ZPagesRegistry
-from vertebra.server.protocols.asgi.ws_bridge import OP_OPEN, OUT_TEXT, AsgiWebSocketRegistry, AsgiWebSocketRequest
+from vertebra.server.platform import ZPagesPlugin, ZPagesRegistry
+from vertebra.server.protocols.asgi.ws_bridge import (
+    OP_BINARY,
+    OP_CLOSE,
+    OP_OPEN,
+    OP_TEXT,
+    OUT_TEXT,
+    AsgiWebSocketRegistry,
+    AsgiWebSocketRequest,
+)
 from vertebra.server.responses import _JSON_CONTENT_TYPE_COMPACT
 from vertebra.server.worker import Worker, WorkerStartupError
 from vertebra.supervisor import _worker as worker_module
@@ -130,6 +139,9 @@ def test_worker_process_batch_single_root_asgi_dispatches_via_fastpath_wrapper(
 
         def __getitem__(self, _index: int) -> Request:
             return make_request(handler_id=0)
+
+        def has_reserved(self) -> bool:
+            return False
 
     app = _RootAsgiApp()
     captured_apps: list[Any] = []
@@ -545,7 +557,8 @@ def test_worker_process_batch_intercepts_zpages_before_single_root_fastpaths(
     """Verify Worker.run intercepts _ZPAGES_HANDLER_ID ahead of single_root_{asgi,rsgi,wsgi}."""
 
     class _FakeRequestBatch(list[Any]):
-        pass
+        def has_reserved(self) -> bool:
+            return any(req.handler_id in worker.runner._RESERVED_HANDLER_IDS for req in list.__iter__(self))
 
     driver_calls: list[str] = []
 
@@ -621,7 +634,8 @@ def test_worker_single_websocket_op_bypasses_single_root_fastpaths(
     """A WebSocket operation arrives alone in its batch and reaches the bridge, never a single-root driver."""
 
     class _FakeRequestBatch(list[Any]):
-        pass
+        def has_reserved(self) -> bool:
+            return any(req.handler_id in worker.runner._RESERVED_HANDLER_IDS for req in list.__iter__(self))
 
     async def asgi_mount(scope: dict[str, Any], _receive: Any, _send: Any) -> None:
         if scope["type"] == "lifespan":
@@ -1737,8 +1751,6 @@ def test_worker_observation_before_send_preserves_native_fastpaths(
     mode: str,
 ) -> None:
     """Observation-only plugins preserve drive_native_batch and batched submit_batch_raw while recording metrics/spans."""
-    from vertebra.framework.telemetry import TelemetryConfig, TelemetryPlugin
-    from vertebra.server.platform import ZPagesPlugin
 
     @get("/sync-json")
     def sync_json() -> dict[str, str]:
@@ -1787,12 +1799,14 @@ def test_worker_observation_before_send_preserves_native_fastpaths(
                 asyncio.run_coroutine_threadsafe(coro, loop_obj).result(timeout=5.0)
             return len(items)
 
+        raw_single_done = threading.Event()
+
+        def _record_raw_single(*args: Any) -> None:
+            raw_singles.append(args)
+            raw_single_done.set()
+
         monkeypatch.setattr(worker.runner, "submit_batch_raw", lambda items: raw_batches.append(list(items)))
-        monkeypatch.setattr(
-            worker.runner,
-            "submit_response_raw",
-            lambda *args: raw_singles.append(args),
-        )
+        monkeypatch.setattr(worker.runner, "submit_response_raw", _record_raw_single)
         monkeypatch.setattr(worker.runner, "submit_response", submitted_responses.append)
         monkeypatch.setattr(worker.runner, "drive_native_batch", fake_drive_native_batch)
 
@@ -1847,7 +1861,7 @@ def test_worker_observation_before_send_preserves_native_fastpaths(
             assert len(drive_native_calls) == 1
             assert raw_singles == []
         else:
-            runtime.loop_pool.schedule(asyncio.sleep(0.05)).result(timeout=5.0)
+            assert raw_single_done.wait(timeout=5.0)
             assert drive_native_calls == []
             assert len(raw_singles) == 1
             assert raw_singles[0][0] == 104
@@ -1855,8 +1869,6 @@ def test_worker_observation_before_send_preserves_native_fastpaths(
             assert b"traceparent" in raw_singles[0][3]
 
         if zpages_plugin is not None:
-            from vertebra.utils.serializers import decode_json
-
             rpcz_status, rpcz_raw = w.zpages.handle_zpage("/rpcz")
             assert rpcz_status == 200
             rpcz = decode_json(rpcz_raw)
@@ -1934,15 +1946,14 @@ def test_worker_single_root_fastpath_uses_batch_has_reserved_without_iterating(
 
 def test_worker_handle_websocket_request_only_materializes_headers_on_op_open() -> None:
     """Worker._handle_websocket_request calls req.headers.asgi_items() only for OP_OPEN frames."""
-    import struct
-
-    from vertebra.server.protocols.asgi.ws_bridge import OP_BINARY, OP_CLOSE, OP_OPEN, OP_TEXT
-
     captured_requests: list[Any] = []
+    all_handled = threading.Event()
 
     class _FakeBridge:
         async def handle(self, ws_req: Any) -> None:
             captured_requests.append(ws_req)
+            if len(captured_requests) == 4:
+                all_handled.set()
 
     class _SpyHeaders:
         def __init__(self, items: list[tuple[bytes, bytes]]) -> None:
@@ -1991,7 +2002,7 @@ def test_worker_handle_websocket_request_only_materializes_headers_on_op_open() 
             pool,
         )
 
-        pool.schedule(asyncio.sleep(0.05)).result(timeout=5.0)
+        assert all_handled.wait(timeout=5.0)
     finally:
         pool.stop()
 

@@ -1,15 +1,11 @@
 """Validation, loop-safe locking, audit events, and canonical encodings shared by auth modules."""
 
-import asyncio
 import base64
 import binascii
-import inspect
-import threading
 import uuid
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any, Final, TypeGuard
-from weakref import WeakKeyDictionary
 
 import msgspec
 
@@ -97,11 +93,6 @@ def decode_b64url(
     return decoded if encode_b64url(decoded) == value else None
 
 
-async def maybe_await(value: Any) -> Any:
-    """Await ``value`` if it is awaitable, otherwise return it directly."""
-    return await value if inspect.isawaitable(value) else value
-
-
 async def emit_auth_event(
     sink: SecurityEventSink | None,
     *,
@@ -126,19 +117,3 @@ async def emit_auth_event(
         correlation=FrozenDict.from_mapping(correlation) if correlation is not None else FrozenDict(),
     )
     await emit_security_event(sink, event)
-
-
-def get_loop_lock(
-    locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock],
-    guard: threading.Lock,
-) -> asyncio.Lock:
-    """Return an ``asyncio.Lock`` bound to the current running event loop."""
-    loop = asyncio.get_running_loop()
-    lock = locks.get(loop)
-    if lock is None:
-        with guard:
-            lock = locks.get(loop)
-            if lock is None:
-                lock = asyncio.Lock()
-                locks[loop] = lock
-    return lock

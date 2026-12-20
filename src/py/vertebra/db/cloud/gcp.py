@@ -44,24 +44,6 @@ __all__ = (
 _MAX_METADATA_EXCHANGE_BYTES: Final[int] = 1024 * 1024
 
 
-def _read_exact(sock: socket.socket, length: int, *, eof_message: str) -> bytes:
-    """Read exactly `length` bytes from a blocking socket, raising `ConnectionResetError` on early EOF."""
-    buf = bytearray()
-    while len(buf) < length:
-        chunk = sock.recv(length - len(buf))
-        if not chunk:
-            raise ConnectionResetError(eof_message)
-        buf.extend(chunk)
-    return bytes(buf)
-
-
-def _validate_metadata_exchange_length(body_len: int) -> None:
-    """Reject oversized AlloyDB MetadataExchangeResponse frames before allocating or reading."""
-    if body_len > _MAX_METADATA_EXCHANGE_BYTES:
-        msg = f"AlloyDB metadata exchange response length {body_len} exceeds {_MAX_METADATA_EXCHANGE_BYTES}-byte limit"
-        raise ValueError(msg)
-
-
 class AlloyDBAuthType(IntEnum):
     """Authentication mode for AlloyDB MetadataExchangeRequest on port 5433."""
 
@@ -753,3 +735,21 @@ class AsyncCloudSQLDialer(_BaseCloudSQLDialer):
     async def close(self) -> None:
         """Clear cached tokens and ephemeral certificates."""
         self._clear_cached_credentials()
+
+
+def _read_exact(sock: socket.socket, length: int, *, eof_message: str) -> bytes:
+    """Read exactly `length` bytes from a blocking socket, raising `ConnectionResetError` on early EOF."""
+    buf = bytearray()
+    while len(buf) < length:
+        chunk = sock.recv(length - len(buf))
+        if not chunk:
+            raise ConnectionResetError(eof_message)
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _validate_metadata_exchange_length(body_len: int) -> None:
+    """Reject oversized AlloyDB MetadataExchangeResponse frames before allocating or reading."""
+    if body_len > _MAX_METADATA_EXCHANGE_BYTES:
+        msg = f"AlloyDB metadata exchange response length {body_len} exceeds {_MAX_METADATA_EXCHANGE_BYTES}-byte limit"
+        raise ValueError(msg)

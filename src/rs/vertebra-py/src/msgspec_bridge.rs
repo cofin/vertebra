@@ -1775,6 +1775,8 @@ impl OwnedPtrs {
         n_pos: usize,
         kwnames_ptr: *mut ffi::PyObject,
     ) -> *mut ffi::PyObject {
+        // SAFETY: Caller guarantees valid `callable_ptr`, populated active slots, and valid
+        // optional `kwnames_ptr`.
         unsafe { self.args.invoke(callable_ptr, n_pos, kwnames_ptr) }
     }
 
@@ -1786,6 +1788,8 @@ impl OwnedPtrs {
         kwnames_ptr: *mut ffi::PyObject,
         plan: &ColumnPermutationPlan,
     ) -> *mut ffi::PyObject {
+        // SAFETY: Caller guarantees valid `callable_ptr`, populated active slots in `self.args`
+        // matching `plan`, and a valid `kwnames_ptr` for the `Keywords` branch.
         unsafe {
             match plan {
                 ColumnPermutationPlan::Identity(n) => {
@@ -2506,6 +2510,81 @@ fn can_use_pydantic_list_shortcut<'py>(
         return Ok(false);
     }
     Ok(true)
+}
+
+/// Reusable per-schema vectorcall hydrator for callers that decode column values directly
+/// without allocating intermediate `PyList<PyTuple>` rows.
+pub(crate) struct RowVectorcallHydrator<'py> {
+    schema_type: Bound<'py, PyAny>,
+    kwnames: Bound<'py, PyTuple>,
+    plan: ColumnPermutationPlan,
+    tuple_is_instance: Option<bool>,
+}
+
+impl<'py> RowVectorcallHydrator<'py> {
+    pub(crate) fn new(
+        py: Python<'py>,
+        schema_type: &Bound<'py, PyAny>,
+        columns: &Bound<'py, PyTuple>,
+    ) -> PyResult<Self> {
+        let dispatch_box = lookup_or_create_dispatch_box(py, schema_type)?;
+        let entry = &dispatch_box.get().entry;
+        let kwnames =
+            normalize_columns_tuple_with_entry(py, Some(columns.as_any()), schema_type, entry)?;
+        let plan = build_column_permutation_plan(py, entry, schema_type, &kwnames);
+        if matches!(plan, ColumnPermutationPlan::Keywords) {
+            validate_unique_kwnames(&kwnames)?;
+        }
+        Ok(Self {
+            schema_type: schema_type.clone(),
+            kwnames,
+            plan,
+            tuple_is_instance: None,
+        })
+    }
+
+    pub(crate) fn hydrate_row(
+        &mut self,
+        py: Python<'py>,
+        col_count: usize,
+        mut read_col: impl FnMut(usize) -> PyResult<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let as_tuple = match self.tuple_is_instance {
+            Some(flag) => flag,
+            None => {
+                let flag = PyTuple::empty(py).is_instance(&self.schema_type)?;
+                self.tuple_is_instance = Some(flag);
+                flag
+            }
+        };
+        if as_tuple {
+            let mut items = Vec::with_capacity(col_count);
+            for idx in 0..col_count {
+                items.push(read_col(idx)?);
+            }
+            return Ok(PyTuple::new(py, items)?.into_any());
+        }
+        let mut owned = OwnedPtrs::with_capacity(col_count);
+        for idx in 0..col_count {
+            owned.set(idx, read_col(idx)?.into_ptr());
+        }
+        let kw_len = self.kwnames.len();
+        // SAFETY: `py` witnesses the attached thread state, `self.schema_type` and `self.kwnames`
+        // are live borrowed references, and all `0..col_count` slots of `owned` hold valid owned
+        // `PyObject*` references kept alive across the vectorcall.
+        let res = unsafe {
+            if kw_len > 0 && kw_len == col_count {
+                owned.invoke_with_plan(self.schema_type.as_ptr(), self.kwnames.as_ptr(), &self.plan)
+            } else {
+                owned.invoke(self.schema_type.as_ptr(), col_count, ptr::null_mut())
+            }
+        };
+        let checked = check_vectorcall_ptr(py, res);
+        drop(owned);
+        let ptr = checked?;
+        // SAFETY: `check_vectorcall_ptr` returns a non-null freshly owned `PyObject*`.
+        Ok(unsafe { Bound::from_owned_ptr(py, ptr) })
+    }
 }
 
 /// Hydrate a sequence of database rows (`list`/`tuple` of `dict`, `tuple`, `Record`, or ORM objects) into `list[schema_type]`.
@@ -6413,6 +6492,9 @@ class OrmItem:
                 for (i, obj) in objs.iter().enumerate() {
                     pos_args.set(i, obj.as_ptr());
                 }
+                // SAFETY: `py` is attached, `collect_fn` and all `count` borrowed pointers in
+                // `pos_args` remain live across `invoke`, and `check_vectorcall_ptr` returns a
+                // non-null owned `PyObject*`.
                 let pos_res = unsafe {
                     Bound::from_owned_ptr(
                         py,
@@ -6432,6 +6514,9 @@ class OrmItem:
                 for (i, obj) in objs.iter().enumerate() {
                     kw_args.set(i, obj.as_ptr());
                 }
+                // SAFETY: `py` is attached, `collect_fn`, `kwnames`, and all `count` borrowed
+                // pointers in `kw_args` remain live across `invoke`, and `check_vectorcall_ptr`
+                // returns a non-null owned `PyObject*`.
                 let kw_res = unsafe {
                     Bound::from_owned_ptr(
                         py,
@@ -6456,13 +6541,20 @@ class OrmItem:
                 // Verify OwnedPtrs cleanly decrefs all owned references on error.
                 let baseline_refcnts: Vec<isize> = objs
                     .iter()
-                    .map(|o| unsafe { ffi::Py_REFCNT(o.as_ptr()) })
+                    .map(|o| {
+                        // SAFETY: `py` is attached and `o` is a live `PyObject*`.
+                        unsafe { ffi::Py_REFCNT(o.as_ptr()) }
+                    })
                     .collect();
                 {
                     let mut owned = OwnedPtrs::with_capacity(count);
                     for (i, obj) in objs.iter().enumerate() {
+                        // SAFETY: `py` is attached and `obj` is a live `PyObject*`; `owned` takes
+                        // ownership of the new reference and decrefs it on drop.
                         owned.set(i, unsafe { ffi::Py_NewRef(obj.as_ptr()) });
                     }
+                    // SAFETY: `py` is attached, `fail_fn` and `kwnames` are live, and all `count`
+                    // slots of `owned` hold valid owned references.
                     let err = unsafe {
                         check_vectorcall_ptr(
                             py,
@@ -6474,7 +6566,10 @@ class OrmItem:
                 }
                 let after_refcnts: Vec<isize> = objs
                     .iter()
-                    .map(|o| unsafe { ffi::Py_REFCNT(o.as_ptr()) })
+                    .map(|o| {
+                        // SAFETY: `py` is attached and `o` is a live `PyObject*`.
+                        unsafe { ffi::Py_REFCNT(o.as_ptr()) }
+                    })
                     .collect();
                 assert_eq!(after_refcnts, baseline_refcnts);
             }

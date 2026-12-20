@@ -3,6 +3,7 @@
 import asyncio
 import dataclasses
 import datetime
+import sqlite3
 from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Any
@@ -66,6 +67,8 @@ from vertebra.agent.mcp.skills_binding import SkillsBinding
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.agent.runtime import AgentRuntime, ModelDelta, TurnRequest
 from vertebra.cache import AsyncCacheStore
+from vertebra.extensions.sqlspec import SQLSpecPlugin
+from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteSyncConfig, SQLiteSyncDriver
 from vertebra.framework import Vertebra
 from vertebra.framework.di import (
     Dependency,
@@ -1588,11 +1591,6 @@ async def test_mcp_tool_is_error_and_output_schema_mismatch_rollback_sqlspec_ses
     tmp_path: Path,
 ) -> None:
     """ToolCallOutput(isError=True) and outputSchema mismatch set response_status=500 inside DIContext and roll back SQLSpec."""
-    import sqlite3
-
-    from vertebra.extensions.sqlspec import SQLSpecPlugin
-    from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteSyncConfig, SQLiteSyncDriver
-
     db_path = tmp_path / "mcp_rollback.db"
     conn = sqlite3.connect(db_path)
     try:

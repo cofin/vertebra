@@ -20,7 +20,6 @@ from vertebra.framework.auth._common import (
     emit_auth_event,
     encode_b64url,
     is_strict_claim_text,
-    maybe_await,
     new_event_id,
     set_utc_field,
     utc_now,
@@ -70,6 +69,7 @@ from vertebra.framework.security.revocation import (
     RevocationUnavailable,
     SecurityEpochStore,
 )
+from vertebra.framework.store_utils import maybe_await
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.concurrency import CapacityLimiter, run_sync
 from vertebra.utils.module_loader import import_string
@@ -579,6 +579,52 @@ class LocalAccessTokenIssuer:
             now=now,
         )
 
+    def verify_token(self, token: str, *, now: datetime | None = None) -> dict[str, Any] | None:
+        """Verify an HS256 token across ``key_ring.all_keys`` and validate standard and epoch claims."""
+        if not _is_compact_jwt(token):
+            return None
+        header_b64, payload_b64, sig_b64 = token.split(".")
+        header_bytes = decode_b64url(header_b64)
+        payload_bytes = decode_b64url(payload_b64)
+        sig_bytes = decode_b64url(sig_b64)
+        if header_bytes is None or payload_bytes is None or sig_bytes is None or len(sig_bytes) != 32:
+            return None
+        signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+        matched = False
+        for key in self._key_ring.all_keys:
+            expected_sig = hmac.digest(key, signing_input, hashlib.sha256)
+            if hmac.compare_digest(expected_sig, sig_bytes):
+                matched = True
+        if not matched:
+            return None
+        try:
+            header = decode_json(header_bytes)
+            claims = decode_json(payload_bytes)
+        except msgspec.DecodeError:
+            return None
+        if not isinstance(header, dict) or header.get("alg") != "HS256":
+            return None
+        if not isinstance(claims, dict):
+            return None
+        current_ts = int(aware_utc(self._clock() if now is None else now).timestamp())
+        exp = claims.get("exp")
+        iat = claims.get("iat")
+        se = claims.get("se")
+        if (
+            claims.get("iss") != self._issuer
+            or claims.get("aud") != self._audience
+            or not is_strict_claim_text(claims.get("sub"))
+            or not is_strict_claim_text(claims.get("jti"))
+            or type(exp) is not int
+            or type(iat) is not int
+            or type(se) is not int
+            or se < 0
+            or current_ts >= exp
+            or iat > current_ts + 60
+        ):
+            return None
+        return claims
+
     def _sign_claims_payload(
         self,
         *,
@@ -633,52 +679,6 @@ class LocalAccessTokenIssuer:
             jti=jti,
             expires_at=expires_at,
         )
-
-    def verify_token(self, token: str, *, now: datetime | None = None) -> dict[str, Any] | None:
-        """Verify an HS256 token across ``key_ring.all_keys`` and validate standard and epoch claims."""
-        if not _is_compact_jwt(token):
-            return None
-        header_b64, payload_b64, sig_b64 = token.split(".")
-        header_bytes = decode_b64url(header_b64)
-        payload_bytes = decode_b64url(payload_b64)
-        sig_bytes = decode_b64url(sig_b64)
-        if header_bytes is None or payload_bytes is None or sig_bytes is None or len(sig_bytes) != 32:
-            return None
-        signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
-        matched = False
-        for key in self._key_ring.all_keys:
-            expected_sig = hmac.digest(key, signing_input, hashlib.sha256)
-            if hmac.compare_digest(expected_sig, sig_bytes):
-                matched = True
-        if not matched:
-            return None
-        try:
-            header = decode_json(header_bytes)
-            claims = decode_json(payload_bytes)
-        except msgspec.DecodeError:
-            return None
-        if not isinstance(header, dict) or header.get("alg") != "HS256":
-            return None
-        if not isinstance(claims, dict):
-            return None
-        current_ts = int(aware_utc(self._clock() if now is None else now).timestamp())
-        exp = claims.get("exp")
-        iat = claims.get("iat")
-        se = claims.get("se")
-        if (
-            claims.get("iss") != self._issuer
-            or claims.get("aud") != self._audience
-            or not is_strict_claim_text(claims.get("sub"))
-            or not is_strict_claim_text(claims.get("jti"))
-            or type(exp) is not int
-            or type(iat) is not int
-            or type(se) is not int
-            or se < 0
-            or current_ts >= exp
-            or iat > current_ts + 60
-        ):
-            return None
-        return claims
 
     def _sign_hs256(self, payload: dict[str, Any]) -> str:
         header_bytes = encode_json_sorted({"alg": "HS256", "typ": "at+jwt"})

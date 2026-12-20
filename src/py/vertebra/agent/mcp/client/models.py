@@ -681,8 +681,6 @@ async def _iter_sse_chunks(
                 elif field == "id" and "\x00" not in value:
                     pending_id = value or None
                     has_id = True
-        if has_id and on_event_id is not None:
-            on_event_id(pending_id)
         if data_lines:
             yield event_name, "\n".join(data_lines)
     finally:
@@ -735,12 +733,11 @@ async def _result(
     observer: _Observer | None,
     allow_requests: bool = False,
     on_server_request: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
-    on_event_id: Callable[[str | None], None] | None = None,
 ) -> dict[str, Any]:
     if req_id is None and 200 <= status < 300:
         return {}
     if "text/event-stream" in (_header(headers, "content-type") or "").lower():
-        async for _, event in _events(response, on_event_id=on_event_id):
+        async for _, event in _events(response):
             if not event.strip():
                 continue
             frame = decode_json(event)

@@ -15,7 +15,6 @@ from vertebra.testing._common import (
     _FormDataInput,
     _HeadersInput,
     _QueryParamsInput,
-    _ReadRequestOptions,
 )
 from vertebra.testing._response import TestResponse
 from vertebra.testing._websocket import AsyncWebSocketTestSession
@@ -110,9 +109,17 @@ class AsyncTestClient(_BaseTestClient):
             netloc=netloc,
         )
 
-    async def get(self, url: str, **kwargs: Unpack[_ReadRequestOptions]) -> TestResponse:
+    async def get(
+        self,
+        url: str,
+        *,
+        params: "_QueryParamsInput" = None,
+        headers: "_HeadersInput" = None,
+        cookies: "_CookiesInput" = None,
+        client: tuple[str, int] | None = None,
+    ) -> TestResponse:
         """Send an asynchronous HTTP ``GET`` request."""
-        return await self.request("GET", url, **kwargs)
+        return await self.request("GET", url, params=params, headers=headers, cookies=cookies, client=client)
 
     async def post(self, url: str, **kwargs: Unpack[_BodyRequestOptions]) -> TestResponse:
         """Send an asynchronous HTTP ``POST`` request."""
@@ -130,13 +137,29 @@ class AsyncTestClient(_BaseTestClient):
         """Send an asynchronous HTTP ``DELETE`` request."""
         return await self.request("DELETE", url, **kwargs)
 
-    async def head(self, url: str, **kwargs: Unpack[_ReadRequestOptions]) -> TestResponse:
+    async def head(
+        self,
+        url: str,
+        *,
+        params: "_QueryParamsInput" = None,
+        headers: "_HeadersInput" = None,
+        cookies: "_CookiesInput" = None,
+        client: tuple[str, int] | None = None,
+    ) -> TestResponse:
         """Send an asynchronous HTTP ``HEAD`` request."""
-        return await self.request("HEAD", url, **kwargs)
+        return await self.request("HEAD", url, params=params, headers=headers, cookies=cookies, client=client)
 
-    async def options(self, url: str, **kwargs: Unpack[_ReadRequestOptions]) -> TestResponse:
+    async def options(
+        self,
+        url: str,
+        *,
+        params: "_QueryParamsInput" = None,
+        headers: "_HeadersInput" = None,
+        cookies: "_CookiesInput" = None,
+        client: tuple[str, int] | None = None,
+    ) -> TestResponse:
         """Send an asynchronous HTTP ``OPTIONS`` request."""
-        return await self.request("OPTIONS", url, **kwargs)
+        return await self.request("OPTIONS", url, params=params, headers=headers, cookies=cookies, client=client)
 
     async def query(self, url: str, **kwargs: Unpack[_BodyRequestOptions]) -> TestResponse:
         """Send an asynchronous HTTP ``QUERY`` request."""

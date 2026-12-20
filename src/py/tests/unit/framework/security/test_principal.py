@@ -3,12 +3,15 @@
 import gc
 import hashlib
 import hmac
+import threading
+import weakref
 from datetime import timedelta
 from typing import Any
 
 import msgspec
 import pytest
 
+import vertebra.framework.security.principal as principal_mod
 from vertebra.framework.security import (
     AssuranceRequirement,
     AssuranceTrait,
@@ -30,6 +33,7 @@ from vertebra.framework.security import (
     requires_scope,
     requires_tenant,
 )
+from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
 def test_security_principal_and_guards() -> None:
@@ -403,8 +407,6 @@ def test_acyclic_security_structs_normalization_replace_and_serialization() -> N
 
 def test_effective_authorization_memoized_and_evicted_on_gc(monkeypatch: pytest.MonkeyPatch) -> None:
     """SecurityContext.effective_authorization evaluates resolve_authorization once and evicts on GC."""
-    import vertebra.framework.security.principal as principal_mod
-
     calls = 0
     real_resolve = principal_mod.resolve_authorization
 
@@ -446,7 +448,7 @@ def test_effective_authorization_memoized_and_evicted_on_gc(monkeypatch: pytest.
 
     assert calls == 1
     assert ctx_id in principal_mod._AUTHZ_CACHE
-    encoded = msgspec.json.decode(msgspec.json.encode(ctx))
+    encoded = decode_json(encode_json_bytes(ctx))
     assert encoded["headers"] == {"authorization": "Bearer tok", "x-request-id": "req-1"}
     assert ctx == SecurityContext(
         principal=principal,
@@ -457,3 +459,55 @@ def test_effective_authorization_memoized_and_evicted_on_gc(monkeypatch: pytest.
     del ctx
     gc.collect()
     assert ctx_id not in principal_mod._AUTHZ_CACHE
+
+
+def test_security_context_authz_cache_trivial_fast_path_reentrancy_and_id_reuse() -> None:
+    """effective_authorization skips caching trivial contexts, evicts re-entrantly, and guards id() reuse."""
+    explicit = AuthorizationSnapshot(roles=frozenset({"reader"}))
+    explicit_ctx = SecurityContext(authorization=explicit)
+    assert explicit_ctx.effective_authorization is explicit
+    assert id(explicit_ctx) not in principal_mod._AUTHZ_CACHE
+
+    empty_ctx = SecurityContext()
+    anon_ctx = SecurityContext(principal=Principal.anonymous())
+    assert empty_ctx.effective_authorization is principal_mod._EMPTY_AUTHORIZATION
+    assert anon_ctx.effective_authorization is principal_mod._EMPTY_AUTHORIZATION
+    assert id(empty_ctx) not in principal_mod._AUTHZ_CACHE
+    assert id(anon_ctx) not in principal_mod._AUTHZ_CACHE
+
+    errors: list[BaseException] = []
+    evicted_id: list[int] = []
+
+    def _evict_under_lock() -> None:
+        try:
+            ctx = SecurityContext(principal=Principal(subject="reentrant", roles=frozenset({"ops"})))
+            _ = ctx.effective_authorization
+            obj_id = id(ctx)
+            evicted_id.append(obj_id)
+            with principal_mod._AUTHZ_CACHE_LOCK:
+                del ctx
+                gc.collect()
+                assert obj_id not in principal_mod._AUTHZ_CACHE
+        except (AssertionError, LookupError, RuntimeError, TypeError, ValueError) as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=_evict_under_lock, daemon=True)
+    thread.start()
+    thread.join(timeout=5.0)
+    assert not thread.is_alive()
+    assert errors == []
+    assert len(evicted_id) == 1
+
+    live_ctx = SecurityContext(principal=Principal(subject="live", roles=frozenset({"live-role"})))
+    other_ctx = SecurityContext(principal=Principal(subject="stale", roles=frozenset({"stale-role"})))
+    live_id = id(live_ctx)
+    stale_snapshot = AuthorizationSnapshot(roles=frozenset({"stale-role"}))
+    with principal_mod._AUTHZ_CACHE_LOCK:
+        principal_mod._AUTHZ_CACHE[live_id] = (weakref.ref(other_ctx), stale_snapshot)
+    assert live_ctx.effective_authorization.roles == frozenset({"live-role"})
+    live_entry = principal_mod._AUTHZ_CACHE[live_id]
+    stale_ref = principal_mod._make_authz_cache_ref(other_ctx, live_id)
+    del other_ctx
+    gc.collect()
+    assert stale_ref() is None
+    assert principal_mod._AUTHZ_CACHE.get(live_id) is live_entry

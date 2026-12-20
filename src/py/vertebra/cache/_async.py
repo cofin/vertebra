@@ -48,7 +48,37 @@ class AsyncCacheStore(_BaseCacheStore):
         broker: "LeaseBroker | None" = None,
         _clock: "Callable[[], float] | None" = None,
     ) -> None:
-        """Initialize an asynchronous cache store; see ``SyncCacheStore`` for parameter details."""
+        """Initialize an asynchronous cache store for the configured backend URL and optional L1 tier.
+
+        Args:
+            url: Backend URL (``memory://``, ``shm://``, ``valkey(s)://``, ``redis(s)://``,
+                ``s3://``, ``gs://``, ``az://``, ``r2://``, ``oci://``, ``file://``,
+                ``sqlite(3)://``, ``postgres(ql)://``, ``mysql://``, ``mariadb://``, ``mssql://``,
+                ``oracle://``, or ``duckdb://``). A ``shm://`` URL accepts ``capacity``,
+                ``max_value_bytes``, and ``arena_bytes`` query values; a ``capacity`` query value
+                replaces the ``capacity`` argument. A SQL URL accepts a ``table`` query parameter.
+            l1_url: Optional L1 cache URL paired with an L2 backend (including ``memory://``).
+            capacity: Maximum entry capacity (at least 1, at most 1,048,576 for ``shm://``).
+            default_ttl: Default TTL in seconds applied when per-call ``ttl`` is omitted.
+            key_prefix: Non-empty namespace prefix without glob wildcards.
+            max_value_bytes: Largest value a ``shm://`` store accepts, in bytes (default 65,536, at
+                most 4 MiB). Larger values are not stored. Replaces a ``max_value_bytes`` query
+                value. When the segment already exists its creator's limit applies, and a warning
+                is logged if that limit is smaller than the one requested here.
+            arena_bytes: Size of the ``shm://`` overflow ring that holds values over 856 bytes
+                (default 4 MiB when ``max_value_bytes > 856``). Replaces an ``arena_bytes`` query
+                value. The ring keeps the most recent large values: once it wraps, the oldest are
+                dropped whatever their TTL, so it holds about ``arena_bytes / value size`` large
+                values regardless of ``capacity``. The segment occupies about
+                ``capacity * 1 KiB + arena_bytes`` of shared memory from creation.
+            broker: Optional ``LeaseBroker`` used for cross-handle ``shm://`` invalidation
+                channels (defaults to ``DatabaseRegistry.default_broker()`` for ``shm://``).
+            _clock: Optional injectable clock callable returning seconds as ``float``.
+
+        Raises:
+            ValueError: When ``url``, ``l1_url``, ``capacity``, ``key_prefix``, or SHM size bounds are invalid.
+            MissingDependencyError: When required optional native modules are unavailable.
+        """
         self._init_store(
             url=url,
             l1_url=l1_url,
@@ -212,7 +242,7 @@ class AsyncCacheStore(_BaseCacheStore):
         if hit is None:
             return None
         value, remaining_ttl = hit
-        if not self._should_evict_l1(value):
+        if not self._should_evict_l1(value, remaining_ttl):
             await self._l1.set(key, value, ttl=remaining_ttl)
         return value
 
@@ -274,6 +304,36 @@ class AsyncCacheStore(_BaseCacheStore):
                 await self._l1.delete(key)
             else:
                 await self._l1.set(key, encoded, ttl=remaining_ttl)
+        return new_val
+
+    async def incr_existing(self, key: str, delta: int = 1) -> int | None:
+        """Atomically increment an existing live integer value at ``key``, returning ``None`` when absent.
+
+        Preserves the entry's existing TTL and never creates missing or expired keys.
+        When ``delta`` is ``0``, checks existence, expiry, and integer validity and returns
+        the current value or ``None``.
+
+        Raises:
+            ValueError: When the stored value is not a valid ASCII integer.
+        """
+        if self._l1 is None:
+            hit = await self._backend.incr_existing(key, delta)
+            return None if hit is None else hit[0]
+        backend = self._backend
+        if type(backend) is _AsyncMemoryBackend:
+            handled, value = self._incr_existing_memory_with_local_l1(backend._state, key, delta)
+            if handled:
+                return value
+        hit = await backend.incr_existing(key, delta)
+        if hit is None:
+            await self._l1.delete(key)
+            return None
+        new_val, remaining_ttl = hit
+        encoded = str(new_val).encode("utf-8")
+        if self._should_evict_l1(encoded, remaining_ttl):
+            await self._l1.delete(key)
+        else:
+            await self._l1.set(key, encoded, ttl=remaining_ttl)
         return new_val
 
     async def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:

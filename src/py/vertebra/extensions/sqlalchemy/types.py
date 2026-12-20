@@ -209,6 +209,23 @@ class Vector(_SlottedVectorType):
             return "BLOB"
         return f"VECTOR({self.dimensions})" if self.dimensions is not None else "VECTOR"
 
+    def bind_processor(self, dialect: "Dialect | Any") -> Any:
+        """Return a hoisted dialect-specialized processor for binding Python float sequences."""
+        return self._select_bind_processor(getattr(dialect, "name", "postgresql"))
+
+    def result_processor(self, dialect: "Dialect | Any", coltype: Any) -> Any:
+        """Return a hoisted dialect-specialized processor for decoding vector results."""
+        _ = coltype
+        return self._select_result_processor(getattr(dialect, "name", "postgresql"))
+
+    def process_bind_param(self, value: Any, dialect_name: str = "postgresql") -> Any:
+        """Convert a Python float sequence or VectorView into a dialect-optimal bind representation."""
+        return self._select_bind_processor(dialect_name)(value)
+
+    def process_result_value(self, value: Any, dialect_name: str = "postgresql") -> list[float] | None:
+        """Decode a database vector result into a Python list of floats."""
+        return self._select_result_processor(dialect_name)(value)
+
     def _select_bind_processor(self, dialect_name: str) -> Any:
         base = dialect_name.split("+", 1)[0].lower()
         typecode = "d" if self.precision == "float64" else "f"
@@ -229,23 +246,6 @@ class Vector(_SlottedVectorType):
         if base in _PGVECTOR_DIALECTS:
             return _result_pgvector
         return _result_generic
-
-    def bind_processor(self, dialect: "Dialect | Any") -> Any:
-        """Return a hoisted dialect-specialized processor for binding Python float sequences."""
-        return self._select_bind_processor(getattr(dialect, "name", "postgresql"))
-
-    def result_processor(self, dialect: "Dialect | Any", coltype: Any) -> Any:
-        """Return a hoisted dialect-specialized processor for decoding vector results."""
-        _ = coltype
-        return self._select_result_processor(getattr(dialect, "name", "postgresql"))
-
-    def process_bind_param(self, value: Any, dialect_name: str = "postgresql") -> Any:
-        """Convert a Python float sequence or VectorView into a dialect-optimal bind representation."""
-        return self._select_bind_processor(dialect_name)(value)
-
-    def process_result_value(self, value: Any, dialect_name: str = "postgresql") -> list[float] | None:
-        """Decode a database vector result into a Python list of floats."""
-        return self._select_result_processor(dialect_name)(value)
 
 
 class PgVector(_SlottedVectorType):
@@ -289,7 +289,14 @@ class HalfVector(_SlottedVectorType):
     def result_processor(self, dialect: "Dialect | Any", coltype: Any) -> Any:
         """Return result processor converting halfvec result to list of floats."""
         _ = (dialect, coltype)
-        return _result_generic
+        if self.dimensions is None:
+            return _result_halfvec
+        expected_raw_len = self.dimensions * 2
+
+        def _process(value: Any) -> list[float] | None:
+            return _result_halfvec(value, expected_raw_len=expected_raw_len)
+
+        return _process
 
 
 class SparseVector(_SlottedVectorType):
@@ -594,6 +601,11 @@ def _to_array(value: Any, typecode: str) -> array.array[Any]:
         return array.array(typecode, map(float, value))
 
 
+def _decode_raw_f16(raw: bytes) -> list[float]:
+    count = len(raw) // 2
+    return list(struct.unpack(f"<{count}e", raw))
+
+
 def _decode_raw_f32(raw: bytes) -> list[float]:
     count = len(raw) // 4
     return list(struct.unpack(f"<{count}f", raw))
@@ -660,16 +672,24 @@ def _bind_pgvector_binary(value: Any) -> bytes | None:
     return _vertebra.encode_pgvector_f32(value)
 
 
+def _encode_vector_text(value: Any) -> str:
+    floats = _to_float_list(value)
+    encoded = encode_json(floats)
+    if "null" in encoded:
+        return "[" + ",".join(str(float(item)) for item in floats) + "]"
+    return encoded
+
+
 def _bind_vector_text(value: Any) -> str | None:
     if value is None:
         return None
-    return encode_json(_to_float_list(value))
+    return _encode_vector_text(value)
 
 
 def _bind_pgvector_text(value: Any) -> str | None:
     if value is None or isinstance(value, str):
         return value
-    return encode_json(_to_float_list(value))
+    return _encode_vector_text(value)
 
 
 def _bind_sparse_vector(value: Any) -> Any:
@@ -705,6 +725,21 @@ def _result_pgvector(value: Any) -> list[float] | None:
             if unused == 0 and len(raw) == 4 + dim_count * 4:
                 return _vertebra.decode_pgvector_f32(raw)
         return _decode_raw_f32(raw)
+    if isinstance(value, str):
+        return _decode_text_vector(value)
+    return _to_float_list(value)
+
+
+def _result_halfvec(value: Any, *, expected_raw_len: int | None = None) -> list[float] | None:
+    if value is None:
+        return None
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raw = bytes(value)
+        if len(raw) >= 4 and len(raw) != expected_raw_len:
+            dim_count, unused = struct.unpack(">HH", raw[:4])
+            if dim_count > 0 and unused == 0 and len(raw) == 4 + dim_count * 2:
+                return _vertebra.decode_pgvector_f16(raw)
+        return _decode_raw_f16(raw)
     if isinstance(value, str):
         return _decode_text_vector(value)
     return _to_float_list(value)

@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import logging
+import math
 import os
 import sys
 import threading
@@ -41,18 +42,27 @@ class EmbeddingBrokerConfig(msgspec.Struct, frozen=True, gc=False):
 
     def __post_init__(self) -> None:
         """Validate positive subprocess timeout configuration."""
-        if self.subprocess_timeout_s <= 0:
-            raise ValueError(f"subprocess_timeout_s must be > 0, got {self.subprocess_timeout_s}")
+        if not math.isfinite(self.subprocess_timeout_s) or self.subprocess_timeout_s <= 0:
+            raise ValueError(f"subprocess_timeout_s must be > 0 and finite, got {self.subprocess_timeout_s}")
 
 
 class BackendFactory(msgspec.Struct, frozen=True, kw_only=True):
-    """Importable ``module:qualname`` factory that builds an embedding inference callable."""
+    """Importable factory that builds an embedding inference callable.
+
+    The quarantined sidecar receives this value over its JSON pipe and imports ``target`` itself,
+    so the factory must be importable in a fresh interpreter.
+    """
 
     target: str
     options: dict[str, Any] = msgspec.field(default_factory=dict)
 
     def build(self) -> BackendInferenceCallable:
-        """Import ``target`` and call it with ``options``."""
+        """Import ``target`` and call it with ``options``.
+
+        Raises:
+            ImproperConfigurationError: When ``target`` is not ``module:qualname``.
+            MissingDependencyError: When the target module cannot be imported.
+        """
         module_name, _, qualname = self.target.partition(":")
         if not module_name or not qualname:
             raise ImproperConfigurationError(f"BackendFactory target must be 'module:qualname', got {self.target!r}")
@@ -73,7 +83,17 @@ class EmbeddingBroker:
         config: EmbeddingBrokerConfig | None = None,
         backend_factory: BackendFactory | None = None,
     ) -> None:
-        """Initialize the embedding broker with a backend callable or factory, dimensions, and batching config."""
+        """Initialize the embedding broker with a backend callable or factory, dimensions, and batching config.
+
+        Args:
+            backend_fn: In-process inference callable ``(texts, dimensions) -> rows``.
+            dimensions: Output embedding dimensionality.
+            config: Micro-batching and subprocess quarantine settings.
+            backend_factory: Importable factory used to build the backend in-process or in the sidecar.
+
+        Raises:
+            ImproperConfigurationError: When neither ``backend_fn`` nor ``backend_factory`` is provided.
+        """
         if backend_fn is None and backend_factory is None:
             raise ImproperConfigurationError("EmbeddingBroker requires backend_fn or backend_factory")
         self._has_custom_backend = backend_fn is not None
@@ -155,7 +175,13 @@ class EmbeddingBroker:
         return VectorBatchView.from_f32_rows(all_rows, normalize=True)
 
     async def submit_batch_in_subprocess(self, texts: Sequence[str]) -> VectorBatchView:
-        """Execute batch inference in a quarantined subprocess and return a zero-copy SHM `VectorBatchView`."""
+        """Execute batch inference in a quarantined subprocess and return a zero-copy SHM `VectorBatchView`.
+
+        Raises:
+            ValueError: When ``texts`` is empty.
+            ImproperConfigurationError: When no ``backend_factory`` is configured.
+            RuntimeError: When the sidecar terminates unexpectedly or reports an error.
+        """
         text_list = list(texts)
         if not text_list:
             raise ValueError("texts must not be empty")
@@ -181,11 +207,9 @@ class EmbeddingBroker:
                 payload_line = encode_json(req) + "\n"
                 try:
                     proc.stdin.write(payload_line.encode("utf-8"))
-                    await proc.stdin.drain()
-                    raw_line = await asyncio.wait_for(
-                        proc.stdout.readline(),
-                        timeout=self._config.subprocess_timeout_s,
-                    )
+                    async with asyncio.timeout(self._config.subprocess_timeout_s):
+                        await proc.stdin.drain()
+                        raw_line = await proc.stdout.readline()
                     resp = decode_json(raw_line, type=_SubprocessRpcResponse) if raw_line else None
                 except Exception:
                     await self._reset_subprocess(state)
@@ -208,26 +232,11 @@ class EmbeddingBroker:
                     for segment_name in shm_names_to_cleanup:
                         _unlink_shm_segment(segment_name)
 
-    def _prune_closed_loops_locked(self, exclude: asyncio.AbstractEventLoop) -> None:
-        """Prune closed foreign event loops and terminate their sidecars while holding `_loop_states_lock`."""
-        for closed_loop in [ex for ex in list(self._loop_states) if ex.is_closed() and ex is not exclude]:
-            closed_state = self._loop_states.pop(closed_loop, None)
-            if closed_state is not None:
-                closed_state.closed = True
-                if closed_state.wakeup_event is not None:
-                    closed_state.wakeup_event.set()
-                self._terminate_process_nowait(closed_state.subprocess)
-
-    @staticmethod
-    def _cancel_pending(pending: deque["_QueuedBrokerRequest"]) -> None:
-        """Cancel all queued futures and clear the pending deque."""
-        while pending:
-            item = pending.popleft()
-            if not item.future.done():
-                item.future.cancel()
-
     async def close(self) -> None:
-        """Terminate the active event loop's sidecar subprocess and prune closed foreign loops."""
+        """Terminate the active event loop's sidecar subprocess and prune closed foreign loops.
+
+        Closed foreign loops are pruned eagerly here and on subsequent ``_state_for_loop`` lookups.
+        """
         loop = asyncio.get_running_loop()
         with self._loop_states_lock:
             self._prune_closed_loops_locked(loop)
@@ -246,6 +255,24 @@ class EmbeddingBroker:
         loop_reap_tasks = [task for task in list(self._reap_tasks) if task.get_loop() is loop]
         if loop_reap_tasks:
             await asyncio.gather(*loop_reap_tasks, return_exceptions=True)
+
+    def _prune_closed_loops_locked(self, exclude: asyncio.AbstractEventLoop) -> None:
+        """Prune closed foreign event loops and terminate their sidecars while holding `_loop_states_lock`."""
+        for closed_loop in [ex for ex in list(self._loop_states) if ex.is_closed() and ex is not exclude]:
+            closed_state = self._loop_states.pop(closed_loop, None)
+            if closed_state is not None:
+                closed_state.closed = True
+                if closed_state.wakeup_event is not None:
+                    closed_state.wakeup_event.set()
+                self._terminate_process_nowait(closed_state.subprocess)
+
+    @staticmethod
+    def _cancel_pending(pending: deque["_QueuedBrokerRequest"]) -> None:
+        """Cancel all queued futures and clear the pending deque."""
+        while pending:
+            item = pending.popleft()
+            if not item.future.done():
+                item.future.cancel()
 
     @staticmethod
     async def _stop_subprocess(state: "_BrokerLoopState", *, graceful_timeout: float | None = None) -> None:

@@ -52,15 +52,12 @@ class RequestParams:
     """Startup-compiled request parameter and body extractor backed by one msgspec.Struct."""
 
     __slots__ = (
-        "_allows_none_body",
         "_body_decoder",
         "_body_plan",
         "_cookie_decls",
         "_dec_hook",
         "_field_keys_by_name",
         "_header_decls",
-        "_is_multipart_target",
-        "_is_static_multipart_media",
         "_path_decls",
         "_query_decls",
         "_query_multi_decls",
@@ -151,22 +148,16 @@ class RequestParams:
 
         if body_declaration is not None:
             target_type = body_declaration.annotation
-            self._is_multipart_target: bool = is_multipart_upload_annotation(target_type)
-            self._is_static_multipart_media: bool = bool(
-                body_declaration.media_type and "multipart/form-data" in body_declaration.media_type.lower()
-            )
-            self._allows_none_body: bool = _allows_none(target_type)
             self._body_decoder: Callable[[Request], Any] | None = _compile_body_decoder(
                 body_declaration,
                 body_plan,
-                is_multipart_target=self._is_multipart_target,
-                is_static_multipart_media=self._is_static_multipart_media,
-                allows_none_body=self._allows_none_body,
+                is_multipart_target=is_multipart_upload_annotation(target_type),
+                is_static_multipart_media=bool(
+                    body_declaration.media_type and "multipart/form-data" in body_declaration.media_type.lower()
+                ),
+                allows_none_body=_allows_none(target_type),
             )
         else:
-            self._is_multipart_target = False
-            self._is_static_multipart_media = False
-            self._allows_none_body = False
             self._body_decoder = None
 
     def extract_and_validate(
@@ -211,18 +202,14 @@ class RequestParams:
             header_dict: Mapping[str, str] | None = (
                 None if len(header_decls) <= _DIRECT_HEADER_LOOKUP_LIMIT else headers.as_dict()
             )
-            get_last = getattr(headers, "get_last", None) if header_dict is None else None
             for wire_name, key, field_name, decl, is_seq in header_decls:
                 if is_seq:
                     values = headers.get_all(wire_name)
                     header_val: Any = values or None
                 elif header_dict is not None:
                     header_val = header_dict.get(wire_name)
-                elif get_last is not None:
-                    header_val = get_last(wire_name)
                 else:
-                    values = headers.get_all(wire_name)
-                    header_val = values[-1] if values else None
+                    header_val = headers.get_last(wire_name)
                 if header_val is not None:
                     if field_name is None:
                         result[key] = header_val
@@ -342,20 +329,15 @@ class RequestParams:
             if header_fields:
                 headers = request.headers
                 if use_direct_headers:
-                    get_last = getattr(headers, "get_last", None)
                     for wire_name, field_name, is_seq in header_fields:
                         if is_seq:
                             values = headers.get_all(wire_name)
                             if values:
                                 raw[field_name] = values
-                        elif get_last is not None:
-                            header_val = get_last(wire_name)
+                        else:
+                            header_val = headers.get_last(wire_name)
                             if header_val is not None:
                                 raw[field_name] = header_val
-                        else:
-                            values = headers.get_all(wire_name)
-                            if values:
-                                raw[field_name] = values[-1]
                 else:
                     header_dict = headers.as_dict()
                     for wire_name, field_name, is_seq in header_fields:
@@ -556,7 +538,7 @@ def _compile_body_decoder(
 
         return _decode_multipart
 
-    if static_media is not None and part_limit is None:
+    if static_media and part_limit is None:
         is_form = "x-www-form-urlencoded" in static_media.lower()
 
         def _decode_static(request: "Request") -> Any:
@@ -594,7 +576,7 @@ def _compile_body_decoder(
         try:
             if is_multipart:
                 return dynamic_mp_plan.decode(request, content_type=raw_ct or "")
-            if "x-www-form-urlencoded" in effective_media:
+            if "x-www-form-urlencoded" in effective_media.lower():
                 return _decode_urlencoded(request)
             return plan.decode_request(request, format=effective_media)
         except (ParamValidationError, PayloadTooLargeException):
@@ -694,6 +676,7 @@ def _is_unconstrained_scalar_decl(decl: "ParamDeclaration") -> bool:
     """Return True when ``decl`` is an unconstrained scalar path, query, or header parameter."""
     return (
         decl.location in ("path", "query", "header")
+        and type(decl.annotation) is type
         and decl.annotation in _PLAIN_SCALAR_TYPES
         and (decl.constraints is None or decl.constraints._msgspec_meta() is None)
     )
@@ -755,13 +738,8 @@ def _compile_scalar_positional_extractor(
         request: "Request",
         _path_map: "Mapping[str, Any]" = _EMPTY_MAPPING,
     ) -> tuple[Any, ...]:
-        headers = request.headers
-        get_last = getattr(headers, "get_last", None)
-        if get_last is not None:
-            raw_val = get_last(wire_name)
-            return (resolve(_MISSING if raw_val is None else raw_val),)
-        values = headers.get_all(wire_name)
-        return (resolve(values[-1] if values else _MISSING),)
+        raw_val = request.headers.get_last(wire_name)
+        return (resolve(_MISSING if raw_val is None else raw_val),)
 
     return _extract_single_header
 

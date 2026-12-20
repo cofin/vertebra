@@ -395,10 +395,6 @@ pub(crate) fn encode_databricks_wire(
 }
 
 impl SyncDatabricksClient {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "mirrors Databricks PyO3 keyword-argument surface"
-    )]
     fn fetch_wire(
         &self,
         py: Python<'_>,
@@ -686,10 +682,6 @@ impl SyncDatabricksClient {
         query_timeout_ms=None,
         status=200
     ))]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "mirrors Databricks PyO3 keyword-argument surface"
-    )]
     fn fetch_json_bytes(
         &self,
         py: Python<'_>,
@@ -721,10 +713,6 @@ impl SyncDatabricksClient {
         query_timeout_ms=None,
         status=200
     ))]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "mirrors Databricks PyO3 keyword-argument surface"
-    )]
     fn fetch_msgpack_bytes(
         &self,
         py: Python<'_>,
@@ -756,10 +744,6 @@ impl SyncDatabricksClient {
         query_timeout_ms=None,
         status=200
     ))]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "mirrors Databricks PyO3 keyword-argument surface"
-    )]
     fn fetch_raw_json_value(
         &self,
         py: Python<'_>,

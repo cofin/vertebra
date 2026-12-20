@@ -83,6 +83,18 @@ pub(crate) fn ensure_gc_tracked<T: pyo3::PyClass>(obj: &Bound<'_, T>) {
     let _ = obj;
 }
 
+/// Allocate a GC-capable `#[pyclass]` instance and ensure freelist-recycled slots are tracked.
+#[inline]
+pub(crate) fn new_gc_tracked<T>(py: Python<'_>, value: T) -> PyResult<Bound<'_, T>>
+where
+    T: pyo3::PyClass,
+    pyo3::PyClassInitializer<T>: From<T>,
+{
+    let bound = Bound::new(py, value)?;
+    ensure_gc_tracked(&bound);
+    Ok(bound)
+}
+
 pub type MultipartPartPyTuple = (String, Option<String>, Option<String>, Py<PyAny>, bool);
 
 fn multipart_error_to_py(err: MultipartError) -> PyErr {
@@ -205,10 +217,6 @@ impl Request {
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors SyntheticRequest::build_with_path_params with an added optional peer socket address"
-)]
 fn build_synthetic_snapshot_with_peer(
     method: &str,
     path: &str,
@@ -313,10 +321,6 @@ impl Request {
     /// raises `ValueError`.
     #[staticmethod]
     #[pyo3(signature = (method, path, body=None, request_id=None, handler_id=1, headers=None, *, tls=false, path_params=None, app=None, client=None, http_version="1.1"))]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Python Request.from_parts constructor exposes keyword options matching the public stub signature"
-    )]
     pub fn from_parts<'py>(
         py: Python<'py>,
         method: &str,
@@ -705,31 +709,42 @@ impl Request {
 
     /// Return a lazy ASGI scope backed by this request's snapshot slot.
     #[pyo3(signature = (root_path=None))]
-    fn asgi_scope(&self, root_path: Option<String>) -> AsgiScope {
-        AsgiScope::new(
-            Arc::clone(&self.batch),
-            self.index,
-            root_path.unwrap_or_default(),
+    fn asgi_scope<'py>(
+        &self,
+        py: Python<'py>,
+        root_path: Option<String>,
+    ) -> PyResult<Bound<'py, AsgiScope>> {
+        new_gc_tracked(
+            py,
+            AsgiScope::new(
+                Arc::clone(&self.batch),
+                self.index,
+                root_path.unwrap_or_default(),
+            ),
         )
     }
 
     /// Return a lazy WSGI environ backed by this request's snapshot slot.
     #[pyo3(signature = (server_name=None, server_port=None, url_scheme=None, *, root_path=""))]
-    fn wsgi_environ(
+    fn wsgi_environ<'py>(
         &self,
+        py: Python<'py>,
         server_name: Option<String>,
         server_port: Option<u16>,
         url_scheme: Option<String>,
         root_path: &str,
-    ) -> WsgiEnviron {
+    ) -> PyResult<Bound<'py, WsgiEnviron>> {
         let root = crate::headers::concrete_root_path(self.batch.path(self.index), root_path);
-        WsgiEnviron::with_root_path(
-            Arc::clone(&self.batch),
-            self.index,
-            root.into_owned(),
-            server_name.unwrap_or_else(|| "localhost".to_string()),
-            server_port.unwrap_or(8000),
-            url_scheme.unwrap_or_else(|| "http".to_string()),
+        new_gc_tracked(
+            py,
+            WsgiEnviron::with_root_path(
+                Arc::clone(&self.batch),
+                self.index,
+                root.into_owned(),
+                server_name.unwrap_or_else(|| "localhost".to_string()),
+                server_port.unwrap_or(8000),
+                url_scheme.unwrap_or_else(|| "http".to_string()),
+            ),
         )
     }
 
@@ -778,8 +793,11 @@ impl Request {
     }
 
     /// Return a native RSGI v1.6 HTTP protocol handler for this request.
-    fn rsgi_protocol(&self) -> RsgiHttpProtocol {
-        RsgiHttpProtocol::from_batch(Arc::clone(&self.batch), self.index, false, false, None)
+    fn rsgi_protocol<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, RsgiHttpProtocol>> {
+        new_gc_tracked(
+            py,
+            RsgiHttpProtocol::from_batch(Arc::clone(&self.batch), self.index, false, false, None),
+        )
     }
 
     fn as_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {

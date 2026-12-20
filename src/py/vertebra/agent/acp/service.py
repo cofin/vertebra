@@ -1219,7 +1219,7 @@ class ACPService:
                 url, bearer_token = spec
                 http_client = AsyncHttpClient(
                     follow_redirects=False,
-                    address_policy="any" if policy.allow_private_addresses else "public",
+                    address_policy="private" if policy.allow_private_addresses else "public",
                 )
                 http_mcp_client = MCPStreamableHttpClient(
                     url,

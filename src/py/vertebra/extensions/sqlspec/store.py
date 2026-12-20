@@ -3,9 +3,10 @@
 import functools
 import inspect
 from collections.abc import Mapping
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Self
+
+import msgspec
 
 from vertebra.framework.store_utils import (
     calculate_expires_at,
@@ -24,76 +25,6 @@ __all__ = ("SQLSpecStore",)
 
 type SQLSpecStoreDialect = Literal["sqlite", "postgres", "oracle", "spanner", "spangres", "mysql", "standard"]
 type _TimestampMode = Literal["timestamp", "naive_utc", "iso", "utc"]
-
-
-@dataclass(frozen=True, slots=True)
-class _DialectSpec:
-    """Declarative SQL templates and parameter conventions for one SQLSpecStore dialect."""
-
-    named_params: bool
-    timestamp_mode: _TimestampMode
-    key_col: str
-    ddl_templates: tuple[str, ...]
-    drop_templates: tuple[str, ...]
-    set_sql: str
-    set_if_absent_sql: tuple[str, ...]
-    p_key: str = "?"
-    p_now_2: str = "?"
-    p_now_1: str = "?"
-    p_renew_exp: str = "?"
-    p_renew_key: str = "?"
-    p_renew_now: str = "?"
-    delete_all_where_true: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class _PreparedStoreSQL:
-    """Table-bound SQL strings pre-formatted once during ``SQLSpecStore.__init__``."""
-
-    ddl: tuple[str, ...]
-    drop_ddl: tuple[str, ...]
-    get: str
-    renew: str
-    set: str
-    set_if_absent: tuple[str, ...]
-    delete: str
-    delete_all: str
-    expires_in: str
-    delete_expired: str
-
-
-def _compile_store_sql(spec: _DialectSpec, table_name: str) -> _PreparedStoreSQL:
-    bare_table = table_name.rpartition(".")[2] if "." in table_name else table_name
-    idx = f"idx_{table_name.replace('.', '_')}_expires_at"
-    qualified_idx = f"{table_name.rpartition('.')[0]}.{idx}" if "." in table_name else idx
-    fmt = {
-        "table": table_name,
-        "bare_table": bare_table,
-        "idx": idx,
-        "qualified_idx": qualified_idx,
-        "esc_table": table_name.replace("'", "''"),
-        "esc_idx": idx.replace("'", "''"),
-        "esc_qualified_idx": qualified_idx.replace("'", "''"),
-    }
-    key_col = spec.key_col
-    where_live = f"WHERE {key_col} = {spec.p_key} AND (expires_at IS NULL OR expires_at > {spec.p_now_2})"
-    return _PreparedStoreSQL(
-        ddl=tuple(stmt.format(**fmt) for stmt in spec.ddl_templates),
-        drop_ddl=tuple(stmt.format(**fmt) for stmt in spec.drop_templates),
-        get=f"SELECT value, expires_at FROM {table_name} {where_live}",
-        renew=(
-            f"UPDATE {table_name} SET expires_at = {spec.p_renew_exp} "
-            f"WHERE {key_col} = {spec.p_renew_key} AND (expires_at IS NULL OR expires_at > {spec.p_renew_now})"
-        ),
-        set=spec.set_sql.format(**fmt),
-        set_if_absent=tuple(stmt.format(**fmt) for stmt in spec.set_if_absent_sql),
-        delete=f"DELETE FROM {table_name} WHERE {key_col} = {spec.p_key}",
-        delete_all=f"DELETE FROM {table_name} WHERE TRUE"
-        if spec.delete_all_where_true
-        else f"DELETE FROM {table_name}",
-        expires_in=f"SELECT expires_at FROM {table_name} {where_live}",
-        delete_expired=f"DELETE FROM {table_name} WHERE expires_at IS NOT NULL AND expires_at <= {spec.p_now_1}",
-    )
 
 
 class SQLSpecStore:
@@ -403,6 +334,74 @@ class SQLSpecStore:
                 driver.execute(renew_sql, *renew_params)
                 self._commit_sync(driver)
             return coerce_bytes(_row_value(row, "value", 0))
+
+
+class _DialectSpec(msgspec.Struct, frozen=True):
+    """Declarative SQL templates and parameter conventions for one SQLSpecStore dialect."""
+
+    named_params: bool
+    timestamp_mode: _TimestampMode
+    key_col: str
+    ddl_templates: tuple[str, ...]
+    drop_templates: tuple[str, ...]
+    set_sql: str
+    set_if_absent_sql: tuple[str, ...]
+    p_key: str = "?"
+    p_now_2: str = "?"
+    p_now_1: str = "?"
+    p_renew_exp: str = "?"
+    p_renew_key: str = "?"
+    p_renew_now: str = "?"
+    delete_all_where_true: bool = False
+
+
+class _PreparedStoreSQL(msgspec.Struct, frozen=True):
+    """Table-bound SQL strings pre-formatted once during ``SQLSpecStore.__init__``."""
+
+    ddl: tuple[str, ...]
+    drop_ddl: tuple[str, ...]
+    get: str
+    renew: str
+    set: str
+    set_if_absent: tuple[str, ...]
+    delete: str
+    delete_all: str
+    expires_in: str
+    delete_expired: str
+
+
+def _compile_store_sql(spec: _DialectSpec, table_name: str) -> _PreparedStoreSQL:
+    bare_table = table_name.rpartition(".")[2] if "." in table_name else table_name
+    idx = f"idx_{table_name.replace('.', '_')}_expires_at"
+    qualified_idx = f"{table_name.rpartition('.')[0]}.{idx}" if "." in table_name else idx
+    fmt = {
+        "table": table_name,
+        "bare_table": bare_table,
+        "idx": idx,
+        "qualified_idx": qualified_idx,
+        "esc_table": table_name.replace("'", "''"),
+        "esc_idx": idx.replace("'", "''"),
+        "esc_qualified_idx": qualified_idx.replace("'", "''"),
+    }
+    key_col = spec.key_col
+    where_live = f"WHERE {key_col} = {spec.p_key} AND (expires_at IS NULL OR expires_at > {spec.p_now_2})"
+    return _PreparedStoreSQL(
+        ddl=tuple(stmt.format(**fmt) for stmt in spec.ddl_templates),
+        drop_ddl=tuple(stmt.format(**fmt) for stmt in spec.drop_templates),
+        get=f"SELECT value, expires_at FROM {table_name} {where_live}",
+        renew=(
+            f"UPDATE {table_name} SET expires_at = {spec.p_renew_exp} "
+            f"WHERE {key_col} = {spec.p_renew_key} AND (expires_at IS NULL OR expires_at > {spec.p_renew_now})"
+        ),
+        set=spec.set_sql.format(**fmt),
+        set_if_absent=tuple(stmt.format(**fmt) for stmt in spec.set_if_absent_sql),
+        delete=f"DELETE FROM {table_name} WHERE {key_col} = {spec.p_key}",
+        delete_all=f"DELETE FROM {table_name} WHERE TRUE"
+        if spec.delete_all_where_true
+        else f"DELETE FROM {table_name}",
+        expires_in=f"SELECT expires_at FROM {table_name} {where_live}",
+        delete_expired=f"DELETE FROM {table_name} WHERE expires_at IS NOT NULL AND expires_at <= {spec.p_now_1}",
+    )
 
 
 _STANDARD_DROP_DDL: tuple[str, ...] = ("DROP INDEX IF EXISTS {qualified_idx}", "DROP TABLE IF EXISTS {table}")

@@ -222,18 +222,22 @@ async def test_django_cache_batching_serializers_list_location_and_atomic_add() 
         CacheBackend("memory://", {"OPTIONS": {"SERIALIZER": "yaml"}})
 
 
-async def test_django_cache_incr_rejects_expired_and_raced_keys_without_phantom_counter() -> None:
+async def test_django_cache_incr_rejects_expired_and_raced_keys_without_phantom_counter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """CacheBackend.incr and aincr reject expired or concurrently deleted keys without synthesizing a counter."""
+    now = [time.monotonic()]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
     cache = CacheBackend("memory://", {"TIMEOUT": 60, "KEY_PREFIX": "incr_race"})
     try:
-        cache.set("ephemeral", 10, timeout=0.01)
-        time.sleep(0.03)
+        cache.set("ephemeral", 10, timeout=1.0)
+        now[0] += 2.0
         with pytest.raises(ValueError, match="Key 'ephemeral' not found"):
             cache.incr("ephemeral", delta=5)
         assert cache.get("ephemeral") is None
 
-        await cache.aset("async_ephemeral", 10, timeout=0.01)
-        time.sleep(0.03)
+        await cache.aset("async_ephemeral", 10, timeout=1.0)
+        now[0] += 2.0
         with pytest.raises(ValueError, match="Key 'async_ephemeral' not found"):
             await cache.aincr("async_ephemeral", delta=5)
         assert await cache.aget("async_ephemeral") is None
@@ -243,19 +247,20 @@ async def test_django_cache_incr_rejects_expired_and_raced_keys_without_phantom_
 
             def __init__(self) -> None:
                 self.data: dict[str, bytes] = {}
+                self.delete_calls = 0
 
             def get(self, key: str) -> bytes | None:
                 val = self.data.get(key)
                 self.data.pop(key, None)
                 return val
 
-            def incr(self, key: str, delta: int = 1) -> int:
-                cur = int(self.data[key].decode("ascii")) if key in self.data else 0
-                new_val = cur + delta
-                self.data[key] = str(new_val).encode("ascii")
-                return new_val
+            def incr_existing(self, key: str, delta: int = 1) -> int | None:
+                _ = delta
+                self.data.pop(key, None)
+                return None
 
             def delete(self, key: str) -> bool:
+                self.delete_calls += 1
                 return self.data.pop(key, None) is not None
 
             def close(self) -> None:
@@ -268,6 +273,107 @@ async def test_django_cache_incr_rejects_expired_and_raced_keys_without_phantom_
         with pytest.raises(ValueError, match="Key 'raced' not found"):
             cache.incr("raced", delta=3)
         assert full_key not in racy.data
+        assert racy.delete_calls == 0
     finally:
         cache.close()
         await cache.aclose()
+
+
+async def test_django_cache_incr_zero_delta_and_concurrent_reset_to_zero() -> None:
+    """CacheBackend.incr and aincr support delta=0 and never delete a live key reset to 0."""
+    cache = CacheBackend("memory://", {"TIMEOUT": 60, "KEY_PREFIX": "incr_zero"})
+    try:
+        with pytest.raises(ValueError, match="Key 'missing' not found"):
+            cache.incr("missing", delta=0)
+        with pytest.raises(ValueError, match="Key 'missing' not found"):
+            await cache.aincr("missing", delta=0)
+
+        cache.set("counter", 7)
+        assert cache.incr("counter", delta=0) == 7
+        assert await cache.aincr("counter", delta=0) == 7
+
+        cache.set("not_int", "abc")
+        with pytest.raises(ValueError):
+            cache.incr("not_int", delta=0)
+        with pytest.raises(ValueError):
+            await cache.aincr("not_int", delta=0)
+
+        class _ResetToZeroStore:
+            key_prefix = "incr_zero"
+
+            def __init__(self) -> None:
+                self.data: dict[str, bytes] = {}
+                self.delete_calls = 0
+
+            def incr_existing(self, key: str, delta: int = 1) -> int | None:
+                if key not in self.data:
+                    return None
+                self.data[key] = str(delta).encode("ascii")
+                return delta
+
+            def delete(self, key: str) -> bool:
+                self.delete_calls += 1
+                return self.data.pop(key, None) is not None
+
+            def close(self) -> None:
+                return None
+
+        class _AsyncResetToZeroStore:
+            key_prefix = "incr_zero"
+
+            def __init__(self) -> None:
+                self.data: dict[str, bytes] = {}
+                self.delete_calls = 0
+
+            async def incr_existing(self, key: str, delta: int = 1) -> int | None:
+                if key not in self.data:
+                    return None
+                self.data[key] = str(delta).encode("ascii")
+                return delta
+
+            async def delete(self, key: str) -> bool:
+                self.delete_calls += 1
+                return self.data.pop(key, None) is not None
+
+            async def aclose(self) -> None:
+                return None
+
+        sync_store = _ResetToZeroStore()
+        async_store = _AsyncResetToZeroStore()
+        full_key = cache._store_key("live")
+        sync_store.data[full_key] = b"5"
+        async_store.data[full_key] = b"5"
+        cast("Any", cache)._sync_store = sync_store
+        cast("Any", cache)._async_store = async_store
+
+        assert cache.incr("live", delta=3) == 3
+        assert sync_store.data[full_key] == b"3"
+        assert sync_store.delete_calls == 0
+
+        assert await cache.aincr("live", delta=4) == 4
+        assert async_store.data[full_key] == b"4"
+        assert async_store.delete_calls == 0
+    finally:
+        cache.close()
+        await cache.aclose()
+
+
+@pytest.mark.parametrize(
+    ("serializer", "expected_prefix"),
+    [
+        ("msgpack", b"vtb:mp:\x01"),
+        ("json", b"vtb:js:\x01"),
+        ("pickle", b"vtb:pk:\x01"),
+    ],
+)
+def test_django_cache_writes_django_wire_prefixes(serializer: str, expected_prefix: bytes) -> None:
+    """CacheBackend preserves the Django wire-framing prefix family for each serializer."""
+    cache = CacheBackend("memory://", {"KEY_PREFIX": "pfx", "OPTIONS": {"SERIALIZER": serializer}})
+    try:
+        cache.set("doc", {"ok": True})
+        raw = cache._sync_store.get(cache._store_key("doc"))
+        assert raw is not None
+        assert raw.startswith(expected_prefix)
+        assert cache.get("doc") == {"ok": True}
+    finally:
+        cache.close()

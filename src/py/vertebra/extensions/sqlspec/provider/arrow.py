@@ -192,8 +192,9 @@ def _unlink_arrow_shm(shm_name: str, cursor: ArrowCursor | None = None) -> bool:
             released = bool(cursor.release())
     if not _is_arrow_segment_name(shm_name):
         return released
-    with contextlib.suppress(OSError):
-        released = bool(NativeArrowCursor(shm_name, 0).release()) or released
+    if not released:
+        with contextlib.suppress(OSError):
+            released = bool(NativeArrowCursor(shm_name, 0).release())
     shm_path = Path("/dev/shm") / shm_name.lstrip("/")
     if shm_path.exists():
         with contextlib.suppress(OSError):

@@ -11,6 +11,9 @@ generated:
   by: flow/0.28.0
   at: "2026-11-12T01:15:00Z"
 verified:
+- by: agent:executor
+  at: "2026-12-20T20:55:00Z"
+  commit: "712f80c60"
 - by: agent:bb-executor
   at: "2026-12-17T01:45:00Z"
   commit: 5adf4c459
@@ -114,6 +117,11 @@ sources:
 
 - Multi-worker deployments running session `2025-03-26` / `2025-06-18` / `2025-11-25` clients without `cache_url` require sticky single-worker routing or stateless `2026-07-28` clients (`subscriptions/listen`) because default `MCPSessionStore` and `SseStreamBroker` replay buffers are process-local [^mcp-sessions].
 - For verified Google Cloud proxy authentication across both native `App` and host adapters, configure `IapIdentitySource` (`vertebra-core[iap]`), which validates ES256 JWT assertions without requiring socket peer CIDR matching; plain `x-goog-authenticated-user-email` headers are never trusted [^mcp-identity].
+- `TasksBinding` (2026-07-28 MCP Tasks schema) remains polling-only [^mcp-core-service]. `subscriptions/listen` acknowledges `taskIds` only when no `TasksBinding` is registered (`task_binding is None`). `MCPCore` registers a status listener on both owned and caller-supplied task stores through `MCPTaskStore.add_status_listener`, and removes it with `remove_status_listener` on `aclose()`. `MCPTaskStore._emit_status` fires once per created or committed task record, including `require_input`, and skips no-op `complete` and `fail` calls.
+- `FilesystemSkillSource` skips both dot-prefixed subdirectories (including `.well-known/`) and dot-prefixed files [^mcp-skills]. On POSIX, it uses `O_PATH` on Linux or `O_SEARCH` on macOS and BSD. Platforms with neither flag can raise `PermissionError` on execute-only `0711` ancestors when `root=None`.
+- `MultiServerMCPTransport` and `ProxyDispatcher` run upstream calls in a `TaskGroup`, so two or more concurrent upstream failures raise `ExceptionGroup`. `MultiServerMCPTransport` defaults `page_size` to `None` to return all items. It keeps a bounded LRU of 32 pagination snapshots keyed by `(field, token)` with opaque `<16-hex>.<offset_cursor>` cursors. Unpaginated calls leave active snapshots intact, and snapshot insertion is skipped after `aclose()`.
+- `OAuthProxy` acquires a cross-process `:refreshing` claim with a 16-byte owner token whenever both `upstream_refresh_token` and `upstream_expires_at` are set, with `claim_ttl` clamped between 1 and 60 seconds [^mcp-oauth-proxy]. It bounds the upstream refresh call with `fail_after` using a budget of `claim_ttl - min(5.0, claim_ttl * 0.25)`. Because the cache store has no atomic compare-and-delete, `OAuthProxy` deletes the claim only when the stored token still matches and before `claim_ttl - min(1.0, claim_ttl * 0.1)`. An upstream refresh failure, including HTTP 4xx, releases the claim without consuming the proxy refresh token.
+- `ACPConnection` drops incoming notifications with a warning when its bounded notification queue is full instead of blocking the reader loop. `SQLSpecACPSessionIndex` supports SQLite, PostgreSQL, DuckDB, CockroachDB, and Spanner PostgreSQL only.
 
 Current protocol capabilities and extensions are documented in [Agentic Harness, MCP 2026-07-28 & A2A 1.0 Protocols](mcp-and-a2a-protocol-harness.md).
 

@@ -479,26 +479,6 @@ class SchemaBuilder:
         hints = cls.resolve_callable_hints(fn, signature=sig)
         return cls._parameter_hints(sig, hints, strip_types)
 
-    @classmethod
-    def _parameter_hints(
-        cls, sig: inspect.Signature, hints: Mapping[str, Any], strip_types: Sequence[type | str] = ()
-    ) -> dict[str, Any]:
-        """Select public tool parameters from a resolved signature."""
-        strip_names = cls._build_strip_names(strip_types)
-        resolved: dict[str, Any] = {}
-        for param_name, param in sig.parameters.items():
-            if param_name in ("self", "cls"):
-                continue
-            if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
-                continue
-            if hasattr(param.default, "dependency"):
-                continue
-            ann = hints.get(param_name, param.annotation)
-            if cls.is_stripped_annotation(ann, strip_names):
-                continue
-            resolved[param_name] = cls._normalize_annotated(ann)
-        return resolved
-
     def build_callable_schema(
         self,
         fn: Callable[..., Any],
@@ -509,6 +489,11 @@ class SchemaBuilder:
         sig = inspect.signature(fn)
         hints = self.resolve_callable_hints(fn, signature=sig)
         return self._input_schema(fn, sig, hints, strip_types)
+
+    def build_output_schema(self, fn: Callable[..., Any]) -> dict[str, Any] | None:
+        """Derive an output JSON Schema for a callable's return annotation via schema_components."""
+        hints = self.resolve_callable_hints(fn)
+        return self._output_schema(hints.get("return", inspect.Signature.empty))
 
     def _input_schema(
         self,
@@ -588,11 +573,6 @@ class SchemaBuilder:
             schema["$defs"] = dict(self._defs)
         return schema
 
-    def build_output_schema(self, fn: Callable[..., Any]) -> dict[str, Any] | None:
-        """Derive an output JSON Schema for a callable's return annotation via schema_components."""
-        hints = self.resolve_callable_hints(fn)
-        return self._output_schema(hints.get("return", inspect.Signature.empty))
-
     def _output_schema(self, return_ann: Any) -> dict[str, Any] | None:
         """Build a JSON Schema when the return annotation is available."""
         return_ann = self._unwrap_awaitable_return(return_ann)
@@ -619,6 +599,26 @@ class SchemaBuilder:
         if component_defs:
             schema_dict["$defs"] = dict(component_defs)
         return schema_dict
+
+    @classmethod
+    def _parameter_hints(
+        cls, sig: inspect.Signature, hints: Mapping[str, Any], strip_types: Sequence[type | str] = ()
+    ) -> dict[str, Any]:
+        """Select public tool parameters from a resolved signature."""
+        strip_names = cls._build_strip_names(strip_types)
+        resolved: dict[str, Any] = {}
+        for param_name, param in sig.parameters.items():
+            if param_name in ("self", "cls"):
+                continue
+            if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+                continue
+            if hasattr(param.default, "dependency"):
+                continue
+            ann = hints.get(param_name, param.annotation)
+            if cls.is_stripped_annotation(ann, strip_names):
+                continue
+            resolved[param_name] = cls._normalize_annotated(ann)
+        return resolved
 
     @staticmethod
     def _has_elicit_marker(ann: Any) -> bool:
@@ -724,7 +724,7 @@ class SchemaBuilder:
         return {"type": "object", "title": name}
 
 
-class _ToolParamSpec(msgspec.Struct, frozen=True, gc=False):
+class _ToolParamSpec(msgspec.Struct, frozen=True):
     """Precompiled parameter dispatch metadata for hot-path Tool.call execution."""
 
     name: str
@@ -736,6 +736,8 @@ class _ToolParamSpec(msgspec.Struct, frozen=True, gc=False):
 
 
 type _ConfirmationMode = Literal["pos2", "pos1_kw_ctx", "pos1", "kw_both", "kw_args", "kw_ctx", "kw_none"]
+
+_MISSING_DEPENDENCY = object()
 
 
 def _compile_tool_params(
@@ -755,8 +757,8 @@ def _compile_tool_params(
         if param.kind == inspect.Parameter.VAR_POSITIONAL:
             continue
         ann = all_hints.get(param_name, param.annotation)
-        default_dep_obj = getattr(param.default, "dependency", None)
-        has_dep_default = hasattr(param.default, "dependency")
+        default_dep_obj = getattr(param.default, "dependency", _MISSING_DEPENDENCY)
+        has_dep_default = default_dep_obj is not _MISSING_DEPENDENCY
         default_dep = default_dep_obj if callable(default_dep_obj) else None
         has_default = param.default is not inspect.Parameter.empty
         kind: Literal["context", "di", "arg"]
@@ -1231,16 +1233,6 @@ class Tool:
         if self._instance is not None:
             return self.fn(self._instance, **call_kwargs)
         return self.fn(**call_kwargs)
-
-    @staticmethod
-    def _invoke_confirmation_predicate(
-        predicate: ConfirmationPredicate,
-        arguments: dict[str, Any],
-        context: Any,
-    ) -> Any:
-        """Invoke a 1-arg ``(arguments)`` or 2-arg ``(arguments, context)`` confirmation predicate."""
-        mode = _compile_confirmation_mode(predicate)
-        return _dispatch_confirmation_predicate(predicate, mode, arguments, context)
 
     def _convert_argument(self, param_name: str, value: Any, annotation: Any) -> Any:
         """Convert and validate a single argument against its resolved parameter type hint."""

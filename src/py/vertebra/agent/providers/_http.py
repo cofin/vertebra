@@ -121,16 +121,6 @@ class ProviderTransport:
         """Default request timeout in seconds."""
         return self._timeout_s
 
-    def _ensure_client(self) -> AsyncHttpClient:
-        client = self._client
-        if client is not None:
-            return client
-        with self._client_lock:
-            if self._client is None:
-                self._client = AsyncHttpClient(follow_redirects=False)
-                self._owns_client = True
-            return self._client
-
     def open(
         self,
         url: str,
@@ -209,6 +199,16 @@ class ProviderTransport:
     ) -> None:
         """Close any owned client when exiting the async context manager."""
         await self.aclose()
+
+    def _ensure_client(self) -> AsyncHttpClient:
+        client = self._client
+        if client is not None:
+            return client
+        with self._client_lock:
+            if self._client is None:
+                self._client = AsyncHttpClient(follow_redirects=False)
+                self._owns_client = True
+            return self._client
 
 
 async def stream_batches(

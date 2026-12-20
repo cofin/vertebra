@@ -438,7 +438,9 @@ impl SyncDB2Client {
         let core = Arc::clone(&self.core);
         let sql_owned = sql.to_string();
         let encoded = run_sync_with_completion_queue(py, async move {
-            let outcome = core.run_statement_async(sql_owned, bound).await?;
+            let outcome = core
+                .run_statement_materializing_lobs_async(sql_owned, bound)
+                .await?;
             Ok::<WireResult, Db2Error>(encode_db2_wire(&outcome, query))
         })
         .map_err(|err| db2_error_to_py(py, err))?;

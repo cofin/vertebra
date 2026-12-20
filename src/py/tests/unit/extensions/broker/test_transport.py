@@ -2,13 +2,15 @@
 
 import asyncio
 import contextlib
+import gc
+import logging
 import os
 import subprocess
 import sys
 import threading
 import warnings
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pytest
 
@@ -56,6 +58,7 @@ from vertebra.extensions.broker import (
     SyncConnectionLease,
 )
 from vertebra.extensions.broker import _stream as broker_stream_mod
+from vertebra.extensions.broker import host as broker_host_mod
 from vertebra.extensions.broker import transport as broker_transport_mod
 from vertebra.extensions.broker.dbrpc import (
     DBRPC_HEADER_STRUCT,
@@ -64,9 +67,12 @@ from vertebra.extensions.broker.dbrpc import (
     encode_dbrpc_request,
     encode_dbrpc_response,
 )
+from vertebra.extensions.broker.host import BrokerHost
+from vertebra.extensions.sqlspec.provider.rpc import BrokerRPCResponse
 from vertebra.framework.di import DIContext, Provider
 from vertebra.server.platform import ZPagesConfig, ZPagesPlugin, ZPagesRegistry
 from vertebra.telemetry.otel import DbPoolRecorder
+from vertebra.utils.concurrency import SyncPool
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_msgpack_bytes
 
@@ -1083,9 +1089,6 @@ async def test_async_shm_broker_transport_offloads_shm_ops_and_pins_sessions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify non-blocking async SHM helpers run directly without SyncPool while reclaim offloads cleanly."""
-    from vertebra.extensions.broker import transport as broker_transport_mod
-    from vertebra.utils.concurrency import SyncPool
-
     transport = AsyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=100))
     try:
         pool_calls: list[Any] = []
@@ -2103,6 +2106,10 @@ def test_l1_statement_cache_avoids_native_lookup_and_invalidates(monkeypatch: py
     real_cache = transport._stmt_cache
 
     class _CountingCache:
+        @property
+        def invalidation_epoch(self) -> int:
+            return real_cache.invalidation_epoch
+
         def lookup(self, dialect_tag: int, raw_sql: bytes) -> Any:
             nonlocal lookup_calls
             lookup_calls += 1
@@ -2238,10 +2245,6 @@ def test_async_on_slot_freed_snapshots_waiter_queues_under_mutation(monkeypatch:
 
 def test_broker_host_send_rollback_uses_monotonic_transport_request_ids(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify BrokerHost._send_rollback allocates strictly increasing unique request_ids from its transport."""
-    from vertebra.extensions.broker import host as broker_host_mod
-    from vertebra.extensions.broker.dbrpc import DBRPCResponse, decode_dbrpc_request, encode_dbrpc_response
-    from vertebra.extensions.broker.host import BrokerHost
-
     seen_ids: list[int] = []
 
     class _FakeRegistry:
@@ -2265,8 +2268,6 @@ def test_broker_host_send_rollback_uses_monotonic_transport_request_ids(monkeypa
 
 def test_active_lease_count_matches_metrics_without_allocating_broker_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify active_lease_count matches metrics().active_leases without constructing BrokerMetrics."""
-    from vertebra.extensions.broker import transport as broker_transport_mod
-
     transport = SyncBrokerTransport(BrokerConfig(pool_size=3, max_overflow=0, acquire_timeout_ms=100))
     try:
         assert transport.active_lease_count == 0
@@ -2287,3 +2288,199 @@ def test_active_lease_count_matches_metrics_without_allocating_broker_metrics(mo
         assert transport.active_lease_count == 0
     finally:
         transport.close()
+
+
+def test_l1_statement_cache_cross_segment_isolation_and_epoch_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """L1 invalidation stays scoped to one segment and skips stale entries when invalidation_epoch changes."""
+    transport_a = SyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, statement_cache_capacity=8))
+    transport_b = SyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, statement_cache_capacity=8))
+    try:
+        plan_a = transport_a.get_or_compile_statement("postgresql", "SELECT 1", lambda s: (f"{s} /*a*/", ()))
+        plan_b = transport_b.get_or_compile_statement("postgresql", "SELECT 1", lambda s: (f"{s} /*b*/", ()))
+        transport_a.invalidate_statements()
+        assert transport_a._l1_stmt_cache == {}
+        assert transport_b.get_or_compile_statement("postgresql", "SELECT 1", lambda s: (f"{s} /*b2*/", ())) is plan_b
+        assert transport_b.metrics().statement_cache_l1_hits == 1
+        assert plan_a.compiled_sql == "SELECT 1 /*a*/"
+    finally:
+        transport_a.close()
+        transport_b.close()
+
+    transport = SyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, statement_cache_capacity=8))
+    real_cache = transport._stmt_cache
+
+    class _EpochRacingCache:
+        def __init__(self) -> None:
+            self.epoch = 0
+            self.bump_on_insert = False
+            self.bump_on_lookup = False
+            self.lookups = 0
+
+        @property
+        def invalidation_epoch(self) -> int:
+            return self.epoch
+
+        def lookup(self, dialect_tag: int, raw_sql: bytes) -> Any:
+            self.lookups += 1
+            entry = real_cache.lookup(dialect_tag, raw_sql)
+            if self.bump_on_lookup and entry is not None:
+                self.bump_on_lookup = False
+                self.epoch += 1
+            return entry
+
+        def insert(self, **kwargs: Any) -> Any:
+            res = real_cache.insert(**kwargs)
+            if self.bump_on_insert:
+                self.bump_on_insert = False
+                self.epoch += 1
+            return res
+
+        def invalidate(self, dialect_tag: int, raw_sql: bytes | None = None) -> Any:
+            res = real_cache.invalidate(dialect_tag, raw_sql)
+            self.epoch += 1
+            return res
+
+        def invalidate_all(self) -> None:
+            real_cache.invalidate_all()
+            self.epoch += 1
+
+        def stats(self) -> Any:
+            return real_cache.stats()
+
+    racing = _EpochRacingCache()
+    monkeypatch.setattr(transport, "_stmt_cache", racing)
+    try:
+        racing.bump_on_insert = True
+        transport.get_or_compile_statement("postgresql", "SELECT $1", lambda s: (s, ("p1",)))
+        assert transport._l1_stmt_cache == {}
+        assert racing.lookups == 1
+
+        racing.bump_on_lookup = True
+        transport.get_or_compile_statement("postgresql", "SELECT $1", lambda s: (s, ("p1",)))
+        assert transport._l1_stmt_cache == {}
+        assert racing.lookups == 2
+
+        transport.get_or_compile_statement("postgresql", "SELECT $1", lambda s: (s, ("p1",)))
+        assert len(transport._l1_stmt_cache) == 1
+        assert racing.lookups == 3
+
+        racing.epoch += 1
+        transport.get_or_compile_statement("postgresql", "SELECT $1", lambda s: (s, ("p1",)))
+        assert racing.lookups == 4
+        assert transport.metrics().statement_cache_l1_hits == 0
+    finally:
+        transport.close()
+
+
+async def test_broker_transport_rejects_wrong_lease_subclass_with_type_error() -> None:
+    """Sync and async transports reject the opposite lease subclass instead of raising LookupError."""
+    sync_transport = SyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=100))
+    async_transport = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=100))
+    try:
+        sync_lease = sync_transport.acquire(worker_id=101)
+        async_lease = await async_transport.acquire(worker_id=102)
+        try:
+            with pytest.raises(TypeError, match="expected SyncConnectionLease or str, got AsyncConnectionLease"):
+                sync_transport.commit_transaction(cast("Any", async_lease))
+            with pytest.raises(TypeError, match="expected AsyncConnectionLease or str, got SyncConnectionLease"):
+                await async_transport.commit_transaction(cast("Any", sync_lease))
+        finally:
+            await async_lease.release()
+            sync_lease.release()
+    finally:
+        await async_transport.aclose()
+        sync_transport.close()
+
+
+def test_broker_host_sanitizes_exc_info_and_drops_cause(caplog: pytest.LogCaptureFixture) -> None:
+    """BrokerHost disposal-error logs strip credentials, SQL, and chained exception causes from exc_info."""
+    host = BrokerHost(BrokerConfig(pool_size=1, max_overflow=0))
+    fake_lease = cast("Any", SimpleNamespace(slot_index=0, generation=1, pool_id=None))
+
+    inner_msg = "postgres://root:inner_secret@db.example/app"
+    outer_msg = (
+        "failed on postgres://admin:top_secret@db.example/app password=pw_secret "
+        "SELECT secret_col FROM users WHERE id = 42"
+    )
+
+    def _raise_inner() -> None:
+        raise ValueError(inner_msg)
+
+    def _failing_callback(_lease: Any, _exc: Exception) -> None:
+        try:
+            _raise_inner()
+        except ValueError as inner:
+            raise RuntimeError(outer_msg) from inner
+
+    try:
+        with caplog.at_level(logging.WARNING, logger=broker_host_mod.logger.name):
+            host._record_disposal_error(
+                lease=fake_lease,
+                stage="on_dispose",
+                exc=RuntimeError("outer"),
+                callback=_failing_callback,
+            )
+    finally:
+        host.stop()
+
+    records = [rec for rec in caplog.records if "on_disposal_error callback failed" in rec.getMessage()]
+    assert len(records) == 1
+    record = records[0]
+    assert record.exc_info is None
+    formatted = logging.Formatter().format(record)
+    assert "RuntimeError" in formatted
+    assert "_failing_callback" in formatted
+    assert "File " in formatted
+    assert "top_secret" not in formatted
+    assert "pw_secret" not in formatted
+    assert "inner_secret" not in formatted
+    assert "secret_col" not in formatted
+    assert "[REDACTED]" in formatted
+    assert "[REDACTED_SQL]" in formatted
+
+
+def test_broker_metrics_field_order_zpages_l1_hits_and_active_transport_pruning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BrokerMetrics/BrokerRPCResponse preserve trailing fields, zpages reports L1 hits, and empty buckets prune."""
+    assert BrokerMetrics.__struct_fields__[-1] == "statement_cache_l1_hits"
+    assert BrokerRPCResponse.__struct_fields__[-1] == "arrow_ipc"
+
+    zpages = ZPagesRegistry()
+    plugin = BrokerPlugin(config=BrokerConfig(pool_size=2, max_overflow=0), zpages=zpages)
+    assert isinstance(plugin.transport, SyncBrokerTransport)
+    try:
+        sample_metrics = BrokerMetrics(
+            statement_cache_hits=3,
+            statement_cache_misses=2,
+            statement_cache_l1_hits=5,
+        )
+        monkeypatch.setattr(SyncBrokerTransport, "metrics", lambda _self: sample_metrics)
+        code, payload = zpages.handle_zpage("/debug/zpages/broker")
+        assert code == 200
+        entry = decode_json(payload)["brokers"]["default"]
+        assert entry["statement_cache_hits"] == 3
+        assert entry["statement_cache_l1_hits"] == 5
+        assert entry["statement_cache_misses"] == 2
+        assert entry["statement_cache_hit_ratio"] == pytest.approx(0.8)
+        assert plugin.snapshot_metrics().statement_cache_hits == 3
+    finally:
+        plugin.transport.close()
+
+    ephemeral = SyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
+    ephemeral_key = ephemeral._segment_key
+    held_native = ephemeral._native
+    held_cache = ephemeral._stmt_cache
+    assert ephemeral_key in broker_transport_mod._ACTIVE_TRANSPORTS
+    del ephemeral
+    gc.collect()
+    assert not broker_transport_mod._ACTIVE_TRANSPORTS[ephemeral_key]
+
+    live = SyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
+    try:
+        assert live._segment_key != ephemeral_key
+        assert ephemeral_key not in broker_transport_mod._ACTIVE_TRANSPORTS
+        assert live in broker_transport_mod._ACTIVE_TRANSPORTS[live._segment_key]
+    finally:
+        live.close()
+        del held_cache, held_native

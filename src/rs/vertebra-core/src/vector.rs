@@ -1414,6 +1414,9 @@ impl VectorCache {
                 .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
+                // Pair with readers' `fence(Acquire)` before `seq2` so relaxed payload
+                // stores cannot become visible ahead of the odd sequence on ARM64.
+                std::sync::atomic::fence(Ordering::Release);
                 hdr.key_hash.store(key_hash, Ordering::Relaxed);
                 let now_tick = self.tick.fetch_add(1, Ordering::Relaxed);
                 hdr.updated_tick.store(now_tick, Ordering::Relaxed);

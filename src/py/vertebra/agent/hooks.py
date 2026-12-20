@@ -6,7 +6,7 @@ import hmac
 import logging
 import threading
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, runtime_checkable
 
@@ -653,15 +653,14 @@ class ModelConsultTool:
             agent_context: AgentContext | None = None,
             **kwargs: Any,
         ) -> dict[str, Any]:
-            current_used = self._get_used(agent_context)
-            if current_used >= self.max_consultations:
+            allowed, used = self._try_consume(agent_context)
+            if not allowed:
                 return {
                     "advice": f"Consultation budget exhausted (limit: {self.max_consultations}).",
-                    "consultations_used": current_used,
+                    "consultations_used": used,
                     "consultations_remaining": 0,
                     "budget_exhausted": True,
                 }
-            used = self._increment_used(agent_context)
             remaining = self.max_consultations - used
 
             raw_context = kwargs.get("context", kwargs.get("context_summary", kwargs.get("relevant_context", "")))
@@ -700,28 +699,28 @@ class ModelConsultTool:
                 return f"session:{effective.session_id}"
         return "__default__"
 
-    def _get_used(self, agent_context: AgentContext | None) -> int:
+    def _try_consume(self, agent_context: AgentContext | None) -> tuple[bool, int]:
         turn_counts = _TURN_CONSULTATION_COUNTS.get()
         if turn_counts is not None:
-            return turn_counts.get(id(self), 0)
+            tool_key = id(self)
+            with self._scoped_counts_lock:
+                current = turn_counts.get(tool_key, 0)
+                if current >= self.max_consultations:
+                    return False, current
+                used = current + 1
+                turn_counts[tool_key] = used
+                return True, used
         key = self._scope_key(agent_context)
         with self._scoped_counts_lock:
-            return self._scoped_counts.get(key, 0)
-
-    def _increment_used(self, agent_context: AgentContext | None) -> int:
-        turn_counts = _TURN_CONSULTATION_COUNTS.get()
-        if turn_counts is not None:
-            used = turn_counts.get(id(self), 0) + 1
-            turn_counts[id(self)] = used
-            return used
-        key = self._scope_key(agent_context)
-        with self._scoped_counts_lock:
-            used = self._scoped_counts.get(key, 0) + 1
+            current = self._scoped_counts.get(key, 0)
+            if current >= self.max_consultations:
+                return False, current
+            used = current + 1
             self._scoped_counts[key] = used
             self._scoped_counts.move_to_end(key)
             while len(self._scoped_counts) > _MAX_SCOPED_CONSULTATION_KEYS:
                 self._scoped_counts.popitem(last=False)
-            return used
+            return True, used
 
     async def _stream_advice(self, messages: Sequence[AgentMessage], context: AgentContext | None) -> str:
         start_batches = getattr(self.advisor_provider, "stream_chat_batches", None)
@@ -807,7 +806,7 @@ class ClassifierToolGateHook(BaseRuntimeHook):
 
 
 @contextmanager
-def _bind_turn_consultation_scope() -> Iterator[None]:
+def _bind_turn_consultation_scope() -> Generator[None]:
     """Bind a fresh per-turn consultation counter map for ``ModelConsultTool`` instances."""
     token = _TURN_CONSULTATION_COUNTS.set({})
     try:

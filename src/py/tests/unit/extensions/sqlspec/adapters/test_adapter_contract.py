@@ -58,6 +58,7 @@ from vertebra._vertebra import (
 )
 from vertebra._vertebra import NotFoundError as NativeNotFoundError
 from vertebra.db.rls import TenantPredicate
+from vertebra.extensions.sqlspec.driver._helpers import map_native_database_exception as shared_mapper
 from vertebra.extensions.sqlspec.driver.base import BaseAsyncDriver, BaseSyncDriver
 from vertebra.extensions.sqlspec.driver.config import AsyncAdapterConfig, SyncAdapterConfig
 from vertebra.extensions.sqlspec.statement import build_cached_statement_config
@@ -1811,8 +1812,37 @@ def test_adapter_zero_replica_config_disables_read_routing_and_derive_pool_is_no
 @pytest.mark.parametrize("engine", ["postgres", "oracle", "spanner"])
 def test_adapter_core_reexports_shared_map_native_database_exception(engine: str) -> None:
     """Verify ``adapters/{postgres,oracle,spanner}/core.py`` re-export the shared ``driver._helpers`` mapper."""
-    from vertebra.extensions.sqlspec.driver._helpers import map_native_database_exception as shared_mapper
-
     core_mod = import_module(f"vertebra.extensions.sqlspec.adapters.{engine}.core")
     assert core_mod.map_native_database_exception is shared_mapper
     assert "map_native_database_exception" in core_mod.__all__
+
+
+_LAZY_EXPORT_PACKAGES: tuple[str, ...] = (
+    "vertebra.extensions.sqlspec",
+    "vertebra.extensions.sqlspec.adapters",
+    "vertebra.extensions.sqlspec.adapters.bigquery",
+    "vertebra.extensions.sqlspec.adapters.databricks",
+    "vertebra.extensions.sqlspec.adapters.datafusion",
+    "vertebra.extensions.sqlspec.adapters.db2",
+    "vertebra.extensions.sqlspec.adapters.duckdb",
+    "vertebra.extensions.sqlspec.adapters.mssql",
+    "vertebra.extensions.sqlspec.adapters.mysql",
+    "vertebra.extensions.sqlspec.adapters.oracle",
+    "vertebra.extensions.sqlspec.adapters.postgres",
+    "vertebra.extensions.sqlspec.adapters.spanner",
+    "vertebra.extensions.sqlspec.adapters.sqlite",
+    "vertebra.extensions.sqlspec.adapters.sybase",
+)
+
+
+@pytest.mark.parametrize("package_name", _LAZY_EXPORT_PACKAGES)
+def test_grouped_lazy_exports_resolve_every_all_symbol(package_name: str) -> None:
+    """Verify every ``__all__`` symbol across all 14 SQLSpec packages resolves cleanly."""
+    module = import_module(package_name)
+    exports = cast("tuple[str, ...]", module.__all__)
+    assert len(exports) > 0
+    for name in exports:
+        value = getattr(module, name)
+        assert value is not None, f"{package_name}.{name} resolved to None"
+    dir_entries = set(dir(module))
+    assert set(exports).issubset(dir_entries)

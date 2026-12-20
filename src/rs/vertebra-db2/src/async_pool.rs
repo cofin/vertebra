@@ -44,7 +44,10 @@ impl AsyncDB2Pool {
         status: i64,
         query: WireQuery,
     ) -> PyResult<Py<PyAny>> {
-        let status = raw_status(status)?;
+        let status = match raw_status(status) {
+            Ok(status) => status,
+            Err(err) => return ready_err(py, err).map(Py::into_any),
+        };
         if let Err(err) = self.check_open() {
             return ready_err(py, db2_error_to_py(py, err)).map(Py::into_any);
         }
@@ -58,8 +61,10 @@ impl AsyncDB2Pool {
             py,
             async move {
                 let mut conn = pool.acquire().await?;
-                let res =
-                    Db2StatementRunner::run_statement(&mut conn, &sql_owned, &bound, false).await;
+                let res = Db2StatementRunner::run_statement_materializing_lobs(
+                    &mut conn, &sql_owned, &bound, false,
+                )
+                .await;
                 conn.return_to_pool().await;
                 res.map(|outcome| encode_db2_wire(&outcome, query))
             },

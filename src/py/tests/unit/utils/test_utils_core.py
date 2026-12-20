@@ -789,15 +789,13 @@ def test_thread_encoder_pool_keys_reuses_isolates_caps_and_handles_unhashable() 
 
 
 def test_json_serializer_decimal_uuid_formats_and_thread_local_default_encoder() -> None:
-    """Verify decimal_format/uuid_format options, removal of dead _encoder/_sorted_encoder, and thread-local pool."""
+    """Verify decimal_format/uuid_format options and thread-local default encoder pooling."""
     sample_uuid = uuid.UUID("12345678-1234-5678-1234-567812345678")
     sample_decimal = decimal.Decimal("1.5")
 
     default_serializer = JSONSerializer.default()
     assert default_serializer.encode_bytes(sample_decimal) == b'"1.5"'
     assert default_serializer.encode_bytes(sample_uuid) == b'"12345678-1234-5678-1234-567812345678"'
-    assert not hasattr(default_serializer, "_encoder")
-    assert not hasattr(default_serializer, "_sorted_encoder")
     assert schema_serializer_mod._THREAD_ENCODER_POOL.default_json_encoder is not None
     assert default_serializer.encode_sorted({"b": 1, "a": 2}) == b'{"a":2,"b":1}'
 

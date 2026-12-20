@@ -197,7 +197,14 @@ impl WsgiServerConfig {
 }
 
 /// Lazy WSGI environ with interned PEP 3333 keys.
-#[pyclass(mapping, name = "WsgiEnviron", immutable_type)]
+#[cfg_attr(
+    not(Py_GIL_DISABLED),
+    pyclass(mapping, name = "WsgiEnviron", freelist = 128, immutable_type)
+)]
+#[cfg_attr(
+    Py_GIL_DISABLED,
+    pyclass(mapping, name = "WsgiEnviron", immutable_type)
+)]
 pub struct WsgiEnviron {
     batch: Arc<BatchSnapshot>,
     index: usize,
@@ -734,7 +741,8 @@ impl WsgiEnviron {
 impl WsgiEnviron {
     #[staticmethod]
     #[pyo3(signature = (*, method="GET", path="/", query_string="", headers=None, body=None, server_name="localhost", server_port=8000, url_scheme="http"))]
-    pub fn from_parts(
+    pub fn from_parts<'py>(
+        py: Python<'py>,
         method: &str,
         path: &str,
         query_string: &str,
@@ -743,7 +751,7 @@ impl WsgiEnviron {
         server_name: &str,
         server_port: u16,
         url_scheme: &str,
-    ) -> Self {
+    ) -> PyResult<Bound<'py, Self>> {
         let headers_vec = headers.unwrap_or_default();
         let raw_headers = encode_headers_compact(&headers_vec);
         let snapshot = SyntheticRequest::build(
@@ -760,12 +768,15 @@ impl WsgiEnviron {
             0,
             "1.1",
         );
-        Self::new(
-            snapshot,
-            0,
-            server_name.to_string(),
-            server_port,
-            url_scheme.to_string(),
+        crate::request::new_gc_tracked(
+            py,
+            Self::new(
+                snapshot,
+                0,
+                server_name.to_string(),
+                server_port,
+                url_scheme.to_string(),
+            ),
         )
     }
 

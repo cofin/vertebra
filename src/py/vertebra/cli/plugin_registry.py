@@ -195,9 +195,8 @@ class VertebraGroup(click.Group):
     ) -> None:
         """Initialize the VertebraGroup and wrap any initial commands for argument injection."""
         super().__init__(name=name, commands=commands, **attrs)
-        self._registered_plugins: weakref.WeakSet[Any] = weakref.WeakSet()
+        self._registered_plugins: dict[int, weakref.ref[Any]] = {}
         self._registered_unweakrefable_plugins: list[Any] = []
-        self._registered_plugin_ids: set[int] = set()
         self._loaded_entry_point_groups: set[str] = set()
         for cmd in self.commands.values():
             self._wrap_command_tree(cmd)
@@ -254,7 +253,7 @@ class VertebraExtensionGroup(VertebraGroup):
 
     def list_commands(self, ctx: click.Context) -> list[str]:
         """Return all registered, lazy, and context-scoped app plugin command names."""
-        self._ensure_entry_points()
+        self._prepare(ctx)
         names = set(super().list_commands(ctx)) | set(self._lazy_subcommands.keys())
         app_group = ctx.meta.get("_vertebra_app_group")
         if isinstance(app_group, click.Group):
@@ -268,15 +267,32 @@ class VertebraExtensionGroup(VertebraGroup):
         """Look up ``cmd_name`` lazily, deferring app loading until an app plugin or Flask command is needed."""
         self._ensure_entry_points()
         cmd = super().get_command(ctx, cmd_name)
+        if cmd is None:
+            lazy_target = self._lazy_subcommands.get(cmd_name)
+            if lazy_target is not None:
+                module_path, attr_name = lazy_target
+                loaded = getattr(ensure_module(module_path), attr_name)
+                self.add_command(loaded, name=cmd_name)
+                cmd = self.commands.get(cmd_name)
         if cmd is not None:
+            if isinstance(cmd, click.Group):
+                self._prepare(ctx)
+                app_group = ctx.meta.get("_vertebra_app_group")
+                if isinstance(app_group, click.Group):
+                    scoped_cmd = app_group.commands.get(cmd_name)
+                    if isinstance(scoped_cmd, click.Group):
+                        cloned_groups = cast(
+                            "dict[str, click.Group]",
+                            ctx.meta.setdefault("_vertebra_cloned_groups", {}),
+                        )
+                        if cloned_groups.get(cmd_name) is not scoped_cmd:
+                            merged = copy.copy(cmd)
+                            merged.commands = {**scoped_cmd.commands, **cmd.commands}
+                            app_group.commands[cmd_name] = merged
+                            cloned_groups[cmd_name] = merged
+                            return merged
+                        return scoped_cmd
             return cmd
-
-        lazy_target = self._lazy_subcommands.get(cmd_name)
-        if lazy_target is not None:
-            module_path, attr_name = lazy_target
-            loaded = getattr(ensure_module(module_path), attr_name)
-            self.add_command(loaded, name=cmd_name)
-            return self.commands.get(cmd_name)
 
         self._prepare(ctx)
         app_group = ctx.meta.get("_vertebra_app_group")
@@ -312,7 +328,16 @@ class VertebraExtensionGroup(VertebraGroup):
         if isinstance(existing, VertebraGroup):
             return existing
         scoped = VertebraGroup(name=self.name)
+        scoped._is_vertebra_cli = self._is_vertebra_cli
+        cloned_groups: dict[str, click.Group] = {}
+        for cmd_name, cmd in self.commands.items():
+            if isinstance(cmd, click.Group):
+                cloned = copy.copy(cmd)
+                cloned.commands = dict(cmd.commands)
+                scoped.commands[cmd_name] = cloned
+                cloned_groups[cmd_name] = cloned
         ctx.meta["_vertebra_app_group"] = scoped
+        ctx.meta["_vertebra_cloned_groups"] = cloned_groups
         return scoped
 
     def _prepare(self, ctx: click.Context) -> None:
@@ -373,12 +398,15 @@ def discover_entry_point_commands(
         logger.debug("Failed to query entry points for group %r", group, exc_info=True)
         return registered
 
+    reserved_lazy: Mapping[str, tuple[str, str]] = (
+        cli_group._lazy_subcommands if isinstance(cli_group, VertebraExtensionGroup) else {}
+    )
     for ep in eps:
         try:
             loaded = ep.load()
             if isinstance(loaded, click.Command):
                 cmd_name = loaded.name or ep.name
-                if cmd_name not in cli_group.commands:
+                if cmd_name not in cli_group.commands and cmd_name not in reserved_lazy:
                     cli_group.add_command(loaded, name=cmd_name)
                     registered.append(cmd_name)
             elif callable(getattr(loaded, "on_cli_init", None)):
@@ -388,7 +416,7 @@ def discover_entry_point_commands(
                 result = loaded(cli_group)
                 if isinstance(result, click.Command):
                     cmd_name = result.name or ep.name
-                    if cmd_name not in cli_group.commands:
+                    if cmd_name not in cli_group.commands and cmd_name not in reserved_lazy:
                         cli_group.add_command(result, name=cmd_name)
                 registered.append(ep.name)
         except Exception as exc:
@@ -397,34 +425,38 @@ def discover_entry_point_commands(
     return registered
 
 
-def _plugin_tracking_containers(cli_group: click.Group) -> tuple[weakref.WeakSet[Any], list[Any]]:
+def _plugin_tracking_containers(cli_group: click.Group) -> tuple[dict[int, weakref.ref[Any]], list[Any]]:
     if isinstance(cli_group, VertebraGroup):
         return cli_group._registered_plugins, cli_group._registered_unweakrefable_plugins
     if hasattr(cli_group, "__dict__"):
-        weak_set = cast(
-            "weakref.WeakSet[Any]",
-            cli_group.__dict__.setdefault("_registered_plugins", weakref.WeakSet()),
+        weak_map = cast(
+            "dict[int, weakref.ref[Any]]",
+            cli_group.__dict__.setdefault("_registered_plugins", {}),
         )
         fallback = cast(
             "list[Any]",
             cli_group.__dict__.setdefault("_registered_unweakrefable_plugins", []),
         )
-        return weak_set, fallback
-    return weakref.WeakSet(), []
+        return weak_map, fallback
+    return {}, []
 
 
-def _is_plugin_tracked(plugin: Any, weak_set: weakref.WeakSet[Any], fallback: list[Any]) -> bool:
-    try:
-        if plugin in weak_set:
-            return True
-    except TypeError:
-        pass
+def _is_plugin_tracked(plugin: Any, weak_map: dict[int, weakref.ref[Any]], fallback: list[Any]) -> bool:
+    ref = weak_map.get(id(plugin))
+    if ref is not None and ref() is plugin:
+        return True
     return any(existing is plugin for existing in fallback)
 
 
-def _track_plugin(plugin: Any, weak_set: weakref.WeakSet[Any], fallback: list[Any]) -> None:
+def _track_plugin(plugin: Any, weak_map: dict[int, weakref.ref[Any]], fallback: list[Any]) -> None:
+    obj_id = id(plugin)
+
+    def _discard(dead_ref: weakref.ref[Any]) -> None:
+        if weak_map.get(obj_id) is dead_ref:
+            weak_map.pop(obj_id, None)
+
     try:
-        weak_set.add(plugin)
+        weak_map[obj_id] = weakref.ref(plugin, _discard)
     except TypeError:
         fallback.append(plugin)
 

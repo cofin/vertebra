@@ -129,52 +129,17 @@ pub(crate) const ERROR_500_HANDLER_BODY: &[u8] = b"internal server error";
 
 const NON_SPECIAL_CACHE_SIZE: usize = 64;
 
-struct TlsJsonEncoder(RefCell<Option<Py<PyAny>>>);
-
-impl Drop for TlsJsonEncoder {
-    fn drop(&mut self) {
-        let Some(encode_fn) = self.0.get_mut().take() else {
-            return;
-        };
-        let mut encode_fn = Some(encode_fn);
-        if Python::try_attach(|_| {
-            drop(encode_fn.take());
-        })
-        .is_none()
-        {
-            std::mem::forget(encode_fn);
-        }
-    }
-}
-
 struct NonSpecialTypeEntry {
     ptr: usize,
     type_ref: Py<PyWeakrefReference>,
 }
 
-struct TlsNonSpecialTypes(RefCell<[Option<NonSpecialTypeEntry>; NON_SPECIAL_CACHE_SIZE]>);
-
-impl Drop for TlsNonSpecialTypes {
-    fn drop(&mut self) {
-        let entries = std::mem::replace(self.0.get_mut(), [const { None }; NON_SPECIAL_CACHE_SIZE]);
-        if entries.iter().all(Option::is_none) {
-            return;
-        }
-        let mut entries = Some(entries);
-        if Python::try_attach(|_| {
-            drop(entries.take());
-        })
-        .is_none()
-        {
-            std::mem::forget(entries);
-        }
-    }
-}
-
 thread_local! {
-    static TLS_JSON_ENCODE_FN: TlsJsonEncoder = const { TlsJsonEncoder(RefCell::new(None)) };
-    static NON_SPECIAL_STRUCT_TYPES: TlsNonSpecialTypes =
-        const { TlsNonSpecialTypes(RefCell::new([const { None }; NON_SPECIAL_CACHE_SIZE])) };
+    /// `Py<T>::drop` queues unattached decrefs into PyO3's deferred pool during TLS teardown,
+    /// avoiding `PyGILState_Ensure` during interpreter shutdown.
+    static TLS_JSON_ENCODE_FN: RefCell<Option<Py<PyAny>>> = const { RefCell::new(None) };
+    static NON_SPECIAL_STRUCT_TYPES: RefCell<[Option<NonSpecialTypeEntry>; NON_SPECIAL_CACHE_SIZE]> =
+        const { RefCell::new([const { None }; NON_SPECIAL_CACHE_SIZE]) };
 }
 
 static DISPATCH_MODULE: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
@@ -192,16 +157,17 @@ fn non_special_cache_index(ptr: usize) -> usize {
 #[inline]
 fn is_cached_non_special_type(py: Python<'_>, ptr: usize) -> bool {
     let idx = non_special_cache_index(ptr);
-    let upgraded = NON_SPECIAL_STRUCT_TYPES.with(|cell| {
-        let Ok(table) = cell.0.try_borrow() else {
-            return None;
-        };
-        let entry = table[idx].as_ref()?;
-        if entry.ptr != ptr {
-            return None;
-        }
-        entry.type_ref.bind(py).upgrade()
-    });
+    let upgraded = NON_SPECIAL_STRUCT_TYPES
+        .try_with(|cell| {
+            let table = cell.try_borrow().ok()?;
+            let entry = table[idx].as_ref()?;
+            if entry.ptr != ptr {
+                return None;
+            }
+            entry.type_ref.bind(py).upgrade()
+        })
+        .ok()
+        .flatten();
     upgraded.is_some_and(|live| live.as_ptr() as usize == ptr)
 }
 
@@ -216,12 +182,15 @@ fn cache_non_special_type(raw_type: &Bound<'_, PyType>) {
         type_ref: type_ref.unbind(),
     };
     let idx = non_special_cache_index(ptr);
-    let evicted = NON_SPECIAL_STRUCT_TYPES.with(|cell| {
-        let Ok(mut table) = cell.0.try_borrow_mut() else {
-            return Some(entry);
-        };
-        table[idx].replace(entry)
-    });
+    let evicted = NON_SPECIAL_STRUCT_TYPES
+        .try_with(|cell| {
+            let Ok(mut table) = cell.try_borrow_mut() else {
+                return Some(entry);
+            };
+            table[idx].replace(entry)
+        })
+        .ok()
+        .flatten();
     drop(evicted);
 }
 
@@ -531,18 +500,20 @@ fn encode_default_json<'py>(
     py: Python<'py>,
     raw: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let cached = TLS_JSON_ENCODE_FN.with(|cell| {
-        cell.0
-            .try_borrow()
-            .ok()
-            .and_then(|slot| slot.as_ref().map(|f| f.clone_ref(py)))
-    });
+    let cached = TLS_JSON_ENCODE_FN
+        .try_with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|slot| slot.as_ref().map(|f| f.clone_ref(py)))
+        })
+        .ok()
+        .flatten();
     let encode_fn = match cached {
         Some(f) => f,
         None => {
             let created = create_thread_json_encode_fn(py)?;
-            TLS_JSON_ENCODE_FN.with(|cell| {
-                if let Ok(mut slot) = cell.0.try_borrow_mut()
+            let _ = TLS_JSON_ENCODE_FN.try_with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut()
                     && slot.is_none()
                 {
                     *slot = Some(created.clone_ref(py));

@@ -1,19 +1,25 @@
 """Unit tests for ArrowCursor, Arrow IPC SHM zero-copy helpers, and bulk input classification."""
 
+import concurrent.futures
 import gc
 import importlib.util
 import mmap
 import os
 import struct
+import subprocess
 import sys
+import textwrap
+import threading
 from datetime import date, datetime
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Literal
 
 import msgspec
 import pyarrow as pa
 import pytest
 
+import vertebra
 import vertebra._vertebra as native_vertebra
 import vertebra.db as db_pkg
 import vertebra.db.adapters.duckdb as db_duckdb_mod
@@ -725,51 +731,78 @@ def test_native_arrow_shm_writes_contiguous_buffers() -> None:
         NativeArrowCursor.write_ipc_to_shm(unique_shm_name("strided"), memoryview(data)[::2])
 
 
-def test_duckdb_arrow_eperm_fallback_in_process_zero_copy(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Simulated SHM EPERM falls back to in-process memory for 5,000-row and threshold_rows=0 DuckDB queries."""
-    pytest.importorskip("vertebra.db.adapters.duckdb._native", reason=_DUCKDB_SKIP_REASON)
-    monkeypatch.setenv("VERTEBRA_SHM_FORCE_EPERM", "1")
-    driver = SyncDuckDBDriver()
-    try:
-        large = driver.select_to_arrow(
-            "SELECT i AS id, 'row-' || CAST(i AS VARCHAR) AS label FROM range(5000) AS t(i)",
-            batch_size=1024,
-        )
-        try:
-            assert large.used_shm is True
-            assert len(large) == 5000
-            table = large.to_pyarrow()
-            assert table.column_names == ["id", "label"]
-            assert table.num_rows == 5000
-            assert table.column("id")[0].as_py() == 0
-            assert table.column("id")[4999].as_py() == 4999
-            assert table.column("label")[4999].as_py() == "row-4999"
-            if large.shm_name:
-                assert not shm_exists(large.shm_name)
-        finally:
-            large.close()
+def test_duckdb_arrow_eperm_fallback_in_process_zero_copy() -> None:
+    """Simulated SHM EPERM falls back to in-process memory for 5,000-row and threshold_rows=0 DuckDB queries.
 
-        forced_shm = driver.select_to_arrow(
-            "SELECT 42 AS id, 'forced' AS label",
-            threshold_rows=0,
-        )
+    Runs in a fresh subprocess because ``VERTEBRA_SHM_FORCE_EPERM`` is cached once per process.
+    """
+    pytest.importorskip("vertebra.db.adapters.duckdb._native", reason=_DUCKDB_SKIP_REASON)
+    script = textwrap.dedent(
+        """
+        from tests.unit.shm_test_support import shm_exists
+        from vertebra.db.adapters.duckdb import SyncDuckDBDriver
+
+        driver = SyncDuckDBDriver()
         try:
-            assert forced_shm.used_shm is True
-            assert len(forced_shm) == 1
-            assert forced_shm.to_pylist() == [{"id": 42, "label": "forced"}]
-            if forced_shm.shm_name:
-                assert not shm_exists(forced_shm.shm_name)
+            large = driver.select_to_arrow(
+                "SELECT i AS id, 'row-' || CAST(i AS VARCHAR) AS label FROM range(5000) AS t(i)",
+                batch_size=1024,
+            )
+            try:
+                assert large.used_shm is True
+                assert len(large) == 5000
+                table = large.to_pyarrow()
+                assert table.column_names == ["id", "label"]
+                assert table.num_rows == 5000
+                assert table.column("id")[0].as_py() == 0
+                assert table.column("id")[4999].as_py() == 4999
+                assert table.column("label")[4999].as_py() == "row-4999"
+                if large.shm_name:
+                    assert not shm_exists(large.shm_name)
+            finally:
+                large.close()
+
+            forced_shm = driver.select_to_arrow(
+                "SELECT 42 AS id, 'forced' AS label",
+                threshold_rows=0,
+            )
+            try:
+                assert forced_shm.used_shm is True
+                assert len(forced_shm) == 1
+                assert forced_shm.to_pylist() == [{"id": 42, "label": "forced"}]
+                if forced_shm.shm_name:
+                    assert not shm_exists(forced_shm.shm_name)
+            finally:
+                forced_shm.close()
         finally:
-            forced_shm.close()
-    finally:
-        driver.close()
+            driver.close()
+        """
+    )
+    assert vertebra.__file__ is not None
+    vertebra_root = str(Path(vertebra.__file__).resolve().parent.parent)
+    tests_root = str(Path(__file__).resolve().parents[3])
+    env = {k: v for k, v in os.environ.items() if not k.startswith("COV_CORE_")}
+    path_entries = [vertebra_root]
+    if tests_root != vertebra_root:
+        path_entries.append(tests_root)
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    if existing_pythonpath:
+        path_entries.append(existing_pythonpath)
+    env["PYTHONPATH"] = os.pathsep.join(path_entries)
+    env["VERTEBRA_SHM_FORCE_EPERM"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
 
 
 def test_arrow_cursor_from_rows_avoids_triple_buffering_and_concurrent_reads_are_safe() -> None:
     """`from_rows` retains no duplicate `_rows`/`_buffer` copies and concurrent reads/release never race."""
-    import concurrent.futures
-    import threading
-
     rows = [(i, f"name-{i}") for i in range(8)]
     shm_cursor = ArrowCursor.from_rows(rows, columns=("id", "name"), threshold_rows=4)
     try:

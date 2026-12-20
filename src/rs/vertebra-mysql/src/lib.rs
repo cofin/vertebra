@@ -10,8 +10,10 @@ pub mod errors;
 pub mod loopback;
 pub mod protocol;
 
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Params, Value};
@@ -35,7 +37,6 @@ pub use arrow_ipc::{
     DEFAULT_MYSQL_ARROW_SHM_CAPACITY, MYSQL_ARROW_DECIMAL_SCALE, ShmArrowBatchHandle,
     decode_arrow_ipc_to_mysql_rows, encode_result_set_to_arrow_ipc, encode_result_set_to_shm,
     encode_result_set_to_shm_batches, next_mysql_shm_name, open_mysql_shm_writer,
-    write_mysql_shm_frame,
 };
 pub use client::{AsyncMySQLClient, MYSQL_COMPLETION_DRAINER_ATTR, SyncMySQLClient};
 pub use config::{MySQLConnectConfig, MySQLSslMode};
@@ -133,6 +134,75 @@ fn mysql_result_set_to_outcome(rs: DecodedResultSet) -> BrokerExecOutcome {
     }
 }
 
+fn cancel_lease(ctx: BrokerRequestContext) -> Option<(u32, u64)> {
+    (ctx.lease_generation != 0).then_some((ctx.lease_slot, ctx.lease_generation))
+}
+
+struct MySqlActiveUnpinned {
+    lease: Option<(u32, u64)>,
+    conn_id: u32,
+}
+
+struct MySqlBrokerPool {
+    core: Arc<MySQLClientCore>,
+    next_cancel_id: AtomicU64,
+    active_unpinned: Mutex<HashMap<u64, MySqlActiveUnpinned>>,
+}
+
+impl MySqlBrokerPool {
+    fn new(core: Arc<MySQLClientCore>) -> Self {
+        Self {
+            core,
+            next_cancel_id: AtomicU64::new(1),
+            active_unpinned: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn register_unpinned(
+        &self,
+        ctx: BrokerRequestContext,
+        conn_id: u32,
+    ) -> MySqlUnpinnedCancelGuard<'_> {
+        let token = self.next_cancel_id.fetch_add(1, Ordering::Relaxed);
+        self.active_unpinned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                token,
+                MySqlActiveUnpinned {
+                    lease: cancel_lease(ctx),
+                    conn_id,
+                },
+            );
+        MySqlUnpinnedCancelGuard { pool: self, token }
+    }
+
+    fn snapshot_unpinned(&self, target: Option<(u32, u64)>) -> Vec<u32> {
+        self.active_unpinned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|entry| entry.lease == target)
+            .map(|entry| entry.conn_id)
+            .collect()
+    }
+}
+
+struct MySqlUnpinnedCancelGuard<'a> {
+    pool: &'a MySqlBrokerPool,
+    token: u64,
+}
+
+impl Drop for MySqlUnpinnedCancelGuard<'_> {
+    fn drop(&mut self) {
+        self.pool
+            .active_unpinned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.token);
+    }
+}
+
 struct MySqlPinnedConn {
     core: Arc<MySQLClientCore>,
     conn: Conn,
@@ -142,7 +212,7 @@ struct MySqlPinnedConn {
 struct MySQLBrokerDialect;
 
 impl BrokerDialect for MySQLBrokerDialect {
-    type Pool = MySQLClientCore;
+    type Pool = MySqlBrokerPool;
     type Conn = MySqlPinnedConn;
     type CancelToken = (Arc<MySQLClientCore>, u32);
     type Error = MySqlBrokerError;
@@ -203,10 +273,11 @@ impl BrokerDialect for MySQLBrokerDialect {
             None,
         )
         .map_err(|e| e.to_string())?;
-        Ok(MySQLClientCore::new(config))
+        Ok(Arc::new(MySqlBrokerPool::new(MySQLClientCore::new(config))))
     }
 
-    fn close_pool(&self, core: Arc<Self::Pool>) {
+    fn close_pool(&self, pool: Arc<Self::Pool>) {
+        let core = Arc::clone(&pool.core);
         let _ = block_on_db(async move { core.close().await });
     }
 
@@ -215,10 +286,10 @@ impl BrokerDialect for MySQLBrokerDialect {
         pool: &Arc<Self::Pool>,
         _ctx: BrokerRequestContext,
     ) -> Result<Self::Conn, Self::Error> {
-        let core = Arc::clone(pool);
+        let core = Arc::clone(&pool.core);
         let conn = block_on_db(async move { core.acquire_pool_conn().await })?;
         Ok(MySqlPinnedConn {
-            core: Arc::clone(pool),
+            core: Arc::clone(&pool.core),
             conn,
             dirty: false,
         })
@@ -310,7 +381,7 @@ impl BrokerDialect for MySQLBrokerDialect {
         &self,
         pool: &Arc<Self::Pool>,
         op: BrokerUnpinnedOp<'_>,
-        _ctx: BrokerRequestContext,
+        ctx: BrokerRequestContext,
     ) -> Result<BrokerExecOutcome, Self::Error> {
         match op {
             BrokerUnpinnedOp::Execute { sql, params, .. } => {
@@ -320,9 +391,14 @@ impl BrokerDialect for MySQLBrokerDialect {
                 } else {
                     Params::Positional(params.iter().map(scalar_to_mysql_value).collect())
                 };
-                let core = Arc::clone(pool);
-                let rs =
-                    block_on_db(async move { core.execute_result_set(norm_sql, bound).await })?;
+                let pool = Arc::clone(pool);
+                let rs = block_on_db(async move {
+                    let mut conn = pool.core.acquire_pool_conn().await?;
+                    let cancel_guard = pool.register_unpinned(ctx, conn.id());
+                    let res = execute_result_set_on_conn(&mut conn, norm_sql, bound).await;
+                    drop(cancel_guard);
+                    res
+                })?;
                 Ok(mysql_result_set_to_outcome(rs))
             }
             BrokerUnpinnedOp::ExecuteMany { .. } => Err(MySqlBrokerError::NotSupported(
@@ -344,7 +420,7 @@ impl BrokerDialect for MySQLBrokerDialect {
             let raw = conn.conn;
             let _ = block_on_db(async move { raw.disconnect().await });
         } else {
-            drop(conn);
+            block_on_db(async move { drop(conn) });
         }
     }
 
@@ -357,10 +433,11 @@ impl BrokerDialect for MySQLBrokerDialect {
         Some((Arc::clone(&conn.core), conn.conn.id()))
     }
 
-    fn trigger_cancel(&self, token: &Self::CancelToken) {
+    fn trigger_cancel(&self, token: &Self::CancelToken) -> Result<(), Self::Error> {
         let core = Arc::clone(&token.0);
         let conn_id = token.1;
-        let _ = block_on_db(async move { core.cancel_query_by_id(conn_id).await });
+        block_on_db(async move { core.cancel_query_by_id(conn_id).await })?;
+        Ok(())
     }
 
     fn cancel_request(
@@ -368,11 +445,26 @@ impl BrokerDialect for MySQLBrokerDialect {
         pool: &Arc<Self::Pool>,
         ctx: BrokerRequestContext,
     ) -> Result<(), Self::Error> {
-        if ctx.lease_generation == 0 {
-            let core = Arc::clone(pool);
-            block_on_db(async move { core.cancel_active_query().await })?;
+        let conn_ids = pool.snapshot_unpinned(cancel_lease(ctx));
+        if conn_ids.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let core = Arc::clone(&pool.core);
+        let first_err = block_on_db(async move {
+            let mut first_err = None;
+            for conn_id in conn_ids {
+                if let Err(err) = core.cancel_query_by_id(conn_id).await
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+            }
+            first_err
+        });
+        match first_err {
+            Some(err) => Err(err.into()),
+            None => Ok(()),
+        }
     }
 
     fn classify_error(&self, err: &Self::Error) -> (&'static str, Option<String>) {
@@ -458,4 +550,33 @@ fn _mysql(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(next_mysql_shm_name, m)?)?;
     cursor::register(m)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpinned_cancel_registry_isolates_unleased_and_leased_scopes() {
+        let pool = MySQLBrokerDialect
+            .open_pool("mysql://u:p@127.0.0.1:3306/db", 2)
+            .expect("open pool");
+        let ctx = |slot, generation| BrokerRequestContext {
+            pool_id: 1,
+            lease_slot: slot,
+            lease_generation: generation,
+            request_id: 1,
+            chunk_rows: 0,
+        };
+        let g_unleased = pool.register_unpinned(ctx(0, 0), 11);
+        let g_leased = pool.register_unpinned(ctx(2, 1), 22);
+        assert_eq!(pool.snapshot_unpinned(None), vec![11]);
+        assert_eq!(pool.snapshot_unpinned(Some((2, 1))), vec![22]);
+        assert!(pool.snapshot_unpinned(Some((2, 2))).is_empty());
+        drop(g_unleased);
+        assert!(pool.snapshot_unpinned(None).is_empty());
+        drop(g_leased);
+        assert!(pool.snapshot_unpinned(Some((2, 1))).is_empty());
+        MySQLBrokerDialect.close_pool(pool);
+    }
 }

@@ -14,8 +14,8 @@ use vertebra_db::duckdb::DuckdbConfig;
 
 use crate::errors::DuckDBClientError;
 use crate::exec::{
-    execute_statement_on_conn, load_arrow_on_conn, query_arrow_payload_on_conn, query_rows_on_conn,
-    stream_arrow_shm_batches_on_conn,
+    ArrowPayloadMode, execute_statement_on_conn, load_arrow_on_conn, query_arrow_payload_on_conn,
+    query_rows_on_conn, stream_arrow_shm_batches_on_conn,
 };
 use crate::sql::{
     cacheable_single_statement, is_mutating_sql, leading_sql_keyword, normalize_named_sql,
@@ -1586,6 +1586,39 @@ impl DuckDBInner {
         threshold_rows: usize,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<ArrowResultPayload, DuckDBClientError> {
+        self.query_arrow_payload_mode(
+            sql,
+            params,
+            batch_size,
+            ArrowPayloadMode::Auto { threshold_rows },
+            cancel_flag,
+        )
+    }
+
+    pub(crate) fn query_named_arrow_shm(
+        &self,
+        sql: String,
+        params: BoundParams,
+        batch_size: usize,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<ArrowResultPayload, DuckDBClientError> {
+        self.query_arrow_payload_mode(
+            sql,
+            params,
+            batch_size,
+            ArrowPayloadMode::NamedShm,
+            cancel_flag,
+        )
+    }
+
+    fn query_arrow_payload_mode(
+        &self,
+        sql: String,
+        params: BoundParams,
+        batch_size: usize,
+        mode: ArrowPayloadMode,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<ArrowResultPayload, DuckDBClientError> {
         let facts = self.checked_statement_facts(&sql)?;
         self.with_statement(
             sql,
@@ -1598,7 +1631,7 @@ impl DuckDBInner {
                     sql,
                     params,
                     batch_size,
-                    threshold_rows,
+                    mode,
                     cancel_flag,
                     use_cache,
                 )
@@ -2101,12 +2134,11 @@ impl PinnedDuckTx {
         Ok(res)
     }
 
-    pub(crate) fn query_arrow_payload(
+    pub(crate) fn query_named_arrow_shm(
         &mut self,
         sql: String,
         params: BoundParams,
         batch_size: usize,
-        threshold_rows: usize,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<ArrowResultPayload, DuckDBClientError> {
         self.ensure_active()?;
@@ -2123,7 +2155,7 @@ impl PinnedDuckTx {
             params.effective_sql(&sql, &facts.named_sql),
             &params,
             batch_size,
-            threshold_rows,
+            ArrowPayloadMode::NamedShm,
             cancel_flag,
             use_cache,
         )?;

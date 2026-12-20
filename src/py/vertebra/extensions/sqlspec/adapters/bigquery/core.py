@@ -40,14 +40,12 @@ from vertebra._vertebra import (
 from vertebra.db.adapters.bigquery import BigQueryConfig, BigQueryCore
 from vertebra.db.arrow import ArrowCursor
 from vertebra.extensions.sqlspec.driver._helpers import (
-    build_adapter_statement_config,
-)
-from vertebra.extensions.sqlspec.driver._helpers import (
     parse_utc_timestamp as _parse_utc_timestamp,
 )
 from vertebra.extensions.sqlspec.driver._helpers import (
     positive_int_or_none as _positive_int_or_none,
 )
+from vertebra.extensions.sqlspec.statement import build_cached_statement_config
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import encode_json
 
@@ -120,7 +118,7 @@ def build_statement_config(
     json_deserializer: Callable[[str], Any] | None = None,
 ) -> StatementConfig:
     """Build a ``bigquery`` statement configuration with optional JSON codecs."""
-    return build_adapter_statement_config(
+    return build_cached_statement_config(
         "bigquery",
         driver_profile,
         json_serializer=json_serializer,

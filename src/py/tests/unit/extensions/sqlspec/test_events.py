@@ -1202,3 +1202,68 @@ class _MemoryVersionCache:
     def set(self, version: Any) -> None:
         self.version = version
         self.resolved = True
+
+
+@pytest.mark.parametrize("orphan_mode", ["emit", "error"])
+def test_sync_notify_pump_orphan_after_join_timeout_does_not_corrupt_restarted_pump(
+    orphan_mode: Literal["emit", "error"],
+) -> None:
+    """An orphaned pump thread surviving shutdown join timeout cannot enqueue or overwrite restarted state."""
+
+    class _PumpHost(events_module._SyncNotifyPumpMixin):
+        def __init__(self) -> None:
+            self._init_sync_pump()
+
+    first_started = threading.Event()
+    release_first = threading.Event()
+    second_started = threading.Event()
+    release_second = threading.Event()
+
+    class _OrphanSource:
+        def listen(self) -> Iterator[Any]:
+            first_started.set()
+            assert release_first.wait(timeout=5.0)
+            if orphan_mode == "error":
+                raise RuntimeError("stale orphan failure")
+            yield SimpleNamespace(channel="orders", payload="stale")
+
+    class _FreshSource:
+        def listen(self) -> Iterator[Any]:
+            second_started.set()
+            assert release_second.wait(timeout=5.0)
+            yield SimpleNamespace(channel="orders", payload="fresh")
+
+    host = _PumpHost()
+    try:
+        assert host._pop_or_wait_sync_pump(_OrphanSource(), "orders", 0.0) is None
+        assert first_started.wait(timeout=5.0)
+        orphan_thread = host._pump_thread
+        assert orphan_thread is not None
+
+        host._join_and_clear_sync_pump()
+        assert orphan_thread.is_alive()
+        assert cast("object", host._pump_thread) is None
+
+        assert host._pop_or_wait_sync_pump(_FreshSource(), "orders", 0.0) is None
+        assert second_started.wait(timeout=5.0)
+        fresh_thread = host._pump_thread
+        assert fresh_thread is not None and fresh_thread is not orphan_thread
+
+        release_first.set()
+        orphan_thread.join(timeout=5.0)
+        assert not orphan_thread.is_alive()
+
+        with host._cond:
+            assert list(host._raw_queues["orders"]) == []
+            assert host._pump_done is False
+            assert host._pump_error is None
+            assert host._pump_thread is fresh_thread
+
+        release_second.set()
+        item = host._pop_or_wait_sync_pump(_FreshSource(), "orders", 2.0)
+        assert item is not None
+        assert item.payload == "fresh"
+    finally:
+        release_first.set()
+        release_second.set()
+        host._join_and_clear_sync_pump()

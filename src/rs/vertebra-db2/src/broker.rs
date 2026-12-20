@@ -31,32 +31,16 @@ use crate::transport::Db2CancelHandle;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum CancelScope {
-    Unleased {
-        pool_id: u64,
-    },
-    Pinned {
-        pool_id: u64,
-        slot: u32,
-        generation: u64,
-    },
+    Unleased,
+    Pinned { slot: u32, generation: u64 },
 }
 
 impl CancelScope {
-    fn for_request(pool_id: u64, slot: u32, generation: u64) -> Self {
+    fn for_request(slot: u32, generation: u64) -> Self {
         if generation > 0 {
-            Self::Pinned {
-                pool_id,
-                slot,
-                generation,
-            }
+            Self::Pinned { slot, generation }
         } else {
-            Self::Unleased { pool_id }
-        }
-    }
-
-    fn pool_id(self) -> u64 {
-        match self {
-            Self::Unleased { pool_id } | Self::Pinned { pool_id, .. } => pool_id,
+            Self::Unleased
         }
     }
 }
@@ -99,9 +83,16 @@ impl CancelRegistry {
             .unwrap_or_default()
     }
 
-    fn clear_pool(&self, pool_id: u64) {
-        let mut guard = lock_state(&self.by_scope);
-        guard.retain(|scope, _| scope.pool_id() != pool_id);
+    fn snapshot_all(&self) -> Vec<Db2CancelHandle> {
+        let guard = lock_state(&self.by_scope);
+        guard
+            .values()
+            .flat_map(|entries| entries.iter().map(|(_, handle)| handle.clone()))
+            .collect()
+    }
+
+    fn clear(&self) {
+        lock_state(&self.by_scope).clear();
     }
 }
 
@@ -192,12 +183,26 @@ fn db2_outcome_to_broker(outcome: Db2StatementOutcome) -> Result<BrokerExecOutco
     }
 }
 
-struct Db2BrokerDialect {
-    stmt_cache: Option<Arc<ShmStatementCache>>,
+struct Db2BrokerPool {
+    core: Db2PoolCore,
     active_cancels: Arc<CancelRegistry>,
 }
 
+struct Db2BrokerDialect {
+    stmt_cache: Option<Arc<ShmStatementCache>>,
+    #[cfg(test)]
+    last_cancels: Mutex<Option<Arc<CancelRegistry>>>,
+}
+
 impl Db2BrokerDialect {
+    fn new(stmt_cache: Option<Arc<ShmStatementCache>>) -> Self {
+        Self {
+            stmt_cache,
+            #[cfg(test)]
+            last_cancels: Mutex::new(None),
+        }
+    }
+
     fn resolve_cached_qmark_count(&self, raw_sql: &str) -> usize {
         let dialect = DIALECT_TAG_DB2 as u8;
         if let Some(ref cache) = self.stmt_cache
@@ -222,7 +227,7 @@ impl Db2BrokerDialect {
 }
 
 impl BrokerDialect for Db2BrokerDialect {
-    type Pool = Db2PoolCore;
+    type Pool = Db2BrokerPool;
     type Conn = PooledDb2Connection;
     type CancelToken = ();
     type Error = Db2Error;
@@ -252,14 +257,35 @@ impl BrokerDialect for Db2BrokerDialect {
         cfg.pool_max_size = max_size;
         cfg.pool_min_size = cfg.pool_min_size.min(max_size);
         let settings = Db2PoolSettings::from_config(&cfg);
-        let pool = Db2PoolCore::new(cfg, settings).map_err(|e| e.to_string())?;
-        Ok(Arc::new(pool))
+        let core = Db2PoolCore::new(cfg, settings).map_err(|e| e.to_string())?;
+        let active_cancels = Arc::new(CancelRegistry::default());
+        #[cfg(test)]
+        {
+            *lock_state(&self.last_cancels) = Some(Arc::clone(&active_cancels));
+        }
+        Ok(Arc::new(Db2BrokerPool {
+            core,
+            active_cancels,
+        }))
+    }
+
+    fn begin_close_pool(&self, pool: &Arc<Self::Pool>) {
+        let handles = pool.active_cancels.snapshot_all();
+        if !handles.is_empty() {
+            block_on_db(async move {
+                for handle in handles {
+                    let _ = handle.interrupt().await;
+                }
+            });
+        }
     }
 
     fn close_pool(&self, pool: Arc<Self::Pool>) {
+        let cancels = Arc::clone(&pool.active_cancels);
         block_on_db(async move {
-            pool.close().await;
+            pool.core.close().await;
         });
+        cancels.clear();
     }
 
     fn acquire_native(
@@ -268,23 +294,27 @@ impl BrokerDialect for Db2BrokerDialect {
         _ctx: BrokerRequestContext,
     ) -> Result<Self::Conn, Self::Error> {
         let pool = Arc::clone(pool);
-        block_on_db(async move { pool.acquire().await })
+        block_on_db(async move { pool.core.acquire().await })
     }
 
     fn execute_pinned(
         &self,
-        _pool: &Arc<Self::Pool>,
+        pool: &Arc<Self::Pool>,
         conn: &mut Self::Conn,
         op: BrokerPinnedOp<'_>,
         ctx: BrokerRequestContext,
     ) -> Result<BrokerExecOutcome, Self::Error> {
-        let scope = CancelScope::for_request(ctx.pool_id, ctx.lease_slot, ctx.lease_generation);
-        let active_cancels = Arc::clone(&self.active_cancels);
+        let scope = CancelScope::for_request(ctx.lease_slot, ctx.lease_generation);
+        let active_cancels = Arc::clone(&pool.active_cancels);
         match op {
             BrokerPinnedOp::Begin(_) => {
                 block_on_db(async move {
                     let _cancel = active_cancels.register(scope, conn.cancel.clone());
-                    conn.begin(None).await
+                    let res = conn.begin(None).await;
+                    if res.is_err() {
+                        conn.mark_broken();
+                    }
+                    res
                 })?;
                 Ok(BrokerExecOutcome::Count {
                     rowcount: 0,
@@ -373,12 +403,11 @@ impl BrokerDialect for Db2BrokerDialect {
         match op {
             BrokerUnpinnedOp::Execute { sql, params, .. } => {
                 let bound: Vec<Db2Param> = params.iter().map(scalar_to_db2_param).collect();
-                let scope =
-                    CancelScope::for_request(ctx.pool_id, ctx.lease_slot, ctx.lease_generation);
-                let active_cancels = Arc::clone(&self.active_cancels);
+                let scope = CancelScope::for_request(ctx.lease_slot, ctx.lease_generation);
+                let active_cancels = Arc::clone(&pool.active_cancels);
                 let pool = Arc::clone(pool);
                 let outcome = block_on_db(async move {
-                    let mut conn = pool.acquire().await?;
+                    let mut conn = pool.core.acquire().await?;
                     let cancel_guard = active_cancels.register(scope, conn.cancel.clone());
                     let res = Db2StatementRunner::run_statement_materializing_lobs(
                         &mut conn, sql, &bound, false,
@@ -396,8 +425,8 @@ impl BrokerDialect for Db2BrokerDialect {
         }
     }
 
-    fn is_connection_broken(&self, _conn: &Self::Conn, err: &Self::Error) -> bool {
-        err.kind == Db2ErrorKind::ConnectionFailure
+    fn is_connection_broken(&self, conn: &Self::Conn, err: &Self::Error) -> bool {
+        conn.broken || err.kind == Db2ErrorKind::ConnectionFailure
     }
 
     fn reset_connection(&self, _pool: &Arc<Self::Pool>, conn: Self::Conn) {
@@ -411,11 +440,11 @@ impl BrokerDialect for Db2BrokerDialect {
 
     fn cancel_request(
         &self,
-        _pool: &Arc<Self::Pool>,
+        pool: &Arc<Self::Pool>,
         ctx: BrokerRequestContext,
     ) -> Result<(), Self::Error> {
-        let scope = CancelScope::for_request(ctx.pool_id, ctx.lease_slot, ctx.lease_generation);
-        let handles = self.active_cancels.snapshot(scope);
+        let scope = CancelScope::for_request(ctx.lease_slot, ctx.lease_generation);
+        let handles = pool.active_cancels.snapshot(scope);
         if handles.is_empty() {
             return Ok(());
         }
@@ -447,7 +476,6 @@ impl BrokerDialect for Db2BrokerDialect {
 pub struct Db2BrokerBackend {
     lease_table: Option<Arc<ShmLeaseTable>>,
     stmt_cache: Option<Arc<ShmStatementCache>>,
-    active_cancels: Arc<CancelRegistry>,
     engine: Arc<GenericBrokerEngine<Db2BrokerDialect>>,
 }
 
@@ -467,15 +495,12 @@ impl Db2BrokerBackend {
             stmt_capacity,
         )?;
         let cache = table.statement_cache().map(Arc::new);
-        let active_cancels = Arc::new(CancelRegistry::default());
-        let engine = Arc::new(GenericBrokerEngine::new(Db2BrokerDialect {
-            stmt_cache: cache.clone(),
-            active_cancels: Arc::clone(&active_cancels),
-        }));
+        let engine = Arc::new(GenericBrokerEngine::new(Db2BrokerDialect::new(
+            cache.clone(),
+        )));
         Ok(Self {
             lease_table: Some(Arc::new(table)),
             stmt_cache: cache,
-            active_cancels,
             engine,
         })
     }
@@ -483,15 +508,10 @@ impl Db2BrokerBackend {
     /// Construct a lightweight capsule backend without eagerly allocating a client `ShmLeaseTable`.
     #[must_use]
     pub fn new_capsule_backend() -> Self {
-        let active_cancels = Arc::new(CancelRegistry::default());
-        let engine = Arc::new(GenericBrokerEngine::new(Db2BrokerDialect {
-            stmt_cache: None,
-            active_cancels: Arc::clone(&active_cancels),
-        }));
+        let engine = Arc::new(GenericBrokerEngine::new(Db2BrokerDialect::new(None)));
         Self {
             lease_table: None,
             stmt_cache: None,
-            active_cancels,
             engine,
         }
     }
@@ -591,7 +611,6 @@ impl BrokerPoolBackend for Db2BrokerBackend {
 
     fn close_pool(&self, pool_id: u64) {
         self.engine.close_pool(pool_id);
-        self.active_cancels.clear_pool(pool_id);
     }
 }
 
@@ -704,12 +723,14 @@ mod tests {
         let cfg = parse_db2_dsn("db2://u:p@127.0.0.1:50000/DB").expect("parse");
         let secrets = Db2StagedSecrets::stage(&cfg).expect("stage");
         let handle = Db2CancelHandle::unsupported(Duration::from_secs(1), secrets);
+        let active_cancels = lock_state(&broker.engine.dialect().last_cancels)
+            .clone()
+            .expect("pool cancel registry");
         let scope = CancelScope::Pinned {
-            pool_id,
             slot: 0,
             generation: 1,
         };
-        let guard = broker.active_cancels.register(scope, handle.clone());
+        let guard = active_cancels.register(scope, handle.clone());
 
         let err_resp = broker
             .execute(pool_id, &make_dbrpc_frame(DbRpcOp::Cancel, 12, None, None))
@@ -733,9 +754,11 @@ mod tests {
         );
 
         drop(guard);
-        assert!(broker.active_cancels.snapshot(scope).is_empty());
+        assert!(active_cancels.snapshot(scope).is_empty());
 
+        let _lingering = active_cancels.register(CancelScope::Unleased, handle);
         broker.close_pool(pool_id);
+        assert!(active_cancels.snapshot_all().is_empty());
         let missing_err = broker
             .execute(pool_id, &make_dbrpc_frame(DbRpcOp::Cancel, 14, None, None))
             .expect_err("unknown pool must err");

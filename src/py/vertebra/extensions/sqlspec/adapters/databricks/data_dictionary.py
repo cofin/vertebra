@@ -84,29 +84,6 @@ class DatabricksAsyncDataDictionary(AsyncDataDictionaryBase):
         """List advertised Databricks feature flag names."""
         return list(DATABRICKS_CONFIG.feature_flags)
 
-    async def _select_scoped(
-        self,
-        driver: Any,
-        domain: str,
-        *,
-        catalog_name: str | None,
-        schema_name: str | None,
-        table_name: str | None = None,
-        schema_type: Any = None,
-    ) -> list[Any] | None:
-        operation = "by_table" if table_name is not None else "by_schema"
-        params: dict[str, Any] = {"catalog_name": catalog_name, "schema_name": schema_name}
-        if table_name is not None:
-            params["table_name"] = table_name
-        if schema_type is not None:
-            params["schema_type"] = schema_type
-        try:
-            return cast("list[Any]", await driver.select(self.get_query(domain, operation), **params))
-        except Exception as exc:
-            if not _should_fallback_to_show(exc):
-                raise
-            return None
-
     async def get_tables(self, driver: Any, schema: str | None = None) -> list[TableMetadata]:
         """List tables from ``system.information_schema`` with ``SHOW TABLES`` fallback."""
         catalog_name, schema_name, _ = await self._catalog_scope(driver, schema, None, operation="tables")
@@ -162,6 +139,29 @@ class DatabricksAsyncDataDictionary(AsyncDataDictionaryBase):
             driver, "foreign_keys", catalog_name=catalog_name, schema_name=schema_name, table_name=table_name
         )
         return parse_databricks_foreign_keys(rows) if rows is not None else []
+
+    async def _select_scoped(
+        self,
+        driver: Any,
+        domain: str,
+        *,
+        catalog_name: str | None,
+        schema_name: str | None,
+        table_name: str | None = None,
+        schema_type: Any = None,
+    ) -> list[Any] | None:
+        operation = "by_table" if table_name is not None else "by_schema"
+        params: dict[str, Any] = {"catalog_name": catalog_name, "schema_name": schema_name}
+        if table_name is not None:
+            params["table_name"] = table_name
+        if schema_type is not None:
+            params["schema_type"] = schema_type
+        try:
+            return cast("list[Any]", await driver.select(self.get_query(domain, operation), **params))
+        except Exception as exc:
+            if not _should_fallback_to_show(exc):
+                raise
+            return None
 
     async def _catalog_scope(
         self,

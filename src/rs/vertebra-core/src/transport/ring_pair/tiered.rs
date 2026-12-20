@@ -340,11 +340,7 @@ impl TieredRingSet {
         } else {
             self.xlarge.try_send_with(total, 0, write)
         };
-        if let Err(error) = result {
-            return Err(RingPairError::Channel(error));
-        }
-        self.mark_tier_active(TIER_BIT_XLARGE);
-        Ok(())
+        self.finish_tier_send(TIER_BIT_XLARGE, result)
     }
 
     /// Send a response with explicit frame flags through the appropriate tier ring without
@@ -411,11 +407,7 @@ impl TieredRingSet {
                 write_response_frame(slot, correlation_id, status, flags, headers_raw, body);
             })
         };
-        if let Err(e) = result {
-            return Err(RingPairError::Channel(e));
-        }
-        self.mark_tier_active(bit);
-        Ok(())
+        self.finish_tier_send(bit, result)
     }
 
     /// Send a response through the appropriate tier ring without intermediate heap allocation.
@@ -469,13 +461,10 @@ impl TieredRingSet {
             }
         };
 
-        if let Err(e) = ring.try_send_with(total_size, 0, |slot| {
+        let result = ring.try_send_with(total_size, 0, |slot| {
             slot[..total_size].copy_from_slice(raw_frame);
-        }) {
-            return Err(RingPairError::Channel(e));
-        }
-        self.mark_tier_active(bit);
-        Ok(())
+        });
+        self.finish_tier_send(bit, result)
     }
 
     #[cfg(any(unix, windows))]
@@ -518,6 +507,28 @@ impl TieredRingSet {
             return Err(RingPairError::Channel(e));
         }
         Ok(())
+    }
+
+    #[inline]
+    pub(super) fn finish_tier_send(
+        &self,
+        bit: u32,
+        result: Result<(), ChannelError>,
+    ) -> Result<(), RingPairError> {
+        match result {
+            Ok(()) => {
+                self.mark_tier_active(bit);
+                Ok(())
+            }
+            Err(err @ ChannelError::Sync(_)) => {
+                // `publish_write` stores `write_head` before waking waiters, so a wake
+                // error can leave a published frame behind; marking an empty tier is
+                // harmless because the consumer clears it on the next drain.
+                self.mark_tier_active(bit);
+                Err(RingPairError::Channel(err))
+            }
+            Err(err) => Err(RingPairError::Channel(err)),
+        }
     }
 
     #[inline]
@@ -565,7 +576,20 @@ impl TieredRingSet {
     pub fn prepare_sleep(&self) -> bool {
         self.small.consumer_sleeping().store(1, Ordering::SeqCst);
         std::sync::atomic::fence(Ordering::SeqCst);
-        if self.has_any_data() {
+        let mut has_data = self.small.has_data_acquire();
+        for (ring, bit) in [
+            (&self.medium, TIER_BIT_MEDIUM),
+            (&self.large, TIER_BIT_LARGE),
+            (&self.xlarge, TIER_BIT_XLARGE),
+        ] {
+            if ring.has_data_acquire() {
+                // A producer can be preempted or killed between storing `write_head`
+                // and setting `active_flags`; restore the bit so the next drain reads it.
+                self.mark_tier_active(bit);
+                has_data = true;
+            }
+        }
+        if has_data {
             self.small.consumer_sleeping().store(0, Ordering::SeqCst);
             return false;
         }

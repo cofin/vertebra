@@ -125,12 +125,15 @@ class _FakeSyncClient:
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        *,
+        list_names: bool = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
         """Record fetch_rows call and return synthetic rows paired with column names."""
         self.calls.append(("fetch_rows", (sql, parameters)))
+        names: tuple[str, ...] | list[str] = ["id", "name"] if list_names else ("id", "name")
         if self.empty_results:
-            return [], ("id", "name")
-        return [(1, "alpha"), (2, "beta")], ("id", "name")
+            return [], names
+        return [(1, "alpha"), (2, "beta")], names
 
     def fetch_dicts(
         self,
@@ -322,9 +325,11 @@ class _FakeAsyncClient:
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        *,
+        list_names: bool = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
         """Async fetch_rows."""
-        return self._inner.fetch_rows(sql, parameters)
+        return self._inner.fetch_rows(sql, parameters, list_names=list_names)
 
     async def fetch_dicts(
         self,
@@ -552,6 +557,11 @@ async def test_single_call_queries_arrow_and_unsupported_bulk_load(
     rows, cols = await settle(mode, driver.execute_with_description("SELECT id, name FROM items"))
     assert rows == [(1, "alpha"), (2, "beta")]
     assert cols == ("id", "name")
+    list_rows, list_cols = await settle(
+        mode, driver.execute_with_description("SELECT id, name FROM items", list_names=True)
+    )
+    assert list_rows == [(1, "alpha"), (2, "beta")]
+    assert list_cols == ["id", "name"]
     assert await settle(mode, driver.execute_tuples("SELECT id, name FROM items")) == [(1, "alpha"), (2, "beta")]
 
     assert await settle(mode, driver.select("SELECT id, name FROM items")) == [
@@ -860,7 +870,7 @@ async def test_pipeline_clears_queue_sets_failed_and_skips_rollback_when_tx_star
                     await pipe.results()
         assert await pipe.results() == []
 
-    assert pipe._queue == []
+    assert pipe._ops == []
     assert pipe._failed is True
     assert pipe._tx_active is False
     recorded_names = [name for name, _ in fake.calls]

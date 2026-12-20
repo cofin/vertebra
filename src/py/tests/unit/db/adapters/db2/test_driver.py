@@ -315,9 +315,10 @@ class _FakeNativeClient:
         self.calls.append(("execute_many", (sql, list(parameter_sets))))
         return self._wrap(len(parameter_sets))
 
-    def fetch_rows(self, sql: str, params: Any = None) -> Any:
+    def fetch_rows(self, sql: str, params: Any = None, *, list_names: bool = False) -> Any:
         self.calls.append(("fetch_rows", (sql, params)))
-        return self._wrap(([(1, "alpha"), (2, "beta")], ("id", "label")))
+        names: tuple[str, ...] | list[str] = ["id", "label"] if list_names else ("id", "label")
+        return self._wrap(([(1, "alpha"), (2, "beta")], names))
 
     def fetch_dicts(self, sql: str, params: Any = None) -> Any:
         self.calls.append(("fetch_dicts", (sql, params)))
@@ -520,6 +521,12 @@ async def test_driver_single_call_methods_delegate_and_hydrate(mode: _Mode) -> N
     rows, cols = await _maybe_await(driver.execute_with_description("SELECT id, label FROM items", (1,)))
     assert rows == [(1, "alpha"), (2, "beta")]
     assert cols == ("id", "label")
+
+    list_rows, list_cols = await _maybe_await(
+        driver.execute_with_description("SELECT id, label FROM items", (1,), list_names=True)
+    )
+    assert list_rows == [(1, "alpha"), (2, "beta")]
+    assert list_cols == ["id", "label"]
 
     dicts = await _maybe_await(driver.select("SELECT id, label FROM items"))
     assert dicts == [{"id": 1, "label": "alpha"}, {"id": 2, "label": "beta"}]

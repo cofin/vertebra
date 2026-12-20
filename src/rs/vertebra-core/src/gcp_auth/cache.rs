@@ -669,6 +669,23 @@ impl GcpTokenCache {
             })
     }
 
+    /// Return `true` when this cache is backed directly or via impersonation by a static token.
+    pub fn is_static(&self) -> bool {
+        Self::source_is_static(&self.source)
+    }
+
+    fn source_is_static(source: &GcpAuthSource) -> bool {
+        match source {
+            GcpAuthSource::Static { .. } => true,
+            GcpAuthSource::ImpersonatedServiceAccount { base, .. } => Self::source_is_static(base),
+            GcpAuthSource::ServiceAccount { .. }
+            | GcpAuthSource::ExternalAccount { .. }
+            | GcpAuthSource::AuthorizedUser { .. }
+            | GcpAuthSource::MetadataServer { .. }
+            | GcpAuthSource::GcloudCli { .. } => false,
+        }
+    }
+
     fn source_project_id(source: &GcpAuthSource) -> Option<&str> {
         match source {
             GcpAuthSource::ServiceAccount { key, .. } => key.project_id.as_deref(),

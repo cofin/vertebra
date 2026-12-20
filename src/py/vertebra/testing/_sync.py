@@ -15,7 +15,6 @@ from vertebra.testing._common import (
     _FormDataInput,
     _HeadersInput,
     _QueryParamsInput,
-    _ReadRequestOptions,
 )
 from vertebra.testing._response import TestResponse
 from vertebra.testing._websocket import SyncWebSocketTestSession
@@ -181,9 +180,17 @@ class SyncTestClient(_BaseTestClient):
             netloc=netloc,
         )
 
-    def get(self, url: str, **kwargs: Unpack[_ReadRequestOptions]) -> TestResponse:
+    def get(
+        self,
+        url: str,
+        *,
+        params: "_QueryParamsInput" = None,
+        headers: "_HeadersInput" = None,
+        cookies: "_CookiesInput" = None,
+        client: tuple[str, int] | None = None,
+    ) -> TestResponse:
         """Send an HTTP ``GET`` request."""
-        return self.request("GET", url, **kwargs)
+        return self.request("GET", url, params=params, headers=headers, cookies=cookies, client=client)
 
     def post(self, url: str, **kwargs: Unpack[_BodyRequestOptions]) -> TestResponse:
         """Send an HTTP ``POST`` request."""
@@ -201,13 +208,29 @@ class SyncTestClient(_BaseTestClient):
         """Send an HTTP ``DELETE`` request."""
         return self.request("DELETE", url, **kwargs)
 
-    def head(self, url: str, **kwargs: Unpack[_ReadRequestOptions]) -> TestResponse:
+    def head(
+        self,
+        url: str,
+        *,
+        params: "_QueryParamsInput" = None,
+        headers: "_HeadersInput" = None,
+        cookies: "_CookiesInput" = None,
+        client: tuple[str, int] | None = None,
+    ) -> TestResponse:
         """Send an HTTP ``HEAD`` request."""
-        return self.request("HEAD", url, **kwargs)
+        return self.request("HEAD", url, params=params, headers=headers, cookies=cookies, client=client)
 
-    def options(self, url: str, **kwargs: Unpack[_ReadRequestOptions]) -> TestResponse:
+    def options(
+        self,
+        url: str,
+        *,
+        params: "_QueryParamsInput" = None,
+        headers: "_HeadersInput" = None,
+        cookies: "_CookiesInput" = None,
+        client: tuple[str, int] | None = None,
+    ) -> TestResponse:
         """Send an HTTP ``OPTIONS`` request."""
-        return self.request("OPTIONS", url, **kwargs)
+        return self.request("OPTIONS", url, params=params, headers=headers, cookies=cookies, client=client)
 
     def query(self, url: str, **kwargs: Unpack[_BodyRequestOptions]) -> TestResponse:
         """Send an HTTP ``QUERY`` request."""

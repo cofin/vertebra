@@ -85,12 +85,11 @@ impl MultipartError {
     }
 }
 
-/// Parse a `multipart/form-data` payload in Rust using `multer 3.1.0` while enforcing field and byte limits.
-pub async fn parse_multipart_body(
+async fn drive_multipart<const COLLECT: bool>(
     body: Bytes,
     content_type_header: &str,
     limits: &MultipartLimits,
-) -> Result<ParsedMultipart, MultipartError> {
+) -> Result<Vec<MultipartPart>, MultipartError> {
     if body.len() > limits.max_total_size {
         return Err(MultipartError::TotalSizeTooLarge {
             limit: limits.max_total_size,
@@ -99,89 +98,12 @@ pub async fn parse_multipart_body(
     let boundary =
         multer::parse_boundary(content_type_header).map_err(|_| MultipartError::MissingBoundary)?;
     if body.is_empty() {
-        return Ok(ParsedMultipart { parts: Vec::new() });
+        return Ok(Vec::new());
     }
     let byte_stream = stream::once(async move { Ok::<Bytes, Infallible>(body) });
     let mut multipart = Multipart::new(byte_stream, boundary);
 
     let mut parts = Vec::new();
-    let mut total_bytes = 0usize;
-
-    while let Some(mut field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| MultipartError::Malformed(e.to_string()))?
-    {
-        if parts.len() >= limits.max_fields {
-            return Err(MultipartError::TooManyFields {
-                limit: limits.max_fields,
-            });
-        }
-        let name = field.name().unwrap_or("").to_string();
-        let filename = field.file_name().map(str::to_string);
-        let content_type = field.content_type().map(|m| m.to_string());
-
-        let mut buf = BytesMut::new();
-        while let Some(chunk) = field
-            .chunk()
-            .await
-            .map_err(|e| MultipartError::Malformed(e.to_string()))?
-        {
-            total_bytes = total_bytes.saturating_add(chunk.len());
-            if total_bytes > limits.max_total_size {
-                return Err(MultipartError::TotalSizeTooLarge {
-                    limit: limits.max_total_size,
-                });
-            }
-            if buf.len().saturating_add(chunk.len()) > limits.max_file_size {
-                return Err(MultipartError::FileTooLarge {
-                    limit: limits.max_file_size,
-                });
-            }
-            buf.extend_from_slice(&chunk);
-        }
-
-        let frozen = buf.freeze();
-        let value = if filename.is_some() {
-            MultipartPartValue::File(frozen)
-        } else {
-            match std::str::from_utf8(&frozen) {
-                Ok(text) => MultipartPartValue::Text(text.to_string()),
-                Err(_) => MultipartPartValue::File(frozen),
-            }
-        };
-
-        parts.push(MultipartPart {
-            name,
-            filename,
-            content_type,
-            value,
-        });
-    }
-
-    Ok(ParsedMultipart { parts })
-}
-
-/// Validate a `multipart/form-data` payload against size, field count, and syntax limits
-/// without buffering field payloads or allocating parsed part structs.
-pub async fn validate_multipart_body(
-    body: Bytes,
-    content_type_header: &str,
-    limits: &MultipartLimits,
-) -> Result<(), MultipartError> {
-    if body.len() > limits.max_total_size {
-        return Err(MultipartError::TotalSizeTooLarge {
-            limit: limits.max_total_size,
-        });
-    }
-    let boundary =
-        multer::parse_boundary(content_type_header).map_err(|_| MultipartError::MissingBoundary)?;
-    if body.is_empty() {
-        return Ok(());
-    }
-    let byte_stream = stream::once(async move { Ok::<Bytes, Infallible>(body) });
-    let mut multipart = Multipart::new(byte_stream, boundary);
-
     let mut field_count = 0usize;
     let mut total_bytes = 0usize;
 
@@ -197,6 +119,17 @@ pub async fn validate_multipart_body(
         }
         field_count += 1;
 
+        let meta = if COLLECT {
+            Some((
+                field.name().unwrap_or("").to_string(),
+                field.file_name().map(str::to_string),
+                field.content_type().map(|m| m.to_string()),
+            ))
+        } else {
+            None
+        };
+
+        let mut buf = BytesMut::new();
         let mut field_bytes = 0usize;
         while let Some(chunk) = field
             .chunk()
@@ -215,9 +148,51 @@ pub async fn validate_multipart_body(
                     limit: limits.max_file_size,
                 });
             }
+            if COLLECT {
+                buf.extend_from_slice(&chunk);
+            }
+        }
+
+        if let Some((name, filename, content_type)) = meta {
+            let frozen = buf.freeze();
+            let value = if filename.is_some() {
+                MultipartPartValue::File(frozen)
+            } else {
+                match std::str::from_utf8(&frozen) {
+                    Ok(text) => MultipartPartValue::Text(text.to_string()),
+                    Err(_) => MultipartPartValue::File(frozen),
+                }
+            };
+            parts.push(MultipartPart {
+                name,
+                filename,
+                content_type,
+                value,
+            });
         }
     }
 
+    Ok(parts)
+}
+
+/// Parse a `multipart/form-data` payload in Rust using `multer 3.1.0` while enforcing field and byte limits.
+pub async fn parse_multipart_body(
+    body: Bytes,
+    content_type_header: &str,
+    limits: &MultipartLimits,
+) -> Result<ParsedMultipart, MultipartError> {
+    let parts = drive_multipart::<true>(body, content_type_header, limits).await?;
+    Ok(ParsedMultipart { parts })
+}
+
+/// Validate a `multipart/form-data` payload against size, field count, and syntax limits
+/// without buffering field payloads or allocating parsed part structs.
+pub async fn validate_multipart_body(
+    body: Bytes,
+    content_type_header: &str,
+    limits: &MultipartLimits,
+) -> Result<(), MultipartError> {
+    let _ = drive_multipart::<false>(body, content_type_header, limits).await?;
     Ok(())
 }
 

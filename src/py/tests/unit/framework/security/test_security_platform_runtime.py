@@ -1,9 +1,12 @@
 """Unit tests for SecurityPlugin wiring, auth sessions, shared rate limits, headers, CSRF, JWT revocation, and CLI."""
 
+import gc
 import json
 import sys
+import threading
 import time
 import types
+import weakref
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -15,6 +18,7 @@ import pytest
 from click.testing import CliRunner
 from sqlspec.adapters.aiosqlite import AiosqliteConfig
 
+import vertebra.framework.security.headers as security_headers_mod
 from tests._support.http import JWT_SECRET, hs256_token, rsa_key_pair
 from tests.unit._wire import StubRequester
 from vertebra._vertebra import HttpResponse, Request, Response
@@ -1178,10 +1182,60 @@ def test_precompiled_csp_template_nonce_interpolation_and_validation() -> None:
     assert csp.serialize(nonce="abc123") == expected
     assert csp.serialize(nonce="xyz789") == expected.replace("abc123", "xyz789")
 
-    for bad_nonce in ("", None, "bad nonce", "bad'nonce", "bad;nonce", "bad\nnonce", "bad\x7fnonce"):
-        with pytest.raises(ImproperConfigurationError):
-            csp.serialize(nonce=bad_nonce)
-
     static_csp = ContentSecurityPolicy(directives={"default-src": ("'none'",), "img-src": ("'self'",)})
     assert static_csp.serialize() == "default-src 'none'; img-src 'self'"
     assert static_csp.serialize(nonce="ignored") == "default-src 'none'; img-src 'self'"
+
+
+@pytest.mark.parametrize(
+    "bad_nonce",
+    ["", None, "bad nonce", "bad'nonce", "bad;nonce", "bad\nnonce", "bad\x7fnonce"],
+)
+def test_precompiled_csp_template_rejects_invalid_nonce(bad_nonce: str | None) -> None:
+    """ContentSecurityPolicy rejects empty, missing, and unsafe nonce values."""
+    csp = ContentSecurityPolicy(
+        directives={"default-src": ("'self'",), "script-src": ("'self'",)},
+        nonce_directives=("script-src",),
+    )
+    with pytest.raises(ImproperConfigurationError):
+        csp.serialize(nonce=bad_nonce)
+
+
+def test_csp_template_cache_reentrant_eviction_and_id_reuse_guard() -> None:
+    """_CSP_TEMPLATE_CACHE evicts re-entrantly under _CSP_TEMPLATE_LOCK and guards against id() reuse."""
+    errors: list[BaseException] = []
+
+    def _evict_under_lock() -> None:
+        try:
+            policy = ContentSecurityPolicy(directives={"default-src": ("'self'",)})
+            obj_id = id(policy)
+            with security_headers_mod._CSP_TEMPLATE_LOCK:
+                del policy
+                gc.collect()
+                assert obj_id not in security_headers_mod._CSP_TEMPLATE_CACHE
+        except (AssertionError, LookupError, RuntimeError, TypeError, ValueError) as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=_evict_under_lock, daemon=True)
+    thread.start()
+    thread.join(timeout=5.0)
+    assert not thread.is_alive()
+    assert errors == []
+
+    live = ContentSecurityPolicy(directives={"default-src": ("'self'",)})
+    other = ContentSecurityPolicy(directives={"default-src": ("'none'",)})
+    live_id = id(live)
+    live_entry = security_headers_mod._CSP_TEMPLATE_CACHE[live_id]
+    try:
+        with security_headers_mod._CSP_TEMPLATE_LOCK:
+            security_headers_mod._CSP_TEMPLATE_CACHE[live_id] = (weakref.ref(other), "default-src 'none'")
+        assert live.serialize() == "default-src 'self'"
+    finally:
+        with security_headers_mod._CSP_TEMPLATE_LOCK:
+            security_headers_mod._CSP_TEMPLATE_CACHE[live_id] = live_entry
+
+    stale_ref = security_headers_mod._make_csp_template_ref(other, live_id)
+    del other
+    gc.collect()
+    assert stale_ref() is None
+    assert security_headers_mod._CSP_TEMPLATE_CACHE.get(live_id) is live_entry

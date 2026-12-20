@@ -104,14 +104,23 @@ export class ArrowStreamClient {
       throw new TypeError("ArrowStreamClient timeoutMs must be a finite non-negative number");
     }
     this.timeoutMs = options.timeoutMs;
-    this.retryConfig =
-      options.retry && typeof options.retry === "object"
-        ? {
-            maxAttempts: options.retry.maxAttempts ?? 3,
-            initialDelay: options.retry.initialDelay ?? 1000,
-            retryableStatuses: options.retry.retryableStatuses ?? DEFAULT_RETRYABLE_STATUSES,
-          }
-        : null;
+    if (options.retry && typeof options.retry === "object") {
+      const maxAttempts = options.retry.maxAttempts ?? 3;
+      const initialDelay = options.retry.initialDelay ?? 1000;
+      if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 0) {
+        throw new TypeError("ArrowStreamClient retry.maxAttempts must be a non-negative safe integer");
+      }
+      if (!Number.isFinite(initialDelay) || initialDelay < 0) {
+        throw new TypeError("ArrowStreamClient retry.initialDelay must be a finite non-negative number");
+      }
+      this.retryConfig = {
+        maxAttempts,
+        initialDelay,
+        retryableStatuses: options.retry.retryableStatuses ?? DEFAULT_RETRYABLE_STATUSES,
+      };
+    } else {
+      this.retryConfig = null;
+    }
     this.tokenProvider = options.tokenProvider;
     this.csrfConfig =
       options.csrf === true ? {} : options.csrf && typeof options.csrf === "object" ? options.csrf : null;

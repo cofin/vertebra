@@ -361,23 +361,6 @@ class MemoryQueueBackend:
             current_time = now if now is not None else time.time()
             return self._promote_scheduled_locked(current_time, batch_size)
 
-    def _promote_scheduled_locked(self, current_time: float, batch_size: int) -> int:
-        promoted = 0
-        remaining: list[TaskEnvelope] = []
-        for env in self._scheduled:
-            if promoted < batch_size and env.scheduled_at is not None and env.scheduled_at <= current_time:
-                if env.expires_at is not None and env.expires_at <= current_time:
-                    self._update_record(env.task_id, status="expired", completed_at=current_time)
-                    continue
-                lane = env.lane if env.lane in self._lanes else self._config.default_lane
-                self._insert_lane_envelope(lane, env)
-                self._update_record(env.task_id, status="ready", scheduled_at=None)
-                promoted += 1
-            else:
-                remaining.append(env)
-        self._scheduled = remaining
-        return promoted
-
     async def list_dlq(self, *, limit: int = 100) -> list[DeadLetterEntry]:
         """List dead-letter entries up to limit."""
         with self._lock:
@@ -387,37 +370,6 @@ class MemoryQueueBackend:
         """Replay dead-letter entry by re-enqueuing with reset attempt count."""
         with self._lock:
             return self._replay_dlq_locked(dlq_id)
-
-    def _replay_dlq_locked(self, dlq_id: str) -> TaskEnvelope | None:
-        entry = self._dlq.pop(dlq_id, None)
-        if entry is None:
-            for key_id, candidate in list(self._dlq.items()):
-                if candidate.envelope.task_id == dlq_id:
-                    entry = self._dlq.pop(key_id)
-                    break
-        if entry is None:
-            return None
-        replayed_env = msgspec.structs.replace(
-            entry.envelope,
-            attempt=1,
-            enqueued_at=time.time(),
-            scheduled_at=None,
-            receipt_handle=None,
-        )
-        lane = replayed_env.lane if replayed_env.lane in self._lanes else self._config.default_lane
-        self._insert_lane_envelope(lane, replayed_env)
-        self._update_record(
-            replayed_env.task_id,
-            status="ready",
-            attempt=1,
-            scheduled_at=None,
-            completed_at=None,
-            error=None,
-            worker_id=None,
-            envelope=replayed_env,
-            metadata=dict(replayed_env.metadata),
-        )
-        return replayed_env
 
     async def store_result(self, record: TaskResultRecord) -> None:
         """Store a task execution result in memory."""
@@ -703,6 +655,54 @@ class MemoryQueueBackend:
             self._records.clear()
             self._results.clear()
             self._cancel_requested.clear()
+
+    def _promote_scheduled_locked(self, current_time: float, batch_size: int) -> int:
+        promoted = 0
+        remaining: list[TaskEnvelope] = []
+        for env in self._scheduled:
+            if promoted < batch_size and env.scheduled_at is not None and env.scheduled_at <= current_time:
+                if env.expires_at is not None and env.expires_at <= current_time:
+                    self._update_record(env.task_id, status="expired", completed_at=current_time)
+                    continue
+                lane = env.lane if env.lane in self._lanes else self._config.default_lane
+                self._insert_lane_envelope(lane, env)
+                self._update_record(env.task_id, status="ready", scheduled_at=None)
+                promoted += 1
+            else:
+                remaining.append(env)
+        self._scheduled = remaining
+        return promoted
+
+    def _replay_dlq_locked(self, dlq_id: str) -> TaskEnvelope | None:
+        entry = self._dlq.pop(dlq_id, None)
+        if entry is None:
+            for key_id, candidate in list(self._dlq.items()):
+                if candidate.envelope.task_id == dlq_id:
+                    entry = self._dlq.pop(key_id)
+                    break
+        if entry is None:
+            return None
+        replayed_env = msgspec.structs.replace(
+            entry.envelope,
+            attempt=1,
+            enqueued_at=time.time(),
+            scheduled_at=None,
+            receipt_handle=None,
+        )
+        lane = replayed_env.lane if replayed_env.lane in self._lanes else self._config.default_lane
+        self._insert_lane_envelope(lane, replayed_env)
+        self._update_record(
+            replayed_env.task_id,
+            status="ready",
+            attempt=1,
+            scheduled_at=None,
+            completed_at=None,
+            error=None,
+            worker_id=None,
+            envelope=replayed_env,
+            metadata=dict(replayed_env.metadata),
+        )
+        return replayed_env
 
     def _insert_lane_envelope(self, lane: "TaskLane", envelope: TaskEnvelope) -> None:
         lane_queue = self._lanes[lane]

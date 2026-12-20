@@ -330,25 +330,6 @@ pub fn infer_schema_specs_from_raw(
     finalize_inferred_specs(order, types, projection)
 }
 
-/// Resolve a dotted field path (such as `"meta.owner.id"`) in an owned [`bson::Document`].
-pub fn lookup_dotted_field<'a>(doc: &'a Document, path: &str) -> Option<&'a Bson> {
-    if path.is_empty() {
-        return None;
-    }
-    let mut segments = path.split('.');
-    let first = segments.next()?;
-    let mut current = doc.get(first)?;
-    for segment in segments {
-        match current {
-            Bson::Document(sub) => {
-                current = sub.get(segment)?;
-            }
-            _ => return None,
-        }
-    }
-    Some(current)
-}
-
 /// Resolve a dotted field path directly in a borrowed [`bson::RawDocument`] via
 /// [`RawDocument::get`] without decoding sibling fields.
 pub fn lookup_dotted_raw_field<'a>(
@@ -481,21 +462,13 @@ mod tests {
         let raw = RawDocumentBuf::try_from(&doc).expect("encode raw doc");
 
         assert_eq!(
-            lookup_dotted_field(&doc, "meta.owner.id"),
-            Some(&Bson::Int64(42))
-        );
-        assert_eq!(
             lookup_dotted_raw_field(raw.as_ref(), "meta.owner.id").unwrap(),
             Some(RawBsonRef::Int64(42))
         );
-
-        assert_eq!(lookup_dotted_field(&doc, "meta.missing.id"), None);
         assert_eq!(
             lookup_dotted_raw_field(raw.as_ref(), "meta.missing.id").unwrap(),
             None
         );
-
-        assert_eq!(lookup_dotted_field(&doc, "scalar.nested"), None);
         assert_eq!(
             lookup_dotted_raw_field(raw.as_ref(), "scalar.nested").unwrap(),
             None

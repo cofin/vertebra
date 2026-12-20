@@ -19,7 +19,7 @@ pub(crate) fn with_buffer_slice<R>(
     obj: &Bound<'_, PyAny>,
     f: impl FnOnce(&[u8]) -> PyResult<R>,
 ) -> PyResult<R> {
-    if let Ok(py_bytes) = obj.cast::<PyBytes>() {
+    if let Ok(py_bytes) = obj.cast_exact::<PyBytes>() {
         return f(py_bytes.as_bytes());
     }
     f(&crate::response::extract_byte_buffer(py, obj)?)
@@ -388,7 +388,7 @@ pub(super) fn prepare_raw_body(
     py: Python<'_>,
     obj: &Bound<'_, PyAny>,
 ) -> PyResult<PreparedRawBody> {
-    if let Ok(py_bytes) = obj.cast::<PyBytes>() {
+    if let Ok(py_bytes) = obj.cast_exact::<PyBytes>() {
         if py_bytes.as_bytes().is_empty() {
             return Ok(PreparedRawBody::Empty);
         }

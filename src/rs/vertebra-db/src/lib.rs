@@ -74,8 +74,6 @@ pub use arrow_ffi::{
     ArrowFfiInput, decode_arrow_ipc, project_record_batch, record_batch_logical_memory_size,
     resolve_column_indices, unpack_dictionary_batch,
 };
-#[cfg(all(feature = "arrow-shm", feature = "arrow-ffi"))]
-pub use arrow_shm::write_batches_to_shm_ipc;
 #[cfg(feature = "arrow-shm")]
 pub use arrow_shm::{
     ACTIVE_ARROW_SHM_REGIONS, ARROW_IPC_EOS_MARKER, ArrowIpcDelivery, SHM_ARROW_MAGIC,
@@ -83,6 +81,8 @@ pub use arrow_shm::{
     read_shm_arrow_frame, read_shm_arrow_frame_with, release_shm_arrow_frame,
     write_shm_arrow_frame, write_shm_arrow_region, write_shm_arrow_region_unregistered,
 };
+#[cfg(all(feature = "arrow-shm", feature = "arrow-ffi"))]
+pub use arrow_shm::{ShmArrowBatchWriter, write_batches_to_shm_ipc};
 #[cfg(all(feature = "broker", feature = "pyo3"))]
 pub use broker_capsule::new_broker_engine_pycapsule;
 #[cfg(feature = "broker")]

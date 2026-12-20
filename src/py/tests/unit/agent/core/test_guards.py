@@ -1,9 +1,12 @@
 """Unit tests for agent core guards, guard chains, rate limiters, and turn budgets."""
 
+import inspect
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from vertebra.agent.core import guards as guards_mod
 from vertebra.agent.core.context import (
     AgentContext,
     CallerIdentity,
@@ -187,11 +190,6 @@ def test_token_bucket_guard_rejects_invalid_limits(rate: Any, capacity: Any) -> 
 
 async def test_guard_chain_and_authorize_cache_signature_inspection(monkeypatch: pytest.MonkeyPatch) -> None:
     """GuardChain.execute and authorize inspect guard signatures once at compilation, not per call."""
-    import inspect
-    from types import SimpleNamespace
-
-    from vertebra.agent.core import guards as guards_mod
-
     sig_calls = 0
     real_signature = inspect.signature
 

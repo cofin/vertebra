@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyMemoryView};
 use vertebra_db::dialer::{
     AuthType, encode_alloydb_metadata_exchange as rs_encode_alloydb_metadata_exchange,
 };
@@ -105,24 +105,45 @@ pub fn resolve_tns_alias(py: Python<'_>, contents: &str, alias: &str) -> Option<
         .map(|d| (d.host, d.port, d.service_name, d.sid, d.security_cert_dn))
 }
 
+fn is_immutable_buffer_exporter(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let owner;
+    let exporter = if obj.is_instance_of::<PyMemoryView>() {
+        owner = obj.getattr(pyo3::intern!(py, "obj"))?;
+        &owner
+    } else {
+        obj
+    };
+    Ok(exporter.is_exact_instance_of::<PyBytes>() || exporter.is_exact_instance_of::<VectorView>())
+}
+
 fn with_contiguous_slice_or_vec<T, R, F>(obj: &Bound<'_, PyAny>, f: F) -> PyResult<R>
 where
-    T: pyo3::buffer::Element + for<'a, 'py> pyo3::FromPyObject<'a, 'py>,
+    T: pyo3::buffer::Element + Copy + for<'a, 'py> pyo3::FromPyObject<'a, 'py>,
     for<'a, 'py> <T as pyo3::FromPyObject<'a, 'py>>::Error: Into<PyErr>,
     F: FnOnce(&[T]) -> Result<R, String>,
 {
     if let Ok(buf) = PyBuffer::<T>::get(obj)
         && buf.is_c_contiguous()
     {
+        let py = obj.py();
         let len = buf.item_count();
-        let ptr = buf.buf_ptr() as *const T;
-        let slice = if len == 0 || ptr.is_null() {
-            &[]
-        } else {
-            // SAFETY: `buf` pins a contiguous `T` PEP 3118 buffer while the GIL is held in `f`.
-            unsafe { std::slice::from_raw_parts(ptr, len) }
-        };
-        return f(slice).map_err(PyValueError::new_err);
+        if len == 0 {
+            return f(&[]).map_err(PyValueError::new_err);
+        }
+        let ptr = buf.buf_ptr().cast::<T>().cast_const();
+        if buf.readonly()
+            && !ptr.is_null()
+            && ptr.is_aligned()
+            && is_immutable_buffer_exporter(py, obj)?
+        {
+            // SAFETY: `buf` is C-contiguous with `len > 0`, `ptr` is non-null and aligned for `T`,
+            // `PyBuffer::<T>` verified the element format/size, and the exporter is an exact
+            // immutable `bytes` or `VectorView` pinned by `buf` for the duration of `f`.
+            let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+            return f(slice).map_err(PyValueError::new_err);
+        }
+        let vec = crate::response::copy_pybuffer_to_vec(py, obj, &buf)?;
+        return f(&vec).map_err(PyValueError::new_err);
     }
     let vec: Vec<T> = obj.extract()?;
     f(&vec).map_err(PyValueError::new_err)
@@ -155,8 +176,8 @@ where
     if let Ok(view_ref) = obj.extract::<PyRef<'_, VectorView>>() {
         return f(view_ref.row_bytes()?).map_err(PyValueError::new_err);
     }
-    if let Ok(bytes) = obj.extract::<&[u8]>() {
-        return f(bytes).map_err(PyValueError::new_err);
+    if let Ok(bytes) = obj.cast_exact::<PyBytes>() {
+        return f(bytes.as_bytes()).map_err(PyValueError::new_err);
     }
     with_contiguous_slice_or_vec(obj, f)
 }
@@ -347,4 +368,64 @@ pub fn duckdb_bootstrap_statements(
         enable_http_metadata_cache,
     };
     cfg.bootstrap_statements()
+}
+
+#[cfg(test)]
+mod tests {
+    use pyo3::types::PyDict;
+
+    use super::*;
+
+    #[test]
+    fn contiguous_slice_helper_copies_unaligned_mutable_and_subclass_buffers() {
+        Python::attach(|py| {
+            let locals = PyDict::new(py);
+            py.run(
+                c"
+import array, struct
+
+aligned_arr = array.array('f', [3.5, -4.25])
+aligned_ro = memoryview(aligned_arr).toreadonly()
+raw = bytearray(b'x' + struct.pack('=2f', 1.5, -2.25))
+unaligned = memoryview(raw)[1:].cast('f')
+ro_unaligned = unaligned.toreadonly()
+
+class CustomBytes(bytes):
+    def __buffer__(self, flags):
+        return memoryview(b'override')
+
+sub = CustomBytes(b'base')
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .unwrap();
+            let raw = locals.get_item("raw").unwrap().unwrap();
+            let unaligned = locals.get_item("unaligned").unwrap().unwrap();
+            let ro_unaligned = locals.get_item("ro_unaligned").unwrap().unwrap();
+            let sub = locals.get_item("sub").unwrap().unwrap();
+
+            let got = with_f32_slice_or_vec(&unaligned, |slice| {
+                raw.set_item(1, 0xFF).unwrap();
+                Ok(slice.to_vec())
+            })
+            .unwrap();
+            assert_eq!(got, vec![1.5, -2.25]);
+
+            let got_ro = with_f32_slice_or_vec(&ro_unaligned, |slice| Ok(slice.len())).unwrap();
+            assert_eq!(got_ro, 2);
+
+            let aligned_arr = locals.get_item("aligned_arr").unwrap().unwrap();
+            let aligned_ro = locals.get_item("aligned_ro").unwrap().unwrap();
+            let got_aligned = with_f32_slice_or_vec(&aligned_ro, |slice| {
+                aligned_arr.set_item(0, 99.0f32).unwrap();
+                Ok(slice.to_vec())
+            })
+            .unwrap();
+            assert_eq!(got_aligned, vec![3.5, -4.25]);
+
+            let got_sub = with_u8_slice_or_vec(&sub, |slice| Ok(slice.to_vec())).unwrap();
+            assert_eq!(got_sub, b"override");
+        });
+    }
 }

@@ -265,7 +265,11 @@ class MemoryRefreshTokenStore:
     )
 
     def __init__(self, *, clock: Callable[[], datetime] | None = None) -> None:
-        """Initialize an empty in-memory refresh-token store."""
+        """Initialize an empty in-memory refresh-token store.
+
+        Args:
+            clock: Callable returning timezone-aware UTC ``datetime``; defaults to ``datetime.now(UTC)``.
+        """
         self._clock: Callable[[], datetime] = clock or _utc_now
         self._lock = threading.Lock()
         self._by_hash: dict[str, RefreshTokenRecord] = {}
@@ -276,7 +280,11 @@ class MemoryRefreshTokenStore:
         self._revoked_heap: _ExpiryHeap[str, datetime] = _ExpiryHeap()
 
     async def create(self, record: RefreshTokenRecord) -> None:
-        """Persist ``record`` after verifying digest uniqueness and active family state."""
+        """Persist ``record`` after verifying digest uniqueness and active family state.
+
+        Raises:
+            ValueError: When ``record.token_hash`` already exists or ``record.family_id`` is revoked.
+        """
         with self._lock:
             if record.token_hash in self._by_hash:
                 msg = "Refresh token hash already exists in store"
@@ -483,7 +491,17 @@ class KVRefreshTokenStore:
         default_ttl: timedelta = timedelta(days=30),
         clock: Callable[[], datetime] | None = None,
     ) -> None:
-        """Wrap ``store`` as a ``RefreshTokenStore`` with hashed family and subject indexes."""
+        """Wrap ``store`` as a ``RefreshTokenStore`` with hashed family and subject indexes.
+
+        Args:
+            store: Underlying asynchronous key-value store.
+            key_prefix: Keyspace prefix for token, revocation, family, and subject keys.
+            default_ttl: Fallback TTL used when revoking an empty family or storing already-elapsed timestamps.
+            clock: Callable returning timezone-aware UTC ``datetime``; defaults to ``datetime.now(UTC)``.
+
+        Raises:
+            ImproperConfigurationError: When ``key_prefix`` or ``default_ttl`` is invalid.
+        """
         if not _is_strict_text(key_prefix) or not key_prefix.strip(":"):
             msg = "KVRefreshTokenStore.key_prefix must be non-empty without control characters"
             raise ImproperConfigurationError(msg)
@@ -502,7 +520,11 @@ class KVRefreshTokenStore:
         return self._store
 
     async def create(self, record: RefreshTokenRecord) -> None:
-        """Persist ``record`` and update hashed family and subject indexes."""
+        """Persist ``record`` and update hashed family and subject indexes.
+
+        Raises:
+            ValueError: When ``record.token_hash`` already exists or ``record.family_id`` is revoked.
+        """
         async with self._locks.lock_many((f"f:{record.family_id}", f"s:{record.subject}")):
             token_key = self._token_key(record.token_hash)
             if await self._store.exists(token_key):
@@ -548,6 +570,43 @@ class KVRefreshTokenStore:
             if reloaded is None:
                 return RefreshRotationResult(outcome=RefreshRotationOutcome.INVALID)
             return await self._rotate_locked(token_hash, replacement, now_utc, reloaded)
+
+    async def revoke_family(self, family_id: str, *, now: datetime) -> int:
+        """Revoke every token in ``family_id`` and persist a family revocation marker."""
+        if not _is_strict_text(family_id):
+            msg = "family_id must be non-empty strict text"
+            raise ValueError(msg)
+        now_utc = _aware_utc(now)
+        async with self._locks.lock(f"f:{family_id}"):
+            return await self._revoke_family_locked(family_id, now_utc)
+
+    async def revoke_subject(self, subject: str, *, now: datetime) -> int:
+        """Revoke all refresh-token families indexed for ``subject``."""
+        if not _is_strict_text(subject):
+            msg = "subject must be non-empty strict text"
+            raise ValueError(msg)
+        now_utc = _aware_utc(now)
+        async with self._locks.lock(f"s:{subject}"):
+            subject_families = sorted(await self._load_index(self._subject_index_key(subject)))
+        revoked = 0
+        for family_id in subject_families:
+            async with self._locks.lock(f"f:{family_id}"):
+                revoked += await self._revoke_family_locked(family_id, now_utc)
+        return revoked
+
+    async def is_family_revoked(self, family_id: str) -> bool:
+        """Return True when the family revocation marker key exists in the backing store."""
+        if not _is_strict_text(family_id):
+            return False
+        return bool(await self._store.exists(self._family_revoked_key(family_id)))
+
+    async def purge_expired(self, *, now: datetime | None = None) -> int:
+        """Delegate expired-entry cleanup to ``delete_expired()`` when supported, else return 0."""
+        if now is not None:
+            _aware_utc(now)
+        if isinstance(self._store, ExpirableStoreProtocol):
+            return await self._store.delete_expired()
+        return 0
 
     async def _rotate_locked(
         self,
@@ -652,43 +711,6 @@ class KVRefreshTokenStore:
             record=replacement,
             prior_record=updated_prior,
         )
-
-    async def revoke_family(self, family_id: str, *, now: datetime) -> int:
-        """Revoke every token in ``family_id`` and persist a family revocation marker."""
-        if not _is_strict_text(family_id):
-            msg = "family_id must be non-empty strict text"
-            raise ValueError(msg)
-        now_utc = _aware_utc(now)
-        async with self._locks.lock(f"f:{family_id}"):
-            return await self._revoke_family_locked(family_id, now_utc)
-
-    async def revoke_subject(self, subject: str, *, now: datetime) -> int:
-        """Revoke all refresh-token families indexed for ``subject``."""
-        if not _is_strict_text(subject):
-            msg = "subject must be non-empty strict text"
-            raise ValueError(msg)
-        now_utc = _aware_utc(now)
-        async with self._locks.lock(f"s:{subject}"):
-            subject_families = sorted(await self._load_index(self._subject_index_key(subject)))
-        revoked = 0
-        for family_id in subject_families:
-            async with self._locks.lock(f"f:{family_id}"):
-                revoked += await self._revoke_family_locked(family_id, now_utc)
-        return revoked
-
-    async def is_family_revoked(self, family_id: str) -> bool:
-        """Return True when the family revocation marker key exists in the backing store."""
-        if not _is_strict_text(family_id):
-            return False
-        return bool(await self._store.exists(self._family_revoked_key(family_id)))
-
-    async def purge_expired(self, *, now: datetime | None = None) -> int:
-        """Delegate expired-entry cleanup to ``delete_expired()`` when supported, else return 0."""
-        if now is not None:
-            _aware_utc(now)
-        if isinstance(self._store, ExpirableStoreProtocol):
-            return await self._store.delete_expired()
-        return 0
 
     def _token_key(self, token_hash: str) -> str:
         return f"{self._key_prefix}:t:{token_hash}"
@@ -862,7 +884,15 @@ class SQLSpecRefreshTokenStore(KVRefreshTokenStore):
         default_ttl: timedelta = timedelta(days=30),
         clock: Callable[[], datetime] | None = None,
     ) -> None:
-        """Initialize a SQLSpec-backed refresh-token store for a sync or async SQLSpec config."""
+        """Initialize a SQLSpec-backed refresh-token store for a sync or async SQLSpec config.
+
+        Args:
+            config: Sync or async SQLSpec configuration object.
+            table_name: Database table storing serialized refresh-token entries.
+            key_prefix: Keyspace prefix for hashed refresh-token keys.
+            default_ttl: Fallback TTL applied when no positive expiry window is available.
+            clock: Callable returning timezone-aware UTC ``datetime``.
+        """
         backing_store: TableBackedStoreProtocol = _resolve_sqlspec_store(config, table_name=table_name)
         super().__init__(
             backing_store,

@@ -14,7 +14,6 @@ use vertebra_db::py_async::{
     spawn_rust_db_task_with_attr,
 };
 use vertebra_db::py_broker::next_shm_name;
-use vertebra_db::py_cursor::names_to_py_list;
 use vertebra_db::wire_encode::{
     RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, WireQuery, encode_rows,
     validate_json, write_json_cell,
@@ -121,11 +120,11 @@ pub(crate) fn reply_rows_and_names_list(py: Python<'_>, built: BuiltReply) -> Py
             .unbind());
     };
     let desc_bound = desc.bind(py);
-    let mut name_strings = Vec::with_capacity(desc_bound.len());
+    let mut name_items = Vec::with_capacity(desc_bound.len());
     for entry in desc_bound.iter() {
-        name_strings.push(entry.get_item(0)?.extract::<String>()?);
+        name_items.push(entry.get_item(0)?);
     }
-    let names = names_to_py_list(py, &name_strings)?;
+    let names = PyList::new(py, name_items)?;
     let rows = PyList::new(py, built.rows)?;
     Ok((rows, names).into_pyobject(py)?.into_any().unbind())
 }
@@ -229,8 +228,24 @@ fn emit_oracle_cell(
         }
         OracleCellValue::Vector(vec_data) => {
             json_bytes = match vec_data {
-                OracleVectorData::Float32(v) => serde_json::to_vec(v),
-                OracleVectorData::Float64(v) => serde_json::to_vec(v),
+                OracleVectorData::Float32(v) => {
+                    if v.iter().any(|f| !f.is_finite()) {
+                        return Err(
+                            "Oracle FLOAT32 vector contains non-finite value (NaN or Infinity)"
+                                .to_owned(),
+                        );
+                    }
+                    serde_json::to_vec(v)
+                }
+                OracleVectorData::Float64(v) => {
+                    if v.iter().any(|f| !f.is_finite()) {
+                        return Err(
+                            "Oracle FLOAT64 vector contains non-finite value (NaN or Infinity)"
+                                .to_owned(),
+                        );
+                    }
+                    serde_json::to_vec(v)
+                }
                 OracleVectorData::Int8(v) => serde_json::to_vec(v),
                 OracleVectorData::Binary(v) => serde_json::to_vec(v),
             }
@@ -1868,5 +1883,30 @@ mod wire_encode_tests {
             .payload
             .is_ok()
         );
+
+        for vec_data in [
+            OracleVectorData::Float32(vec![1.0, f32::NAN]),
+            OracleVectorData::Float32(vec![f32::INFINITY]),
+            OracleVectorData::Float64(vec![f64::NAN]),
+            OracleVectorData::Float64(vec![f64::NEG_INFINITY]),
+        ] {
+            let vec_outcome = WorkerQueryOutcome {
+                columns: vec![col("V")],
+                rows: vec![vec![OracleCellValue::Vector(vec_data)]],
+                rowcount: 1,
+                out_binds: OutBindsPayload::None,
+                lastrowid: None,
+                fetch_decimals: false,
+            };
+            assert!(
+                encode_oracle_wire_reply(
+                    WorkerReply::QueryOutcome(vec_outcome),
+                    WireQuery::Rows(WireOutputFormat::JsonBytes),
+                    true,
+                )
+                .payload
+                .is_err()
+            );
+        }
     }
 }

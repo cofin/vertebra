@@ -34,9 +34,9 @@ from sqlspec.utils.type_converters import build_decimal_converter
 from vertebra.db.adapters.mysql.config import MySQLConfig
 from vertebra.extensions.sqlspec.driver._helpers import (
     URL_ALIAS_KEYS,
-    build_adapter_statement_config,
     extract_url_alias,
 )
+from vertebra.extensions.sqlspec.statement import build_cached_statement_config
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -97,7 +97,7 @@ def build_statement_config(
     json_deserializer: Callable[[str], Any] | None = None,
 ) -> StatementConfig:
     """Build a ``mysql`` statement configuration with optional JSON codecs."""
-    return build_adapter_statement_config(
+    return build_cached_statement_config(
         "mysql",
         driver_profile,
         json_serializer=json_serializer,

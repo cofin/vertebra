@@ -1,6 +1,8 @@
 """Tests for the Inertia.js v3 protocol middleware."""
 
 import asyncio
+import hashlib
+import inspect
 import threading
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
@@ -1341,83 +1343,123 @@ def test_inertia_manifest_version_caches_by_mtime_and_size_and_invalidates_on_ed
     manifest = tmp_path / "manifest.json"
     manifest.write_text('{"src/app.ts": {"file": "assets/app-1.js"}}', encoding="utf-8")
 
-    read_count = 0
-    real_read_bytes = Path.read_bytes
+    hash_count = 0
+    real_blake2b = hashlib.blake2b
 
-    def _counting_read_bytes(self: Path) -> bytes:
-        nonlocal read_count
-        if self == manifest:
-            read_count += 1
-        return real_read_bytes(self)
+    def _counting_blake2b(*args: Any, **kwargs: Any) -> Any:
+        nonlocal hash_count
+        hash_count += 1
+        return real_blake2b(*args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_bytes", _counting_read_bytes)
+    monkeypatch.setattr(hashlib, "blake2b", _counting_blake2b)
 
     mw = SyncInertiaMiddleware(InertiaConfig(manifest_path=str(manifest)))
     v1 = mw.get_version()
     v2 = mw.get_version()
     assert v1 == v2
     assert v1 != "dev"
-    assert read_count == 1
+    assert hash_count == 1
 
     manifest.write_text('{"src/app.ts": {"file": "assets/app-222222.js"}}', encoding="utf-8")
     v3 = mw.get_version()
     assert v3 != v1
-    assert read_count == 2
+    assert hash_count == 2
 
 
-async def test_inertia_aresolve_props_gathers_concurrently_preserving_order_and_errors(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """aresolve_props runs multiple awaitable props concurrently, preserves key order, and skips gather for <=1."""
-    import time
-
+async def test_inertia_aresolve_props_resolves_sequentially_and_closes_remaining_coroutines() -> None:
+    """aresolve_props resolves awaitable props sequentially, preserves order, and closes remaining coroutines on error."""
     mw = AsyncInertiaMiddleware(InertiaConfig(version="v1"))
+    loop = asyncio.get_running_loop()
+    events: list[str] = []
 
-    async def _slow(label: str) -> str:
-        await asyncio.sleep(0.025)
+    async def _step(label: str) -> str:
+        events.append(f"start:{label}")
+        tick: asyncio.Future[None] = loop.create_future()
+        loop.call_soon(tick.set_result, None)
+        await tick
+        events.append(f"end:{label}")
         return label
 
-    start = time.monotonic()
     resolved, _ = await mw.aresolve_props(
         _make_request(),
         {
             "static_first": 1,
-            "a": lambda: _slow("A"),
-            "b": lambda: _slow("B"),
-            "c": lambda: _slow("C"),
+            "a": lambda: _step("A"),
+            "b": lambda: _step("B"),
+            "c": lambda: _step("C"),
             "static_last": 2,
         },
         "Pages/Home",
     )
-    elapsed = time.monotonic() - start
     assert list(resolved.keys()) == ["static_first", "a", "b", "c", "static_last"]
     assert resolved == {"static_first": 1, "a": "A", "b": "B", "c": "C", "static_last": 2}
-    assert elapsed < 0.065
+    assert events == ["start:A", "end:A", "start:B", "end:B", "start:C", "end:C"]
 
     async def _failing() -> str:
-        await asyncio.sleep(0.005)
         raise ValueError("prop boom")
+
+    trailing_coro = _step("trailing")
+    uncalled = False
+
+    def _never_called() -> str:
+        nonlocal uncalled
+        uncalled = True
+        return "nope"
 
     with pytest.raises(ValueError, match="prop boom"):
         await mw.aresolve_props(
             _make_request(),
-            {"ok": lambda: _slow("ok"), "bad": _failing},
+            {"ok": lambda: _step("ok"), "bad": _failing, "trailing": trailing_coro, "after": _never_called},
             "Pages/Home",
         )
+    assert inspect.getcoroutinestate(trailing_coro) == inspect.CORO_CLOSED
+    assert uncalled is False
 
-    gather_calls = 0
-    real_gather = asyncio.gather
 
-    def _spy_gather(*args: Any, **kwargs: Any) -> Any:
-        nonlocal gather_calls
-        gather_calls += 1
-        return real_gather(*args, **kwargs)
+def test_inertia_compute_manifest_version_skips_open_on_hit_and_refreshes_on_change_or_symlink_swap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_compute_manifest_version avoids Path.open on stat cache hit and refreshes on file edit or symlink swap."""
+    target_a = tmp_path / "manifest-a.json"
+    target_b = tmp_path / "manifest-b.json"
+    target_a.write_bytes(b'{"app.js":"a-1.js"}')
+    target_b.write_bytes(b'{"app.js":"b-2.js"}')
+    link = tmp_path / "manifest.json"
+    link.symlink_to(target_a)
 
-    monkeypatch.setattr(asyncio, "gather", _spy_gather)
-    single_resolved, _ = await mw.aresolve_props(
-        _make_request(),
-        {"plain": 10, "one_async": lambda: _slow("only")},
-        "Pages/Home",
-    )
-    assert single_resolved == {"plain": 10, "one_async": "only"}
-    assert gather_calls == 0
+    open_calls = 0
+    orig_open = Path.open
+    link_str = str(link.absolute())
+
+    def _counting_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        nonlocal open_calls
+        if str(self) == link_str:
+            open_calls += 1
+        return orig_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", _counting_open)
+    mw = SyncInertiaMiddleware(InertiaConfig(manifest_path=str(link)))
+
+    v1 = mw._compute_manifest_version()
+    assert v1 == hashlib.blake2b(b'{"app.js":"a-1.js"}', digest_size=4).hexdigest()
+    assert open_calls == 1
+
+    assert mw._compute_manifest_version() == v1
+    assert open_calls == 1
+
+    target_a.write_bytes(b'{"app.js":"a-updated-longer.js"}')
+    v2 = mw._compute_manifest_version()
+    assert v2 == hashlib.blake2b(b'{"app.js":"a-updated-longer.js"}', digest_size=4).hexdigest()
+    assert v2 != v1
+    assert open_calls == 2
+
+    assert mw._compute_manifest_version() == v2
+    assert open_calls == 2
+
+    link.unlink()
+    link.symlink_to(target_b)
+    v3 = mw._compute_manifest_version()
+    assert v3 == hashlib.blake2b(b'{"app.js":"b-2.js"}', digest_size=4).hexdigest()
+    assert v3 != v2
+    assert open_calls == 3

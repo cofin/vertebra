@@ -21,8 +21,7 @@ __all__ = (
     "_SqlDialect",
     "_SyncSqlBackend",
     "_build_async_sql_from_sync",
-    "_open_async_sql_driver",
-    "_open_sync_sql_driver",
+    "_open_sql_driver",
     "get_sql_dialect",
 )
 
@@ -155,12 +154,6 @@ class _SqlDialect(msgspec.Struct, frozen=True, gc=False):
             f"CREATE TABLE IF NOT EXISTS {items_table} ({items_cols})",
         )
 
-    def _select_locked_sql(self, cols: str, table: str, *, for_update: bool) -> str:
-        if for_update and self.row_lock_mode == "mssql_updlock":
-            return f"SELECT {cols} FROM {table} WITH (UPDLOCK, ROWLOCK) WHERE cache_key = {self.p(1)}"
-        suffix = " FOR UPDATE" if (for_update and self.row_lock_mode == "for_update") else ""
-        return f"SELECT {cols} FROM {table} WHERE cache_key = {self.p(1)}{suffix}"
-
     def select_entry_sql(self, table: str, *, for_update: bool = False) -> str:
         """Return SQL selecting ``(cache_value, expires_at)`` for one key."""
         return self._select_locked_sql("cache_value, expires_at", table, for_update=for_update)
@@ -212,6 +205,12 @@ class _SqlDialect(msgspec.Struct, frozen=True, gc=False):
             f"DELETE FROM {table} WHERE cache_key IN ({self.in_placeholders(1, count)}) "
             f"AND expires_at IS NOT NULL AND expires_at <= {self.p(count + 1)}"
         )
+
+    def _select_locked_sql(self, cols: str, table: str, *, for_update: bool) -> str:
+        if for_update and self.row_lock_mode == "mssql_updlock":
+            return f"SELECT {cols} FROM {table} WITH (UPDLOCK, ROWLOCK) WHERE cache_key = {self.p(1)}"
+        suffix = " FOR UPDATE" if (for_update and self.row_lock_mode == "for_update") else ""
+        return f"SELECT {cols} FROM {table} WHERE cache_key = {self.p(1)}{suffix}"
 
 
 _DIALECTS: dict[str, _SqlDialect] = {
@@ -322,16 +321,6 @@ def _open_sql_driver(scheme: str, url: str, *, is_async: bool) -> tuple[Any, _Sq
     return driver_cls(config), get_sql_dialect(spec.dialect), table
 
 
-def _open_sync_sql_driver(scheme: str, url: str) -> tuple[Any, _SqlDialect, str]:
-    """Lazily import the adapter for ``scheme`` and construct a synchronous SQL driver."""
-    return _open_sql_driver(scheme, url, is_async=False)
-
-
-def _open_async_sql_driver(scheme: str, url: str) -> tuple[Any, _SqlDialect, str]:
-    """Lazily import the adapter for ``scheme`` and construct an asynchronous SQL driver."""
-    return _open_sql_driver(scheme, url, is_async=True)
-
-
 def _to_bytes(raw: Any) -> bytes:
     """Normalize a database binary column value into ``bytes``."""
     if isinstance(raw, bytes):
@@ -373,7 +362,6 @@ class _BaseSqlBackend:
         "_meta_table",
         "_misses",
         "_owns_driver",
-        "_schema_lock",
         "_schema_ready",
         "_sql_count_live",
         "_sql_del_expired",
@@ -396,6 +384,7 @@ class _BaseSqlBackend:
         "_sql_upd_expiry",
         "_sql_upd_meta",
         "_sql_upd_value",
+        "_sql_upd_value_live",
         "_sql_upsert",
         "_table",
     )
@@ -428,7 +417,6 @@ class _BaseSqlBackend:
         self._hits = 0
         self._misses = 0
         self._expirations = 0
-        self._schema_lock: Any = None
         self._schema_ready = False
         p1, p2, p3, p4 = dialect.p(1), dialect.p(2), dialect.p(3), dialect.p(4)
         esc = dialect.like_escape
@@ -439,6 +427,13 @@ class _BaseSqlBackend:
             f"INSERT INTO {validated_table} (cache_key, cache_value, expires_at) VALUES ({p1}, {p2}, {p3})"
         )
         self._sql_upd_value = f"UPDATE {validated_table} SET cache_value = {p1} WHERE cache_key = {p2}"
+        live_where = f"WHERE cache_key = {p2} AND (expires_at IS NULL OR expires_at > {p3})"
+        if dialect.row_lock_mode == "none":
+            self._sql_upd_value_live = (
+                f"UPDATE {validated_table} SET cache_value = {p1} {live_where} AND cache_value = {p4}"
+            )
+        else:
+            self._sql_upd_value_live = f"UPDATE {validated_table} SET cache_value = {p1} {live_where}"
         self._sql_upd_expiry = f"UPDATE {validated_table} SET expires_at = {p1} WHERE cache_key = {p2}"
         self._sql_del_key = f"DELETE FROM {validated_table} WHERE cache_key = {p1}"
         self._sql_del_expired = (
@@ -546,45 +541,31 @@ class _BaseSqlBackend:
 class _SyncSqlBackend(_BaseSqlBackend):
     """Synchronous SQL cache backend delegating to a ``SyncDatabaseDriver``."""
 
-    __slots__ = ()
+    __slots__ = ("_schema_lock",)
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
+    def __init__(
+        self,
+        driver: Any,
+        *,
+        dialect: _SqlDialect,
+        table: str = _keys._DEFAULT_SQL_TABLE,
+        key_prefix: str,
+        default_ttl: float | None,
+        capacity: int,
+        clock: "Callable[[], float]",
+        owns_driver: bool = True,
+    ) -> None:
+        super().__init__(
+            driver,
+            dialect=dialect,
+            table=table,
+            key_prefix=key_prefix,
+            default_ttl=default_ttl,
+            capacity=capacity,
+            clock=clock,
+            owns_driver=owns_driver,
+        )
         self._schema_lock = threading.Lock()
-
-    def _ensure_schema(self) -> None:
-        if not self._schema_ready:
-            self._ensure_schema_locked()
-
-    def _ensure_schema_locked(self) -> None:
-        with self._schema_lock:
-            if self._schema_ready:
-                return
-            if self._owns_driver and callable(connect_fn := getattr(self._driver, "connect", None)):
-                connect_fn()
-            for stmt in self._dialect.ddl_statements(self._table, self._meta_table, self._items_table):
-                try:
-                    self._driver.execute(stmt)
-                except Exception as exc:
-                    if self._dialect.ddl_style == "oracle" and _is_ignored_ddl_error(exc):
-                        continue
-                    raise
-            self._schema_ready = True
-
-    def _fetch_live(self, key: str) -> tuple[bytes, float | None] | None:
-        self._ensure_schema()
-        dkey = self._driver_key(key)
-        rows = self._driver.execute_tuples(self._sql_sel_entry, (dkey,))
-        if not rows:
-            return None
-        raw_val, raw_exp = rows[0]
-        expires_at = float(raw_exp) if raw_exp is not None else None
-        now = self._clock()
-        if expires_at is not None and now >= expires_at:
-            self._driver.execute(self._sql_del_expired, (dkey, now))
-            self._expirations += 1
-            return None
-        return _to_bytes(raw_val), expires_at
 
     def get(self, key: str) -> bytes | None:
         """Retrieve live cached bytes for ``key`` from SQL storage."""
@@ -619,7 +600,8 @@ class _SyncSqlBackend(_BaseSqlBackend):
             if _is_unique_violation(exc):
                 return False
             raise
-        self._expirations += expired_removed
+        if expired_removed > 0:
+            self._expirations += expired_removed
         return True
 
     def delete(self, key: str) -> bool:
@@ -684,6 +666,44 @@ class _SyncSqlBackend(_BaseSqlBackend):
                 raise
         raise RuntimeError(f"Failed to increment key {key!r} after {_INCR_MAX_RETRIES} retries")
 
+    def incr_existing(self, key: str, delta: int) -> tuple[int, float | None] | None:
+        """Atomically increment an existing live integer entry at ``key`` without inserting missing keys."""
+        self._ensure_schema()
+        dkey = self._driver_key(key)
+        use_cas = self._dialect.row_lock_mode == "none"
+        for _ in range(_INCR_MAX_RETRIES):
+            now = self._clock()
+            with self._driver.transaction():
+                if use_cas and delta != 0:
+                    expired = int(self._driver.execute(self._sql_del_expired, (dkey, now)))
+                    if expired > 0:
+                        self._expirations += expired
+                        return None
+                rows = self._driver.execute_tuples(self._sql_sel_entry_upd, (dkey,))
+                if not rows:
+                    return None
+                raw_val, raw_exp = rows[0]
+                expires_at = float(raw_exp) if raw_exp is not None else None
+                if expires_at is not None and now >= expires_at:
+                    expired = int(self._driver.execute(self._sql_del_expired, (dkey, now)))
+                    if expired > 0:
+                        self._expirations += expired
+                    return None
+                raw_bytes = _to_bytes(raw_val)
+                current = _keys._parse_int_bytes(raw_bytes, key)
+                if delta == 0:
+                    return current, self._remaining_ttl(expires_at, now)
+                new_val = current + delta
+                encoded = str(new_val).encode("utf-8")
+                params: tuple[Any, ...] = (encoded, dkey, now, raw_bytes) if use_cas else (encoded, dkey, now)
+                updated = int(self._driver.execute(self._sql_upd_value_live, params))
+                if updated == 0:
+                    if use_cas:
+                        continue
+                    return None
+                return new_val, self._remaining_ttl(expires_at, now)
+        raise RuntimeError(f"Failed to increment key {key!r} after {_INCR_MAX_RETRIES} retries")
+
     def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
         """Retrieve all live entries among ``keys`` in batched SQL queries."""
         unique_keys = list(dict.fromkeys(keys))
@@ -715,9 +735,11 @@ class _SyncSqlBackend(_BaseSqlBackend):
         with self._driver.transaction():
             for start in range(0, len(dkeys), _BATCH_CHUNK_SIZE):
                 chunk = dkeys[start : start + _BATCH_CHUNK_SIZE]
-                self._expirations += int(
+                expired = int(
                     self._driver.execute(self._dialect.delete_many_expired_sql(self._table, len(chunk)), (*chunk, now))
                 )
+                if expired > 0:
+                    self._expirations += expired
                 removed += int(
                     self._driver.execute(self._dialect.delete_many_sql(self._table, len(chunk)), tuple(chunk))
                 )
@@ -729,7 +751,9 @@ class _SyncSqlBackend(_BaseSqlBackend):
         pattern = self._like_pattern(prefix)
         now = self._clock()
         with self._driver.transaction():
-            self._expirations += int(self._driver.execute(self._sql_del_prefix_expired, (pattern, now)))
+            expired = int(self._driver.execute(self._sql_del_prefix_expired, (pattern, now)))
+            if expired > 0:
+                self._expirations += expired
             return int(self._driver.execute(self._sql_del_prefix, (pattern,)))
 
     def clear(self) -> None:
@@ -826,49 +850,69 @@ class _SyncSqlBackend(_BaseSqlBackend):
         if self._owns_driver:
             self._driver.close()
 
-
-class _AsyncSqlBackend(_BaseSqlBackend):
-    """Asynchronous SQL cache backend delegating to an ``AsyncDatabaseDriver``."""
-
-    __slots__ = ()
-
-    async def _ensure_schema(self) -> None:
+    def _ensure_schema(self) -> None:
         if not self._schema_ready:
-            await self._ensure_schema_locked()
+            self._ensure_schema_locked()
 
-    async def _ensure_schema_locked(self) -> None:
-        if self._schema_lock is None:
-            self._schema_lock = asyncio.Lock()
-        async with self._schema_lock:
+    def _ensure_schema_locked(self) -> None:
+        with self._schema_lock:
             if self._schema_ready:
                 return
             if self._owns_driver and callable(connect_fn := getattr(self._driver, "connect", None)):
-                res = connect_fn()
-                if inspect.isawaitable(res):
-                    await res
+                connect_fn()
             for stmt in self._dialect.ddl_statements(self._table, self._meta_table, self._items_table):
                 try:
-                    await self._driver.execute(stmt)
+                    self._driver.execute(stmt)
                 except Exception as exc:
                     if self._dialect.ddl_style == "oracle" and _is_ignored_ddl_error(exc):
                         continue
                     raise
             self._schema_ready = True
 
-    async def _fetch_live(self, key: str) -> tuple[bytes, float | None] | None:
-        await self._ensure_schema()
+    def _fetch_live(self, key: str) -> tuple[bytes, float | None] | None:
+        self._ensure_schema()
         dkey = self._driver_key(key)
-        rows = await self._driver.execute_tuples(self._sql_sel_entry, (dkey,))
+        rows = self._driver.execute_tuples(self._sql_sel_entry, (dkey,))
         if not rows:
             return None
         raw_val, raw_exp = rows[0]
         expires_at = float(raw_exp) if raw_exp is not None else None
         now = self._clock()
         if expires_at is not None and now >= expires_at:
-            await self._driver.execute(self._sql_del_expired, (dkey, now))
+            self._driver.execute(self._sql_del_expired, (dkey, now))
             self._expirations += 1
             return None
         return _to_bytes(raw_val), expires_at
+
+
+class _AsyncSqlBackend(_BaseSqlBackend):
+    """Asynchronous SQL cache backend delegating to an ``AsyncDatabaseDriver``."""
+
+    __slots__ = ("_schema_lock",)
+
+    def __init__(
+        self,
+        driver: Any,
+        *,
+        dialect: _SqlDialect,
+        table: str = _keys._DEFAULT_SQL_TABLE,
+        key_prefix: str,
+        default_ttl: float | None,
+        capacity: int,
+        clock: "Callable[[], float]",
+        owns_driver: bool = True,
+    ) -> None:
+        super().__init__(
+            driver,
+            dialect=dialect,
+            table=table,
+            key_prefix=key_prefix,
+            default_ttl=default_ttl,
+            capacity=capacity,
+            clock=clock,
+            owns_driver=owns_driver,
+        )
+        self._schema_lock: asyncio.Lock | None = None
 
     async def remaining_ttl(self, key: str) -> float | None:
         """Return the remaining lifetime in seconds for ``key`` without updating hit/miss stats."""
@@ -908,7 +952,8 @@ class _AsyncSqlBackend(_BaseSqlBackend):
             if _is_unique_violation(exc):
                 return False
             raise
-        self._expirations += expired_removed
+        if expired_removed > 0:
+            self._expirations += expired_removed
         return True
 
     async def delete(self, key: str) -> bool:
@@ -976,6 +1021,44 @@ class _AsyncSqlBackend(_BaseSqlBackend):
                 raise
         raise RuntimeError(f"Failed to increment key {key!r} after {_INCR_MAX_RETRIES} retries")
 
+    async def incr_existing(self, key: str, delta: int) -> tuple[int, float | None] | None:
+        """Atomically increment an existing live integer entry at ``key`` without inserting missing keys."""
+        await self._ensure_schema()
+        dkey = self._driver_key(key)
+        use_cas = self._dialect.row_lock_mode == "none"
+        for _ in range(_INCR_MAX_RETRIES):
+            now = self._clock()
+            async with self._driver.transaction():
+                if use_cas and delta != 0:
+                    expired = int(await self._driver.execute(self._sql_del_expired, (dkey, now)))
+                    if expired > 0:
+                        self._expirations += expired
+                        return None
+                rows = await self._driver.execute_tuples(self._sql_sel_entry_upd, (dkey,))
+                if not rows:
+                    return None
+                raw_val, raw_exp = rows[0]
+                expires_at = float(raw_exp) if raw_exp is not None else None
+                if expires_at is not None and now >= expires_at:
+                    expired = int(await self._driver.execute(self._sql_del_expired, (dkey, now)))
+                    if expired > 0:
+                        self._expirations += expired
+                    return None
+                raw_bytes = _to_bytes(raw_val)
+                current = _keys._parse_int_bytes(raw_bytes, key)
+                if delta == 0:
+                    return current, self._remaining_ttl(expires_at, now)
+                new_val = current + delta
+                encoded = str(new_val).encode("utf-8")
+                params: tuple[Any, ...] = (encoded, dkey, now, raw_bytes) if use_cas else (encoded, dkey, now)
+                updated = int(await self._driver.execute(self._sql_upd_value_live, params))
+                if updated == 0:
+                    if use_cas:
+                        continue
+                    return None
+                return new_val, self._remaining_ttl(expires_at, now)
+        raise RuntimeError(f"Failed to increment key {key!r} after {_INCR_MAX_RETRIES} retries")
+
     async def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
         """Retrieve all live entries among ``keys`` in batched SQL queries."""
         unique_keys = list(dict.fromkeys(keys))
@@ -1009,11 +1092,13 @@ class _AsyncSqlBackend(_BaseSqlBackend):
         async with self._driver.transaction():
             for start in range(0, len(dkeys), _BATCH_CHUNK_SIZE):
                 chunk = dkeys[start : start + _BATCH_CHUNK_SIZE]
-                self._expirations += int(
+                expired = int(
                     await self._driver.execute(
                         self._dialect.delete_many_expired_sql(self._table, len(chunk)), (*chunk, now)
                     )
                 )
+                if expired > 0:
+                    self._expirations += expired
                 removed += int(
                     await self._driver.execute(self._dialect.delete_many_sql(self._table, len(chunk)), tuple(chunk))
                 )
@@ -1025,7 +1110,9 @@ class _AsyncSqlBackend(_BaseSqlBackend):
         pattern = self._like_pattern(prefix)
         now = self._clock()
         async with self._driver.transaction():
-            self._expirations += int(await self._driver.execute(self._sql_del_prefix_expired, (pattern, now)))
+            expired = int(await self._driver.execute(self._sql_del_prefix_expired, (pattern, now)))
+            if expired > 0:
+                self._expirations += expired
             return int(await self._driver.execute(self._sql_del_prefix, (pattern,)))
 
     async def clear(self) -> None:
@@ -1134,6 +1221,44 @@ class _AsyncSqlBackend(_BaseSqlBackend):
         outcome = close_fn()
         if inspect.isawaitable(outcome):
             await outcome
+
+    async def _ensure_schema(self) -> None:
+        if not self._schema_ready:
+            await self._ensure_schema_locked()
+
+    async def _ensure_schema_locked(self) -> None:
+        if self._schema_lock is None:
+            self._schema_lock = asyncio.Lock()
+        async with self._schema_lock:
+            if self._schema_ready:
+                return
+            if self._owns_driver and callable(connect_fn := getattr(self._driver, "connect", None)):
+                res = connect_fn()
+                if inspect.isawaitable(res):
+                    await res
+            for stmt in self._dialect.ddl_statements(self._table, self._meta_table, self._items_table):
+                try:
+                    await self._driver.execute(stmt)
+                except Exception as exc:
+                    if self._dialect.ddl_style == "oracle" and _is_ignored_ddl_error(exc):
+                        continue
+                    raise
+            self._schema_ready = True
+
+    async def _fetch_live(self, key: str) -> tuple[bytes, float | None] | None:
+        await self._ensure_schema()
+        dkey = self._driver_key(key)
+        rows = await self._driver.execute_tuples(self._sql_sel_entry, (dkey,))
+        if not rows:
+            return None
+        raw_val, raw_exp = rows[0]
+        expires_at = float(raw_exp) if raw_exp is not None else None
+        now = self._clock()
+        if expires_at is not None and now >= expires_at:
+            await self._driver.execute(self._sql_del_expired, (dkey, now))
+            self._expirations += 1
+            return None
+        return _to_bytes(raw_val), expires_at
 
 
 def _build_async_sql_from_sync(

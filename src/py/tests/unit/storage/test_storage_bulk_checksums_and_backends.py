@@ -7,6 +7,7 @@ import gc
 import hashlib
 import io
 import os
+import stat
 import tempfile
 import threading
 import weakref
@@ -14,6 +15,7 @@ from collections.abc import AsyncIterator, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 from xml.etree import ElementTree
@@ -43,6 +45,8 @@ from vertebra.storage import (
     StreamingStorageResponse,
     SyncObjectStore,
 )
+from vertebra.storage import _async as storage_async
+from vertebra.storage import _common as storage_common
 from vertebra.storage.arrow import (
     write_batches_async,
     write_batches_sync,
@@ -53,6 +57,7 @@ from vertebra.typing import (
     PreconditionError,
     VertebraError,
 )
+from vertebra.utils.concurrency import run_sync as real_run_sync
 
 
 async def test_local_sync_reads_match_async_range_and_error_semantics(tmp_path: Path) -> None:
@@ -1919,9 +1924,6 @@ async def test_async_download_many_and_staged_download_offload_fs_and_shield_can
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify AsyncObjectStore offloads local FS ops via concurrency.run_sync and shields staging cleanup on cancel."""
-    from vertebra.storage import _async as storage_async
-    from vertebra.utils.concurrency import run_sync as real_run_sync
-
     store = AsyncObjectStore("memory://")
     await store.put("batch/a.txt", b"alpha")
     await store.put("batch/b.txt", b"beta")
@@ -1958,7 +1960,7 @@ async def test_async_download_many_and_staged_download_offload_fs_and_shield_can
             staged_dir_ref.append(staged[0].parent)
             assert staged[0].read_bytes() == b"alpha"
             ready.set()
-            await asyncio.sleep(60)
+            await asyncio.Event().wait()
 
     task = asyncio.create_task(run_cancelled_staged())
     await ready.wait()
@@ -1971,3 +1973,140 @@ async def test_async_download_many_and_staged_download_offload_fs_and_shield_can
     assert "_prepare_staged_download" in offloaded
     assert "mkdir" in offloaded
     assert "_discard_staged" in offloaded
+
+
+@pytest.mark.parametrize(
+    ("key", "simulate_windows"),
+    [
+        ("..\\secret.txt", False),
+        ("sub\\..\\..\\secret.txt", False),
+        ("sub\\file.txt", True),
+        ("file.txt:stream", True),
+        ("C:secret.txt", True),
+    ],
+    ids=[
+        "posix-backslash-dotdot",
+        "posix-nested-backslash-dotdot",
+        "win-backslash",
+        "win-ads-colon",
+        "win-drive-colon",
+    ],
+)
+def test_local_store_rejects_windows_separators_and_colons(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+    simulate_windows: bool,
+) -> None:
+    """Local path resolution rejects backslash traversal and Windows backslash/colon keys."""
+    root = tmp_path / "root"
+    root.mkdir()
+    with SyncObjectStore(LocalConfig(root=str(root))) as store:
+        if simulate_windows:
+            fake_os = SimpleNamespace(
+                name="nt",
+                sep=os.sep,
+                lstat=os.lstat,
+                path=os.path,
+            )
+            monkeypatch.setattr(storage_common, "os", fake_os)
+        with pytest.raises(ValueError, match="Path traversal outside storage root rejected"):
+            store._resolve_local(key)
+
+
+@pytest.mark.parametrize("mode", ["reparse-escape", "unresolved-junction", "broken-reparse"])
+def test_local_store_rejects_ntfs_reparse_points_and_junctions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Local path resolution checks NTFS reparse points and junctions against the storage root."""
+    root = tmp_path / "root"
+    outside = tmp_path / "outside"
+    junction = root / "link"
+    root.mkdir()
+    outside.mkdir()
+    junction.mkdir()
+    with SyncObjectStore(LocalConfig(root=str(root))) as store:
+        junction_str = str(junction.resolve())
+        orig_lstat = os.lstat
+        orig_realpath = os.path.realpath
+
+        def _fake_lstat(path: str | os.PathLike[str]) -> Any:
+            res = orig_lstat(path)
+            if str(path) == junction_str:
+                if mode == "unresolved-junction":
+                    return SimpleNamespace(st_mode=res.st_mode)
+                return SimpleNamespace(
+                    st_mode=res.st_mode,
+                    st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                    st_reparse_tag=0xA0000003,
+                )
+            return res
+
+        def _fake_realpath(path: Any, *, strict: bool = False) -> str:
+            if str(path) == junction_str:
+                if mode == "broken-reparse" and strict:
+                    raise OSError("dangling reparse point")
+                if mode == "reparse-escape":
+                    return str(outside.resolve())
+                return junction_str
+            return str(orig_realpath(path, strict=strict))
+
+        monkeypatch.setattr(os, "lstat", _fake_lstat)
+        monkeypatch.setattr(os.path, "isjunction", lambda p: str(p) == junction_str)
+        monkeypatch.setattr(os.path, "realpath", _fake_realpath)
+
+        with pytest.raises(ValueError, match="Path traversal outside storage root rejected"):
+            store._resolve_local("link/secret.txt")
+
+
+@pytest.mark.parametrize("key", ["link1/link2/secret.txt", "link1/./link2/secret.txt"])
+def test_local_store_rejects_missing_parent_traversal_and_nested_reparse_escape(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+) -> None:
+    """Local path resolution rejects traversal past missing segments and nested escaping reparse points."""
+    root = tmp_path / "root"
+    inner = root / "inner"
+    link1 = root / "link1"
+    link2 = inner / "link2"
+    outside = tmp_path / "outside"
+    for directory in (root, inner, link1, link2, outside):
+        directory.mkdir(parents=True, exist_ok=True)
+
+    with SyncObjectStore(LocalConfig(root=str(root))) as store:
+        with pytest.raises(ValueError, match="Path traversal outside storage root rejected"):
+            store._resolve_local("missing/../../etc/passwd")
+
+        link1_str = str(link1.resolve())
+        inner_str = str(inner.resolve())
+        link2_str = str(link2.resolve())
+        outside_str = str(outside.resolve())
+        orig_lstat = os.lstat
+        orig_realpath = os.path.realpath
+
+        def _fake_lstat(path: str | os.PathLike[str]) -> Any:
+            res = orig_lstat(path)
+            if str(path) in {link1_str, link2_str}:
+                return SimpleNamespace(
+                    st_mode=res.st_mode,
+                    st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                    st_reparse_tag=0xA0000003,
+                )
+            return res
+
+        def _fake_realpath(path: Any, *, strict: bool = False) -> str:
+            path_str = str(path)
+            if path_str == link1_str:
+                return inner_str
+            if path_str == link2_str:
+                return outside_str
+            return str(orig_realpath(path, strict=strict))
+
+        monkeypatch.setattr(os, "lstat", _fake_lstat)
+        monkeypatch.setattr(os.path, "realpath", _fake_realpath)
+
+        with pytest.raises(ValueError, match="Path traversal outside storage root rejected"):
+            store._resolve_local(key)

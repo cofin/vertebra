@@ -196,6 +196,9 @@ def authenticate_bearer_sync(
     headers: _HeadersLike,
     excluded: bool,
 ) -> Authenticated[Principal[Any]] | InvalidCredentials | NoCredentials:
+    if plugin._config.epoch_store is not None:
+        msg = "SecurityPlugin with epoch_store configured requires async authentication"
+        raise ImproperConfigurationError(msg)
     auth_header = headers.get("authorization")
     if not auth_header:
         return NoCredentials()
@@ -231,6 +234,9 @@ def authenticate_cookie_jwt_sync(
     request: Request,
     excluded: bool,
 ) -> Authenticated[Principal[Any]] | InvalidCredentials | NoCredentials:
+    if plugin._config.epoch_store is not None:
+        msg = "SecurityPlugin with epoch_store configured requires async authentication"
+        raise ImproperConfigurationError(msg)
     token_cookies = plugin._config.token_cookies
     if token_cookies is None:
         return NoCredentials()
@@ -650,9 +656,6 @@ def _verify_jwt_sync(
     mechanism: str,
     slot: str,
 ) -> Authenticated[Principal[Any]] | InvalidCredentials | NoCredentials:
-    if plugin._config.epoch_store is not None:
-        msg = "SecurityPlugin with epoch_store configured requires async authentication"
-        raise ImproperConfigurationError(msg)
     guard = plugin._jwt_auth
     if guard is None:
         return NoCredentials()

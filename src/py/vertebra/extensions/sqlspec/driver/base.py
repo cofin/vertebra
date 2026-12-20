@@ -266,6 +266,7 @@ class BaseSyncDriver(SyncProjection):
     )
 
     dialect: Any = "generic"
+    _cache_hit_supports_list_names: ClassVar[bool] = False
     _data_dictionary_cls: ClassVar[type[Any] | None] = None
     _enable_raw_select_executor: ClassVar[bool] = False
     _execution_parameter_style: ClassVar[ParameterStyle | None] = None
@@ -318,12 +319,11 @@ class BaseSyncDriver(SyncProjection):
                 candidate_many = getattr(connection, "execute_many", None)
                 if callable(candidate_many):
                     execute_many_fn = candidate_many
-            supports_list_names = callable_accepts_param(callables[0], "list_names")
             cache_state: _CacheHitState = (
                 callables[0],
                 callables[1],
                 self._map_exception,
-                supports_list_names,
+                self._cache_hit_supports_list_names,
                 execute_many_fn,
                 connection,
             )
@@ -344,24 +344,10 @@ class BaseSyncDriver(SyncProjection):
             if execute_many_fn is not None:
                 self._execute_many_hit_executor = BaseSyncDriver._run_cached_execute_many
 
-    def _mark_closed(self) -> None:
-        """Clear bound native projection callables and replace ``connection`` with ``_CLOSED_CONNECTION``."""
-        self._bound_connection = None
-        self._fetch_structs_fn = None
-        self._fetch_json_bytes_fn = None
-        self._fetch_msgpack_bytes_fn = None
-        self._fetch_raw_json_value_fn = None
-        self._execute_many_hit_executor = None
-        super()._mark_closed()
-
     @property
     def native_driver(self) -> Any:
         """Follow SQLSpec's connection lease, including its closed-session sentinel."""
         return self.connection
-
-    def _statement_cache_size(self) -> int:
-        """Preserve custom execution and result hooks on repeated statements."""
-        return super()._statement_cache_size() if _uses_standard_dispatch(self) else 0
 
     @property
     def data_dictionary(self) -> Any:
@@ -437,97 +423,6 @@ class BaseSyncDriver(SyncProjection):
         sql, params = self._compiled_sql(statement, statement.statement_config)
         return SyncRowStream(_DriverSyncRowSource(self.connection, sql, params or None, chunk_size))
 
-    def _execute_projection(
-        self,
-        statement: "Statement | QueryBuilder",
-        parameters: tuple[Any, ...],
-        statement_config: StatementConfig | None,
-        kwargs: dict[str, Any],
-        return_format: WireFormat | None,
-        json_decode_mode: JsonMode,
-    ) -> SQLResult | RawJsonResponse | RawMsgPackResponse:
-        if return_format is not None:
-            status = response_status(kwargs)
-            fetch = _wire_projection(self, return_format, status)
-            if fetch is None:
-                config = _json_column_config(self, statement_config, raw=False)
-                result = SyncDriverAdapterBase.execute(
-                    self, statement, *parameters, statement_config=config or statement_config, **kwargs
-                )
-            elif isinstance(fetch, _WireProjection):
-                prepared = fetch.prepare(self, statement, parameters, statement_config, kwargs)
-                result = self.dispatch_statement_execution(prepared, self.connection)
-                encoded: RawJsonResponse | RawMsgPackResponse | None = result.metadata.get("vertebra_wire")
-                if encoded is not None:
-                    return encoded
-            else:
-                hit = lookup_projection_cache_hit(
-                    self, statement, parameters, statement_config, kwargs, require_returns_rows=False
-                )
-                if hit is not None:
-                    sql, seq_params, _ = hit
-                    params: Any = seq_params or None
-                else:
-                    _, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
-                try:
-                    response: RawJsonResponse | RawMsgPackResponse = fetch(sql, params, status=status)
-                except Exception as exc:
-                    mapped = _map_cached_error(exc, self._map_exception)
-                    if mapped is None:
-                        raise
-                    raise mapped from exc
-                return response
-            return wire_response(result.get_data() if result.data else [], return_format, status)
-
-        if _native_projection(self, "fetch_raw_json_value", self._fetch_raw_json_value_fn) is None:
-            config = _json_column_config(self, statement_config, raw=True)
-            result = SyncDriverAdapterBase.execute(
-                self, statement, *parameters, statement_config=config or statement_config, **kwargs
-            )
-            return result if config is not None else raw_result(result)
-        hit = lookup_projection_cache_hit(
-            self, statement, parameters, statement_config, kwargs, require_returns_rows=True
-        )
-        if hit is not None:
-            sql, seq_params, cached = hit
-            try:
-                rows, names = self.connection.execute_with_description(sql, seq_params or None, json_decode_mode="raw")
-            except Exception as exc:
-                mapped = _map_cached_error(exc, self._map_exception)
-                if mapped is None:
-                    raise
-                raise mapped from exc
-            return SQLResult.create_cached_select(
-                cast("str", statement),
-                self.statement_config,
-                cached.processed_state,
-                sql,
-                seq_params,
-                rows,
-                names if type(names) is list else list(names),
-                len(rows),
-                "tuple",
-                None,
-            )
-        prepared, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
-        if not prepared.returns_rows():
-            return self.dispatch_statement_execution(prepared, self.connection)
-        try:
-            rows, names = self.connection.execute_with_description(sql, params, json_decode_mode="raw")
-        except Exception as exc:
-            mapped = _map_cached_error(exc, self._map_exception)
-            if mapped is None:
-                raise
-            raise mapped from exc
-        return SQLResult(
-            statement=prepared,
-            data=rows,
-            column_names=names if type(names) is list else list(names),
-            rows_affected=len(rows),
-            row_format="tuple",
-            operation_type=prepared.operation_type,
-        )
-
     def select_raw_json_value(
         self,
         statement: "Statement | QueryBuilder",
@@ -567,39 +462,6 @@ class BaseSyncDriver(SyncProjection):
             msg = "No rows found"
             raise NotFoundError(msg)
         return response
-
-    def _select_structs(
-        self,
-        statement: "Statement | QueryBuilder",
-        parameters: tuple[Any, ...],
-        config: StatementConfig | None,
-        kwargs: dict[str, Any],
-        schema_type: type[Any],
-        mode: JsonMode,
-        *,
-        one: bool,
-        optional: bool,
-    ) -> Any:
-        if mode != "decode":
-            validate_projection(None, mode)
-        fetch = _native_projection(self, "fetch_structs", self._fetch_structs_fn)
-        if fetch is None:
-            result = self.execute(statement, *parameters, statement_config=config, json_decode_mode=mode, **kwargs)
-            return hydrate_result(result, schema_type, one=one, optional=optional)
-        hit = lookup_projection_cache_hit(self, statement, parameters, config, kwargs, require_returns_rows=True)
-        if hit is not None:
-            sql, seq_params, _ = hit
-            params: Any = seq_params or None
-        else:
-            _, sql, params = _projection_query(self, statement, parameters, config, kwargs)
-        try:
-            rows = fetch(sql, params, schema_type, json_decode_mode=mode)
-        except Exception as exc:
-            mapped = _map_cached_error(exc, self._map_exception)
-            if mapped is None:
-                raise
-            raise mapped from exc
-        return single_row(rows, optional=optional) if one else rows
 
     def execute_many(
         self,
@@ -849,8 +711,6 @@ class BaseSyncDriver(SyncProjection):
 
     def commit(self) -> None:
         """Commit the active transaction on the native Vertebra driver."""
-        if getattr(self.connection, "in_transaction", None) is False:
-            return
         commit_fn = getattr(self.connection, "commit", None)
         if callable(commit_fn):
             commit_fn()
@@ -910,6 +770,144 @@ class BaseSyncDriver(SyncProjection):
     def resolve_rowcount(self, cursor: Any) -> int:
         """Resolve affected row count from native driver cursor attributes."""
         return BaseSyncDriver._normalize_rowcount(cursor.rowcount)
+
+    def _mark_closed(self) -> None:
+        """Clear bound native projection callables and replace ``connection`` with ``_CLOSED_CONNECTION``."""
+        self._bound_connection = None
+        self._fetch_structs_fn = None
+        self._fetch_json_bytes_fn = None
+        self._fetch_msgpack_bytes_fn = None
+        self._fetch_raw_json_value_fn = None
+        self._execute_many_hit_executor = None
+        super()._mark_closed()
+
+    def _statement_cache_size(self) -> int:
+        """Preserve custom execution and result hooks on repeated statements."""
+        return super()._statement_cache_size() if _uses_standard_dispatch(self) else 0
+
+    def _execute_projection(
+        self,
+        statement: "Statement | QueryBuilder",
+        parameters: tuple[Any, ...],
+        statement_config: StatementConfig | None,
+        kwargs: dict[str, Any],
+        return_format: WireFormat | None,
+        json_decode_mode: JsonMode,
+    ) -> SQLResult | RawJsonResponse | RawMsgPackResponse:
+        if return_format is not None:
+            status = response_status(kwargs)
+            fetch = _wire_projection(self, return_format, status)
+            if fetch is None:
+                config = _json_column_config(self, statement_config, raw=False)
+                result = SyncDriverAdapterBase.execute(
+                    self, statement, *parameters, statement_config=config or statement_config, **kwargs
+                )
+            elif isinstance(fetch, _WireProjection):
+                prepared = fetch.prepare(self, statement, parameters, statement_config, kwargs)
+                result = self.dispatch_statement_execution(prepared, self.connection)
+                encoded: RawJsonResponse | RawMsgPackResponse | None = result.metadata.get("vertebra_wire")
+                if encoded is not None:
+                    return encoded
+            else:
+                hit = lookup_projection_cache_hit(
+                    self, statement, parameters, statement_config, kwargs, require_returns_rows=False
+                )
+                if hit is not None:
+                    sql, seq_params, _ = hit
+                    params: Any = seq_params or None
+                else:
+                    _, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
+                try:
+                    response: RawJsonResponse | RawMsgPackResponse = fetch(sql, params, status=status)
+                except Exception as exc:
+                    mapped = _map_cached_error(exc, self._map_exception)
+                    if mapped is None:
+                        raise
+                    raise mapped from exc
+                return response
+            return wire_response(result.get_data() if result.data else [], return_format, status)
+
+        if _native_projection(self, "fetch_raw_json_value", self._fetch_raw_json_value_fn) is None:
+            config = _json_column_config(self, statement_config, raw=True)
+            result = SyncDriverAdapterBase.execute(
+                self, statement, *parameters, statement_config=config or statement_config, **kwargs
+            )
+            return result if config is not None else raw_result(result)
+        hit = lookup_projection_cache_hit(
+            self, statement, parameters, statement_config, kwargs, require_returns_rows=True
+        )
+        if hit is not None:
+            sql, seq_params, cached = hit
+            try:
+                rows, names = self.connection.execute_with_description(sql, seq_params or None, json_decode_mode="raw")
+            except Exception as exc:
+                mapped = _map_cached_error(exc, self._map_exception)
+                if mapped is None:
+                    raise
+                raise mapped from exc
+            return SQLResult.create_cached_select(
+                cast("str", statement),
+                self.statement_config,
+                cached.processed_state,
+                sql,
+                seq_params,
+                rows,
+                names if type(names) is list else list(names),
+                len(rows),
+                "tuple",
+                None,
+            )
+        prepared, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
+        if not prepared.returns_rows():
+            return self.dispatch_statement_execution(prepared, self.connection)
+        try:
+            rows, names = self.connection.execute_with_description(sql, params, json_decode_mode="raw")
+        except Exception as exc:
+            mapped = _map_cached_error(exc, self._map_exception)
+            if mapped is None:
+                raise
+            raise mapped from exc
+        return SQLResult(
+            statement=prepared,
+            data=rows,
+            column_names=names if type(names) is list else list(names),
+            rows_affected=len(rows),
+            row_format="tuple",
+            operation_type=prepared.operation_type,
+        )
+
+    def _select_structs(
+        self,
+        statement: "Statement | QueryBuilder",
+        parameters: tuple[Any, ...],
+        config: StatementConfig | None,
+        kwargs: dict[str, Any],
+        schema_type: type[Any],
+        mode: JsonMode,
+        *,
+        one: bool,
+        optional: bool,
+    ) -> Any:
+        if mode != "decode":
+            validate_projection(None, mode)
+        fetch = _native_projection(self, "fetch_structs", self._fetch_structs_fn)
+        if fetch is None:
+            result = self.execute(statement, *parameters, statement_config=config, json_decode_mode=mode, **kwargs)
+            return hydrate_result(result, schema_type, one=one, optional=optional)
+        hit = lookup_projection_cache_hit(self, statement, parameters, config, kwargs, require_returns_rows=True)
+        if hit is not None:
+            sql, seq_params, _ = hit
+            params: Any = seq_params or None
+        else:
+            _, sql, params = _projection_query(self, statement, parameters, config, kwargs)
+        try:
+            rows = fetch(sql, params, schema_type, json_decode_mode=mode)
+        except Exception as exc:
+            mapped = _map_cached_error(exc, self._map_exception)
+            if mapped is None:
+                raise
+            raise mapped from exc
+        return single_row(rows, optional=optional) if one else rows
 
     @staticmethod
     def _merge_statement_config(
@@ -1115,7 +1113,7 @@ class BaseSyncDriver(SyncProjection):
             if cached.operation_profile.returns_rows:
                 rows, names = (
                     state[0](compiled_sql, params or (), list_names=True)
-                    if len(state) > 3 and state[3]
+                    if state[3]
                     else state[0](compiled_sql, params or ())
                 )
                 return SQLResult.create_cached_select(
@@ -1158,7 +1156,7 @@ class BaseSyncDriver(SyncProjection):
         try:
             rows, names = (
                 state[0](cached.compiled_sql, params or (), list_names=True)
-                if len(state) > 3 and state[3]
+                if state[3]
                 else state[0](cached.compiled_sql, params or ())
             )
         except Exception as exc:
@@ -1181,9 +1179,7 @@ class BaseSyncDriver(SyncProjection):
         _ = (sql, statement_config)
         if connection is _CLOSED_CONNECTION:
             raise ImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
-        execute_many_fn = (
-            state[4] if len(state) > 5 and connection is state[5] else getattr(connection, "execute_many", None)
-        )
+        execute_many_fn = state[4] if connection is state[5] else getattr(connection, "execute_many", None)
         if not callable(execute_many_fn):
             return None
         if not parameter_sets:
@@ -1249,6 +1245,7 @@ class BaseAsyncDriver(AsyncProjection):
     )
 
     dialect: Any = "generic"
+    _cache_hit_supports_list_names: ClassVar[bool] = False
     _data_dictionary_cls: ClassVar[type[Any] | None] = None
     _enable_raw_select_executor: ClassVar[bool] = False
     _execution_parameter_style: ClassVar[ParameterStyle | None] = None
@@ -1301,12 +1298,11 @@ class BaseAsyncDriver(AsyncProjection):
                 candidate_many = getattr(connection, "execute_many", None)
                 if callable(candidate_many):
                     execute_many_fn = candidate_many
-            supports_list_names = callable_accepts_param(callables[0], "list_names")
             cache_state: _CacheHitState = (
                 callables[0],
                 callables[1],
                 self._map_exception,
-                supports_list_names,
+                self._cache_hit_supports_list_names,
                 execute_many_fn,
                 connection,
             )
@@ -1327,24 +1323,10 @@ class BaseAsyncDriver(AsyncProjection):
             if execute_many_fn is not None:
                 self._execute_many_hit_executor = BaseAsyncDriver._run_cached_execute_many
 
-    def _mark_closed(self) -> None:
-        """Clear bound native projection callables and replace ``connection`` with ``_CLOSED_CONNECTION``."""
-        self._bound_connection = None
-        self._fetch_structs_fn = None
-        self._fetch_json_bytes_fn = None
-        self._fetch_msgpack_bytes_fn = None
-        self._fetch_raw_json_value_fn = None
-        self._execute_many_hit_executor = None
-        super()._mark_closed()
-
     @property
     def native_driver(self) -> Any:
         """Follow SQLSpec's connection lease, including its closed-session sentinel."""
         return self.connection
-
-    def _statement_cache_size(self) -> int:
-        """Preserve custom execution and result hooks on repeated statements."""
-        return super()._statement_cache_size() if _uses_standard_dispatch(self) else 0
 
     @property
     def data_dictionary(self) -> Any:
@@ -1420,99 +1402,6 @@ class BaseAsyncDriver(AsyncProjection):
         sql, params = self._compiled_sql(statement, statement.statement_config)
         return AsyncRowStream(_DriverAsyncRowSource(self.connection, sql, params or None, chunk_size))
 
-    async def _execute_projection(
-        self,
-        statement: "Statement | QueryBuilder",
-        parameters: tuple[Any, ...],
-        statement_config: StatementConfig | None,
-        kwargs: dict[str, Any],
-        return_format: WireFormat | None,
-        json_decode_mode: JsonMode,
-    ) -> SQLResult | RawJsonResponse | RawMsgPackResponse:
-        if return_format is not None:
-            status = response_status(kwargs)
-            fetch = _wire_projection(self, return_format, status)
-            if fetch is None:
-                config = _json_column_config(self, statement_config, raw=False)
-                result = await AsyncDriverAdapterBase.execute(
-                    self, statement, *parameters, statement_config=config or statement_config, **kwargs
-                )
-            elif isinstance(fetch, _WireProjection):
-                prepared = fetch.prepare(self, statement, parameters, statement_config, kwargs)
-                result = await self.dispatch_statement_execution(prepared, self.connection)
-                encoded: RawJsonResponse | RawMsgPackResponse | None = result.metadata.get("vertebra_wire")
-                if encoded is not None:
-                    return encoded
-            else:
-                hit = lookup_projection_cache_hit(
-                    self, statement, parameters, statement_config, kwargs, require_returns_rows=False
-                )
-                if hit is not None:
-                    sql, seq_params, _ = hit
-                    params: Any = seq_params or None
-                else:
-                    _, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
-                try:
-                    response: RawJsonResponse | RawMsgPackResponse = await fetch(sql, params, status=status)
-                except Exception as exc:
-                    mapped = _map_cached_error(exc, self._map_exception)
-                    if mapped is None:
-                        raise
-                    raise mapped from exc
-                return response
-            return wire_response(result.get_data() if result.data else [], return_format, status)
-
-        if _native_projection(self, "fetch_raw_json_value", self._fetch_raw_json_value_fn) is None:
-            config = _json_column_config(self, statement_config, raw=True)
-            result = await AsyncDriverAdapterBase.execute(
-                self, statement, *parameters, statement_config=config or statement_config, **kwargs
-            )
-            return result if config is not None else raw_result(result)
-        hit = lookup_projection_cache_hit(
-            self, statement, parameters, statement_config, kwargs, require_returns_rows=True
-        )
-        if hit is not None:
-            sql, seq_params, cached = hit
-            try:
-                rows, names = await self.connection.execute_with_description(
-                    sql, seq_params or None, json_decode_mode="raw"
-                )
-            except Exception as exc:
-                mapped = _map_cached_error(exc, self._map_exception)
-                if mapped is None:
-                    raise
-                raise mapped from exc
-            return SQLResult.create_cached_select(
-                cast("str", statement),
-                self.statement_config,
-                cached.processed_state,
-                sql,
-                seq_params,
-                rows,
-                names if type(names) is list else list(names),
-                len(rows),
-                "tuple",
-                None,
-            )
-        prepared, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
-        if not prepared.returns_rows():
-            return await self.dispatch_statement_execution(prepared, self.connection)
-        try:
-            rows, names = await self.connection.execute_with_description(sql, params, json_decode_mode="raw")
-        except Exception as exc:
-            mapped = _map_cached_error(exc, self._map_exception)
-            if mapped is None:
-                raise
-            raise mapped from exc
-        return SQLResult(
-            statement=prepared,
-            data=rows,
-            column_names=names if type(names) is list else list(names),
-            rows_affected=len(rows),
-            row_format="tuple",
-            operation_type=prepared.operation_type,
-        )
-
     async def select_raw_json_value(
         self,
         statement: "Statement | QueryBuilder",
@@ -1552,41 +1441,6 @@ class BaseAsyncDriver(AsyncProjection):
             msg = "No rows found"
             raise NotFoundError(msg)
         return response
-
-    async def _select_structs(
-        self,
-        statement: "Statement | QueryBuilder",
-        parameters: tuple[Any, ...],
-        config: StatementConfig | None,
-        kwargs: dict[str, Any],
-        schema_type: type[Any],
-        mode: JsonMode,
-        *,
-        one: bool,
-        optional: bool,
-    ) -> Any:
-        if mode != "decode":
-            validate_projection(None, mode)
-        fetch = _native_projection(self, "fetch_structs", self._fetch_structs_fn)
-        if fetch is None:
-            result = await self.execute(
-                statement, *parameters, statement_config=config, json_decode_mode=mode, **kwargs
-            )
-            return hydrate_result(result, schema_type, one=one, optional=optional)
-        hit = lookup_projection_cache_hit(self, statement, parameters, config, kwargs, require_returns_rows=True)
-        if hit is not None:
-            sql, seq_params, _ = hit
-            params: Any = seq_params or None
-        else:
-            _, sql, params = _projection_query(self, statement, parameters, config, kwargs)
-        try:
-            rows = await fetch(sql, params, schema_type, json_decode_mode=mode)
-        except Exception as exc:
-            mapped = _map_cached_error(exc, self._map_exception)
-            if mapped is None:
-                raise
-            raise mapped from exc
-        return single_row(rows, optional=optional) if one else rows
 
     async def execute_many(
         self,
@@ -1848,8 +1702,6 @@ class BaseAsyncDriver(AsyncProjection):
 
     async def commit(self) -> None:
         """Commit the active transaction on the native async Vertebra driver."""
-        if getattr(self.connection, "in_transaction", None) is False:
-            return
         commit_fn = getattr(self.connection, "commit", None)
         if callable(commit_fn):
             await cast("Awaitable[Any]", commit_fn())
@@ -1912,6 +1764,148 @@ class BaseAsyncDriver(AsyncProjection):
         """Resolve affected row count from native driver cursor attributes."""
         return BaseSyncDriver._normalize_rowcount(cursor.rowcount)
 
+    def _mark_closed(self) -> None:
+        """Clear bound native projection callables and replace ``connection`` with ``_CLOSED_CONNECTION``."""
+        self._bound_connection = None
+        self._fetch_structs_fn = None
+        self._fetch_json_bytes_fn = None
+        self._fetch_msgpack_bytes_fn = None
+        self._fetch_raw_json_value_fn = None
+        self._execute_many_hit_executor = None
+        super()._mark_closed()
+
+    def _statement_cache_size(self) -> int:
+        """Preserve custom execution and result hooks on repeated statements."""
+        return super()._statement_cache_size() if _uses_standard_dispatch(self) else 0
+
+    async def _execute_projection(
+        self,
+        statement: "Statement | QueryBuilder",
+        parameters: tuple[Any, ...],
+        statement_config: StatementConfig | None,
+        kwargs: dict[str, Any],
+        return_format: WireFormat | None,
+        json_decode_mode: JsonMode,
+    ) -> SQLResult | RawJsonResponse | RawMsgPackResponse:
+        if return_format is not None:
+            status = response_status(kwargs)
+            fetch = _wire_projection(self, return_format, status)
+            if fetch is None:
+                config = _json_column_config(self, statement_config, raw=False)
+                result = await AsyncDriverAdapterBase.execute(
+                    self, statement, *parameters, statement_config=config or statement_config, **kwargs
+                )
+            elif isinstance(fetch, _WireProjection):
+                prepared = fetch.prepare(self, statement, parameters, statement_config, kwargs)
+                result = await self.dispatch_statement_execution(prepared, self.connection)
+                encoded: RawJsonResponse | RawMsgPackResponse | None = result.metadata.get("vertebra_wire")
+                if encoded is not None:
+                    return encoded
+            else:
+                hit = lookup_projection_cache_hit(
+                    self, statement, parameters, statement_config, kwargs, require_returns_rows=False
+                )
+                if hit is not None:
+                    sql, seq_params, _ = hit
+                    params: Any = seq_params or None
+                else:
+                    _, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
+                try:
+                    response: RawJsonResponse | RawMsgPackResponse = await fetch(sql, params, status=status)
+                except Exception as exc:
+                    mapped = _map_cached_error(exc, self._map_exception)
+                    if mapped is None:
+                        raise
+                    raise mapped from exc
+                return response
+            return wire_response(result.get_data() if result.data else [], return_format, status)
+
+        if _native_projection(self, "fetch_raw_json_value", self._fetch_raw_json_value_fn) is None:
+            config = _json_column_config(self, statement_config, raw=True)
+            result = await AsyncDriverAdapterBase.execute(
+                self, statement, *parameters, statement_config=config or statement_config, **kwargs
+            )
+            return result if config is not None else raw_result(result)
+        hit = lookup_projection_cache_hit(
+            self, statement, parameters, statement_config, kwargs, require_returns_rows=True
+        )
+        if hit is not None:
+            sql, seq_params, cached = hit
+            try:
+                rows, names = await self.connection.execute_with_description(
+                    sql, seq_params or None, json_decode_mode="raw"
+                )
+            except Exception as exc:
+                mapped = _map_cached_error(exc, self._map_exception)
+                if mapped is None:
+                    raise
+                raise mapped from exc
+            return SQLResult.create_cached_select(
+                cast("str", statement),
+                self.statement_config,
+                cached.processed_state,
+                sql,
+                seq_params,
+                rows,
+                names if type(names) is list else list(names),
+                len(rows),
+                "tuple",
+                None,
+            )
+        prepared, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
+        if not prepared.returns_rows():
+            return await self.dispatch_statement_execution(prepared, self.connection)
+        try:
+            rows, names = await self.connection.execute_with_description(sql, params, json_decode_mode="raw")
+        except Exception as exc:
+            mapped = _map_cached_error(exc, self._map_exception)
+            if mapped is None:
+                raise
+            raise mapped from exc
+        return SQLResult(
+            statement=prepared,
+            data=rows,
+            column_names=names if type(names) is list else list(names),
+            rows_affected=len(rows),
+            row_format="tuple",
+            operation_type=prepared.operation_type,
+        )
+
+    async def _select_structs(
+        self,
+        statement: "Statement | QueryBuilder",
+        parameters: tuple[Any, ...],
+        config: StatementConfig | None,
+        kwargs: dict[str, Any],
+        schema_type: type[Any],
+        mode: JsonMode,
+        *,
+        one: bool,
+        optional: bool,
+    ) -> Any:
+        if mode != "decode":
+            validate_projection(None, mode)
+        fetch = _native_projection(self, "fetch_structs", self._fetch_structs_fn)
+        if fetch is None:
+            result = await self.execute(
+                statement, *parameters, statement_config=config, json_decode_mode=mode, **kwargs
+            )
+            return hydrate_result(result, schema_type, one=one, optional=optional)
+        hit = lookup_projection_cache_hit(self, statement, parameters, config, kwargs, require_returns_rows=True)
+        if hit is not None:
+            sql, seq_params, _ = hit
+            params: Any = seq_params or None
+        else:
+            _, sql, params = _projection_query(self, statement, parameters, config, kwargs)
+        try:
+            rows = await fetch(sql, params, schema_type, json_decode_mode=mode)
+        except Exception as exc:
+            mapped = _map_cached_error(exc, self._map_exception)
+            if mapped is None:
+                raise
+            raise mapped from exc
+        return single_row(rows, optional=optional) if one else rows
+
     def _map_exception(self, exc: BaseException) -> Exception | None:
         """Override in engine drivers to apply engine-specific error code mappings before fallback."""
         return None
@@ -1958,7 +1952,7 @@ class BaseAsyncDriver(AsyncProjection):
             if cached.operation_profile.returns_rows:
                 rows, names = (
                     await state[0](compiled_sql, params or (), list_names=True)
-                    if len(state) > 3 and state[3]
+                    if state[3]
                     else await state[0](compiled_sql, params or ())
                 )
                 return SQLResult.create_cached_select(
@@ -2001,7 +1995,7 @@ class BaseAsyncDriver(AsyncProjection):
         try:
             rows, names = (
                 await state[0](cached.compiled_sql, params or (), list_names=True)
-                if len(state) > 3 and state[3]
+                if state[3]
                 else await state[0](cached.compiled_sql, params or ())
             )
         except Exception as exc:
@@ -2024,9 +2018,7 @@ class BaseAsyncDriver(AsyncProjection):
         _ = (sql, statement_config)
         if connection is _CLOSED_CONNECTION:
             raise ImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
-        execute_many_fn = (
-            state[4] if len(state) > 5 and connection is state[5] else getattr(connection, "execute_many", None)
-        )
+        execute_many_fn = state[4] if connection is state[5] else getattr(connection, "execute_many", None)
         if not callable(execute_many_fn):
             return None
         if not parameter_sets:
@@ -2063,17 +2055,14 @@ class BaseAsyncDriver(AsyncProjection):
         return BaseSyncDriver._hydrate_rows_schema(rows, schema_type)
 
 
-type _CacheHitState = (
-    tuple[Callable[..., Any], Callable[..., Any], ExceptionMapper]
-    | tuple[
-        Callable[..., Any],
-        Callable[..., Any],
-        ExceptionMapper,
-        bool,
-        Callable[..., Any] | None,
-        Any,
-    ]
-)
+type _CacheHitState = tuple[
+    Callable[..., Any],
+    Callable[..., Any],
+    ExceptionMapper,
+    bool,
+    Callable[..., Any] | None,
+    Any,
+]
 
 
 class _DeferredSyncExceptionHandler(BaseSyncExceptionHandler):

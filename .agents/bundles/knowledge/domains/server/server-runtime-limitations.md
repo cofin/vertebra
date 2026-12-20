@@ -13,6 +13,9 @@ generated:
   at: "2026-12-12T01:02:03Z"
 verified:
 - by: agent:executor
+  at: "2026-12-20T20:55:00Z"
+  commit: "712f80c60"
+- by: agent:executor
   at: "2026-12-19T18:35:00Z"
   commit: 48cc1425
 - by: agent:bb-executor
@@ -205,6 +208,11 @@ sources:
 <!-- truth: end -->
 
 ## Operational Context
+
+- **Event-loop close hooks and tracked coroutines**: `uvloop` 0.24.0 and `rloop` 0.5.0 both accept `setattr("close")` in `vertebra-core` `py_async.rs`. `zuvloop` supports Python 3.14 and newer only, so `setattr` rejection is tested on older interpreters with a `ReadOnlyCloseLoop` subclass. In CI, the `py_async.rs` `zuvloop` check runs only in `ci.yml` `test-rust` on Python 3.14 when the cached virtual environment includes `zuvloop`. `_TrackedCoroutine` from `LameDuckController.track_coro` satisfies `asyncio.iscoroutine` and `inspect.isawaitable`, while `inspect.iscoroutine` returns `False` because it requires `types.CoroutineType`.
+- **SSE recycling and ingress JWT `sub` claims**: In `src/rs/vertebra-http/src/sse.rs`, `PublishState.recycled` keeps one uniquely owned evicted `Arc<ScopedEntry>` per topic. It skips recycling on terminal events or closed topics, clears the cached slot on `TopicOpKind::End`, and resets `slot.frame` to empty when `slot.frame.len()` exceeds 256 KiB. Lagging subscribers past `replay_capacity` still cause fresh allocations until they catch up. In `vertebra-http` JWKS verification, `jsonwebtoken` 11.1 `ClaimsForValidation` rejects container-valued `sub` claims with a JSON error.
+- **PyO3 cyclic GC and freelists**: `AsgiScope`, `AsgiProtocol`, `RsgiHttpProtocol`, and `WsgiEnviron` gate `freelist = 128` on `not(Py_GIL_DISABLED)` and track recycled instances with `ensure_gc_tracked` [^asgi-protocol-rs] [^rsgi-http-rs]. `RsgiTransport` defines no `__traverse__`, so a cycle anchored solely through `transport -> stream -> disconnect_future -> transport` after `RsgiHttpProtocol` drops is not collected.
+- **Platform-gated Rust compilation**: Windows-only branches in `shm.rs` (`ERROR_ACCESS_DENIED`) and `shm_reader.rs` (`run_worker_reader_windows`) compile in Windows CI [^shm-reader-rs]. The `ci.yml` `x86_64-pc-windows-msvc` check covers `vertebra-core` only, while `ci-full.yml` `test-windows` compiles and tests `vertebra-core`, `vertebra-http`, and `vertebra-py`. `#[cfg(Py_GIL_DISABLED)]` and `#[cfg(windows)]` branches in `vertebra-py` run in 3.14t, 3.15t, and Windows CI. `#[cfg(target_endian = "big")]` is not compiled on x86_64 or arm64 CI.
 
 Current server architecture and streaming transport details live in [ASGI, RSGI & WSGI Runners](../../architecture/worker/asgi-and-wsgi-runners.md), [Python Server, Worker Loop & Protocol Adapters Domain](worker-and-protocols.md), [Mounted Vertebra Apps in the Worker](mounted-vertebra-apps.md), and [Multi-Lane Worker Runner](worker-lanes.md).
 

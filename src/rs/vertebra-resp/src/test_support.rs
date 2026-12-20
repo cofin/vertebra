@@ -354,6 +354,7 @@ pub async fn assert_client_tracking_resp2_redirect(
                 "PREFIX",
                 "app:",
                 "BCAST",
+                "NOLOOP",
             ]
         }));
     }

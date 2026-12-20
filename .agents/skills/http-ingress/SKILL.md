@@ -34,7 +34,7 @@ Implementation guide for the Rust Hyper/Tokio/Quinn ingress engine, `response::h
    - Maintain 1:1 batcher-to-worker shard affinity in `RequestBatcher` (`batcher.rs`) and `ShmDispatcher` (`dispatcher/shm.rs`), releasing shard mutexes before `oneshot::send`.
 
 2. **Header Sanitization & Security (`HTTP-06`, `HTTP-07`)**:
-   - Strip untrusted inbound proxy identity headers (`x-goog-iap-jwt-assertion` and `x-forwarded-client-cert` via `normalize_trusted_proxy_headers` when the peer IP is outside `TrustedProxyConfig.trusted_cidrs`) before injecting verified mTLS (`tls.rs` `WebPkiClientVerifier` + `extract_client_identity_from_der`) or proxy auth metadata.
+   - Strip untrusted inbound proxy identity headers (`x-goog-iap-jwt-assertion` and `x-forwarded-client-cert` via `apply_ingress_proxy_headers` when the peer IP is outside `TrustedProxyConfig.trusted_cidrs`) before injecting verified mTLS (`tls.rs` `WebPkiClientVerifier` + `extract_client_identity_from_der`) or proxy auth metadata.
    - Native HS256 JWT validation (`JWTGuard`) lives in `src/rs/vertebra-py/src/telemetry.rs` rather than `vertebra-http`; enforce constant-time token comparisons (`profile.rs`) and header redaction (`access_log.rs`) in ingress.
 
 3. **Radix Router & Offload Paths (`HTTP-08`, `HTTP-10`)**:

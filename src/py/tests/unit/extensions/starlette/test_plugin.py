@@ -1,6 +1,7 @@
 """Unit tests for vertebra.extensions.starlette and 24-slot AsgiScope C-API fastpath."""
 
 import asyncio
+import concurrent.futures
 import contextlib
 import subprocess
 import sys
@@ -36,6 +37,7 @@ from starlette.responses import Response
 from starlette.routing import Mount, Route
 from starlette.testclient import TestClient
 
+import vertebra.extensions.starlette.plugin as starlette_plugin_mod
 from tests._support.resp_server import Resp3FakeServer
 from tests._support.resp_server import resp3_server as resp3_server
 from vertebra._vertebra import AsgiProtocol, AsgiScope
@@ -1029,8 +1031,11 @@ async def test_starlette_msgspec_response_static_mount_guards_and_cache_lru(
     await lru.set("a", b"1")
     await lru.set("b", b"2")
     await lru.set("c", b"3")
-    assert len(lru._entries) == 2
-    assert "vertebra:a" not in lru._entries
+    assert not lru._entries
+    assert lru._sync_cache is not None and lru._sync_cache.stats().size == 2
+    assert await lru.get("a") is None
+    assert await lru.get("b") == b"2"
+    assert await lru.get("c") == b"3"
 
     set_calls: list[tuple[str, bytes, int | None]] = []
 
@@ -1270,7 +1275,6 @@ async def test_starlette_cors_single_injection_and_gated_when_rust_offload_activ
     rust_active: bool,
 ) -> None:
     """StarletteOffloadMiddleware injects CORS once when Python handles it and skips Python CORS when Rust offload is active."""
-    import vertebra.extensions.starlette.plugin as starlette_plugin_mod
 
     async def _ping(_request: Any) -> StarletteJSONResponse:
         return StarletteJSONResponse({"ok": True})
@@ -1331,8 +1335,6 @@ async def test_starlette_cors_single_injection_and_gated_when_rust_offload_activ
 
 def test_starlette_cache_store_multithreaded_eviction_and_invalidation() -> None:
     """Starlette ``CacheStore`` handles concurrent get/set/delete/eviction/invalidation without races."""
-    import concurrent.futures
-
     store = CacheStore(key_prefix="mt-test", max_entries=32)
 
     def _worker(worker_id: int) -> None:
@@ -1348,6 +1350,7 @@ def test_starlette_cache_store_multithreaded_eviction_and_invalidation() -> None
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         futures = [pool.submit(_worker, wid) for wid in range(8)]
         for fut in futures:
-            fut.result()
+            fut.result(timeout=5.0)
 
-    assert len(store._entries) <= 32
+    assert not store._entries
+    assert store._sync_cache is not None and store._sync_cache.stats().size <= 32

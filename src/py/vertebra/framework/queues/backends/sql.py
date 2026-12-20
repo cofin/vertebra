@@ -1,13 +1,11 @@
 """Shared store-backed helpers for SQL and document task queue backends."""
 
 import asyncio
-import inspect
 import os
 import threading
 import time
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
-from weakref import WeakKeyDictionary
 
 import msgspec
 
@@ -23,7 +21,9 @@ from vertebra.framework.queues.base import (
     TaskResultRecord,
     make_claim_id,
 )
+from vertebra.framework.store_utils import maybe_await
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.concurrency import SyncLoopShardedResource
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -138,12 +138,8 @@ def unpack_queue_settings(
 async def pop_dead_letter_entry(store: "AsyncQueueStore", dlq_id: str) -> QueueEntry | None:
     """Invoke ``pop_dead_letter`` when supported by ``store``, otherwise fall back to ``get_entry``."""
     if isinstance(store, _DeadLetterPopCapable):
-        return cast("QueueEntry | None", await _maybe_await(store.pop_dead_letter(dlq_id)))
+        return cast("QueueEntry | None", await maybe_await(store.pop_dead_letter(dlq_id)))
     return await store.get_entry(dlq_id)
-
-
-async def _maybe_await(value: Any) -> Any:
-    return await value if inspect.isawaitable(value) else value
 
 
 @runtime_checkable
@@ -153,6 +149,31 @@ class _DeadLetterPopCapable(Protocol):
     def pop_dead_letter(self, job_id: str) -> "QueueEntry | Awaitable[QueueEntry | None] | None":
         """Atomically remove and return a dead-lettered queue entry."""
         ...
+
+
+@runtime_checkable
+class _EnsureSchemaCapable(Protocol):
+    def ensure_schema(self) -> Any: ...
+
+
+@runtime_checkable
+class _ListDlqCapable(Protocol):
+    def list_dlq(self, *, limit: int = 100) -> Any: ...
+
+
+@runtime_checkable
+class _ReplayDlqCapable(Protocol):
+    def replay_dlq(self, dlq_id: str) -> Any: ...
+
+
+@runtime_checkable
+class _RenewLeaseCapable(Protocol):
+    def renew_lease(self, lease_key: str, *, owner_id: str, ttl_seconds: float) -> Any: ...
+
+
+@runtime_checkable
+class _HasIdentityCapable(Protocol):
+    def has_identity(self, key: str) -> Any: ...
 
 
 class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
@@ -185,65 +206,13 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
     _config: QueueConfig | QueueBackendSettings
     _owns_store: bool
     _owns_sync_store: bool
-    _schema_async_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]
+    _schema_async_locks: SyncLoopShardedResource[asyncio.Lock]
     _schema_ready: bool
     _schema_sync_lock: threading.Lock
     _store: AsyncStoreT | None
     _sync_store: SyncStoreT | None
     _sync_store_factory: Callable[[], SyncStoreT] | None
     _sync_store_lock: threading.Lock
-
-    def _init_base(
-        self,
-        config: QueueConfig | QueueBackendSettings | None,
-        *,
-        default_backend_url: str = "memory://",
-        auto_create_schema: bool = False,
-    ) -> None:
-        self._config = config or QueueConfig(backend_url=default_backend_url)
-        self._claim_id = make_claim_id(self._config.consumer_name)
-        self._store = None
-        self._sync_store = None
-        self._owns_store = False
-        self._owns_sync_store = False
-        self._sync_store_factory = None
-        self._sync_store_lock = threading.Lock()
-        self._auto_create_schema = bool(auto_create_schema)
-        self._schema_ready = not self._auto_create_schema
-        self._schema_sync_lock = threading.Lock()
-        self._schema_async_locks = WeakKeyDictionary()
-
-    def _bind_remote_stores(
-        self,
-        *,
-        store: AsyncStoreT | None,
-        sync_store: SyncStoreT | None,
-        driver: Any,
-        sync_driver: Any,
-        make_async_store: Callable[[Any], AsyncStoreT],
-        make_sync_store: Callable[[Any], SyncStoreT],
-        native_module: str,
-        extra_package: str,
-        extra: str,
-        resolve_config: Callable[[], Any],
-        async_driver_factory: Callable[[Any], Any],
-        sync_driver_factory: Callable[[Any], Any],
-    ) -> Any:
-        if store is not None or sync_store is not None:
-            self._store = store
-            self._sync_store = sync_store
-            return None
-        if driver is not None or sync_driver is not None:
-            self._store = make_async_store(driver) if driver is not None else None
-            self._sync_store = make_sync_store(sync_driver) if sync_driver is not None else None
-            return None
-        ensure_module(native_module, package=extra_package, extra=extra)
-        resolved_cfg = resolve_config()
-        async_drv = async_driver_factory(resolved_cfg)
-        self._store = make_async_store(async_drv)
-        self._owns_store = True
-        self._sync_store_factory = lambda: make_sync_store(sync_driver_factory(resolved_cfg))
-        return resolved_cfg
 
     @property
     def claim_id(self) -> str:
@@ -268,10 +237,9 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
     async def ensure_schema(self) -> None:
         """Ensure backing queue tables and indexes exist."""
         store = self._require_store()
-        async with self._get_schema_async_lock():
-            ensure_fn = getattr(store, "ensure_schema", None)
-            if callable(ensure_fn):
-                await _maybe_await(ensure_fn())
+        async with self._schema_async_locks.get():
+            if isinstance(store, _EnsureSchemaCapable):
+                await maybe_await(store.ensure_schema())
             self._schema_ready = True
 
     def enqueue_sync(self, envelope: TaskEnvelope) -> TaskEnvelope:
@@ -341,7 +309,7 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
         if callable(renew_fn):
             return cast(
                 "QueueHeartbeatResult",
-                await _maybe_await(renew_fn(task_ids, worker_id=effective_worker_id, lease_seconds=effective_lease)),
+                await maybe_await(renew_fn(task_ids, worker_id=effective_worker_id, lease_seconds=effective_lease)),
             )
         unique_ids = tuple(tid for tid in dict.fromkeys(task_ids) if tid)
         if not unique_ids:
@@ -350,7 +318,7 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
         if not callable(hb_fn):
             return QueueHeartbeatResult(missed_job_ids=frozenset(unique_ids))
         touched_count = int(
-            await _maybe_await(hb_fn(unique_ids, worker_id=effective_worker_id, lease_seconds=effective_lease))
+            await maybe_await(hb_fn(unique_ids, worker_id=effective_worker_id, lease_seconds=effective_lease))
         )
         if touched_count <= 0:
             return QueueHeartbeatResult(missed_job_ids=frozenset(unique_ids))
@@ -432,9 +400,8 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
     async def list_dlq(self, *, limit: int = 100) -> list[DeadLetterEntry]:
         """Fetch dead-letter entries from the backing native queue store."""
         store: Any = await self._ensure_ready()
-        list_dlq_fn = getattr(store, "list_dlq", None)
-        if callable(list_dlq_fn):
-            rows: Sequence[Any] = await _maybe_await(list_dlq_fn(limit=limit))
+        if isinstance(store, _ListDlqCapable):
+            rows: Sequence[Any] = await maybe_await(store.list_dlq(limit=limit))
             entries: list[DeadLetterEntry] = []
             for row in rows:
                 err_type, err_msg = _split_error_text(str(row.get("error") or ""))
@@ -471,9 +438,8 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
     async def replay_dlq(self, dlq_id: str) -> TaskEnvelope | None:
         """Replay a dead-letter task by re-enqueuing it with reset attempt count."""
         store: Any = await self._ensure_ready()
-        replay_fn = getattr(store, "replay_dlq", None)
-        if callable(replay_fn):
-            payload = await _maybe_await(replay_fn(dlq_id))
+        if isinstance(store, _ReplayDlqCapable):
+            payload = await maybe_await(store.replay_dlq(dlq_id))
             if payload is None:
                 return None
             env = decode_envelope_bytes(payload)
@@ -507,9 +473,8 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
     ) -> CronLease | None:
         """Renew lease matching active owner."""
         store: Any = await self._ensure_ready()
-        renew_fn = getattr(store, "renew_lease", None)
-        if callable(renew_fn):
-            if bool(await _maybe_await(renew_fn(lease_key, owner_id=owner_id, ttl_seconds=ttl_seconds))):
+        if isinstance(store, _RenewLeaseCapable):
+            if bool(await maybe_await(store.renew_lease(lease_key, owner_id=owner_id, ttl_seconds=ttl_seconds))):
                 return CronLease(
                     lease_key=lease_key,
                     owner_id=owner_id,
@@ -531,7 +496,7 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
         store: Any = await self._ensure_ready()
         get_task_fn = getattr(store, "get_task", None)
         if callable(get_task_fn):
-            return cast("TaskRecord | dict[str, Any] | None", await _maybe_await(get_task_fn(task_id)))
+            return cast("TaskRecord | dict[str, Any] | None", await maybe_await(get_task_fn(task_id)))
         entry = await store.get_entry(task_id)
         if entry is None:
             return None
@@ -553,7 +518,7 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
         if callable(list_tasks_fn):
             return cast(
                 "tuple[list[Any], int]",
-                await _maybe_await(
+                await maybe_await(
                     list_tasks_fn(
                         status=status,
                         queue=queue,
@@ -593,7 +558,7 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
         store: Any = await self._ensure_ready()
         stats_fn = getattr(store, "get_statistics", None)
         if callable(stats_fn):
-            return cast("dict[str, int]", await _maybe_await(stats_fn(queue=queue)))
+            return cast("dict[str, int]", await maybe_await(stats_fn(queue=queue)))
         records, total = await self.list_tasks(queue=queue, limit=100_000, offset=0)
         counts: dict[str, int] = {}
         for rec in records:
@@ -609,7 +574,7 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
         store: Any = await self._ensure_ready()
         req_cancel_fn = getattr(store, "request_cancel", None)
         if callable(req_cancel_fn):
-            return bool(await _maybe_await(req_cancel_fn(task_id)))
+            return bool(await maybe_await(req_cancel_fn(task_id)))
         return False
 
     async def cancel_task(self, task_id: str, include_running: bool = False) -> bool:
@@ -617,13 +582,13 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
         store: Any = await self._ensure_ready()
         cancel_task_fn = getattr(store, "cancel_task", None)
         if callable(cancel_task_fn):
-            if bool(await _maybe_await(cancel_task_fn(task_id, include_running=include_running))):
+            if bool(await maybe_await(cancel_task_fn(task_id, include_running=include_running))):
                 return True
             if include_running:
                 return await self.request_cancel(task_id)
             return False
         cancel_fn = getattr(store, "cancel", None)
-        if callable(cancel_fn) and bool(await _maybe_await(cancel_fn(task_id))):
+        if callable(cancel_fn) and bool(await maybe_await(cancel_fn(task_id))):
             return True
         if include_running:
             return await self.request_cancel(task_id)
@@ -634,7 +599,7 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
         store: Any = await self._ensure_ready()
         retry_fn = getattr(store, "retry_task", None)
         if callable(retry_fn):
-            payload = await _maybe_await(retry_fn(task_id))
+            payload = await maybe_await(retry_fn(task_id))
             if payload is None:
                 return None
             if isinstance(payload, TaskEnvelope):
@@ -652,11 +617,11 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
         store: Any = await self._ensure_ready()
         purge_fn: Any = getattr(store, "purge_terminal", None)
         if callable(purge_fn):
-            return int(await _maybe_await(purge_fn(older_than_seconds=older_than_seconds, limit=limit)))
+            return int(await maybe_await(purge_fn(older_than_seconds=older_than_seconds, limit=limit)))
         cleanup_fn: Any = getattr(store, "cleanup_terminal", None)
         if callable(cleanup_fn):
             before_ms = int((time.time() - (older_than_seconds or 0.0)) * 1000)
-            return int(await _maybe_await(cleanup_fn(before_ms=before_ms, limit=limit)))
+            return int(await maybe_await(cleanup_fn(before_ms=before_ms, limit=limit)))
         return 0
 
     async def astore_result(self, record: TaskResultRecord) -> None:
@@ -665,7 +630,7 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
         store_fn = getattr(store, "store_result", None)
         if callable(store_fn) and record.result is not None:
             payload = record.result if isinstance(record.result, bytes) else encode_json_bytes(record.result)
-            await _maybe_await(store_fn(record.task_id, payload))
+            await maybe_await(store_fn(record.task_id, payload))
 
     async def aget_result(self, task_id: str) -> TaskResultRecord | None:
         """Retrieve a durable ``TaskResultRecord`` from the backing store when supported."""
@@ -709,9 +674,8 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
     async def has_identity(self, key: str) -> bool:
         """Return whether a reservation is active in the backing store."""
         store: Any = await self._ensure_ready()
-        has_fn = getattr(store, "has_identity", None)
-        if callable(has_fn):
-            return bool(await _maybe_await(has_fn(key)))
+        if isinstance(store, _HasIdentityCapable):
+            return bool(await maybe_await(store.has_identity(key)))
         return await store.get_reservation(key) is not None
 
     async def reset_identity(self, key: str, *, expected_task_id: str | None = None) -> bool:
@@ -725,13 +689,72 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
 
     async def close(self) -> None:
         """Close backing queue stores owned by this backend, leaving caller-owned resources open."""
-        self._sync_store_factory = None
-        if self._owns_store and self._store is not None:
+        with self._sync_store_lock:
+            self._sync_store_factory = None
+            close_sync = self._owns_sync_store and self._sync_store is not None
+            if close_sync:
+                self._owns_sync_store = False
+        close_async = self._owns_store and self._store is not None
+        if close_async:
             self._owns_store = False
-            await cast("Any", self._store).aclose()
-        if self._owns_sync_store and self._sync_store is not None:
-            self._owns_sync_store = False
-            self._close_owned_sync_store()
+        try:
+            if close_async and self._store is not None:
+                await cast("Any", self._store).aclose()
+        finally:
+            if close_sync:
+                self._close_owned_sync_store()
+
+    def _init_base(
+        self,
+        config: QueueConfig | QueueBackendSettings | None,
+        *,
+        default_backend_url: str = "memory://",
+        auto_create_schema: bool = False,
+    ) -> None:
+        self._config = config or QueueConfig(backend_url=default_backend_url)
+        self._claim_id = make_claim_id(self._config.consumer_name)
+        self._store = None
+        self._sync_store = None
+        self._owns_store = False
+        self._owns_sync_store = False
+        self._sync_store_factory = None
+        self._sync_store_lock = threading.Lock()
+        self._auto_create_schema = bool(auto_create_schema)
+        self._schema_ready = not self._auto_create_schema
+        self._schema_sync_lock = threading.Lock()
+        self._schema_async_locks = SyncLoopShardedResource(asyncio.Lock)
+
+    def _bind_remote_stores(
+        self,
+        *,
+        store: AsyncStoreT | None,
+        sync_store: SyncStoreT | None,
+        driver: Any,
+        sync_driver: Any,
+        make_async_store: Callable[[Any], AsyncStoreT],
+        make_sync_store: Callable[[Any], SyncStoreT],
+        native_module: str,
+        extra_package: str,
+        extra: str,
+        resolve_config: Callable[[], Any],
+        async_driver_factory: Callable[[Any], Any],
+        sync_driver_factory: Callable[[Any], Any],
+    ) -> Any:
+        if store is not None or sync_store is not None:
+            self._store = store
+            self._sync_store = sync_store
+            return None
+        if driver is not None or sync_driver is not None:
+            self._store = make_async_store(driver) if driver is not None else None
+            self._sync_store = make_sync_store(sync_driver) if sync_driver is not None else None
+            return None
+        ensure_module(native_module, package=extra_package, extra=extra)
+        resolved_cfg = resolve_config()
+        async_drv = async_driver_factory(resolved_cfg)
+        self._store = make_async_store(async_drv)
+        self._owns_store = True
+        self._sync_store_factory = lambda: make_sync_store(sync_driver_factory(resolved_cfg))
+        return resolved_cfg
 
     def _close_owned_sync_store(self) -> None:
         if self._sync_store is not None:
@@ -752,25 +775,13 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
                     self._sync_store_factory = None
             return self._sync_store
 
-    def _get_schema_async_lock(self) -> asyncio.Lock:
-        loop = asyncio.get_running_loop()
-        lock = self._schema_async_locks.get(loop)
-        if lock is None:
-            with self._schema_sync_lock:
-                lock = self._schema_async_locks.get(loop)
-                if lock is None:
-                    lock = asyncio.Lock()
-                    self._schema_async_locks[loop] = lock
-        return lock
-
     async def _ensure_ready(self) -> AsyncStoreT:
         store = self._require_store()
         if not self._schema_ready:
-            async with self._get_schema_async_lock():
+            async with self._schema_async_locks.get():
                 if not self._schema_ready:
-                    ensure_fn = getattr(store, "ensure_schema", None)
-                    if callable(ensure_fn):
-                        await _maybe_await(ensure_fn())
+                    if isinstance(store, _EnsureSchemaCapable):
+                        await maybe_await(store.ensure_schema())
                     self._schema_ready = True
         return store
 
@@ -779,9 +790,8 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
         if not self._schema_ready:
             with self._schema_sync_lock:
                 if not self._schema_ready:
-                    ensure_fn = getattr(sync_store, "ensure_schema", None)
-                    if callable(ensure_fn):
-                        ensure_fn()
+                    if isinstance(sync_store, _EnsureSchemaCapable):
+                        sync_store.ensure_schema()
                     self._schema_ready = True
         return sync_store
 

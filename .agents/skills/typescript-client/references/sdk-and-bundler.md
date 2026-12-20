@@ -22,6 +22,11 @@
 | `@vertebra/client/router` | `src/router.ts` | `routeUrl`, `wsUrl`, `interpolateRoutePath`, `RouteUrlOptions` |
 | `@vertebra/client/webmcp` | `src/webmcp.ts` | `registerWebMCPTools`, `WebMCPRegistrationHandle`, `WebMCPManifest`, `WebMCPToolDescriptor` (`document.modelContext ?? navigator.modelContext`) |
 | `@vertebra/client/agent` | `src/agent/index.ts` | `MCPClient`, `A2AClient`, `A2AClientError`, `AgentStreamClient`, `WorkflowLiveSubscriber`, A2UI helpers |
+| `@vertebra/client/agent/mcp` | `src/agent/mcp.ts` | `MCPClient`, `MCPClientError`, `MCPInputPending`, `MCP_PROTOCOL_VERSION`, `encodeMcpHeaderValue` |
+| `@vertebra/client/agent/a2a` | `src/agent/a2a.ts` | `A2AClient`, `A2AClientError`, and A2A client options |
+| `@vertebra/client/agent/a2ui` | `src/agent/a2ui.ts` | `A2UISurfaceStore`, A2UI v1.0 constants, binding resolvers, and HTML renderer |
+| `@vertebra/client/agent/stream` | `src/agent/stream.ts` | `AgentStreamClient`, SSE frame guards and types, and Gemini Live helpers |
+| `@vertebra/client/agent/workflow` | `src/agent/workflow.ts` | `WorkflowLiveSubscriber` and workflow live-state payload types |
 | `@vertebra/client/acp` | `src/acp.ts` | `ACPClient` protocol v1 client and reverse-RPC session updates |
 
 ## Native Wheel Distribution (`src/py/vertebra/server/_js/bundle/`)

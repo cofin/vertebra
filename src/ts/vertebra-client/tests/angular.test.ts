@@ -740,9 +740,12 @@ describe("Angular adapter", () => {
     expect(mutation.error()).toBeNull();
 
     pending1.resolve(jsonResponse({ n: 1 }));
-    pending2.resolve(jsonResponse({ n: 2 }));
-    await Promise.all([call1, call2]);
+    pending2.reject(new DOMException("Aborted", "AbortError"));
+    await Promise.allSettled([call1, call2]);
     expect(mutation.data()).toBeNull();
+    expect(mutation.error()).toBeNull();
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
 
     // Launching two overlapping calls then destroying injector aborts both and suppresses callbacks
     const pending3 = createDeferred<Response>();

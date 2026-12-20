@@ -15,6 +15,28 @@ use crate::codec::RespValue;
 /// Maximum buffered invalidation key names retained before dropping oldest entries.
 pub const MAX_INVALIDATION_EVENTS: usize = 4096;
 
+const REVISION_SHARDS: usize = 64;
+
+#[repr(align(64))]
+#[derive(Debug)]
+struct PaddedAtomicU64(AtomicU64);
+
+/// Snapshot of the global flush epoch and a key's shard revision taken before a wire call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CacheRevision {
+    global: u64,
+    shard: u64,
+}
+
+fn revision_shard_index(key: &[u8]) -> usize {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in key {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (hash as usize) & (REVISION_SHARDS - 1)
+}
+
 #[derive(Debug, Clone)]
 struct CacheEntry {
     value: Bytes,
@@ -27,7 +49,8 @@ pub struct TrackingCache {
     lru: Mutex<LruCache<Bytes, CacheEntry>>,
     invalidated_keys: Mutex<VecDeque<String>>,
     ttl: Option<Duration>,
-    revision: AtomicU64,
+    global_revision: PaddedAtomicU64,
+    shard_revisions: [PaddedAtomicU64; REVISION_SHARDS],
     connections: AtomicUsize,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -54,13 +77,17 @@ impl TrackingCache {
         self.connections.load(Ordering::Acquire) != 0
     }
 
-    pub(crate) fn revision(&self) -> u64 {
-        self.revision.load(Ordering::Acquire)
+    pub(crate) fn revision_for(&self, key: &[u8]) -> CacheRevision {
+        let idx = revision_shard_index(key);
+        CacheRevision {
+            global: self.global_revision.0.load(Ordering::Acquire),
+            shard: self.shard_revisions[idx].0.load(Ordering::Acquire),
+        }
     }
 
     pub(crate) fn insert_if_current(
         &self,
-        revision: u64,
+        revision: CacheRevision,
         key: Bytes,
         value: Bytes,
         ttl: Option<Duration>,
@@ -70,7 +97,7 @@ impl TrackingCache {
 
     pub(crate) fn write_through(
         &self,
-        revision: u64,
+        revision: CacheRevision,
         key: Bytes,
         value: Bytes,
         ttl: Option<Duration>,
@@ -81,12 +108,13 @@ impl TrackingCache {
     /// Construct an L1 cache with bounded entry capacity and optional per-entry TTL.
     #[must_use]
     pub fn new(capacity: usize, ttl: Option<Duration>) -> Self {
-        let cap = NonZeroUsize::new(capacity.max(1)).expect("capacity >= 1");
+        let cap = NonZeroUsize::new(capacity).unwrap_or(NonZeroUsize::MIN);
         Self {
             lru: Mutex::new(LruCache::new(cap)),
             invalidated_keys: Mutex::new(VecDeque::new()),
             ttl,
-            revision: AtomicU64::new(0),
+            global_revision: PaddedAtomicU64(AtomicU64::new(0)),
+            shard_revisions: std::array::from_fn(|_| PaddedAtomicU64(AtomicU64::new(0))),
             connections: AtomicUsize::new(0),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -136,7 +164,7 @@ impl TrackingCache {
         key: Bytes,
         value: Bytes,
         ttl_override: Option<Duration>,
-        revision: Option<u64>,
+        revision: Option<CacheRevision>,
         write: bool,
     ) {
         let effective_ttl = match (ttl_override, self.ttl) {
@@ -146,12 +174,18 @@ impl TrackingCache {
             (None, None) => None,
         };
         let expires_at = effective_ttl.map(|d| Instant::now() + d);
+        let idx = revision_shard_index(&key);
         let mut guard = self.lru.lock();
         // A push or local write may have invalidated this key while GET was waiting.
-        let current = if write {
-            self.revision.fetch_add(1, Ordering::AcqRel)
+        let current_global = self.global_revision.0.load(Ordering::Acquire);
+        let current_shard = if write {
+            self.shard_revisions[idx].0.fetch_add(1, Ordering::AcqRel)
         } else {
-            self.revision()
+            self.shard_revisions[idx].0.load(Ordering::Acquire)
+        };
+        let current = CacheRevision {
+            global: current_global,
+            shard: current_shard,
         };
         if revision.is_some_and(|expected| !self.active() || expected != current) {
             if write {
@@ -164,23 +198,33 @@ impl TrackingCache {
 
     /// Evict a key from the local cache without recording an invalidation event.
     pub fn evict_local(&self, key: &[u8]) {
+        let idx = revision_shard_index(key);
         let mut guard = self.lru.lock();
-        self.revision.fetch_add(1, Ordering::Release);
+        self.shard_revisions[idx].0.fetch_add(1, Ordering::Release);
         guard.pop(key);
+    }
+
+    /// Evict all keys from the local cache without recording invalidation events.
+    pub fn evict_local_all(&self) {
+        let mut guard = self.lru.lock();
+        self.global_revision.0.fetch_add(1, Ordering::Release);
+        guard.clear();
     }
 
     /// Evict `Some(key)` or flush the entire cache when `key` is `None`.
     pub fn invalidate_key(&self, key: Option<&[u8]>) -> usize {
+        let shard_idx = key.map(revision_shard_index);
         let mut guard = self.lru.lock();
-        self.revision.fetch_add(1, Ordering::Release);
-        let evicted = match key {
-            Some(k) => {
+        let evicted = match (key, shard_idx) {
+            (Some(k), Some(idx)) => {
+                self.shard_revisions[idx].0.fetch_add(1, Ordering::Release);
                 let s = String::from_utf8_lossy(k).into_owned();
                 let mut inv = self.invalidated_keys.lock();
                 Self::push_invalidation(&mut inv, s);
                 if guard.pop(k).is_some() { 1 } else { 0 }
             }
-            None => {
+            _ => {
+                self.global_revision.0.fetch_add(1, Ordering::Release);
                 let count = guard.len();
                 let mut inv = self.invalidated_keys.lock();
                 for (k, _) in guard.iter() {
@@ -259,6 +303,15 @@ impl TrackingCache {
     ///
     /// Returns `true` when `frame` is a RESP3 `invalidate` push message.
     pub fn handle_push_frame(&self, frame: &RespValue) -> bool {
+        self.handle_push_frame_with_mode(frame, true)
+    }
+
+    /// Apply a RESP3 `>invalidate` push frame to L1 entries without queueing invalidation events.
+    pub(crate) fn handle_push_frame_silent(&self, frame: &RespValue) -> bool {
+        self.handle_push_frame_with_mode(frame, false)
+    }
+
+    fn handle_push_frame_with_mode(&self, frame: &RespValue, record: bool) -> bool {
         let RespValue::Push(items) = frame.unattributed() else {
             return false;
         };
@@ -271,7 +324,7 @@ impl TrackingCache {
         if !kind.eq_ignore_ascii_case(b"invalidate") {
             return false;
         }
-        self.apply_push_invalidation(items.get(1).map(RespValue::unattributed));
+        self.apply_push_invalidation(items.get(1).map(RespValue::unattributed), record);
         true
     }
 
@@ -320,20 +373,25 @@ impl TrackingCache {
         true
     }
 
-    fn apply_push_invalidation(&self, payload: Option<&RespValue>) {
+    fn apply_push_invalidation(&self, payload: Option<&RespValue>, record: bool) {
         match payload {
-            Some(RespValue::Null) => {
-                self.invalidate_key(None);
-            }
             Some(RespValue::Array(keys)) => {
                 for key_val in keys {
                     if let Some(k) = key_val.as_bytes() {
-                        self.invalidate_key(Some(k));
+                        if record {
+                            self.invalidate_key(Some(k));
+                        } else {
+                            self.evict_local(k);
+                        }
                     }
                 }
             }
             _ => {
-                self.invalidate_key(None);
+                if record {
+                    self.invalidate_key(None);
+                } else {
+                    self.evict_local_all();
+                }
             }
         }
     }
@@ -351,9 +409,10 @@ fn append_tracking_options(cmd: &mut Vec<Vec<u8>>, prefixes: &[String], bcast: b
     if bcast || has_prefix {
         cmd.push(b"BCAST".to_vec());
     }
+    cmd.push(b"NOLOOP".to_vec());
 }
 
-/// Build `CLIENT TRACKING ON [PREFIX <p> ...] [BCAST]`.
+/// Build `CLIENT TRACKING ON [PREFIX <p> ...] [BCAST] NOLOOP`.
 #[must_use]
 pub fn build_client_tracking_cmd(prefixes: &[String], bcast: bool) -> Vec<Vec<u8>> {
     let mut cmd = vec![b"CLIENT".to_vec(), b"TRACKING".to_vec(), b"ON".to_vec()];
@@ -361,7 +420,7 @@ pub fn build_client_tracking_cmd(prefixes: &[String], bcast: bool) -> Vec<Vec<u8
     cmd
 }
 
-/// Build `CLIENT TRACKING ON REDIRECT <id> [PREFIX <p> ...] [BCAST]`.
+/// Build `CLIENT TRACKING ON REDIRECT <id> [PREFIX <p> ...] [BCAST] NOLOOP`.
 #[must_use]
 pub fn build_client_tracking_redirect_cmd(
     client_id: u64,
@@ -388,7 +447,7 @@ mod tests {
         let cache = Arc::new(TrackingCache::new(4, None));
         let _session = cache.session();
         let key = Bytes::from_static(b"k");
-        let before = cache.revision();
+        let before = cache.revision_for(&key);
         cache.write_through(before, key.clone(), Bytes::from_static(b"new"), None);
         cache.insert_if_current(before, key.clone(), Bytes::from_static(b"old"), None);
         assert_eq!(cache.get(&key), Some(Bytes::from_static(b"new")));
@@ -407,20 +466,20 @@ mod tests {
                 None,
             )
         };
-        insert(cache.revision());
+        insert(cache.revision_for(b"k"));
         assert!(cache.is_empty());
         let session = cache.session();
-        let before = cache.revision();
+        let before = cache.revision_for(b"k");
         cache.invalidate_key(Some(b"k"));
         insert(before);
         assert!(cache.is_empty());
-        let before = cache.revision();
+        let before = cache.revision_for(b"k");
         cache.evict_local(b"k");
         insert(before);
         assert!(cache.is_empty());
-        insert(cache.revision());
+        insert(cache.revision_for(b"k"));
         assert_eq!(cache.len(), 1);
-        let before = cache.revision();
+        let before = cache.revision_for(b"k");
         drop(session);
         let _next = cache.session();
         insert(before);
@@ -430,7 +489,104 @@ mod tests {
     }
 
     #[test]
-    fn build_client_tracking_redirect_cmd_formats_options() {
+    fn evict_local_all_clears_without_queueing_and_fences_inflight_fills() {
+        let cache = Arc::new(TrackingCache::new(8, None));
+        let _session = cache.session();
+        cache.invalidate_key(Some(b"sibling"));
+        let prior_invalidations = cache.invalidations();
+        cache.insert(Bytes::from_static(b"a"), Bytes::from_static(b"1"));
+        cache.insert(Bytes::from_static(b"b"), Bytes::from_static(b"2"));
+        let rev_a = cache.revision_for(b"a");
+        let rev_b = cache.revision_for(b"b");
+
+        cache.evict_local_all();
+        assert!(cache.is_empty());
+        assert_eq!(cache.invalidations(), prior_invalidations);
+        assert_eq!(cache.drain_invalidations(), vec!["sibling"]);
+
+        cache.insert_if_current(
+            rev_a,
+            Bytes::from_static(b"a"),
+            Bytes::from_static(b"stale"),
+            None,
+        );
+        cache.write_through(
+            rev_b,
+            Bytes::from_static(b"b"),
+            Bytes::from_static(b"stale"),
+            None,
+        );
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn sharded_revisions_isolate_unrelated_keys_and_global_flush_fences_all() {
+        let cache = Arc::new(TrackingCache::new(8, None));
+        let _session = cache.session();
+        let k1 = Bytes::from_static(b"key:0");
+        let k1_shard = revision_shard_index(&k1);
+        let k2 = (1..256)
+            .map(|i| Bytes::from(format!("key:{i}")))
+            .find(|candidate| revision_shard_index(candidate) != k1_shard)
+            .expect("distinct revision shard exists");
+
+        let rev1 = cache.revision_for(&k1);
+        let rev2 = cache.revision_for(&k2);
+        cache.invalidate_key(Some(&k1));
+        cache.insert_if_current(rev1, k1.clone(), Bytes::from_static(b"stale"), None);
+        cache.insert_if_current(rev2, k2.clone(), Bytes::from_static(b"fresh"), None);
+        assert_eq!(cache.get(&k1), None);
+        assert_eq!(cache.get(&k2), Some(Bytes::from_static(b"fresh")));
+
+        let rev1 = cache.revision_for(&k1);
+        let rev2 = cache.revision_for(&k2);
+        cache.invalidate_key(None);
+        cache.insert_if_current(rev1, k1, Bytes::from_static(b"s1"), None);
+        cache.insert_if_current(rev2, k2, Bytes::from_static(b"s2"), None);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn handle_push_frame_silent_evicts_without_queueing() {
+        let cache = TrackingCache::new(8, None);
+        cache.invalidate_key(Some(b"sibling"));
+        cache.insert(Bytes::from_static(b"wire"), Bytes::from_static(b"1"));
+        cache.insert(Bytes::from_static(b"keep"), Bytes::from_static(b"2"));
+
+        let push_one = RespValue::Push(vec![
+            RespValue::BulkString(Bytes::from_static(b"invalidate")),
+            RespValue::Array(vec![RespValue::BulkString(Bytes::from_static(b"wire"))]),
+        ]);
+        assert!(cache.handle_push_frame_silent(&push_one));
+        assert_eq!(cache.cached_keys(), vec!["keep"]);
+
+        let push_all = RespValue::Push(vec![
+            RespValue::BulkString(Bytes::from_static(b"invalidate")),
+            RespValue::Null,
+        ]);
+        assert!(cache.handle_push_frame_silent(&push_all));
+        assert!(cache.is_empty());
+        assert_eq!(cache.drain_invalidations(), vec!["sibling"]);
+    }
+
+    #[test]
+    fn build_client_tracking_cmds_format_options() {
+        let resp3 = build_client_tracking_cmd(&["user:".to_string(), "order:".to_string()], true);
+        assert_eq!(
+            resp3,
+            vec![
+                b"CLIENT".to_vec(),
+                b"TRACKING".to_vec(),
+                b"ON".to_vec(),
+                b"PREFIX".to_vec(),
+                b"user:".to_vec(),
+                b"PREFIX".to_vec(),
+                b"order:".to_vec(),
+                b"BCAST".to_vec(),
+                b"NOLOOP".to_vec(),
+            ]
+        );
+
         let basic = build_client_tracking_redirect_cmd(42, &[], false);
         assert_eq!(
             basic,
@@ -440,6 +596,7 @@ mod tests {
                 b"ON".to_vec(),
                 b"REDIRECT".to_vec(),
                 b"42".to_vec(),
+                b"NOLOOP".to_vec(),
             ]
         );
 
@@ -456,6 +613,7 @@ mod tests {
                 b"PREFIX".to_vec(),
                 b"app:".to_vec(),
                 b"BCAST".to_vec(),
+                b"NOLOOP".to_vec(),
             ]
         );
 
@@ -469,6 +627,7 @@ mod tests {
                 b"REDIRECT".to_vec(),
                 b"7".to_vec(),
                 b"BCAST".to_vec(),
+                b"NOLOOP".to_vec(),
             ]
         );
     }

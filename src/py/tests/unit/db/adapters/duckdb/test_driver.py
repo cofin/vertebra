@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, cast
@@ -2594,7 +2595,6 @@ async def test_duckdb_select_routes_msgspec_struct_and_falls_back(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """`select(..., schema_type=T)` uses native `fetch_structs` for msgspec.Struct and falls back cleanly."""
-    from dataclasses import dataclass
 
     class MetricStruct(msgspec.Struct, frozen=True):
         id: int
@@ -2637,5 +2637,125 @@ async def test_duckdb_select_routes_msgspec_struct_and_falls_back(
         )
         assert fetch_structs_calls == 2
         assert dc_rows == [MetricData(1, "x")]
+    finally:
+        await settle(mode, driver.close())
+
+
+class _DuckInnerStruct(msgspec.Struct, frozen=True):
+    x: int
+
+
+class _DuckRenamedStruct(msgspec.Struct, frozen=True, rename="camel"):
+    item_id: int
+
+
+class _DuckNestedStruct(msgspec.Struct, frozen=True):
+    inner: _DuckInnerStruct
+
+
+class _DuckStrictStruct(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    id: int
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_duckdb_select_returning_mismatch_executes_once_and_list_names(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`INSERT ... RETURNING` mismatch executes once and `execute_with_description` honors `list_names=True`."""
+
+    class MetricStruct(msgspec.Struct, frozen=True):
+        id: int
+        label: str
+
+    driver_cls: Any = SyncDuckDBDriver if mode == "sync" else AsyncDuckDBDriver
+    driver = driver_cls(DuckDBConfig(path=":memory:"))
+    try:
+        rows, cols = await settle(mode, driver.execute_with_description("SELECT 1 AS id, 'x' AS label"))
+        assert rows == [(1, "x")]
+        assert cols == ("id", "label")
+        list_rows, list_cols = await settle(
+            mode, driver.execute_with_description("SELECT 1 AS id, 'x' AS label", list_names=True)
+        )
+        assert list_rows == [(1, "x")]
+        assert list_cols == ["id", "label"]
+
+        await settle(mode, driver.execute("CREATE TABLE metrics (id INTEGER, label VARCHAR)"))
+        fetch_structs_calls: list[bool] = []
+        fetch_rows_calls = 0
+        orig_fetch_structs = driver._fetch_structs
+        orig_fetch_rows = driver._fetch_rows
+
+        def _spy_structs(*args: Any, **kwargs: Any) -> Any:
+            fetch_structs_calls.append(bool(kwargs.get("return_raw_on_mismatch")))
+            return orig_fetch_structs(*args, **kwargs)
+
+        def _spy_rows(*args: Any, **kwargs: Any) -> Any:
+            nonlocal fetch_rows_calls
+            fetch_rows_calls += 1
+            return orig_fetch_rows(*args, **kwargs)
+
+        monkeypatch.setattr(driver, "_fetch_structs", _spy_structs)
+        monkeypatch.setattr(driver, "_fetch_rows", _spy_rows)
+        inserted = await settle(
+            mode,
+            driver.select(
+                "INSERT INTO metrics VALUES (1, 'once') RETURNING id, label, 99 AS extra",
+                schema_type=MetricStruct,
+            ),
+        )
+        assert inserted == [MetricStruct(1, "once")]
+        assert fetch_structs_calls == [True]
+        assert fetch_rows_calls == 0
+        assert await settle(mode, driver.select_value("SELECT count(*) FROM metrics")) == 1
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("schema_type", "raw_result", "expected"),
+    [
+        pytest.param(_DuckRenamedStruct, ([(5,)], ("itemId",)), [_DuckRenamedStruct(item_id=5)], id="renamed"),
+        pytest.param(
+            _DuckNestedStruct,
+            ([({"x": 2},)], ("inner",)),
+            [_DuckNestedStruct(inner=_DuckInnerStruct(x=2))],
+            id="nested",
+        ),
+        pytest.param(_DuckStrictStruct, ([(8,)], ("id",)), [_DuckStrictStruct(id=8)], id="forbid-unknown"),
+    ],
+)
+async def test_duckdb_select_skips_fetch_structs_for_ineligible_schemas(
+    mode: Literal["sync", "async"],
+    schema_type: type[Any],
+    raw_result: tuple[list[tuple[Any, ...]], tuple[str, ...]],
+    expected: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Renamed, nested, and forbid_unknown_fields structs bypass DuckDB native `fetch_structs`."""
+    driver_cls: Any = SyncDuckDBDriver if mode == "sync" else AsyncDuckDBDriver
+    driver = driver_cls(DuckDBConfig(path=":memory:"))
+    try:
+        rows_calls = 0
+
+        def _forbid_structs(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("fetch_structs must not be called")
+
+        def _fake_rows(*_args: Any, **_kwargs: Any) -> Any:
+            nonlocal rows_calls
+            rows_calls += 1
+            if mode == "async":
+
+                async def _coro() -> Any:
+                    return raw_result
+
+                return _coro()
+            return raw_result
+
+        monkeypatch.setattr(driver, "_fetch_structs", _forbid_structs)
+        monkeypatch.setattr(driver, "_fetch_rows", _fake_rows)
+        assert await settle(mode, driver.select("SELECT 1", schema_type=schema_type)) == expected
+        assert rows_calls == 1
     finally:
         await settle(mode, driver.close())

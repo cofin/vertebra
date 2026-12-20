@@ -63,11 +63,6 @@ class _SQLPipelineBase[DriverT]:
         self._failed: bool = False
         self._settled: bool = False
 
-    @property
-    def _queue(self) -> list[_QueuedOp]:
-        """Return the queued pipeline operations list."""
-        return self._ops
-
     def execute(
         self,
         sql: str,

@@ -152,10 +152,11 @@ class _SyncNotifyPumpMixin:
                 self._pump_done = False
                 self._pump_stop = False
                 self._pump_error = None
-                self._pump_thread = threading.Thread(target=self._pump_sync_stream, args=(source,), daemon=True)
-                self._pump_thread.start()
+                thread = threading.Thread(target=self._pump_sync_stream, args=(source,), daemon=True)
+                self._pump_thread = thread
+                thread.start()
             if poll_interval <= 0:
-                if not raw_q and not self._pump_done:
+                if not raw_q and not self._pump_done and not self._pump_stop:
                     self._cond.wait(timeout=0.01)
             else:
                 deadline = time.monotonic() + float(poll_interval)
@@ -167,14 +168,20 @@ class _SyncNotifyPumpMixin:
             self._raise_pending_pump_error()
             return raw_q.popleft() if raw_q else None
 
+    def _sync_pump_stopped_locked(self, current: threading.Thread) -> bool:
+        return self._pump_stop or self._pump_thread is not current
+
     def _pump_sync_stream(self, source: Any) -> None:
         current = threading.current_thread()
+        with self._cond:
+            if self._sync_pump_stopped_locked(current):
+                return
         try:
             for event in source.listen():
-                if self._pump_stop:
-                    break
                 ev_ch, item = self._extract_notify_item(event)
                 with self._cond:
+                    if self._sync_pump_stopped_locked(current):
+                        break
                     self._raw_queues[ev_ch].append(item)
                     self._cond.notify_all()
         except BaseException as exc:
@@ -182,19 +189,25 @@ class _SyncNotifyPumpMixin:
             with self._cond:
                 if self._pump_thread is current:
                     self._pump_error = exc
-                self._cond.notify_all()
+                    self._cond.notify_all()
         finally:
             with self._cond:
                 if self._pump_thread is current:
                     self._pump_done = True
-                self._cond.notify_all()
+                    self._cond.notify_all()
 
     def _join_and_clear_sync_pump(self) -> None:
-        if self._pump_thread is not None and self._pump_thread.is_alive():
-            self._pump_thread.join(timeout=0.2)
         with self._cond:
-            self._pump_thread = None
-            self._raw_queues.clear()
+            self._pump_stop = True
+            thread = self._pump_thread
+            self._cond.notify_all()
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+            thread.join(timeout=0.2)
+        with self._cond:
+            if self._pump_thread is thread:
+                self._pump_thread = None
+                self._pump_done = True
+                self._raw_queues.clear()
 
 
 class _AsyncNotifyPumpMixin:
@@ -298,6 +311,11 @@ class _ChangeFeedEventsBase:
 
     backend_name: ClassVar[str] = "changefeed"
 
+    @property
+    def feed(self) -> ChangeFeed:
+        """Return the underlying ChangeFeed instance."""
+        return self._feed
+
     def _init_common(
         self,
         *,
@@ -349,11 +367,6 @@ class _ChangeFeedEventsBase:
         self._event_channels: dict[str, str] = {}
         self._checkpoints: dict[str, str] = {}
         self._subscribed_channels: set[str] = set()
-
-    @property
-    def feed(self) -> ChangeFeed:
-        """Return the underlying ChangeFeed instance."""
-        return self._feed
 
     def _extract_notify_item(self, event: Any) -> tuple[str, Any]:
         return str(event.channel), event.payload
@@ -626,11 +639,13 @@ class ChangeFeedSyncEventsBackend(_ChangeFeedEventsBase, _SyncNotifyPumpMixin):
         with self._cond:
             self._pump_stop = True
             self._cond.notify_all()
-        if self._notify_source is not None and self._subscribed_channels:
-            self._notify_source.unsubscribe(sorted(self._subscribed_channels))
-        self._join_and_clear_sync_pump()
-        with self._cond:
-            self._clear_common_state()
+        try:
+            if self._notify_source is not None and self._subscribed_channels:
+                self._notify_source.unsubscribe(sorted(self._subscribed_channels))
+        finally:
+            self._join_and_clear_sync_pump()
+            with self._cond:
+                self._clear_common_state()
 
     def _ensure_queue_schema(self) -> None:
         if self._schema_ready or self._queue_store is None:

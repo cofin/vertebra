@@ -530,7 +530,7 @@ def a2a_to_tools(
         if owned_client is None:
             owned_client = AsyncHttpClient(
                 follow_redirects=False,
-                address_policy="any" if allow_private_endpoints else "public",
+                address_policy="private" if allow_private_endpoints else "public",
             )
         return owned_client
 

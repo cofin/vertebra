@@ -260,9 +260,12 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
         arrow_res = await session.select_to_arrow(*self._prepare_sql_args(request.sql, request.params))
         arrow_data, arrow_columns = self._extract_arrow_data(arrow_res)
         cursor = await SyncPool.default().submit_async(_write_vtbarrow_cursor, arrow_data, columns=arrow_columns)
-        return self._build_spilled_select_response(
-            request, self._tx_state_for(key, request.in_tx), arrow_columns, None, cursor, key=key
-        )
+        in_tx = self._tx_state_for(key, request.in_tx)
+        if not cursor.used_shm:
+            return await SyncPool.default().submit_async(
+                self._build_spilled_select_response, request, in_tx, arrow_columns, None, cursor, key
+            )
+        return self._build_spilled_select_response(request, in_tx, arrow_columns, None, cursor, key=key)
 
     async def _op_stream_open(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Validate chunk_rows, open a paged asynchronous stream, and return the first chunk."""

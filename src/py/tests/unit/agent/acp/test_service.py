@@ -5,6 +5,7 @@ import datetime
 import enum
 import os
 import socket
+import sqlite3
 import sys
 import uuid
 from collections.abc import AsyncIterator, Sequence
@@ -34,7 +35,12 @@ from vertebra.agent.acp.models import (
     ACPSessionUpdate,
 )
 from vertebra.agent.acp.service import ACPService, plan_tree_to_acp_entries
-from vertebra.agent.acp.sessions import ACPSessionMetadata, KVACPSessionIndex, MemoryACPSessionIndex
+from vertebra.agent.acp.sessions import (
+    ACPSessionMetadata,
+    KVACPSessionIndex,
+    MemoryACPSessionIndex,
+    SQLSpecACPSessionIndex,
+)
 from vertebra.agent.agents import Agent, AgentGroup, AgentMessage
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.schema import Tool, tool
@@ -43,6 +49,7 @@ from vertebra.agent.mcp.skills import Skill, SkillCatalog
 from vertebra.agent.planning import PlanNode, PlanTree
 from vertebra.agent.runtime import AgentRuntime, ModelDelta
 from vertebra.agent.sessions import MemorySessionStore
+from vertebra.framework.stores import KeyValueStore
 from vertebra.telemetry.genai import GenAiUsage
 from vertebra.utils.concurrency import TaskGroup
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -1035,17 +1042,15 @@ async def test_acp_service_stdio_mcp_closes_prior_subprocesses_on_partial_failur
 
 @pytest.mark.parametrize(
     ("allow_private", "expected_policy"),
-    [(False, "public"), (True, "any")],
-    ids=["default-public", "allow-private-any"],
+    [(False, "public"), (True, "private")],
+    ids=["default-public", "allow-private"],
 )
 async def test_acp_service_attach_mcp_servers_sets_address_policy_from_policy(
     monkeypatch: pytest.MonkeyPatch,
     allow_private: bool,
     expected_policy: str,
 ) -> None:
-    """ACPService._attach_mcp_servers passes address_policy='public' by default and 'any' when private addresses are allowed."""
-    import vertebra.agent.acp.service as acp_service_mod
-
+    """ACPService._attach_mcp_servers passes address_policy='public' by default and 'private' when allowed."""
     captured_kwargs: list[dict[str, Any]] = []
 
     class _SpyAsyncHttpClient:
@@ -1088,10 +1093,6 @@ async def test_acp_service_attach_mcp_servers_sets_address_policy_from_policy(
 
 async def test_sqlspec_acp_session_index_atomic_upsert_and_index() -> None:
     """SQLSpecACPSessionIndex creates an owner-recency index and performs atomic ON CONFLICT upserts."""
-    import sqlite3
-
-    from vertebra.agent.acp.sessions import SQLSpecACPSessionIndex
-
     conn = sqlite3.connect(":memory:")
     executed: list[str] = []
 
@@ -1132,11 +1133,32 @@ async def test_sqlspec_acp_session_index_atomic_upsert_and_index() -> None:
 async def test_acp_service_shields_connection_cleanup_on_cancellation() -> None:
     """Cancelled serve_connection tasks still execute _cleanup_connection_sessions under shield_cleanup."""
     cleaned = False
+    started = asyncio.Event()
 
     class _TrackingService(ACPService):
+        def build_connection(
+            self,
+            transport: Any,
+            *,
+            context: AgentContext | None = None,
+            initial_state: Any = None,
+            on_state_change: Any = None,
+        ) -> Any:
+            conn = super().build_connection(
+                transport,
+                context=context,
+                initial_state=initial_state,
+                on_state_change=on_state_change,
+            )
+            started.set()
+            return conn
+
         async def _cleanup_connection_sessions(self, connection: Any) -> None:
             nonlocal cleaned
-            await asyncio.sleep(0)
+            loop = asyncio.get_running_loop()
+            tick: asyncio.Future[None] = loop.create_future()
+            loop.call_soon(tick.set_result, None)
+            await tick
             cleaned = True
             await super()._cleanup_connection_sessions(connection)
 
@@ -1145,9 +1167,78 @@ async def test_acp_service_shields_connection_cleanup_on_cancellation() -> None:
     )
     client_t, server_t = create_memory_acp_pair()
     task = asyncio.create_task(service.serve_connection(server_t))
-    await asyncio.sleep(0.01)
+    await asyncio.wait_for(started.wait(), timeout=2.0)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     assert cleaned is True
     await client_t.aclose()
+
+
+async def test_kv_acp_session_index_max_sessions_prunes_missing_and_evicts_oldest() -> None:
+    """KVACPSessionIndex enforces max_sessions by pruning missing entries before dropping oldest IDs."""
+    store = KeyValueStore()
+    with pytest.raises(ValueError, match="max_sessions"):
+        KVACPSessionIndex(store, max_sessions=0)
+
+    index = KVACPSessionIndex(store, prefix="cap:acp:", max_sessions=2)
+    await index.put(ACPSessionMetadata(session_id="s1", owner="alice", cwd="/1", updated_at="2026-01-01T00:00:01Z"))
+    await index.put(ACPSessionMetadata(session_id="s2", owner="alice", cwd="/2", updated_at="2026-01-01T00:00:02Z"))
+    await store.delete("cap:acp:entry:alice:s2")
+
+    await index.put(ACPSessionMetadata(session_id="s3", owner="alice", cwd="/3", updated_at="2026-01-01T00:00:03Z"))
+    raw_ids = await store.get("cap:acp:owner:alice")
+    assert raw_ids is not None
+    assert decode_json(raw_ids) == ["s1", "s3"]
+
+    await index.put(ACPSessionMetadata(session_id="s4", owner="alice", cwd="/4", updated_at="2026-01-01T00:00:04Z"))
+    raw_ids_after = await store.get("cap:acp:owner:alice")
+    assert raw_ids_after is not None
+    assert decode_json(raw_ids_after) == ["s3", "s4"]
+
+
+async def test_kv_acp_session_index_bounds_prune_probes_and_stops_early() -> None:
+    """KVACPSessionIndex.put() at max_sessions=200 probes at most 64 live entries and stops after 1 missing oldest."""
+
+    class _CountingStore(KeyValueStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entry_gets = 0
+
+        async def get(self, key: str, renew_for: Any = None) -> bytes | None:
+            if ":entry:" in key:
+                self.entry_gets += 1
+            return await super().get(key, renew_for=renew_for)
+
+    store = _CountingStore()
+    index = KVACPSessionIndex(store, prefix="budget:acp:", max_sessions=200)
+    for idx in range(200):
+        await index.put(
+            ACPSessionMetadata(
+                session_id=f"s{idx:03d}",
+                owner="alice",
+                cwd=f"/{idx}",
+                updated_at="2026-01-01T00:00:00Z",
+            )
+        )
+
+    store.entry_gets = 0
+    await index.put(ACPSessionMetadata(session_id="s200", owner="alice", cwd="/200", updated_at="2026-01-01T00:00:01Z"))
+    assert store.entry_gets == 64
+    raw_ids = await store.get("budget:acp:owner:alice")
+    assert raw_ids is not None
+    ids = decode_json(raw_ids)
+    assert len(ids) == 200
+    assert ids[0] == "s001"
+    assert ids[-1] == "s200"
+
+    await store.delete("budget:acp:entry:alice:s001")
+    store.entry_gets = 0
+    await index.put(ACPSessionMetadata(session_id="s201", owner="alice", cwd="/201", updated_at="2026-01-01T00:00:02Z"))
+    assert store.entry_gets == 1
+    raw_ids_after = await store.get("budget:acp:owner:alice")
+    assert raw_ids_after is not None
+    ids_after = decode_json(raw_ids_after)
+    assert len(ids_after) == 200
+    assert ids_after[0] == "s002"
+    assert ids_after[-1] == "s201"

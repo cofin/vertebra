@@ -13,6 +13,9 @@ generated:
   by: agent:executor
   at: "2026-12-15T14:50:00Z"
 verified:
+  - by: agent:executor
+    at: "2026-12-20T20:55:00Z"
+    commit: "712f80c60"
   - by: agent:flow-learn
     at: "2026-12-20T17:19:04Z"
     commit: "797af891a"
@@ -199,6 +202,7 @@ This chapter documents verified remaining support boundaries, intentional design
 
 - Browser `SseClient` resumes with `lastEventId`. An empty ID clears the cursor. Messages that inherit the same ID still reach listeners. Only a nonblank, top-level string `idempotencyKey` triggers deduplication in the 1,024-entry LRU. The client supports named listeners, `AbortSignal`, `parseJson`, `pause()`, and `resetReconnect()`. Reconnect defaults are 20 attempts, a 500 ms base delay, and a 30 s cap [^sse-ts] [^sse-cursor-tests].
 - Fetch-based `readSseEvents` checks an already-aborted signal first. It rejects failed responses, missing bodies, and media types other than `text/event-stream` with `TypeError`. Media type matching ignores case and parameters. Validation cancels an unlocked body on rejection, and the reader releases its lock on exit [^sse-events-ts] [^sse-parser-tests].
+- Internal `SseEventReadOptions` caps `maxLineBytes` at 4 MiB (`4_194_304`) and `maxEventBytes` at 16 MiB (`16_777_216`). `AgentStreamClient`, `A2AClient`, `MCPClient`, and `ACPClient` do not expose overrides for those caps. A single-line `data: <json>` frame counts the `data: ` prefix toward `maxLineBytes`, and `event:` and `id:` lines are each capped by `maxLineBytes`. `maxEventBytes` counts joined UTF-8 `data` bytes and ignores comments. Each chunk from `reader.read()` is decoded through `TextDecoder` before line-length checking [^sse-events-ts].
 
 ### WebSocket (`src/websocket.ts`)
 
@@ -225,7 +229,7 @@ This chapter documents verified remaining support boundaries, intentional design
   - Supports `JSONRPC` and `HTTP+JSON` bindings (via Agent Card `supportedInterfaces`), typed `A2AClientError` (`status`, `code`, `data`), `headers`, `signal`, `tokenProvider`, and same-origin `getAgentCard` endpoint discovery with `redirect: "manual"`. Omits gRPC binding [^a2a-ts].
   - Exposes five core operations (`SendMessage`, `SendStreamingMessage`, `GetTask`, `CancelTask`, `SubscribeToTask`), omitting `tasks/list`, `tasks/pushNotificationConfig/*`, and `agent/getAuthenticatedExtendedCard`. `getAgentCard` fetches `${baseUrl || origin}/.well-known/agent-card.json` (dropping `endpoint` path prefixes) and caches one card/ETag without `Cache-Control` handling. `stream` has no automatic reconnect (callers pass `lastEventId` explicitly to `resubscribeTask`) [^a2a-ts].
 - **`AgentStreamClient` (`src/agent/stream.ts`)**:
-  - Supports `headers`, `credentials`, `csrf`, `timeoutMs`, SSE `content-type` validation, and `SseEventMeta` (`id`, `retry`, `event`) passed to `onFrame`. Omits `tokenProvider` (pass bearer headers per call), automatic reconnect, and configurable endpoint paths [^agent-stream-ts].
+  - Supports `headers`, `credentials`, `csrf`, and `timeoutMs` on `AgentStreamClientOptions`, SSE `content-type` validation, and `SseEventMeta & { event: string }` (`id`, `retry`, `event`) passed to `onFrame`. `streamChat` takes only `{ signal }` as its third argument and throws `Error("Invalid chat stream payload")` on non-JSON or empty `data:` frames. Omits `tokenProvider` (pass bearer headers on `AgentStreamClientOptions`), automatic reconnect, and configurable endpoint paths [^agent-stream-ts].
 - **`WorkflowLiveSubscriber` (`src/agent/workflow.ts`)**:
   - Binds `connectTransport` to `topic: this.roomName` and detaches owned transports on `dispose()` while keeping borrowed `LiveStateClient` instances open. The default internal `LiveStateClient` uses state name `"WorkflowLiveState"` and remains private (read-only subscriber with no mutation or action API) [^agent-workflow-ts].
 - **`A2UI` (`src/agent/a2ui/*`)**:
@@ -239,7 +243,7 @@ This chapter documents verified remaining support boundaries, intentional design
 
 ### Arrow (`src/arrow.ts`)
 
-- **No Arrow Table decoder**: `ArrowStreamClient.fetchBytes` buffers via `response.arrayBuffer()` while `streamChunks` / `fetchStream` buffer split prefix chunks, validate `content-type`, support request headers, `AbortSignal`, and credentials hooks, and yield raw `Uint8Array` chunks without decoding Arrow Tables [^arrow-ts]. `ARROW_FILE_MAGIC` is the 6-byte `ARROW1` sequence; `hasIpcHeader` validates all 6 magic bytes plus 2 zero padding bytes (`bytes[6] === 0 && bytes[7] === 0`) or leading `0xffffffff` with non-negative int32 length, without validating full message framing or footers [^arrow-ts].
+- **No Arrow Table decoder**: `ArrowStreamClient.fetchBytes` buffers via `response.arrayBuffer()` while `streamChunks` buffers split prefix chunks, validates `content-type`, supports request headers, `AbortSignal`, `fetchImpl`, `timeoutMs`, `retry`, `tokenProvider`, and `csrf`, and yields raw `Uint8Array` chunks without decoding Arrow Tables [^arrow-ts]. `ARROW_FILE_MAGIC` is the 6-byte `ARROW1` sequence; `hasIpcHeader` validates all 6 magic bytes plus 2 zero padding bytes (`bytes[6] === 0 && bytes[7] === 0`) or leading `0xffffffff` with non-negative int32 length, without validating full message framing or footers [^arrow-ts].
 
 ### CSRF (`src/csrf.ts`)
 
@@ -266,6 +270,7 @@ This chapter documents verified remaining support boundaries, intentional design
 - **React (`src/react/index.tsx`)**:
   - Suspense retries reuse one consumer per pending cache promise and caller signal. A microtask attaches abort forwarding even when the initial render never commits. Settlement detaches it. Cancelling one caller leaves the shared fetch active for other signals and non-React cache subscribers [^react-ts] [^react-suspense-tests].
   - `ClientProvider` resets its owned `QueryCache` when client identity changes, `useQuery` returns `{ data, refresh }`, `useMutation` supports `invalidatePattern?: QueryFilter | false`, and `useSubscription`, `useSse`, `useLiveState`, and `useACP` clean up on unmount or `AbortSignal`. `useQuery` omits `select`, `placeholderData`/`initialData`, polling, focus/reconnect refetch, and stale-while-revalidate (stale entries re-suspend) [^react-ts] [^react-cache-ts].
+  - When `options.signal` is omitted, `useQuery` does not abort an uncommitted, discarded Suspense render. The entry stays pending in `QueryCache` until settlement, timeout, eviction, or invalidation. Standalone `useMutation` does not use `createMutationController`, so it still calls `onSuccess` and `onError` after `reset()` or unmount (unlike Vue, Svelte, and Angular) [^react-ts] [^react-cache-ts].
 - **Vue (`src/vue/index.ts`)**:
   - `provideClient(configOrClient, cache?)`, `useQueryCache`, `useQuery`, `useSubscription`, `useSse`, `useLiveState`, and `useACP` share the scoped `QueryCache` and clean up on `onScopeDispose`. `useMutation` does not auto-invalidate the query cache (call `useQueryCache().invalidate(...)` in `onSuccess`) [^vue-ts].
 - **Svelte (`src/svelte/index.ts`)**:
@@ -279,7 +284,7 @@ This chapter documents verified remaining support boundaries, intentional design
 
 ### Additional SDK Modules (`src/wasm.ts`, `src/telemetry.ts`)
 
-- **`WASMClient` (`src/wasm.ts`)**: Supports `memoryAbi: "borrowed" | "owned-v1"` (`owned-v1` copies output and frees distinct guest allocations via `free(ptr, size)` in `finally`; `"borrowed"` also invokes guest `free(ptr, size)` when exported), unsigned 32-bit pointer/length unpacking, `assertMemoryRange` enforcement on `callJson`/`callMsgpack`, and detached-buffer-safe `.slice()` copies. `instantiateStreaming` compares `content-type === "application/wasm"` literally, and browser WebAssembly cannot enforce `maxMemoryPages` mid-execution during guest `memory.grow()` [^wasm-ts].
+- **`WASMClient` (`src/wasm.ts`)**: Supports `memoryAbi: "borrowed" | "owned-v1"`. In `"borrowed"` mode, `WASMClient` does not call guest `free()`. In `"owned-v1"` mode, it copies output and frees distinct guest allocations via `free(ptr, size)` in `finally`, where a throwing `free()` still replaces an earlier trap (unlike Python `vertebra.wasm`). Signed 32-bit `alloc` pointers are masked to unsigned values and tested on a 1-page `WebAssembly.Memory` (no live 2 GiB or larger allocation runs in unit tests). `WASMClient` also enforces `assertMemoryRange` on `callJson` and `callMsgpack` with detached-buffer-safe `.slice()` copies. In `instantiateStreaming`, it matches `application/wasm` case-insensitively after stripping parameters, and it re-wraps the response with a plain `application/wasm` header when the raw header differs. Before instantiation, `validateImportedMemories` checks only own enumerable string-keyed properties of `baseImports` and each module import object. It cannot cap `maxMemoryPages` mid-execution during guest `memory.grow()` [^wasm-ts].
 - **`TraceContext` (`src/telemetry.ts`)**: Rejects trailing segments on version `00` and empty extension segments, preserves `tracestate`, replaces `traceparent`/`tracestate` headers case-insensitively, and requires `crypto.getRandomValues` (throwing when no CSPRNG is available) [^telemetry-ts].
 
 ## Intentional Design Choices

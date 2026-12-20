@@ -35,7 +35,7 @@ multer = { workspace = true }
 chrono = { workspace = true, optional = true }
 jsonwebtoken = { workspace = true }
 lz4_flex = { workspace = true, optional = true }
-memchr = { version = "2", optional = true }
+memchr = { workspace = true, optional = true }
 pyo3 = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }

@@ -121,18 +121,9 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
             raw_select_runner=BaseAsyncDriver._run_raw_select,
         )
 
-    def _cache_hit_owner(self) -> type[AsyncDriverAdapterBase]:
-        """Return the driver class whose ``execute`` identity guards raw-select fast paths."""
-        return ProxyAsyncDriver
-
-    def _mark_closed(self) -> None:
-        """Invalidate bound proxy state and replace ``connection`` with ``_CLOSED_CONNECTION``."""
-        self._bound_connection = None
-        self._raw_select_executor = None
-        super()._mark_closed()
-
     async def acquire_lease(self) -> tuple[int, int]:
         """Acquire a connection lease asynchronously and pin an upstream session."""
+        self._check_open()
         if self._leased:
             return self.slot_idx, self.generation
 
@@ -200,6 +191,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
 
     async def begin(self) -> None:
         """Begin a transaction pinned to the current connection lease."""
+        self._check_open()
         await self.acquire_lease()
         resp = await self._send_rpc(self._build_rpc_request("begin"))
         self._raise_for_error(resp)
@@ -352,6 +344,10 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
                     )
                 finally:
                     await self._release_arrow_shm(resp.arrow_shm_name)
+            elif resp.arrow_ipc is not None:
+                table = await SyncPool.default().submit_async(
+                    self._read_arrow_ipc_table, resp.arrow_ipc, resp.rowcount, resp.columns
+                )
             else:
                 dict_rows = self._rows_to_dicts(resp.rows, resp.columns)
                 table = await SyncPool.default().submit_async(
@@ -369,8 +365,8 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
 
     async def __aenter__(self) -> "ProxyAsyncDriver":
         """Enter async context manager and acquire a pinned broker lease."""
-        self._context_entered = True
         await self.acquire_lease()
+        self._context_entered = True
         return self
 
     async def __aexit__(
@@ -385,6 +381,16 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
             await self._close_open_streams(error=exc_type is not None)
         finally:
             await self.release_lease()
+
+    def _cache_hit_owner(self) -> type[AsyncDriverAdapterBase]:
+        """Return the driver class whose ``execute`` identity guards raw-select fast paths."""
+        return ProxyAsyncDriver
+
+    def _mark_closed(self) -> None:
+        """Invalidate bound proxy state and replace ``connection`` with ``_CLOSED_CONNECTION``."""
+        self._bound_connection = None
+        self._raw_select_executor = None
+        super()._mark_closed()
 
     @asynccontextmanager
     async def _operation_lease(self) -> AsyncGenerator[None]:

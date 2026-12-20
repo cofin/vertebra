@@ -2,6 +2,7 @@
 
 import asyncio
 import concurrent.futures
+import contextlib
 import gc
 import inspect
 import threading
@@ -18,6 +19,8 @@ import pydantic
 import pytest
 from pydantic_core import core_schema
 
+import vertebra.extensions.litestar._direct_plan as direct_plan_mod
+import vertebra.extensions.litestar.fastpath as fastpath_mod
 from tests.unit.extensions._asgi_extension_contract import (
     AsgiExtensionContractSpec,
     assert_asgi_extension_contract,
@@ -137,6 +140,7 @@ def _load_litestar_fastpath_test_primitives() -> dict[str, Any]:
             "Router": litestar_mod.Router,
             "get": litestar_mod.get,
             "post": litestar_mod.post,
+            "route": litestar_mod.route,
             "ChannelsPlugin": ch_mod.ChannelsPlugin,
             "MemoryChannelsBackend": ch_mem_mod.MemoryChannelsBackend,
             "ResponseCacheConfig": cache_mod.ResponseCacheConfig,
@@ -426,6 +430,7 @@ def _load_litestar_fastpath_test_primitives() -> dict[str, Any]:
 _PRIMS = _load_litestar_fastpath_test_primitives()
 if TYPE_CHECKING:
     from litestar import Controller, Litestar, Request, Router, get, post
+    from litestar import route as litestar_route
     from litestar.channels import ChannelsPlugin
     from litestar.channels.backends.memory import MemoryChannelsBackend
     from litestar.config.compression import CompressionConfig
@@ -453,6 +458,7 @@ else:
     Router = _PRIMS.get("Router")
     get = _PRIMS["get"]
     post = _PRIMS["post"]
+    litestar_route = _PRIMS.get("route")
     ChannelsPlugin = _PRIMS["ChannelsPlugin"]
     MemoryChannelsBackend = _PRIMS["MemoryChannelsBackend"]
     ResponseCacheConfig = _PRIMS["ResponseCacheConfig"]
@@ -2152,9 +2158,6 @@ async def test_litestar_asgi_extension_contract() -> None:
 
 async def test_litestar_sync_to_thread_caches_concurrency_import(monkeypatch: pytest.MonkeyPatch) -> None:
     """Sync Litestar direct plans with sync_to_thread=True resolve litestar.concurrency at most once."""
-    import vertebra.extensions.litestar._direct_plan as direct_plan_mod
-    from vertebra.server.routing.compiled import CompiledHandlerPlan
-
     calls = 0
     real_import_optional = cast("Any", direct_plan_mod).import_optional
 
@@ -2210,12 +2213,20 @@ class _PlainStructOut(msgspec.Struct):
     value: int
 
 
-async def test_litestar_direct_plan_plain_json_bypasses_special_result_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("/dict", {"k": "v"}),
+        ("/list", [1, 2, 3]),
+        ("/struct", {"value": 42}),
+    ],
+)
+async def test_litestar_direct_plan_plain_json_bypasses_special_result_scan(
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    expected: Any,
+) -> None:
     """Plain JSON types and msgspec.Struct bypass special-result scanning and preserve HEAD Content-Length."""
-    from litestar import route
-
-    import vertebra.extensions.litestar._direct_plan as direct_plan_mod
-
     special_calls = 0
     real_special = cast("Any", direct_plan_mod).serialize_fastpath_special_result
 
@@ -2226,7 +2237,7 @@ async def test_litestar_direct_plan_plain_json_bypasses_special_result_scan(monk
 
     monkeypatch.setattr(direct_plan_mod, "serialize_fastpath_special_result", _spy_special)
 
-    @route("/dict", http_method=["GET", "HEAD"], sync_to_thread=False)
+    @litestar_route("/dict", http_method=["GET", "HEAD"], sync_to_thread=False)
     def dict_route() -> dict[str, str]:
         return {"k": "v"}
 
@@ -2251,15 +2262,10 @@ async def test_litestar_direct_plan_plain_json_bypasses_special_result_scan(monk
     async def noop_send(_msg: dict[str, Any]) -> None:
         return None
 
-    for path, expected in (
-        ("/dict", {"k": "v"}),
-        ("/list", [1, 2, 3]),
-        ("/struct", {"value": 42}),
-    ):
-        res = await fp.dispatch(AsgiScope.from_parts(method="GET", path=path), noop_receive, noop_send)
-        assert res is not None
-        assert res[0] == 200
-        assert decode_json(bytes(res[2])) == expected
+    res = await fp.dispatch(AsgiScope.from_parts(method="GET", path=path), noop_receive, noop_send)
+    assert res is not None
+    assert res[0] == 200
+    assert decode_json(bytes(res[2])) == expected
 
     head_res = await fp.dispatch(AsgiScope.from_parts(method="HEAD", path="/dict"), noop_receive, noop_send)
     assert head_res is not None
@@ -2275,13 +2281,70 @@ async def test_litestar_direct_plan_plain_json_bypasses_special_result_scan(monk
     assert special_calls == 1
 
 
+async def test_litestar_direct_plan_routes_struct_with_to_fastpath_tuple_to_special_serializer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """msgspec.Struct defining to_fastpath_tuple() goes through serialize_fastpath_special_result."""
+
+    class _SpecialStruct(msgspec.Struct, frozen=True):
+        payload: bytes
+
+        def to_fastpath_tuple(self) -> tuple[int, list[tuple[bytes, bytes]], bytes]:
+            return (201, [(b"content-type", b"application/x-custom")], self.payload)
+
+    assert direct_plan_mod._resolve_plain_struct_return_type(_SpecialStruct) is None
+    assert direct_plan_mod._resolve_plain_struct_return_type(_PlainStructOut) is _PlainStructOut
+
+    special_calls = 0
+    real_special = cast("Any", direct_plan_mod).serialize_fastpath_special_result
+
+    def _spy_special(out: Any, *, default_status: int = 200) -> Any:
+        nonlocal special_calls
+        special_calls += 1
+        return real_special(out, default_status=default_status)
+
+    monkeypatch.setattr(direct_plan_mod, "serialize_fastpath_special_result", _spy_special)
+
+    def _handler() -> _SpecialStruct:
+        return _SpecialStruct(payload=b"raw-frame")
+
+    plan = _LitestarCompiledHandlerPlan(
+        fn=_handler,
+        is_async=False,
+        status_code=200,
+        media_type="application/json",
+        path_param_names=(),
+        query_params=(),
+        body_param=None,
+        body_type=Any,
+        json_headers=((b"content-type", b"application/json"),),
+        text_headers=((b"content-type", b"text/plain; charset=utf-8"),),
+        raw_bytes_headers=((b"content-type", b"application/octet-stream"),),
+        max_body_size=None,
+        body_decoder=None,
+        sync_to_thread=False,
+        plain_struct_return_type=_PlainStructOut,
+    )
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    res = await direct_plan_mod.execute_direct_signature_plan(
+        plan,
+        scope=AsgiScope.from_parts(method="GET", path="/special"),
+        method="GET",
+        path_params={},
+        receive=noop_receive,
+        body=b"",
+    )
+    assert res == (201, [(b"content-type", b"application/x-custom")], b"raw-frame")
+    assert special_calls == 1
+
+
 async def test_dispatch_handler_direct_skips_exit_stack_and_upload_cleanup_when_unused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """dispatch_handler_direct skips AsyncExitStack and close_scope_upload_files when unused, and still closes uploads."""
-    import contextlib
-
-    import vertebra.extensions.litestar.fastpath as fastpath_mod
 
     @get("/plain-direct", sync_to_thread=False)
     def plain_direct() -> dict[str, str]:

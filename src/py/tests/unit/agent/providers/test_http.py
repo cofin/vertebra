@@ -1,7 +1,9 @@
 """Native provider transport, stream framing, and batch delivery tests."""
 
 import asyncio
+import threading
 from collections.abc import AsyncGenerator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 
 import pytest
@@ -377,7 +379,7 @@ async def test_t01_provider_transport_limits_forwarding_error_detail_and_context
 
     fake = _FakeClient()
     async with ProviderTransport(
-        fake,  # type: ignore[arg-type]
+        cast("Any", fake),
         max_frame_bytes=4096,
         max_buffered_bytes=8192,
         timeout_s=2.5,
@@ -504,7 +506,7 @@ async def test_t02_stream_batches_max_hops_accounting_and_single_close() -> None
     batches = [
         batch
         async for batch in stream_batches(
-            hop1,  # type: ignore[arg-type]
+            cast("Any", hop1),
             "incomplete",
             ModelDelta,
             next_hop=next_hop,
@@ -625,9 +627,6 @@ async def test_t02_stream_batches_max_hops_accounting_and_single_close() -> None
 
 async def test_provider_transport_lazy_client_init_thread_safe() -> None:
     """Concurrent threads calling ProviderTransport._ensure_client initialize exactly one client."""
-    import threading
-    from concurrent.futures import ThreadPoolExecutor
-
     transport = ProviderTransport()
     barrier = threading.Barrier(4)
 

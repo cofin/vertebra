@@ -4,7 +4,7 @@ use chrono::{Datelike, Timelike};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDateTime, PyDict, PyList, PyString, PyTzInfo};
 
-use crate::bson_encode::{check_depth, uuid_type, validate_raw_depth};
+use crate::bson_encode::{check_depth, checked_scope, uuid_type, validate_raw_depth};
 use crate::bson_markers::{
     BsonBinary, BsonJavaScript, BsonRegex, BsonSymbol, BsonTimestamp, BsonUndefined, MaxKey, MinKey,
 };
@@ -173,16 +173,93 @@ pub fn raw_bytes_to_py_dict<'py>(
     raw_document_to_py_dict(py, raw_doc, opts)
 }
 
-/// Convert an owned [`bson::Document`] into a Python `dict`.
+fn bson_to_py_depth<'py>(
+    py: Python<'py>,
+    value: &bson::Bson,
+    opts: DecodeOptions,
+    depth: usize,
+) -> PyResult<Bound<'py, PyAny>> {
+    check_depth(depth).map_err(|e| e.to_py_err(py))?;
+    let raw_scalar = match value {
+        bson::Bson::Array(arr) => {
+            let list = PyList::empty(py);
+            for item in arr {
+                list.append(bson_to_py_depth(py, item, opts, depth + 1)?)?;
+            }
+            return Ok(list.into_any());
+        }
+        bson::Bson::Document(doc) => {
+            return Ok(document_to_py_dict_depth(py, doc, opts, depth)?.into_any());
+        }
+        bson::Bson::RegularExpression(re) => {
+            return wrap_py(
+                py,
+                BsonRegex::from_parts(
+                    re.pattern.as_str().to_string(),
+                    re.options.as_str().to_string(),
+                ),
+            );
+        }
+        bson::Bson::JavaScriptCodeWithScope(js) => {
+            let scope_bytes = js
+                .scope
+                .to_vec()
+                .map_err(|e| MongoError::from(e).to_py_err(py))?;
+            checked_scope(&scope_bytes, depth + 1).map_err(|e| e.to_py_err(py))?;
+            return wrap_py(
+                py,
+                BsonJavaScript::from_parts(js.code.clone(), Some(scope_bytes)),
+            );
+        }
+        bson::Bson::Binary(bin) => {
+            return decode_binary_to_py(py, &bin.bytes, bin.subtype, opts);
+        }
+        bson::Bson::DbPointer(_) => {
+            return Err(
+                MongoError::data("deprecated BSON DbPointer type is not supported").to_py_err(py),
+            );
+        }
+        bson::Bson::Double(v) => bson::RawBsonRef::Double(*v),
+        bson::Bson::String(s) => bson::RawBsonRef::String(s),
+        bson::Bson::Boolean(b) => bson::RawBsonRef::Boolean(*b),
+        bson::Bson::Null => bson::RawBsonRef::Null,
+        bson::Bson::JavaScriptCode(code) => bson::RawBsonRef::JavaScriptCode(code),
+        bson::Bson::Int32(v) => bson::RawBsonRef::Int32(*v),
+        bson::Bson::Int64(v) => bson::RawBsonRef::Int64(*v),
+        bson::Bson::Timestamp(ts) => bson::RawBsonRef::Timestamp(*ts),
+        bson::Bson::ObjectId(oid) => bson::RawBsonRef::ObjectId(*oid),
+        bson::Bson::DateTime(dt) => bson::RawBsonRef::DateTime(*dt),
+        bson::Bson::Symbol(s) => bson::RawBsonRef::Symbol(s),
+        bson::Bson::Decimal128(d) => bson::RawBsonRef::Decimal128(*d),
+        bson::Bson::Undefined => bson::RawBsonRef::Undefined,
+        bson::Bson::MaxKey => bson::RawBsonRef::MaxKey,
+        bson::Bson::MinKey => bson::RawBsonRef::MinKey,
+    };
+    raw_bson_ref_to_py_depth(py, raw_scalar, opts, depth)
+}
+
+fn document_to_py_dict_depth<'py>(
+    py: Python<'py>,
+    doc: &bson::Document,
+    opts: DecodeOptions,
+    depth: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    check_depth(depth).map_err(|e| e.to_py_err(py))?;
+    let dict = PyDict::new(py);
+    for (key, val) in doc {
+        dict.set_item(key.as_str(), bson_to_py_depth(py, val, opts, depth + 1)?)?;
+    }
+    Ok(dict)
+}
+
+/// Convert an owned [`bson::Document`] directly into a Python `dict` without re-serializing to
+/// raw BSON bytes.
 pub fn document_to_py_dict<'py>(
     py: Python<'py>,
     doc: &bson::Document,
     opts: DecodeOptions,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let bytes = doc
-        .to_vec()
-        .map_err(|e| MongoError::from(e).to_py_err(py))?;
-    raw_bytes_to_py_dict(py, &bytes, opts)
+    document_to_py_dict_depth(py, doc, opts, 0)
 }
 
 /// Decode raw BSON bytes zero-copy into a Python `dict`.

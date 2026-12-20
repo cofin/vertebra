@@ -27,7 +27,6 @@ from vertebra.extensions.web.asgi_plugin import (
     BaseAsgiOffloadMiddleware,
     TrackedAsgiSend,
     is_asgi_send_started,
-    routes_signature,
     wrap_asgi_lifespan,
 )
 from vertebra.extensions.web.docs import mount_starlette_health_endpoint
@@ -85,8 +84,6 @@ class FastAPIOffloadMiddleware(BaseAsgiOffloadMiddleware):
         ):
             return
 
-        cors_headers = evaluate_cors_response_headers(cors_spec, raw_headers) if cors_spec is not None else ()
-
         if (
             plan is not None
             and plan.openapi is not None
@@ -94,6 +91,7 @@ class FastAPIOffloadMiddleware(BaseAsgiOffloadMiddleware):
             and method in ("GET", "HEAD")
             and path == plan.openapi.schema_path
         ):
+            cors_headers = evaluate_cors_response_headers(cors_spec, raw_headers) if cors_spec is not None else ()
             await self.handle_openapi_request(
                 plan.openapi,
                 raw_headers,
@@ -105,12 +103,14 @@ class FastAPIOffloadMiddleware(BaseAsgiOffloadMiddleware):
 
         already_attempted = scope.get(_FASTPATH_ATTEMPTED_KEY) == id(fastpath) if fastpath is not None else False
         if fastpath is not None and config.enable_fastpath_bypass and not already_attempted:
-            tracked_send = TrackedAsgiSend(send, cors_headers=cors_headers or None)
+            tracked_send = TrackedAsgiSend(send, cors_spec=cors_spec, raw_headers=raw_headers)
             result = await fastpath.dispatch(scope, receive, tracked_send)
             if result is not None:
                 status_code, resp_headers, resp_body = result
-                if cors_headers:
-                    resp_headers = append_missing_byte_headers(resp_headers, cors_headers)
+                if cors_spec is not None:
+                    cors_headers = evaluate_cors_response_headers(cors_spec, raw_headers)
+                    if cors_headers:
+                        resp_headers = append_missing_byte_headers(resp_headers, cors_headers)
                 await send_asgi_direct(send, status_code, resp_headers, resp_body)
                 return
             if is_asgi_send_started(tracked_send, send):
@@ -220,7 +220,7 @@ class VertebraPlugin:
         """
         if app is None:
             return
-        route_sig = routes_signature(app)
+        route_sig = self._routes_signature(app)
         if self._finalized_app is app and self._finalized_routes_sig == route_sig:
             return
         if (
@@ -290,6 +290,16 @@ class VertebraPlugin:
                     cast("Any", app).__vertebra_fastpath_attached__ = True
         else:
             self._fastpath = None
+
+    @staticmethod
+    def _routes_signature(app: Any) -> tuple[int, ...]:
+        """Return a tuple of route object identities for idempotent route-table finalization checks."""
+        routes = getattr(app, "routes", None)
+        if routes is None and hasattr(app, "router"):
+            routes = getattr(app.router, "routes", None)
+        if not routes:
+            return ()
+        return tuple(id(r) for r in routes)
 
 
 @contextlib.contextmanager

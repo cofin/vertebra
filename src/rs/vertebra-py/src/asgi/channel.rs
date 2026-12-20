@@ -224,9 +224,9 @@ struct PendingRead {
     signal: Mutex<Option<Object>>,
 }
 
-impl Drop for PendingRead {
-    fn drop(&mut self) {
-        // A cancelled reader may never receive another notification. Unlink it
+impl PendingRead {
+    fn unlink_signal(&self) {
+        // A cancelled or cleared reader may never receive another notification. Unlink it
         // now, keeping the future alive until after the queue lock is released.
         let signal = self
             .signal
@@ -243,6 +243,12 @@ impl Drop for PendingRead {
     }
 }
 
+impl Drop for PendingRead {
+    fn drop(&mut self) {
+        self.unlink_signal();
+    }
+}
+
 #[pymethods]
 impl PendingRead {
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
@@ -253,12 +259,7 @@ impl PendingRead {
     }
 
     fn __clear__(&self) {
-        let signal = self
-            .signal
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        drop(signal);
+        self.unlink_signal();
     }
 
     fn __await__(slf: Bound<'_, Self>) -> Bound<'_, Self> {
@@ -284,10 +285,12 @@ impl PendingRead {
             .call_method0(py, pyo3::intern!(py, "__await__"))?
             .call_method0(py, pyo3::intern!(py, "__next__"))?;
         self.queue.get().lock().readers.push(signal.clone_ref(py));
-        *self
+        let prev = self
             .signal
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(signal);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(signal);
+        drop(prev);
         Ok(yielded)
     }
 }

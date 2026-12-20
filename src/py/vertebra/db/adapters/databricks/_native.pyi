@@ -127,8 +127,8 @@ class SyncDatabricksCursor:
     def __exit__(
         self,
         exc_type: object = None,
-        exc_value: object = None,
-        traceback: object = None,
+        exc_val: object = None,
+        exc_tb: object = None,
     ) -> bool:
         """Close the cursor on context manager exit."""
     def __iter__(self) -> Self:
@@ -191,8 +191,8 @@ class AsyncDatabricksCursor:
     def __aexit__(
         self,
         exc_type: object = None,
-        exc_value: object = None,
-        traceback: object = None,
+        exc_val: object = None,
+        exc_tb: object = None,
     ) -> Awaitable[bool]:
         """Close the cursor on async context manager exit."""
     def __aiter__(self) -> Self:

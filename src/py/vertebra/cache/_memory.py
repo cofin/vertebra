@@ -80,29 +80,6 @@ class _MemoryState:
         with self.lock:
             self.misses += 1
 
-    def _live_entry_locked(self, key: str) -> tuple[_MemoryEntry | None, float | None]:
-        entry = self.entries.get(key)
-        if entry is None or entry.expires_at is None:
-            return entry, None
-        now = self.clock()
-        if now >= entry.expires_at:
-            del self.entries[key]
-            self.expirations += 1
-            return None, now
-        return entry, now
-
-    def _compute_expiry(self, ttl: float | None, now: float | None) -> tuple[float | None, float | None]:
-        if ttl is None:
-            return None, now
-        if now is None:
-            now = self.clock()
-        return now + ttl, now
-
-    def _insert_locked(self, key: str, value: bytes, expires_at: float | None, now: float | None) -> None:
-        self.entries[key] = _MemoryEntry(value=value, expires_at=expires_at)
-        if len(self.entries) > self.capacity:
-            self._evict_locked(self.clock() if now is None else now)
-
     def get_with_expiry(self, key: str, *, record_stats: bool = True) -> tuple[bytes, float | None] | None:
         """Fetch live bytes and optional expiration timestamp under lock."""
         with self.lock:
@@ -190,6 +167,12 @@ class _MemoryState:
             self._insert_locked(key, str(delta).encode("utf-8"), expires_at, now)
             return delta, expires_at
 
+    def incr_existing(self, key: str, delta: int = 1) -> tuple[int, float | None] | None:
+        """Atomically increment an existing live integer entry without creating missing keys."""
+        with self.lock:
+            hit = self._incr_existing_locked(key, delta)
+            return None if hit is None else (hit[0], hit[1])
+
     def delete_prefix(self, prefix: str) -> int:
         """Remove all live entries whose logical keys start with ``prefix``."""
         with self.lock:
@@ -247,6 +230,39 @@ class _MemoryState:
             live = self._live_capped_locked(key, self.clock()) is not None
             self.capped.pop(key, None)
             return live
+
+    def _live_entry_locked(self, key: str) -> tuple[_MemoryEntry | None, float | None]:
+        entry = self.entries.get(key)
+        if entry is None or entry.expires_at is None:
+            return entry, None
+        now = self.clock()
+        if now >= entry.expires_at:
+            del self.entries[key]
+            self.expirations += 1
+            return None, now
+        return entry, now
+
+    def _incr_existing_locked(self, key: str, delta: int) -> tuple[int, float | None, float | None] | None:
+        entry, now = self._live_entry_locked(key)
+        if entry is None:
+            return None
+        new_val = _parse_int_bytes(entry.value, key) + delta
+        if delta != 0:
+            entry.value = str(new_val).encode("utf-8")
+        self.entries.move_to_end(key)
+        return new_val, entry.expires_at, now
+
+    def _compute_expiry(self, ttl: float | None, now: float | None) -> tuple[float | None, float | None]:
+        if ttl is None:
+            return None, now
+        if now is None:
+            now = self.clock()
+        return now + ttl, now
+
+    def _insert_locked(self, key: str, value: bytes, expires_at: float | None, now: float | None) -> None:
+        self.entries[key] = _MemoryEntry(value=value, expires_at=expires_at)
+        if len(self.entries) > self.capacity:
+            self._evict_locked(self.clock() if now is None else now)
 
     def _live_capped_locked(self, key: str, now: float) -> _CappedLog | None:
         log = self.capped.get(key)

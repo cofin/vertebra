@@ -48,7 +48,7 @@ export class WASMClient {
       throw new Error("Invalid WebAssembly binary magic header");
     }
     const module = await WebAssembly.compile(bytes as unknown as BufferSource);
-    this.validateImportedMemories(module);
+    this.validateImportedMemories();
     const instance = await WebAssembly.instantiate(module, this.baseImports);
     this.validateMemories(Object.values(instance.exports));
     return { module, instance };
@@ -84,19 +84,7 @@ export class WASMClient {
     return result;
   }
 
-  private validateImportedMemories(module?: WebAssembly.Module): void {
-    if (module && typeof WebAssembly.Module.imports === "function") {
-      for (const desc of WebAssembly.Module.imports(module)) {
-        if (desc.kind !== "memory") continue;
-        const modImports = this.baseImports[desc.module];
-        if (typeof modImports === "object" && modImports !== null) {
-          const imported = (modImports as Record<string, unknown>)[desc.name];
-          if (imported instanceof WebAssembly.Memory && imported.buffer.byteLength > this.memoryLimitBytes) {
-            throw new RangeError("WebAssembly memory exceeds configured maxMemoryPages");
-          }
-        }
-      }
-    }
+  private validateImportedMemories(): void {
     for (const modImports of Object.values(this.baseImports)) {
       if (typeof modImports === "object" && modImports !== null) {
         this.validateMemories(Object.values(modImports));
@@ -127,6 +115,18 @@ export class WASMClient {
       throw new RangeError(`Invalid WebAssembly ${label} memory range (${ptr}, ${len})`);
     }
     return buffer;
+  }
+
+  private normalizeInputPointer(raw: unknown): number {
+    if (typeof raw !== "number" && typeof raw !== "bigint") {
+      return Number.NaN;
+    }
+    const ptr = Number(raw);
+    if (!Number.isInteger(ptr) || ptr < -0x8000_0000 || ptr > 0xffff_ffff) {
+      return ptr;
+    }
+    // Wasm32 returns i32 pointers as signed values, so offsets >= 2 GiB arrive negative.
+    return ptr >>> 0;
   }
 
   private unpackResultPointer(rawResult: unknown, exportName: string): { readonly ptr: number; readonly len: number } {
@@ -161,7 +161,7 @@ export class WASMClient {
 
     try {
       if (inLen > 0) {
-        inPtr = Number(allocFn(inLen));
+        inPtr = this.normalizeInputPointer(allocFn(inLen));
         const inBuffer = this.assertMemoryRange(memory, inPtr, inLen, "input");
         inputAllocated = true;
         new Uint8Array(inBuffer, inPtr, inLen).set(inputBytes);
@@ -210,30 +210,21 @@ export class WASMClient {
   private callLinearMemoryBorrowed(
     memory: WebAssembly.Memory,
     allocFn: (...args: unknown[]) => unknown,
-    freeFn: ((...args: unknown[]) => unknown) | undefined,
     exportName: string,
     fn: (...args: unknown[]) => unknown,
     inputBytes: Uint8Array,
   ): Uint8Array {
     const inLen = inputBytes.byteLength;
     let inPtr = 0;
-    let inputAllocated = false;
-    try {
-      if (inLen > 0) {
-        inPtr = Number(allocFn(inLen));
-        const inBuffer = this.assertMemoryRange(memory, inPtr, inLen, "input");
-        inputAllocated = true;
-        new Uint8Array(inBuffer, inPtr, inLen).set(inputBytes);
-      }
-      const rawResult = fn(inPtr, inLen);
-      const { ptr: outPtr, len: outLen } = this.unpackResultPointer(rawResult, exportName);
-      const outBuffer = this.assertMemoryRange(memory, outPtr, outLen, "output");
-      return outLen === 0 ? new Uint8Array(0) : new Uint8Array(outBuffer, outPtr, outLen).slice();
-    } finally {
-      if (inputAllocated && freeFn) {
-        freeFn(inPtr, inLen);
-      }
+    if (inLen > 0) {
+      inPtr = this.normalizeInputPointer(allocFn(inLen));
+      const inBuffer = this.assertMemoryRange(memory, inPtr, inLen, "input");
+      new Uint8Array(inBuffer, inPtr, inLen).set(inputBytes);
     }
+    const rawResult = fn(inPtr, inLen);
+    const { ptr: outPtr, len: outLen } = this.unpackResultPointer(rawResult, exportName);
+    const outBuffer = this.assertMemoryRange(memory, outPtr, outLen, "output");
+    return outLen === 0 ? new Uint8Array(0) : new Uint8Array(outBuffer, outPtr, outLen).slice();
   }
 
   public callJson<TInput = unknown, TOutput = unknown>(
@@ -259,16 +250,11 @@ export class WASMClient {
     }
 
     const allocFn = instance.exports.alloc ?? instance.exports.malloc;
-    const freeFn =
-      typeof instance.exports.free === "function"
-        ? (instance.exports.free as (...args: unknown[]) => unknown)
-        : undefined;
     const memory = instance.exports.memory;
     if (typeof allocFn === "function" && memory instanceof WebAssembly.Memory) {
       const outputBytes = this.callLinearMemoryBorrowed(
         memory,
         allocFn as (...args: unknown[]) => unknown,
-        freeFn,
         exportName,
         fn as (...args: unknown[]) => unknown,
         encoded,
@@ -295,16 +281,11 @@ export class WASMClient {
     }
 
     const allocFn = instance.exports.alloc ?? instance.exports.malloc;
-    const freeFn =
-      typeof instance.exports.free === "function"
-        ? (instance.exports.free as (...args: unknown[]) => unknown)
-        : undefined;
     const memory = instance.exports.memory;
     if (typeof allocFn === "function" && memory instanceof WebAssembly.Memory) {
       return this.callLinearMemoryBorrowed(
         memory,
         allocFn as (...args: unknown[]) => unknown,
-        freeFn,
         exportName,
         fn as (...args: unknown[]) => unknown,
         payloadBytes,

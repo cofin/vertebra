@@ -5,7 +5,7 @@ import contextlib
 import contextvars
 import inspect
 import logging
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Coroutine, Iterable
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Coroutine, Iterable
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import msgspec
@@ -190,7 +190,7 @@ class MiddlewareMountRunner:
 
 
 @contextlib.asynccontextmanager
-async def mount_stream_scope(*, buffered: bool = False) -> AsyncIterator["_StreamHolder"]:
+async def mount_stream_scope(*, buffered: bool = False) -> AsyncGenerator["_StreamHolder"]:
     """Provide a per-request ``_StreamHolder`` and close any dropped stream on exit."""
     holder = _StreamHolder()
     holder.buffered = buffered

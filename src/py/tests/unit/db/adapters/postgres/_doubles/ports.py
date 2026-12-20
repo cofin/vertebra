@@ -6,6 +6,7 @@ import json
 import sqlite3
 import struct
 import threading
+import weakref
 from collections import deque
 from collections.abc import Buffer, Callable, Mapping, Sequence
 from typing import Any, Literal, cast
@@ -185,6 +186,24 @@ class FakeNativeArrowCursor:
         return not was_released
 
 
+def _hydrate_fake_structs(
+    rows: list[tuple[Any, ...]],
+    names: tuple[str, ...],
+    schema_type: type[Any],
+    *,
+    return_raw_on_mismatch: bool,
+) -> Any:
+    """Hydrate ``schema_type`` instances from rows, returning raw ``(rows, names)`` on ``TypeError`` mismatch."""
+    if not rows:
+        return []
+    try:
+        return [schema_type(**dict(zip(names, row, strict=False))) for row in rows]
+    except TypeError:
+        if return_raw_on_mismatch:
+            return (rows, names)
+        raise
+
+
 class FakePostgresCluster:
     """In-memory SQLite-backed PostgreSQL state shared across simulated sessions and streams."""
 
@@ -192,6 +211,7 @@ class FakePostgresCluster:
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(":memory:", check_same_thread=False)
         self._conn.isolation_level = None
+        self._close_finalizer = weakref.finalize(self, self._conn.close)
         self.system_identifier = system_identifier
         self.database = database
         self.next_pid = 100
@@ -203,6 +223,10 @@ class FakePostgresCluster:
         self.query_started_event: asyncio.Event | None = None
         self.query_release_event: asyncio.Event | None = None
         self.recorded_queries: list[tuple[str, tuple[Any, ...], float | None]] = []
+
+    def close(self) -> None:
+        """Close the backing in-memory SQLite database."""
+        self._close_finalizer()
 
     def next_connection_pid(self) -> int:
         """Allocate a deterministic simulated backend PID."""
@@ -847,14 +871,43 @@ class FakeSyncPostgresClient(_BaseFakeSession):
         *,
         parameter_oids: Sequence[int] | None = None,
         timeout: float | None = None,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        list_names: bool = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
         """Run one statement and return its rows and column names."""
         cur = self.cursor()
         try:
             cur.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
             if cur.description is None:
-                return ([], ())
-            return (cur.fetchall(), tuple(col[0] for col in cur.description))
+                return ([], [] if list_names else ())
+            names: tuple[str, ...] | list[str] = (
+                [col[0] for col in cur.description] if list_names else tuple(col[0] for col in cur.description)
+            )
+            return (cur.fetchall(), names)
+        finally:
+            cur.close()
+
+    def fetch_structs(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[Any],
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        return_raw_on_mismatch: bool = False,
+    ) -> Any:
+        """Run one statement and hydrate rows into ``schema_type`` instances."""
+        _ = json_decode_mode
+        cur = self.cursor()
+        try:
+            cur.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
+            if cur.description is None:
+                return []
+            names = tuple(col[0] for col in cur.description)
+            return _hydrate_fake_structs(
+                cur.fetchall(), names, schema_type, return_raw_on_mismatch=return_raw_on_mismatch
+            )
         finally:
             cur.close()
 
@@ -1129,14 +1182,43 @@ class FakeSyncPostgresPool(_BaseFakePostgresPool):
         *,
         parameter_oids: Sequence[int] | None = None,
         timeout: float | None = None,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        list_names: bool = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
         """Run one statement and return its rows and column names."""
         cur = self.cursor()
         try:
             cur.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
             if cur.description is None:
-                return ([], ())
-            return (cur.fetchall(), tuple(col[0] for col in cur.description))
+                return ([], [] if list_names else ())
+            names: tuple[str, ...] | list[str] = (
+                [col[0] for col in cur.description] if list_names else tuple(col[0] for col in cur.description)
+            )
+            return (cur.fetchall(), names)
+        finally:
+            cur.close()
+
+    def fetch_structs(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[Any],
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        return_raw_on_mismatch: bool = False,
+    ) -> Any:
+        """Run one statement and hydrate rows into ``schema_type`` instances."""
+        _ = json_decode_mode
+        cur = self.cursor()
+        try:
+            cur.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
+            if cur.description is None:
+                return []
+            names = tuple(col[0] for col in cur.description)
+            return _hydrate_fake_structs(
+                cur.fetchall(), names, schema_type, return_raw_on_mismatch=return_raw_on_mismatch
+            )
         finally:
             cur.close()
 
@@ -1505,14 +1587,43 @@ class FakeAsyncPostgresClient(_BaseFakeSession):
         *,
         parameter_oids: Sequence[int] | None = None,
         timeout: float | None = None,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        list_names: bool = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
         """Run one statement and return its rows and column names."""
         cur = self.cursor()
         try:
             await cur.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
             if cur.description is None:
-                return ([], ())
-            return (await cur.fetchall(), tuple(col[0] for col in cur.description))
+                return ([], [] if list_names else ())
+            names: tuple[str, ...] | list[str] = (
+                [col[0] for col in cur.description] if list_names else tuple(col[0] for col in cur.description)
+            )
+            return (await cur.fetchall(), names)
+        finally:
+            await cur.close()
+
+    async def fetch_structs(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[Any],
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        return_raw_on_mismatch: bool = False,
+    ) -> Any:
+        """Run one statement and hydrate rows into ``schema_type`` instances."""
+        _ = json_decode_mode
+        cur = self.cursor()
+        try:
+            await cur.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
+            if cur.description is None:
+                return []
+            names = tuple(col[0] for col in cur.description)
+            return _hydrate_fake_structs(
+                await cur.fetchall(), names, schema_type, return_raw_on_mismatch=return_raw_on_mismatch
+            )
         finally:
             await cur.close()
 
@@ -1779,14 +1890,43 @@ class FakeAsyncPostgresPool(_BaseFakePostgresPool):
         *,
         parameter_oids: Sequence[int] | None = None,
         timeout: float | None = None,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        list_names: bool = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
         """Run one statement and return its rows and column names."""
         cur = self.cursor()
         try:
             await cur.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
             if cur.description is None:
-                return ([], ())
-            return (await cur.fetchall(), tuple(col[0] for col in cur.description))
+                return ([], [] if list_names else ())
+            names: tuple[str, ...] | list[str] = (
+                [col[0] for col in cur.description] if list_names else tuple(col[0] for col in cur.description)
+            )
+            return (await cur.fetchall(), names)
+        finally:
+            await cur.close()
+
+    async def fetch_structs(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[Any],
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        return_raw_on_mismatch: bool = False,
+    ) -> Any:
+        """Run one statement and hydrate rows into ``schema_type`` instances."""
+        _ = json_decode_mode
+        cur = self.cursor()
+        try:
+            await cur.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
+            if cur.description is None:
+                return []
+            names = tuple(col[0] for col in cur.description)
+            return _hydrate_fake_structs(
+                await cur.fetchall(), names, schema_type, return_raw_on_mismatch=return_raw_on_mismatch
+            )
         finally:
             await cur.close()
 
@@ -1895,12 +2035,42 @@ class CountingSyncClient(FakeSyncPostgresClient):
         *,
         parameter_oids: Sequence[int] | None = None,
         timeout: float | None = None,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        list_names: bool = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
         """Record a fetch_rows call and delegate to the parent client."""
         self.calls.append("fetch_rows")
         self._in_single_call = True
         try:
-            return super().fetch_rows(sql, params, parameter_oids=parameter_oids, timeout=timeout)
+            return super().fetch_rows(
+                sql, params, parameter_oids=parameter_oids, timeout=timeout, list_names=list_names
+            )
+        finally:
+            self._in_single_call = False
+
+    def fetch_structs(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[Any],
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        return_raw_on_mismatch: bool = False,
+    ) -> Any:
+        """Record a fetch_structs call and delegate to the parent client."""
+        self.calls.append("fetch_structs")
+        self._in_single_call = True
+        try:
+            return super().fetch_structs(
+                sql,
+                params,
+                schema_type,
+                parameter_oids=parameter_oids,
+                json_decode_mode=json_decode_mode,
+                timeout=timeout,
+                return_raw_on_mismatch=return_raw_on_mismatch,
+            )
         finally:
             self._in_single_call = False
 
@@ -2005,13 +2175,44 @@ class CountingSyncPool(FakeSyncPostgresPool):
         *,
         parameter_oids: Sequence[int] | None = None,
         timeout: float | None = None,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        list_names: bool = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
         """Record a pool fetch_rows call and delegate to the parent pool."""
         self.calls.append("fetch_rows")
         self.recorded_calls.append(("fetch_rows", sql, params, parameter_oids, timeout))
         self._in_single_call = True
         try:
-            return super().fetch_rows(sql, params, parameter_oids=parameter_oids, timeout=timeout)
+            return super().fetch_rows(
+                sql, params, parameter_oids=parameter_oids, timeout=timeout, list_names=list_names
+            )
+        finally:
+            self._in_single_call = False
+
+    def fetch_structs(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[Any],
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        return_raw_on_mismatch: bool = False,
+    ) -> Any:
+        """Record a pool fetch_structs call and delegate to the parent pool."""
+        self.calls.append("fetch_structs")
+        self.recorded_calls.append(("fetch_structs", sql, params, parameter_oids, timeout))
+        self._in_single_call = True
+        try:
+            return super().fetch_structs(
+                sql,
+                params,
+                schema_type,
+                parameter_oids=parameter_oids,
+                json_decode_mode=json_decode_mode,
+                timeout=timeout,
+                return_raw_on_mismatch=return_raw_on_mismatch,
+            )
         finally:
             self._in_single_call = False
 
@@ -2102,11 +2303,42 @@ class CountingAsyncClient(FakeAsyncPostgresClient):
         *,
         parameter_oids: Sequence[int] | None = None,
         timeout: float | None = None,
+        list_names: bool = False,
     ) -> Any:
         """Record a fetch_rows call and return a counting awaitable."""
         self.calls.append("fetch_rows")
         awaitable = CountingAwaitable(
-            super().fetch_rows(sql, params, parameter_oids=parameter_oids, timeout=timeout),
+            super().fetch_rows(sql, params, parameter_oids=parameter_oids, timeout=timeout, list_names=list_names),
+            self.await_counter,
+            on_start=self._enter_single_call,
+            on_end=self._exit_single_call,
+        )
+        self.last_awaitable = awaitable
+        return awaitable
+
+    def fetch_structs(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[Any],
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        return_raw_on_mismatch: bool = False,
+    ) -> Any:
+        """Record a fetch_structs call and return a counting awaitable."""
+        self.calls.append("fetch_structs")
+        awaitable = CountingAwaitable(
+            super().fetch_structs(
+                sql,
+                params,
+                schema_type,
+                parameter_oids=parameter_oids,
+                json_decode_mode=json_decode_mode,
+                timeout=timeout,
+                return_raw_on_mismatch=return_raw_on_mismatch,
+            ),
             self.await_counter,
             on_start=self._enter_single_call,
             on_end=self._exit_single_call,
@@ -2247,12 +2479,44 @@ class CountingAsyncPool(FakeAsyncPostgresPool):
         *,
         parameter_oids: Sequence[int] | None = None,
         timeout: float | None = None,
+        list_names: bool = False,
     ) -> Any:
         """Record a pool fetch_rows call and return a counting awaitable."""
         self.calls.append("fetch_rows")
         self.recorded_calls.append(("fetch_rows", sql, params, parameter_oids, timeout))
         awaitable = CountingAwaitable(
-            super().fetch_rows(sql, params, parameter_oids=parameter_oids, timeout=timeout),
+            super().fetch_rows(sql, params, parameter_oids=parameter_oids, timeout=timeout, list_names=list_names),
+            self.await_counter,
+            on_start=self._enter_single_call,
+            on_end=self._exit_single_call,
+        )
+        self.last_awaitable = awaitable
+        return awaitable
+
+    def fetch_structs(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[Any],
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        return_raw_on_mismatch: bool = False,
+    ) -> Any:
+        """Record a pool fetch_structs call and return a counting awaitable."""
+        self.calls.append("fetch_structs")
+        self.recorded_calls.append(("fetch_structs", sql, params, parameter_oids, timeout))
+        awaitable = CountingAwaitable(
+            super().fetch_structs(
+                sql,
+                params,
+                schema_type,
+                parameter_oids=parameter_oids,
+                json_decode_mode=json_decode_mode,
+                timeout=timeout,
+                return_raw_on_mismatch=return_raw_on_mismatch,
+            ),
             self.await_counter,
             on_start=self._enter_single_call,
             on_end=self._exit_single_call,

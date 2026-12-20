@@ -3,11 +3,11 @@
 import builtins
 import datetime as dt
 import inspect
+import io
 import os
 from collections.abc import (
     AsyncIterable,
     AsyncIterator,
-    Awaitable,
     Buffer,
     Callable,
     Iterable,
@@ -32,7 +32,7 @@ from vertebra.storage import (
 from vertebra.storage.arrow import normalize_arrow_format, write_batches_async, write_batches_sync
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils._weak_cache import WeakIdentityCache, callable_cache_target
-from vertebra.utils.concurrency import run_sync
+from vertebra.utils.concurrency import run_sync, shield_cleanup
 from vertebra.utils.type_guards import is_coroutine_callable
 
 try:
@@ -551,7 +551,7 @@ class ObjectStoreBackend(AAStorageBackend):
             while chunk := await run_sync(handle.read, chunk_size):
                 yield chunk
         finally:
-            await run_sync(handle.close)
+            await shield_cleanup(run_sync(handle.close))
 
     @staticmethod
     def _apply_put_metadata(file_object: "FileObject", size: int, etag: str | None) -> None:
@@ -576,18 +576,24 @@ class ObjectStoreBackend(AAStorageBackend):
 
     @classmethod
     async def _iter_async_data(cls, data: "AsyncDataLike", chunk_size: int) -> AsyncIterator[Buffer]:
-        """Yield async chunks and bounded reads, offloading blocking sync readers via ``run_sync``."""
+        """Yield async chunks and bounded reads, offloading ``io.IOBase`` readers via ``run_sync``.
+
+        Non-``io.IOBase`` readers (including coroutine functions, PyO3 native async handles, and
+        synchronous wrappers returning an ``Awaitable``) run on the active event loop so they never
+        execute in a worker thread lacking a running loop.
+        """
         if isinstance(data, Buffer):
             for chunk in cls._iter_sync_data(data, chunk_size):
                 yield chunk
         elif (reader := cls._get_reader(data)) is not None:
             bounded = _reader_accepts_size(reader)
-            is_async_reader = is_coroutine_callable(reader)
+            owner = getattr(reader, "__self__", None)
+            offload_sync = isinstance(owner, io.IOBase) and not is_coroutine_callable(reader)
             while True:
-                if is_async_reader:
-                    raw_chunk = await cast("Awaitable[object]", reader(chunk_size) if bounded else reader())
+                if offload_sync:
+                    raw_chunk = await (run_sync(reader, chunk_size) if bounded else run_sync(reader))
                 else:
-                    result = await (run_sync(reader, chunk_size) if bounded else run_sync(reader))
+                    result = reader(chunk_size) if bounded else reader()
                     raw_chunk = await result if inspect.isawaitable(result) else result
                 if not raw_chunk:
                     break

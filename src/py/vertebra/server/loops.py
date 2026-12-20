@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import Coroutine, Iterable
+from collections.abc import Callable, Coroutine, Iterable
 from contextlib import suppress
 from typing import Any, cast
 
@@ -212,7 +212,9 @@ class EventLoopPool:
         "_recorder_backend",
         "_recorder_interval",
         "_sampler_handles",
+        "_shard_factories",
         "_size",
+        "_stepped_task_hooks",
         "_stopped",
         "_task_counters",
         "_task_sets",
@@ -247,6 +249,8 @@ class EventLoopPool:
         self._threads: list[threading.Thread] = []
         self._task_sets: list[set[asyncio.Task[Any]]] = []
         self._task_counters: list[itertools.count[int]] = []
+        self._shard_factories: list[object | None] = [None] * self._size
+        self._stepped_task_hooks: list[Callable[[asyncio.Task[Any]], None] | None] = [None] * self._size
         self._counter = itertools.count()
         self._stopped = False
         self._close_on_exit = False
@@ -331,6 +335,14 @@ class EventLoopPool:
         idx = next(self._counter) % self._size
         return self._loops[idx]
 
+    def has_active_shard_factory(self, shard_idx: int = 0) -> bool:
+        """Return True when shard ``shard_idx`` still uses the pool's task factory for inline tracking."""
+        factory = self._shard_factories[shard_idx]
+        if factory is None:
+            return False
+        loop = self._loops[shard_idx]
+        return loop.get_task_factory() is factory
+
     def spawn(
         self,
         coro: Coroutine[Any, Any, Any],
@@ -351,11 +363,21 @@ class EventLoopPool:
             return
 
         buckets: list[list[Coroutine[Any, Any, Any]]] = [[] for _ in range(self._size)]
-        for coro in coros:
-            buckets[next(self._counter) % self._size].append(coro)
+        try:
+            for coro in coros:
+                buckets[next(self._counter) % self._size].append(coro)
+        except BaseException:
+            for shard_coros in buckets:
+                self._close_undispatched(shard_coros)
+            raise
 
         for idx, shard_coros in enumerate(buckets):
-            self._dispatch_shard_coros(idx, shard_coros, running)
+            try:
+                self._dispatch_shard_coros(idx, shard_coros, running)
+            except BaseException:
+                for remaining in buckets[idx + 1 :]:
+                    self._close_undispatched(remaining)
+                raise
 
     def schedule[T](
         self,
@@ -605,6 +627,8 @@ class EventLoopPool:
                 return drain_name
             return f"{prefix}{next(counter)}"
 
+        stepped_hooks = self._stepped_task_hooks
+
         def _shard_task_factory(
             target_loop: asyncio.AbstractEventLoop,
             coro: Any,
@@ -614,22 +638,42 @@ class EventLoopPool:
             eager_start: bool | None = None,
         ) -> asyncio.Task[Any]:
             resolved = name if name is not None else _default_name_for_coro(coro)
-            return asyncio.Task(
+            task = asyncio.Task(
                 coro,
                 loop=target_loop,
                 name=resolved,
                 context=context,
                 eager_start=should_start_eagerly(coro, eager_start),
             )
+            hook = stepped_hooks[shard_idx]
+            if hook is not None and not task.done() and type(coro).__name__ == "_SteppedCoroutine":
+                hook(task)
+            return task
 
         factory_installed = False
         try:
             loop.set_task_factory(_shard_task_factory)
             factory_installed = True
+            self._shard_factories[shard_idx] = _shard_task_factory
         except (AttributeError, NotImplementedError, TypeError):
             pass
 
         orig_create_task = loop.create_task
+
+        def _delegate_create_task(
+            coro: Any,
+            resolved_name: str | None,
+            context: Any,
+            eager_start: bool | None,
+        ) -> asyncio.Task[Any]:
+            if sys.version_info >= (3, 14) and eager_start is not None:
+                if context is None:
+                    return orig_create_task(coro, name=resolved_name, eager_start=eager_start)
+                return orig_create_task(coro, name=resolved_name, context=context, eager_start=eager_start)
+            if context is None:
+                return orig_create_task(coro, name=resolved_name)
+            return orig_create_task(coro, name=resolved_name, context=context)
+
         if factory_installed:
 
             def _create_task(
@@ -645,9 +689,7 @@ class EventLoopPool:
                 active_factory: object = loop.get_task_factory()
                 if active_factory is _shard_task_factory:
                     return _shard_task_factory(loop, coro, name=name, context=context, eager_start=eager_start)
-                if context is None:
-                    return orig_create_task(coro, name=name)
-                return orig_create_task(coro, name=name, context=context)
+                return _delegate_create_task(coro, name, context, eager_start)
 
         else:
 
@@ -658,11 +700,8 @@ class EventLoopPool:
                 context: Any = None,
                 eager_start: bool | None = None,
             ) -> asyncio.Task[Any]:
-                _ = eager_start
                 resolved = name if name is not None else _default_name_for_coro(coro)
-                if context is None:
-                    return orig_create_task(coro, name=resolved)
-                return orig_create_task(coro, name=resolved, context=context)
+                return _delegate_create_task(coro, resolved, context, eager_start)
 
         loop_any: Any = loop
         with suppress(AttributeError, TypeError):
@@ -743,13 +782,23 @@ class EventLoopPool:
             self._create_tracked_tasks(shard_idx, items, task_name=task_name)
             return
         if self._inline_single and not loop.is_running():
-            driver = loop.create_task(
-                self._run_tracked_inline(0, items, task_name=task_name),
-                name="vertebra.loop.shard.0.inline_driver",
-            )
+            driver_coro = self._run_tracked_inline(0, items, task_name=task_name)
+            try:
+                driver = loop.create_task(
+                    driver_coro,
+                    name="vertebra.loop.shard.0.inline_driver",
+                )
+            except BaseException:
+                driver_coro.close()
+                self._close_undispatched(items)
+                raise
             loop.run_until_complete(driver)
             return
-        loop.call_soon_threadsafe(self._create_tracked_tasks, shard_idx, items, task_name)
+        try:
+            loop.call_soon_threadsafe(self._create_tracked_tasks, shard_idx, items, task_name)
+        except BaseException:
+            self._close_undispatched(items)
+            raise
 
     async def _run_tracked_inline(
         self,
@@ -767,19 +816,31 @@ class EventLoopPool:
         shard_idx: int,
         items: list[Coroutine[Any, Any, Any]],
         task_name: str | None = None,
+        on_pending: Callable[[asyncio.Task[Any]], None] | None = None,
     ) -> list[asyncio.Task[Any]]:
         target_loop = self._loops[shard_idx]
         create_task = target_loop.create_task
         target_tasks = self._task_sets[shard_idx]
         discard = target_tasks.discard
         created: list[asyncio.Task[Any]] = []
-        for item in items:
-            task = create_task(item, name=task_name) if task_name is not None else create_task(item)
+        for idx, item in enumerate(items):
+            try:
+                task = create_task(item, name=task_name) if task_name is not None else create_task(item)
+            except BaseException:
+                self._close_undispatched(items[idx:])
+                raise
             if not task.done():
                 target_tasks.add(task)
                 task.add_done_callback(discard)
+                if on_pending is not None:
+                    on_pending(task)
             created.append(task)
         return created
+
+    @staticmethod
+    def _close_undispatched(items: Iterable[Coroutine[Any, Any, Any]]) -> None:
+        for pending_coro in items:
+            pending_coro.close()
 
     @staticmethod
     def _running_loop_or_none() -> asyncio.AbstractEventLoop | None:

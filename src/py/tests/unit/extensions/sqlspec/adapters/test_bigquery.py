@@ -1,5 +1,6 @@
 """Unit tests for Vertebra SQLSpec BigQuery adapter, driver, cursor, and cache-hit execution."""
 
+import inspect
 import json
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -78,11 +79,13 @@ from vertebra.extensions.sqlspec.adapters.bigquery.core import (
     encode_typed_bigquery_parameters,
     is_compound_googlesql_script,
 )
+from vertebra.extensions.sqlspec.adapters.bigquery.driver import _open_cursor
 from vertebra.extensions.sqlspec.driver import (
     BaseAsyncDriver,
     BaseSyncDriver,
     native_statement_config,
 )
+from vertebra.extensions.sqlspec.driver import _helpers as helpers_mod
 from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
 from vertebra.typing import ImproperConfigurationError
 
@@ -1576,11 +1579,6 @@ async def test_bigquery_pending_tenant_id_cleared_on_prepare_and_cursor_open_err
 
 def test_bigquery_open_cursor_signature_probe_is_cached(monkeypatch: pytest.MonkeyPatch) -> None:
     """Repeated `_open_cursor(..., create_session=True)` calls reuse cached signature detection."""
-    import inspect as inspect_mod
-
-    from vertebra.extensions.sqlspec.adapters.bigquery.driver import _open_cursor
-    from vertebra.extensions.sqlspec.driver import _helpers as helpers_mod
-
     seen: list[bool] = []
 
     class _SessionConn:
@@ -1590,14 +1588,14 @@ def test_bigquery_open_cursor_signature_probe_is_cached(monkeypatch: pytest.Monk
 
     helpers_mod._fn_accepts_param_cached.cache_clear()
     calls = 0
-    real_signature = inspect_mod.signature
+    real_signature = inspect.signature
 
     def _counting_signature(obj: Any, *args: Any, **kwargs: Any) -> Any:
         nonlocal calls
         calls += 1
         return real_signature(obj, *args, **kwargs)
 
-    monkeypatch.setattr(inspect_mod, "signature", _counting_signature)
+    monkeypatch.setattr(inspect, "signature", _counting_signature)
     conn = _SessionConn()
     assert _open_cursor(conn, create_session=True) == "cursor"
     assert _open_cursor(conn, create_session=True) == "cursor"

@@ -315,7 +315,7 @@ fn build_oracle_execute_command(norm_sql: String, params: BindArgs) -> WorkerCom
     }
 }
 
-type UnpinnedOracleBreaks = HashMap<u64, (u32, u64, Arc<OracleBreakHandle>)>;
+type UnpinnedOracleBreaks = HashMap<u64, (u32, u64, u64, Arc<OracleBreakHandle>)>;
 
 struct OracleBrokerPool {
     core: Arc<OraclePoolCore>,
@@ -343,24 +343,37 @@ impl OracleBrokerPool {
         &self,
         slot: u32,
         generation: u64,
+        request_id: u64,
         handle: Arc<OracleBreakHandle>,
     ) -> UnpinnedBreakGuard<'_> {
         let token = self.next_cancel_id.fetch_add(1, Ordering::Relaxed);
         self.unpinned_breaks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(token, (slot, generation, handle));
+            .insert(token, (slot, generation, request_id, handle));
         UnpinnedBreakGuard { pool: self, token }
     }
 
-    fn break_unpinned(&self, slot: u32, generation: u64) {
+    fn break_unpinned(&self, slot: u32, generation: u64, request_id: u64) {
+        // Signal before unlocking so UnpinnedBreakGuard cannot drop and return the worker mid-break.
+        let guard = self
+            .unpinned_breaks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (s, g, r, bh) in guard.values() {
+            if unpinned_break_matches(*s, *g, *r, slot, generation, request_id) {
+                bh.break_execution();
+            }
+        }
+    }
+
+    fn break_all_unpinned(&self) {
         let handles: Vec<Arc<OracleBreakHandle>> = self
             .unpinned_breaks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .filter(|(s, g, _)| generation == 0 || (*s == slot && *g == generation))
-            .map(|(_, _, bh)| Arc::clone(bh))
+            .drain()
+            .map(|(_, (_, _, _, bh))| bh)
             .collect();
         for bh in handles {
             bh.break_execution();
@@ -368,11 +381,38 @@ impl OracleBrokerPool {
     }
 }
 
+fn unpinned_break_matches(
+    active_slot: u32,
+    active_gen: u64,
+    active_req: u64,
+    slot: u32,
+    generation: u64,
+    request_id: u64,
+) -> bool {
+    let scope_matches = if generation == 0 {
+        active_gen == 0
+    } else {
+        active_slot == slot && active_gen > 0 && active_gen <= generation
+    };
+    scope_matches && active_req == request_id
+}
+
+fn is_oracle_worker_broken(worker: &OracleWorkerHandle, err: &OracleError) -> bool {
+    worker.is_closed()
+        || matches!(err, OracleError::Transport { .. })
+        || crate::pool::is_fatal_transport(err)
+}
+
+struct OraclePinnedConn {
+    worker: Arc<OracleWorkerHandle>,
+    dirty: bool,
+}
+
 struct OracleBrokerDialect;
 
 impl BrokerDialect for OracleBrokerDialect {
     type Pool = OracleBrokerPool;
-    type Conn = Arc<OracleWorkerHandle>;
+    type Conn = OraclePinnedConn;
     type CancelToken = Arc<OracleBreakHandle>;
     type Error = OracleBrokerError;
 
@@ -412,17 +452,12 @@ impl BrokerDialect for OracleBrokerDialect {
         }))
     }
 
+    fn begin_close_pool(&self, pool: &Arc<Self::Pool>) {
+        pool.break_all_unpinned();
+    }
+
     fn close_pool(&self, pool: Arc<Self::Pool>) {
-        let handles: Vec<Arc<OracleBreakHandle>> = pool
-            .unpinned_breaks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .drain()
-            .map(|(_, (_, _, bh))| bh)
-            .collect();
-        for bh in handles {
-            bh.break_execution();
-        }
+        pool.break_all_unpinned();
         let _ = pool.core.close_sync();
     }
 
@@ -431,21 +466,26 @@ impl BrokerDialect for OracleBrokerDialect {
         pool: &Arc<Self::Pool>,
         _ctx: BrokerRequestContext,
     ) -> Result<Self::Conn, Self::Error> {
-        pool.core
-            .acquire_sync(OracleCheckoutRequest::default())
-            .map_err(OracleBrokerError::from)
+        let worker = pool.core.acquire_sync(OracleCheckoutRequest::default())?;
+        Ok(OraclePinnedConn {
+            worker,
+            dirty: false,
+        })
     }
 
     fn execute_pinned(
         &self,
         _pool: &Arc<Self::Pool>,
-        worker: &mut Self::Conn,
+        conn: &mut Self::Conn,
         op: BrokerPinnedOp<'_>,
         _ctx: BrokerRequestContext,
     ) -> Result<BrokerExecOutcome, Self::Error> {
         match op {
             BrokerPinnedOp::Begin(_) => {
-                worker.dispatch_sync(WorkerCommand::Begin)?;
+                if let Err(err) = conn.worker.dispatch_sync(WorkerCommand::Begin) {
+                    conn.dirty = true;
+                    return Err(err.into());
+                }
                 Ok(BrokerExecOutcome::Count {
                     rowcount: 0,
                     lastrowid: None,
@@ -456,28 +496,35 @@ impl BrokerDialect for OracleBrokerDialect {
                 let bind_args =
                     BindArgs::Positional(params.iter().map(scalar_to_oracle_cell).collect());
                 let cmd = build_oracle_execute_command(norm_sql, bind_args);
-                let reply = worker.dispatch_sync(cmd)?;
+                let reply = conn.worker.dispatch_sync(cmd)?;
                 Ok(worker_reply_to_outcome(reply))
             }
             BrokerPinnedOp::ExecuteMany { .. } => Err(OracleBrokerError::NotSupported(
                 "EXECUTE_MANY is not supported in Oracle broker pool",
             )),
             BrokerPinnedOp::Commit => {
-                worker.dispatch_sync(WorkerCommand::Commit)?;
+                if let Err(err) = conn.worker.dispatch_sync(WorkerCommand::Commit) {
+                    conn.dirty = true;
+                    return Err(err.into());
+                }
                 Ok(BrokerExecOutcome::Count {
                     rowcount: 0,
                     lastrowid: None,
                 })
             }
             BrokerPinnedOp::Rollback => {
-                worker.dispatch_sync(WorkerCommand::Rollback)?;
+                if let Err(err) = conn.worker.dispatch_sync(WorkerCommand::Rollback) {
+                    conn.dirty = true;
+                    return Err(err.into());
+                }
                 Ok(BrokerExecOutcome::Count {
                     rowcount: 0,
                     lastrowid: None,
                 })
             }
             BrokerPinnedOp::Savepoint(name) => {
-                worker.dispatch_sync(WorkerCommand::Savepoint(name.to_owned()))?;
+                conn.worker
+                    .dispatch_sync(WorkerCommand::Savepoint(name.to_owned()))?;
                 Ok(BrokerExecOutcome::Count {
                     rowcount: 0,
                     lastrowid: None,
@@ -487,7 +534,8 @@ impl BrokerDialect for OracleBrokerDialect {
                 "Oracle does not support RELEASE SAVEPOINT",
             )),
             BrokerPinnedOp::RollbackToSavepoint(name) => {
-                worker.dispatch_sync(WorkerCommand::RollbackToSavepoint(name.to_owned()))?;
+                conn.worker
+                    .dispatch_sync(WorkerCommand::RollbackToSavepoint(name.to_owned()))?;
                 Ok(BrokerExecOutcome::Count {
                     rowcount: 0,
                     lastrowid: None,
@@ -509,13 +557,17 @@ impl BrokerDialect for OracleBrokerDialect {
                     BindArgs::Positional(params.iter().map(scalar_to_oracle_cell).collect());
                 let cmd = build_oracle_execute_command(norm_sql, bind_args);
                 let worker = pool.core.acquire_sync(OracleCheckoutRequest::default())?;
-                let _guard = pool.register_unpinned_break(
+                let guard = pool.register_unpinned_break(
                     ctx.lease_slot,
                     ctx.lease_generation,
+                    ctx.request_id,
                     Arc::clone(worker.break_handle()),
                 );
                 let res = worker.dispatch_sync(cmd);
-                let discard = matches!(&res, Err(OracleError::Transport { .. }));
+                drop(guard);
+                let discard = pool.core.is_closed()
+                    || worker.is_closed()
+                    || matches!(&res, Err(err) if is_oracle_worker_broken(&worker, err));
                 let _ = pool.core.release_sync(&worker, None, discard);
                 Ok(worker_reply_to_outcome(res?))
             }
@@ -525,28 +577,31 @@ impl BrokerDialect for OracleBrokerDialect {
         }
     }
 
-    fn is_connection_broken(&self, _conn: &Self::Conn, err: &Self::Error) -> bool {
-        matches!(
-            err,
-            OracleBrokerError::Oracle(OracleError::Transport { .. })
-        )
+    fn is_connection_broken(&self, conn: &Self::Conn, err: &Self::Error) -> bool {
+        conn.dirty
+            || conn.worker.is_closed()
+            || matches!(
+                err,
+                OracleBrokerError::Oracle(inner) if is_oracle_worker_broken(&conn.worker, inner)
+            )
     }
 
-    fn reset_connection(&self, pool: &Arc<Self::Pool>, worker: Self::Conn) {
-        let discard = pool.core.is_closed() || worker.is_closed();
-        let _ = pool.core.release_sync(&worker, None, discard);
+    fn reset_connection(&self, pool: &Arc<Self::Pool>, conn: Self::Conn) {
+        let discard = conn.dirty || pool.core.is_closed() || conn.worker.is_closed();
+        let _ = pool.core.release_sync(&conn.worker, None, discard);
     }
 
-    fn discard_connection(&self, pool: &Arc<Self::Pool>, worker: Self::Conn) {
-        let _ = pool.core.release_sync(&worker, None, true);
+    fn discard_connection(&self, pool: &Arc<Self::Pool>, conn: Self::Conn) {
+        let _ = pool.core.release_sync(&conn.worker, None, true);
     }
 
-    fn cancel_handle(&self, worker: &Self::Conn) -> Option<Self::CancelToken> {
-        Some(Arc::clone(worker.break_handle()))
+    fn cancel_handle(&self, conn: &Self::Conn) -> Option<Self::CancelToken> {
+        Some(Arc::clone(conn.worker.break_handle()))
     }
 
-    fn trigger_cancel(&self, token: &Self::CancelToken) {
+    fn trigger_cancel(&self, token: &Self::CancelToken) -> Result<(), Self::Error> {
         token.break_execution();
+        Ok(())
     }
 
     fn cancel_request(
@@ -554,7 +609,7 @@ impl BrokerDialect for OracleBrokerDialect {
         pool: &Arc<Self::Pool>,
         ctx: BrokerRequestContext,
     ) -> Result<(), Self::Error> {
-        pool.break_unpinned(ctx.lease_slot, ctx.lease_generation);
+        pool.break_unpinned(ctx.lease_slot, ctx.lease_generation, ctx.request_id);
         Ok(())
     }
 
@@ -644,4 +699,21 @@ pub fn _oracle(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<OracleOutBindVar>()?;
     cursor::register(m)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unpinned_break_matches;
+
+    #[test]
+    fn unpinned_break_matches_scopes_generation_zero_and_exact_request_id() {
+        assert!(unpinned_break_matches(0, 0, 5, 0, 0, 5));
+        assert!(!unpinned_break_matches(0, 1, 5, 0, 0, 5));
+        assert!(!unpinned_break_matches(0, 0, 6, 0, 0, 5));
+        assert!(unpinned_break_matches(1, 2, 9, 1, 2, 9));
+        assert!(unpinned_break_matches(1, 1, 9, 1, 2, 9));
+        assert!(!unpinned_break_matches(1, 0, 9, 1, 2, 9));
+        assert!(!unpinned_break_matches(2, 2, 9, 1, 2, 9));
+        assert!(!unpinned_break_matches(1, 2, 10, 1, 2, 9));
+    }
 }

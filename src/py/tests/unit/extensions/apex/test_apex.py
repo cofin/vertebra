@@ -1433,3 +1433,40 @@ async def test_apex_offline_sync_engine_delta_overlay_preserves_concurrent_etag_
     assert engine._etags.get("concurrent:row-99") == "etag-concurrent"
     assert engine._etags.get("orders_ig:row-1") == "hlc:20000:row-1"
     assert engine._item_watermarks.get("P1_STATUS") == 20_001
+
+
+async def test_apex_offline_sync_engine_preserves_same_key_concurrent_register_etag() -> None:
+    """sync_batch does not overwrite a newer register_etag written for the same resource key during await."""
+    row_entered = asyncio.Event()
+    row_release = asyncio.Event()
+
+    async def row_handler(_ctx: ApexSessionContext, _mut: ApexOfflineMutation) -> bool:
+        row_entered.set()
+        await row_release.wait()
+        return True
+
+    engine = ApexOfflineSyncEngine(row_handler=row_handler)
+    engine.register_etag("orders_ig:row-1", "etag-v1")
+    ctx = ApexSessionContext(app_id=100, page_id=1, session_id=1, app_user="ALICE")
+
+    sync_task = asyncio.create_task(
+        engine.sync_batch(
+            ctx,
+            [
+                ApexOfflineMutation(
+                    mutation_id="row-1",
+                    region_id="orders_ig",
+                    operation="row_upsert",
+                    hlc_timestamp=30_000,
+                    etag="etag-v1",
+                ),
+            ],
+        )
+    )
+    await asyncio.wait_for(row_entered.wait(), 2.0)
+    engine.register_etag("orders_ig:row-1", "etag-v2-concurrent")
+    row_release.set()
+
+    result = await asyncio.wait_for(sync_task, 2.0)
+    assert result.applied_ids == ("row-1",)
+    assert engine._etags.get("orders_ig:row-1") == "etag-v2-concurrent"

@@ -59,16 +59,16 @@ impl MultipartUploadSession {
     }
 
     async fn upload_parts_bounded(&mut self, parts: Vec<Bytes>) -> Result<(), ObjectStoreError> {
-        if parts.is_empty() {
+        let mut parts_iter = parts.into_iter();
+        let Some(first) = parts_iter.next() else {
             return Ok(());
-        }
+        };
         let upload = self.upload.as_mut().ok_or_else(|| {
             StorageError::InvalidInput("multipart upload session is already closed".to_string())
         })?;
-        if parts.len() == 1 {
-            let part = parts.into_iter().next().expect("checked len == 1");
-            let part_len = part.len();
-            if let Err(err) = upload.put_part(PutPayload::from(part)).await {
+        if parts_iter.len() == 0 {
+            let part_len = first.len();
+            if let Err(err) = upload.put_part(PutPayload::from(first)).await {
                 self.had_error = true;
                 return Err(err.into());
             }
@@ -78,30 +78,24 @@ impl MultipartUploadSession {
         async fn await_part(len: usize, fut: UploadPart) -> object_store::Result<usize> {
             fut.await.map(|()| len)
         }
-        let pending: Vec<_> = parts
-            .into_iter()
+        let mut stream = futures::stream::iter(std::iter::once(first).chain(parts_iter))
             .map(|part| {
                 let len = part.len();
                 await_part(len, upload.put_part(PutPayload::from(part)))
             })
-            .collect();
-        let mut stream = futures::stream::iter(pending).buffered(MULTIPART_UPLOAD_CONCURRENCY);
+            .buffered(MULTIPART_UPLOAD_CONCURRENCY);
         let mut first_err: Option<object_store::Error> = None;
         while let Some(outcome) = stream.next().await {
             match outcome {
-                Ok(part_len) => {
-                    if first_err.is_none() {
-                        self.flushed_part_sizes.push(part_len);
-                    }
-                }
+                Ok(part_len) => self.flushed_part_sizes.push(part_len),
                 Err(err) => {
                     self.had_error = true;
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
+                    first_err = Some(err);
+                    break;
                 }
             }
         }
+        drop(stream);
         if let Some(err) = first_err {
             return Err(err.into());
         }
@@ -1092,6 +1086,93 @@ mod tests {
         assert!(
             !engine.exists("aborted.bin").await.expect("exists check"),
             "aborted key should not exist"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_parts_bounded_stops_on_first_error() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Debug)]
+        struct CountingUpload {
+            fail_at: usize,
+            enqueued: Arc<AtomicUsize>,
+            polled: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl MultipartUpload for CountingUpload {
+            fn put_part(&mut self, _data: PutPayload) -> UploadPart {
+                let idx = self.enqueued.fetch_add(1, Ordering::SeqCst);
+                let polled = Arc::clone(&self.polled);
+                let fail_at = self.fail_at;
+                Box::pin(async move {
+                    polled.fetch_add(1, Ordering::SeqCst);
+                    if idx == fail_at {
+                        Err(object_store::Error::Generic {
+                            store: "test",
+                            source: format!("part {idx} failed").into(),
+                        })
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+
+            async fn complete(&mut self) -> object_store::Result<PutResult> {
+                Ok(PutResult {
+                    e_tag: None,
+                    version: None,
+                })
+            }
+
+            async fn abort(&mut self) -> object_store::Result<()> {
+                Ok(())
+            }
+        }
+
+        let enqueued = Arc::new(AtomicUsize::new(0));
+        let polled = Arc::new(AtomicUsize::new(0));
+        let mut session = MultipartUploadSession {
+            path: "fail.bin".to_string(),
+            upload: Some(Box::new(CountingUpload {
+                fail_at: 2,
+                enqueued: Arc::clone(&enqueued),
+                polled: Arc::clone(&polled),
+            })),
+            accumulator: None,
+            digests: DigestAccumulator::from_options(&PutConditionalOptions::default())
+                .expect("digests"),
+            total_bytes: 0,
+            flushed_part_sizes: Vec::new(),
+            content_type: None,
+            attributes: HashMap::new(),
+            local_metadata: None,
+            condition: None,
+            had_error: false,
+        };
+
+        let total_parts = 24;
+        let parts: Vec<Bytes> = (0..total_parts)
+            .map(|_| Bytes::from_static(b"part"))
+            .collect();
+        let err = session
+            .upload_parts_bounded(parts)
+            .await
+            .expect_err("part 2 must fail");
+        assert!(err.to_string().contains("part 2 failed"));
+        assert!(session.had_error);
+        assert_eq!(session.part_sizes_flushed(), &[4, 4]);
+        let max_started = 2 + MULTIPART_UPLOAD_CONCURRENCY;
+        assert!(
+            enqueued.load(Ordering::SeqCst) <= max_started,
+            "enqueued {} parts, expected <= {max_started}",
+            enqueued.load(Ordering::SeqCst)
+        );
+        assert!(
+            polled.load(Ordering::SeqCst) <= max_started,
+            "polled {} parts, expected <= {max_started}",
+            polled.load(Ordering::SeqCst)
         );
     }
 }

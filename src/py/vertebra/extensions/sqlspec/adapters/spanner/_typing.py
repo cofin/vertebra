@@ -401,9 +401,8 @@ class SpannerSyncSessionContext(_SpannerSessionContextBase):
             else:
                 begin_fn = getattr(self._connection, "begin", None)
                 if callable(begin_fn):
-                    if effective_lazy_begin:
-                        if callable_accepts_param(begin_fn, "lazy_begin", allow_var_keyword=True):
-                            begin_fn(lazy_begin=True)
+                    if effective_lazy_begin and callable_accepts_param(begin_fn, "lazy_begin", allow_var_keyword=True):
+                        begin_fn(lazy_begin=True)
                     else:
                         begin_fn()
                 in_tx_flag = True
@@ -561,9 +560,8 @@ class SpannerAsyncSessionContext(_SpannerSessionContextBase):
             else:
                 begin_fn: Any = getattr(self._connection, "begin", None)
                 if callable(begin_fn):
-                    if effective_lazy_begin:
-                        if callable_accepts_param(begin_fn, "lazy_begin", allow_var_keyword=True):
-                            await cast("Any", begin_fn)(lazy_begin=True)
+                    if effective_lazy_begin and callable_accepts_param(begin_fn, "lazy_begin", allow_var_keyword=True):
+                        await cast("Any", begin_fn)(lazy_begin=True)
                     else:
                         await cast("Any", begin_fn)()
                 in_tx_flag = True

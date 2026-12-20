@@ -11,6 +11,7 @@ import msgspec
 import pytest
 
 import vertebra.agent.live as live_pkg
+import vertebra.agent.live.gemini as gemini_mod
 from vertebra import Vertebra, WebSocketDisconnect
 from vertebra.agent.agents import Agent
 from vertebra.agent.confirmation import AsyncConfirmationGate, CacheConfirmationStore, ConfirmationTicket
@@ -1144,15 +1145,12 @@ async def test_live_session_resumption_update_and_go_away_graceful_close(
 
 def test_gemini_live_pcm_frames_bypass_json_decode(monkeypatch: pytest.MonkeyPatch) -> None:
     """Client and upstream PCM audio frames bypass decode_json while control frames still parse."""
-    import vertebra.agent.live.gemini as gemini_mod
-    from vertebra.utils.serializers import decode_json as real_decode
-
     decode_calls = 0
 
     def _spy_decode(data: Any) -> Any:
         nonlocal decode_calls
         decode_calls += 1
-        return real_decode(data)
+        return decode_json(data)
 
     monkeypatch.setattr(gemini_mod, "decode_json", _spy_decode)
 
@@ -1169,3 +1167,11 @@ def test_gemini_live_pcm_frames_bypass_json_decode(monkeypatch: pytest.MonkeyPat
     assert GeminiLiveBridge._is_client_setup_frame(setup_frame) is True
     assert GeminiLiveBridge._decode_upstream_frame(tool_frame) is not None
     assert decode_calls == 2
+
+    escaped_setup = r'{"\u0073etup": {}}'
+    assert GeminiLiveBridge._is_client_setup_frame(escaped_setup) is True
+    assert GeminiLiveBridge._is_client_setup_frame(escaped_setup.encode("utf-8")) is True
+
+    escaped_tool = r'{"\u0074oolCall": {"functionCalls": []}}'
+    assert GeminiLiveBridge._decode_upstream_frame(escaped_tool) == {"toolCall": {"functionCalls": []}}
+    assert GeminiLiveBridge._decode_upstream_frame(escaped_tool.encode("utf-8")) == {"toolCall": {"functionCalls": []}}

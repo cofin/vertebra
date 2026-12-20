@@ -3,7 +3,6 @@
 import asyncio
 import concurrent.futures
 import contextlib
-import importlib
 import sys
 import time
 import types
@@ -16,8 +15,12 @@ from typing import Any, Literal, cast
 import msgspec
 import pytest
 
+import vertebra.framework.queues.backends.mongodb as mongodb_queue_mod
 import vertebra.framework.queues.backends.mssql as mssql_queue_mod
 import vertebra.framework.queues.backends.mysql as mysql_queue_mod
+import vertebra.framework.queues.backends.oracle as oracle_queue_mod
+import vertebra.framework.queues.backends.postgres as postgres_queue_mod
+import vertebra.framework.queues.backends.spanner as spanner_queue_mod
 import vertebra.framework.queues.backends.sql as sql_queue_mod
 from tests._support.broker import (
     InMemoryAsyncNotificationSource,
@@ -1492,10 +1495,10 @@ async def test_sql_nosql_backends_preserve_caller_owned_stores_on_close(
 
 
 @pytest.mark.parametrize(
-    ("module_path", "backend_cls", "async_drv_name", "sync_drv_name", "native_module", "url"),
+    ("backend_mod", "backend_cls", "async_drv_name", "sync_drv_name", "native_module", "url"),
     [
         pytest.param(
-            "vertebra.framework.queues.backends.postgres",
+            postgres_queue_mod,
             PostgreSQLQueueBackend,
             "AsyncPostgreSQLDriver",
             "SyncPostgreSQLDriver",
@@ -1504,7 +1507,7 @@ async def test_sql_nosql_backends_preserve_caller_owned_stores_on_close(
             id="postgres",
         ),
         pytest.param(
-            "vertebra.framework.queues.backends.mysql",
+            mysql_queue_mod,
             MySQLQueueBackend,
             "AsyncMySQLDriver",
             "SyncMySQLDriver",
@@ -1513,7 +1516,7 @@ async def test_sql_nosql_backends_preserve_caller_owned_stores_on_close(
             id="mysql",
         ),
         pytest.param(
-            "vertebra.framework.queues.backends.mssql",
+            mssql_queue_mod,
             MSSQLQueueBackend,
             "AsyncMSSQLDriver",
             "SyncMSSQLDriver",
@@ -1522,7 +1525,7 @@ async def test_sql_nosql_backends_preserve_caller_owned_stores_on_close(
             id="mssql",
         ),
         pytest.param(
-            "vertebra.framework.queues.backends.oracle",
+            oracle_queue_mod,
             OracleQueueBackend,
             "AsyncOracleDriver",
             "SyncOracleDriver",
@@ -1531,7 +1534,7 @@ async def test_sql_nosql_backends_preserve_caller_owned_stores_on_close(
             id="oracle",
         ),
         pytest.param(
-            "vertebra.framework.queues.backends.spanner",
+            spanner_queue_mod,
             SpannerQueueBackend,
             "AsyncSpannerDriver",
             "SyncSpannerDriver",
@@ -1540,7 +1543,7 @@ async def test_sql_nosql_backends_preserve_caller_owned_stores_on_close(
             id="spanner",
         ),
         pytest.param(
-            "vertebra.framework.queues.backends.mongodb",
+            mongodb_queue_mod,
             MongoDBQueueBackend,
             "AsyncMongoDBDriver",
             "SyncMongoDBDriver",
@@ -1552,7 +1555,7 @@ async def test_sql_nosql_backends_preserve_caller_owned_stores_on_close(
 )
 async def test_remote_queue_backends_defer_sync_driver_and_close_owned_pools(
     monkeypatch: pytest.MonkeyPatch,
-    module_path: str,
+    backend_mod: types.ModuleType,
     backend_cls: type[Any],
     async_drv_name: str,
     sync_drv_name: str,
@@ -1560,7 +1563,6 @@ async def test_remote_queue_backends_defer_sync_driver_and_close_owned_pools(
     url: str,
 ) -> None:
     """Remote queue backends defer Sync*Driver creation until first sync access and close owned pools idempotently."""
-    backend_mod = importlib.import_module(module_path)
     monkeypatch.setitem(sys.modules, native_module, types.ModuleType(native_module))
     reset_dependency_cache(native_module)
 
@@ -1627,15 +1629,18 @@ async def test_embedded_queue_backends_concurrent_schema_ready_and_failure_recov
     """Concurrent enqueue() calls run ensure_schema() once and recover cleanly if the first attempt fails."""
     ensure_calls = 0
     fail_once = True
+    ensure_started = asyncio.Event()
+    ensure_release = asyncio.Event()
 
     class _SlowSchemaAsyncStore(StatefulAsyncQueueStore):
         async def ensure_schema(self) -> None:
             nonlocal ensure_calls, fail_once
             ensure_calls += 1
-            await asyncio.sleep(0.01)
             if fail_once:
                 fail_once = False
                 raise RuntimeError("transient ddl failure")
+            ensure_started.set()
+            await ensure_release.wait()
 
     store = _SlowSchemaAsyncStore()
     backend = backend_cls(store=cast("Any", store), auto_create_schema=True)
@@ -1645,7 +1650,10 @@ async def test_embedded_queue_backends_concurrent_schema_ready_and_failure_recov
     assert ensure_calls == 1
 
     envelopes = [TaskEnvelope(task_id=f"conc-{idx}", task_name="t.conc", lane="io") for idx in range(16)]
-    await asyncio.gather(*(backend.enqueue(env) for env in envelopes))
+    tasks = [asyncio.create_task(backend.enqueue(env)) for env in envelopes]
+    await asyncio.wait_for(ensure_started.wait(), timeout=2.0)
+    ensure_release.set()
+    await asyncio.gather(*tasks)
     assert ensure_calls == 2
 
     await backend.enqueue(TaskEnvelope(task_id="after-ready", task_name="t.after", lane="io"))

@@ -8,6 +8,7 @@ import os
 import sys
 import threading
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, cast
 
@@ -27,6 +28,7 @@ from vertebra.db import (
     SyncCloudSQLDialer,
     provide_driver,
 )
+from vertebra.db import registry as registry_mod
 from vertebra.db.adapters.bigquery import BigQueryConfig
 from vertebra.db.adapters.databricks import DatabricksConfig
 from vertebra.db.adapters.datafusion import DataFusionConfig, DataFusionEngine
@@ -46,6 +48,7 @@ from vertebra.db.adapters.sybase import SybaseConfig
 from vertebra.db.adapters.valkey import AsyncValkeyDriver, SyncValkeyDriver, ValkeyConfig
 from vertebra.db.registry import BROKER_NAME_ENV, SCHEME_REGISTRY, DatabaseRegistry
 from vertebra.extensions.broker import BrokerConfig, BrokerHost
+from vertebra.extensions.sqlspec.driver.config import _AdapterLifecycleMixin
 from vertebra.typing import reset_dependency_cache
 
 
@@ -814,8 +817,6 @@ def test_database_registry_concurrent_get_driver_and_get_dialer_no_deadlock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Concurrent get_driver and get_dialer calls enforce single lock order with zero AB-BA deadlock."""
-    from vertebra.db import registry as registry_mod
-
     reg = DatabaseRegistry()
     csql_cfg = CloudSQLConfig(instance_connection_name="proj:us-central1:inst-race")
     pg_cfg = PostgreSQLConfig(
@@ -838,8 +839,6 @@ def test_database_registry_concurrent_get_driver_and_get_dialer_no_deadlock(
 
     monkeypatch.setattr(registry_mod, "AsyncCloudSQLDialer", _TracingAsyncDialer)
     monkeypatch.setattr(registry_mod, "SyncCloudSQLDialer", _TracingSyncDialer)
-
-    from concurrent.futures import ThreadPoolExecutor
 
     def _call_get_driver() -> tuple[Any, Any]:
         barrier.wait()
@@ -901,7 +900,6 @@ def test_database_registry_default_broker_eperm_fallback(
     clean_env: pytest.MonkeyPatch,
 ) -> None:
     """PermissionError in named SHM open/create falls back cleanly to an in-process LeaseBroker."""
-    from vertebra.db import registry as registry_mod
 
     class _EpermLeaseBroker:
         @staticmethod
@@ -936,8 +934,6 @@ def test_database_registry_default_broker_eperm_fallback(
 
 def test_sqlspec_resolve_share_pool_memory_defaults() -> None:
     """In-memory SQLSpec connection targets default share_pool to False unless explicitly enabled."""
-    from vertebra.extensions.sqlspec.driver.config import _AdapterLifecycleMixin
-
     assert _AdapterLifecycleMixin._resolve_share_pool(None, {"database": ":memory:"}) is False
     assert _AdapterLifecycleMixin._resolve_share_pool(None, {"path": ":memory:"}) is False
     assert _AdapterLifecycleMixin._resolve_share_pool(None, {"database": "file::memory:"}) is False

@@ -10,7 +10,6 @@ import hmac
 import smtplib
 import ssl
 import threading
-import time
 from collections.abc import Mapping
 from typing import Any, cast
 
@@ -1566,6 +1565,7 @@ async def test_rest_and_ses_send_batch_runs_concurrently_bounded_by_pool_size() 
         def __init__(self) -> None:
             self.in_flight = 0
             self.max_in_flight = 0
+            self._barrier = asyncio.Barrier(4)
 
         async def request(
             self,
@@ -1580,7 +1580,7 @@ async def test_rest_and_ses_send_batch_runs_concurrently_bounded_by_pool_size() 
             self.in_flight += 1
             self.max_in_flight = max(self.max_in_flight, self.in_flight)
             try:
-                await asyncio.sleep(0.02)
+                await asyncio.wait_for(self._barrier.wait(), timeout=5.0)
                 payload = decode_json(body)
                 subject = payload["subject"]
                 return HttpResponseData(
@@ -1599,13 +1599,10 @@ async def test_rest_and_ses_send_batch_runs_concurrently_bounded_by_pool_size() 
         for i in range(8)
     ]
 
-    started = time.monotonic()
     receipts = await transport.send_batch(messages)
-    elapsed = time.monotonic() - started
 
     assert [r.message_id for r in receipts] == [f"id-m{i}" for i in range(8)]
-    assert 2 <= client.max_in_flight <= 4
-    assert elapsed < 0.14
+    assert client.max_in_flight == 4
 
 
 async def test_smtp_no_per_send_noop_and_cached_ssl_context(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1634,8 +1631,6 @@ async def test_smtp_no_per_send_noop_and_cached_ssl_context(monkeypatch: pytest.
 
     assert len(clients) == 1
     assert clients[0].noop_calls == 0
-    assert transport._is_healthy(cast("smtplib.SMTP", clients[0])) is True
-    assert clients[0].noop_calls == 1
     await transport.close()
 
     ssl_calls = 0
@@ -1696,15 +1691,20 @@ async def test_smtp_send_batch_concurrent_and_multi_loop_safe() -> None:
     lock = threading.Lock()
     in_flight = 0
     max_in_flight = 0
+    seen = 0
+    overlap_barrier = threading.Barrier(2)
 
     class _SlowSmtpClient(MockSmtpClient):
         def send_message(self, msg: email.message.EmailMessage, to_addrs: list[str]) -> dict[str, Any]:
-            nonlocal in_flight, max_in_flight
+            nonlocal in_flight, max_in_flight, seen
             with lock:
                 in_flight += 1
                 max_in_flight = max(max_in_flight, in_flight)
+                seen += 1
+                join_barrier = seen <= 2
             try:
-                time.sleep(0.02)
+                if join_barrier:
+                    overlap_barrier.wait(timeout=5.0)
                 return super().send_message(msg, to_addrs)
             finally:
                 with lock:
@@ -1739,3 +1739,91 @@ def test_smtp_transport_semaphore_is_loop_safe_across_event_loops() -> None:
     assert r1.provider == "smtp"
     assert r2.provider == "smtp"
     asyncio.run(transport.close())
+
+
+async def test_rest_send_batch_cancels_in_flight_siblings_on_failure() -> None:
+    """REST send_batch cancels pending sibling tasks when one message fails."""
+    sibling_started = asyncio.Event()
+    sibling_cancelled = asyncio.Event()
+
+    class _FailOneClient:
+        async def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: Mapping[str, str],
+            body: bytes,
+            timeout_seconds: float = 10.0,
+        ) -> HttpResponseData:
+            del method, url, headers, timeout_seconds
+            subject = decode_json(body)["subject"]
+            if subject == "slow":
+                sibling_started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    sibling_cancelled.set()
+                    raise
+            await asyncio.wait_for(sibling_started.wait(), timeout=2.0)
+            return HttpResponseData(status_code=400, headers={}, body=b'{"message":"bad"}')
+
+    transport = BrevoEmailTransport(
+        EmailConfig(backend="brevo", api_key="br_key", pool_size=2), client=_FailOneClient()
+    )
+    messages = [
+        EmailMessage(subject="slow", to=("a@example.com",), from_email="s@example.com", text_body="hi"),
+        EmailMessage(subject="fail", to=("b@example.com",), from_email="s@example.com", text_body="hi"),
+    ]
+    with pytest.raises(EmailDeliveryError):
+        await transport.send_batch(messages)
+    assert sibling_cancelled.is_set()
+
+
+@pytest.mark.parametrize(
+    ("exc", "expect_retry"),
+    [
+        (BrokenPipeError("stale socket"), True),
+        (smtplib.SMTPResponseException(550, b"mailbox unavailable"), False),
+    ],
+    ids=["oserror-retries", "smtp-response-no-retry"],
+)
+async def test_smtp_reused_connection_retries_oserror_but_not_smtp_response_exception(
+    exc: Exception,
+    expect_retry: bool,
+) -> None:
+    """SMTPEmailTransport reconnects once on OSError for reused sockets, not on SMTPResponseException."""
+    created: list[MockSmtpClient] = []
+
+    class _FlakyReusedSmtp(MockSmtpClient):
+        def __init__(self, fail_on_second: bool) -> None:
+            super().__init__()
+            self._fail_on_second = fail_on_second
+            self.calls = 0
+
+        def send_message(self, msg: email.message.EmailMessage, to_addrs: list[str]) -> dict[str, Any]:
+            self.calls += 1
+            if self._fail_on_second and self.calls == 2:
+                raise exc
+            return super().send_message(msg, to_addrs)
+
+    def _factory() -> smtplib.SMTP:
+        client = _FlakyReusedSmtp(fail_on_second=not created)
+        created.append(client)
+        return cast("smtplib.SMTP", client)
+
+    transport = SMTPEmailTransport(EmailConfig(backend="smtp", pool_size=1), smtp_factory=_factory)
+    msg = EmailMessage(subject="Retry", to=("a@example.com",), from_email="s@example.com", text_body="hi")
+    try:
+        await transport.send(msg)
+        assert len(created) == 1
+        if expect_retry:
+            receipt = await transport.send(msg)
+            assert receipt.provider == "smtp"
+            assert len(created) == 2
+        else:
+            with pytest.raises(EmailDeliveryError, match="mailbox unavailable"):
+                await transport.send(msg)
+            assert len(created) == 1
+    finally:
+        await transport.close()

@@ -273,9 +273,15 @@ async def test_duckdb_driver_401_and_403_invalidates_gcs_bearer_secret_providers
         def execute(self, sql: str, params: Any = None) -> int:
             return int(self._inner.execute(sql, params))
 
-        def fetch_rows(self, sql: str, params: Any = None) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        def fetch_rows(
+            self, sql: str, params: Any = None, *, list_names: bool = False
+        ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
             self._maybe_raise_fault()
-            result: tuple[list[tuple[Any, ...]], tuple[str, ...]] = self._inner.fetch_rows(sql, params)
+            result: tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]] = (
+                self._inner.fetch_rows(sql, params, list_names=True)
+                if list_names
+                else self._inner.fetch_rows(sql, params)
+            )
             return result
 
         def fetch_dicts(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
@@ -333,9 +339,15 @@ async def test_duckdb_driver_401_and_403_invalidates_gcs_bearer_secret_providers
         async def execute(self, sql: str, params: Any = None) -> int:
             return int(await self._inner.execute(sql, params))
 
-        async def fetch_rows(self, sql: str, params: Any = None) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        async def fetch_rows(
+            self, sql: str, params: Any = None, *, list_names: bool = False
+        ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
             self._maybe_raise_fault()
-            result: tuple[list[tuple[Any, ...]], tuple[str, ...]] = await self._inner.fetch_rows(sql, params)
+            result: tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]] = (
+                await self._inner.fetch_rows(sql, params, list_names=True)
+                if list_names
+                else await self._inner.fetch_rows(sql, params)
+            )
             return result
 
         async def fetch_dicts(self, sql: str, params: Any = None) -> list[dict[str, Any]]:

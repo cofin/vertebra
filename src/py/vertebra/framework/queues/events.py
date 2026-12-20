@@ -4,7 +4,6 @@ import asyncio
 import collections
 import contextlib
 import contextvars
-import inspect
 import logging
 import threading
 import time
@@ -18,7 +17,7 @@ from vertebra.framework.queues.base import JobCancelledError, TaskLane
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator
+    from collections.abc import AsyncIterator, Callable, Generator
 
 __all__ = (
     "QueueEvent",
@@ -313,7 +312,7 @@ class QueueEventLog:
             self._pending_persist.clear()
         flushed = 0
         max_seq = 0
-        for task_id, event_type, persisted_payload, event_id, created_at_ms in batch:
+        for idx, (task_id, event_type, persisted_payload, event_id, created_at_ms) in enumerate(batch):
             try:
                 persisted = await append_fn(
                     task_id,
@@ -332,6 +331,12 @@ class QueueEventLog:
                     event_type,
                     task_id,
                 )
+            except BaseException:
+                with self._lock:
+                    self._pending_persist.extendleft(reversed(batch[idx:]))
+                    if max_seq > 0:
+                        self._sequence = max(self._sequence, max_seq)
+                raise
         if max_seq > 0:
             with self._lock:
                 self._sequence = max(self._sequence, max_seq)
@@ -443,11 +448,6 @@ class QueueEventLog:
 
         if self._persist_events:
             append_sync_fn: Callable[..., Any] | None = getattr(self._backend, "append_event_sync", None)
-            if not callable(append_sync_fn):
-                sync_store = getattr(self._backend, "sync_store", None)
-                candidate = getattr(sync_store, "append_event", None) if sync_store is not None else None
-                if callable(candidate) and not inspect.iscoroutinefunction(candidate):
-                    append_sync_fn = candidate
             if callable(append_sync_fn):
                 persisted_payload = {
                     "task_name": task_name,
@@ -586,8 +586,18 @@ class QueueEventLog:
             with self._lock:
                 self._subscribers.discard(entry)
 
+    async def aclose(self) -> None:
+        """Flush buffered persisted events and signal all active subscribers to terminate."""
+        try:
+            await self.flush()
+        finally:
+            self.close()
+
     def close(self) -> None:
-        """Signal all active event stream subscribers to terminate cleanly."""
+        """Signal all active event stream subscribers to terminate cleanly.
+
+        Call ``aclose()`` during async shutdown to flush buffered persisted events first.
+        """
         with self._lock:
             subscribers = tuple(self._subscribers)
             self._subscribers.clear()
@@ -622,7 +632,7 @@ def require_current_task_context() -> TaskExecutionContext:
 
 
 @contextlib.contextmanager
-def bind_task_context(context: TaskExecutionContext) -> "Iterator[TaskExecutionContext]":
+def bind_task_context(context: TaskExecutionContext) -> "Generator[TaskExecutionContext]":
     """Bind ``context`` as the active ``TaskExecutionContext`` for the duration of the block."""
     token = _CURRENT_TASK_CONTEXT.set(context)
     try:

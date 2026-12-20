@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import threading
 import warnings
 from pathlib import Path
 from typing import Any, cast
@@ -1024,8 +1025,6 @@ def test_broker_pool_rejects_non_conforming_broker_without_quarantine() -> None:
 
 def test_sync_broker_pool_idle_do_get_acquires_lease_lock_once(tmp_path: Path) -> None:
     """Verify SyncBrokerPool._do_get acquires _lease_lock only once on the hot idle-hit path."""
-    import threading
-
     transport = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=50))
     url = f"sqlite+vtb:///{tmp_path / 'single_lock.db'}"
     pool = SyncBrokerPool(broker=transport, url=url, pool_size=2, max_overflow=0)

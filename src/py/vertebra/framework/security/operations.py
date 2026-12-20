@@ -238,7 +238,17 @@ class FixedWindowOperationRateLimiter:
         key_prefix: str = "vertebra:op_rate_limit",
         clock: Callable[[], datetime] | None = None,
     ) -> None:
-        """Initialize a fixed-window operation limiter over ``store`` (defaulting to ``MemoryStore``)."""
+        """Initialize a fixed-window operation limiter over ``store`` (defaulting to ``MemoryStore``).
+
+        Args:
+            store: Async key-value store; creates a dedicated ``MemoryStore`` when omitted.
+            policies: Mapping of operation names to ``RateLimitPolicy`` budgets.
+            key_prefix: Keyspace prefix for fixed-window counter entries.
+            clock: Callable returning timezone-aware UTC ``datetime``.
+
+        Raises:
+            ImproperConfigurationError: When configuration arguments fail validation.
+        """
         if not _is_strict_text(key_prefix):
             msg = "FixedWindowOperationRateLimiter.key_prefix must be non-empty without control characters"
             raise ImproperConfigurationError(msg)
@@ -262,7 +272,17 @@ class FixedWindowOperationRateLimiter:
         return self._policies
 
     async def acquire(self, request: RateLimitAttempt) -> RateLimitDecision:
-        """Charge both client and subject buckets independently under per-bucket locks."""
+        """Charge both client and subject buckets independently for ``request.operation``.
+
+        Args:
+            request: Operation name, optional client key and subject digest, and cost.
+
+        Returns:
+            ``RateLimitDecision(allowed=True)`` when within budget, or denied with the longest ``retry_after``.
+
+        Raises:
+            RuntimeError: When a stored counter cannot be parsed as an integer.
+        """
         policy = self._policies.get(request.operation)
         if policy is None:
             return RateLimitDecision(allowed=True)

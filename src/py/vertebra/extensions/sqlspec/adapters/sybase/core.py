@@ -35,11 +35,11 @@ from vertebra.db.adapters.sybase.config import SybaseConfig
 from vertebra.db.adapters.sybase.core import SybaseCore
 from vertebra.extensions.sqlspec.driver._helpers import (
     URL_ALIAS_KEYS,
-    build_adapter_statement_config,
     ensure_utc,
     escape_sql_literal,
     extract_url_alias,
 )
+from vertebra.extensions.sqlspec.statement import build_cached_statement_config
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -133,7 +133,7 @@ def build_statement_config(
     json_deserializer: Callable[[str], Any] | None = None,
 ) -> StatementConfig:
     """Build a ``sybase`` statement configuration with optional JSON codecs."""
-    return build_adapter_statement_config(
+    return build_cached_statement_config(
         "sybase",
         driver_profile,
         json_serializer=json_serializer,

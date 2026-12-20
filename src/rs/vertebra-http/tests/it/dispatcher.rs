@@ -183,22 +183,24 @@ async fn test_shm_complete_many_unblocks_multiple_waiters() {
         }
     }
 
-    dispatcher.complete_many(
-        correlation_ids
-            .into_iter()
-            .map(|id| {
-                (
-                    id,
-                    PendingResponse {
-                        status: 200,
-                        headers_mp: bytes::Bytes::new(),
-                        body: bytes::Bytes::from_static(b"ok"),
-                        stream_rx: None,
-                    },
-                )
-            })
-            .collect(),
-    );
+    let mut completions: Vec<(u64, PendingResponse)> = correlation_ids
+        .into_iter()
+        .map(|id| {
+            (
+                id,
+                PendingResponse {
+                    status: 200,
+                    headers_mp: bytes::Bytes::new(),
+                    body: bytes::Bytes::from_static(b"ok"),
+                    stream_rx: None,
+                },
+            )
+        })
+        .collect();
+    let cap_before = completions.capacity();
+    dispatcher.complete_many(&mut completions);
+    assert!(completions.is_empty());
+    assert_eq!(completions.capacity(), cap_before);
 
     for rx in receivers {
         let resp = tokio::time::timeout(Duration::from_millis(100), rx)

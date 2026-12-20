@@ -446,7 +446,8 @@ impl ShmWebTransportSession {
 impl Drop for ShmWebTransportSession {
     fn drop(&mut self) {
         self.mark_closed_locally(false);
-        lock_unpoison(&SHM_WT_SESSIONS).remove(&self.wt_conn_id);
+        // `SHM_WT_SESSIONS` stores strong `Arc`s, so reaching `Drop` guarantees this
+        // session is already absent and any entry for `wt_conn_id` is a newer session.
         if !self.close_sent.swap(true, Ordering::AcqRel) {
             let open_request_id = self.open_request_id;
             let record = encode_wt_out_close(0, "");
@@ -545,7 +546,7 @@ impl WebTransportSessionOps for ShmWebTransportSession {
     ) -> WebTransportFuture<Result<(), WebTransportBridgeError>> {
         Box::pin(async move {
             self.mark_closed_locally(false);
-            lock_unpoison(&SHM_WT_SESSIONS).remove(&self.wt_conn_id);
+            remove_shm_session_if_same(&self);
             if !self.close_sent.swap(true, Ordering::AcqRel) {
                 let record = encode_wt_out_close(error_code, &reason);
                 let _ = send_wt_out_record(self.open_request_id, record, true).await;
@@ -573,6 +574,21 @@ fn get_shm_session(wt_conn_id: u64) -> Option<Arc<ShmWebTransportSession>> {
     lock_unpoison(&SHM_WT_SESSIONS).get(&wt_conn_id).cloned()
 }
 
+fn remove_shm_session_if_same(session: &Arc<ShmWebTransportSession>) {
+    let removed = {
+        let mut map = lock_unpoison(&SHM_WT_SESSIONS);
+        if map
+            .get(&session.wt_conn_id)
+            .is_some_and(|cur| Arc::ptr_eq(cur, session))
+        {
+            map.remove(&session.wt_conn_id)
+        } else {
+            None
+        }
+    };
+    drop(removed);
+}
+
 #[inline]
 fn submit_wt_status(py: Python<'_>, request_id: u64, status: u16) -> PyResult<()> {
     ResponseSubmitter::submit_raw_inner(py, request_id, status, b"", b"")
@@ -584,14 +600,15 @@ fn with_session_stream(
     stream_id: u64,
     f: impl FnOnce(&InboundBuffer),
 ) -> bool {
-    if let Some(stream) = lock_unpoison(&session.streams).get(&stream_id).cloned() {
+    let bi_stream = lock_unpoison(&session.streams).get(&stream_id).cloned();
+    if let Some(stream) = bi_stream {
         f(&stream.inner);
         return true;
     }
-    if let Some(stream) = lock_unpoison(&session.recv_streams)
+    let recv_stream = lock_unpoison(&session.recv_streams)
         .get(&stream_id)
-        .cloned()
-    {
+        .cloned();
+    if let Some(stream) = recv_stream {
         f(&stream.inner);
         return true;
     }
@@ -631,7 +648,8 @@ pub(crate) fn handle_webtransport_request(
                 .collect();
             let session =
                 ShmWebTransportSession::new(wt_conn_id, request_id, session_id, path, headers);
-            lock_unpoison(&SHM_WT_SESSIONS).insert(wt_conn_id, Arc::clone(&session));
+            let prev = lock_unpoison(&SHM_WT_SESSIONS).insert(wt_conn_id, Arc::clone(&session));
+            drop(prev);
             if let Err(err) = ResponseSubmitter::submit_stream_frame_inner(
                 py,
                 request_id,
@@ -640,7 +658,7 @@ pub(crate) fn handle_webtransport_request(
                 b"",
                 b"",
             ) {
-                lock_unpoison(&SHM_WT_SESSIONS).remove(&wt_conn_id);
+                remove_shm_session_if_same(&session);
                 return Err(err);
             }
             sink(session as WebTransportSessionHandle);
@@ -721,7 +739,8 @@ pub(crate) fn handle_webtransport_request(
             let Some(session) = get_shm_session(wt_conn_id) else {
                 return submit_wt_status(py, request_id, 410);
             };
-            if let Some(tx) = lock_unpoison(&session.pending_open_bi).remove(&req_seq_id) {
+            let pending_tx = lock_unpoison(&session.pending_open_bi).remove(&req_seq_id);
+            if let Some(tx) = pending_tx {
                 let res = if ok {
                     let stream = Arc::new(ShmWebTransportStream {
                         inner: InboundBuffer::new(
@@ -752,7 +771,8 @@ pub(crate) fn handle_webtransport_request(
             let Some(session) = get_shm_session(wt_conn_id) else {
                 return submit_wt_status(py, request_id, 410);
             };
-            if let Some(tx) = lock_unpoison(&session.pending_open_uni).remove(&req_seq_id) {
+            let pending_tx = lock_unpoison(&session.pending_open_uni).remove(&req_seq_id);
+            if let Some(tx) = pending_tx {
                 let res = if ok {
                     let stream = Arc::new(ShmWebTransportSendStream {
                         inner: InboundBuffer::new(
@@ -785,7 +805,8 @@ pub(crate) fn handle_webtransport_request(
             submit_wt_status(py, request_id, 204)
         }
         Some(WtInboundOp::Close { wt_conn_id, .. }) => {
-            if let Some(session) = lock_unpoison(&SHM_WT_SESSIONS).remove(&wt_conn_id) {
+            let session = lock_unpoison(&SHM_WT_SESSIONS).remove(&wt_conn_id);
+            if let Some(session) = session {
                 session.mark_closed_locally(true);
             }
             submit_wt_status(py, request_id, 204)
@@ -797,5 +818,64 @@ pub(crate) fn handle_webtransport_request(
             b"",
             b"malformed webtransport op",
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_session(wt_conn_id: u64, session_id: u64) -> Arc<ShmWebTransportSession> {
+        let session = ShmWebTransportSession::new(
+            wt_conn_id,
+            session_id,
+            session_id,
+            "/wt".to_string(),
+            Vec::new(),
+        );
+        // Avoid touching process-global transport state when closing or dropping in unit tests.
+        session.close_sent.store(true, Ordering::Release);
+        session
+    }
+
+    #[tokio::test]
+    async fn superseded_session_drop_close_and_rollback_keep_newer_entry() {
+        let wt_conn_id = 0x7fff_5754_0000_0001;
+        let first = make_session(wt_conn_id, 1);
+        let weak_first = Arc::downgrade(&first);
+        let _ = lock_unpoison(&SHM_WT_SESSIONS).insert(wt_conn_id, first);
+
+        let second = make_session(wt_conn_id, 2);
+        let prev = lock_unpoison(&SHM_WT_SESSIONS).insert(wt_conn_id, Arc::clone(&second));
+        drop(prev);
+        assert!(weak_first.upgrade().is_none());
+        assert!(
+            get_shm_session(wt_conn_id).is_some_and(|cur| Arc::ptr_eq(&cur, &second)),
+            "dropping superseded session must not evict replacement"
+        );
+
+        let third = make_session(wt_conn_id, 3);
+        let prev = lock_unpoison(&SHM_WT_SESSIONS).insert(wt_conn_id, Arc::clone(&third));
+        drop(prev);
+
+        remove_shm_session_if_same(&second);
+        assert!(
+            get_shm_session(wt_conn_id).is_some_and(|cur| Arc::ptr_eq(&cur, &third)),
+            "error rollback of superseded session must not evict replacement"
+        );
+
+        second.close(0, "superseded".to_string()).await.unwrap();
+        assert!(
+            get_shm_session(wt_conn_id).is_some_and(|cur| Arc::ptr_eq(&cur, &third)),
+            "closing superseded session must not evict replacement"
+        );
+
+        third.close(0, "done".to_string()).await.unwrap();
+        assert!(get_shm_session(wt_conn_id).is_none());
+
+        let fourth = make_session(wt_conn_id, 4);
+        let _ = lock_unpoison(&SHM_WT_SESSIONS).insert(wt_conn_id, Arc::clone(&fourth));
+        remove_shm_session_if_same(&fourth);
+        assert!(get_shm_session(wt_conn_id).is_none());
     }
 }

@@ -481,11 +481,15 @@ class SecurityContext(msgspec.Struct, frozen=True, kw_only=True, weakref=True):
     @property
     def effective_authorization(self) -> AuthorizationSnapshot:
         """Effective ``AuthorizationSnapshot`` synthesized from ``principal`` when absent and narrowed by restrictions."""
+        if not self.restrictions:
+            if self.authorization is not None:
+                return self.authorization
+            if self.principal is None or not self.principal.is_authenticated:
+                return _EMPTY_AUTHORIZATION
         obj_id = id(self)
-        with _AUTHZ_CACHE_LOCK:
-            cached = _AUTHZ_CACHE.get(obj_id)
-        if cached is not None:
-            return cached
+        entry = _AUTHZ_CACHE.get(obj_id)
+        if entry is not None and entry[0]() is self:
+            return entry[1]
         if self.authorization is not None:
             base = self.authorization
         elif self.principal is not None and self.principal.is_authenticated:
@@ -497,14 +501,14 @@ class SecurityContext(msgspec.Struct, frozen=True, kw_only=True, weakref=True):
                 tenant_ids=tenant_ids,
             )
         else:
-            base = AuthorizationSnapshot()
+            base = _EMPTY_AUTHORIZATION
         resolved = resolve_authorization(base, self.restrictions) if self.restrictions else base
+        ref = _make_authz_cache_ref(self, obj_id)
         with _AUTHZ_CACHE_LOCK:
             existing = _AUTHZ_CACHE.get(obj_id)
-            if existing is not None:
-                return existing
-            _AUTHZ_CACHE[obj_id] = resolved
-            weakref.finalize(self, _evict_authz_cache, obj_id)
+            if existing is not None and existing[0]() is self:
+                return existing[1]
+            _AUTHZ_CACHE[obj_id] = (ref, resolved)
         return resolved
 
     def enforce(self, *guards: "Callable[[SecurityContext], bool] | Guard | AuthorizationPredicate") -> Principal[Any]:
@@ -964,13 +968,18 @@ class _CombinatorPredicate(AuthorizationPredicate):
         )
 
 
-_AUTHZ_CACHE: dict[int, AuthorizationSnapshot] = {}
-_AUTHZ_CACHE_LOCK = threading.Lock()
+_AUTHZ_CACHE: dict[int, tuple[weakref.ref[SecurityContext], AuthorizationSnapshot]] = {}
+_AUTHZ_CACHE_LOCK = threading.RLock()
 
 
-def _evict_authz_cache(obj_id: int) -> None:
-    with _AUTHZ_CACHE_LOCK:
-        _AUTHZ_CACHE.pop(obj_id, None)
+def _make_authz_cache_ref(ctx: SecurityContext, obj_id: int) -> weakref.ref[SecurityContext]:
+    def _evict(dead_ref: weakref.ref[SecurityContext]) -> None:
+        with _AUTHZ_CACHE_LOCK:
+            current = _AUTHZ_CACHE.get(obj_id)
+            if current is not None and current[0] is dead_ref:
+                del _AUTHZ_CACHE[obj_id]
+
+    return weakref.ref(ctx, _evict)
 
 
 def _normalize_frozenset_fields(obj: Any, field_names: tuple[str, ...], *, allow_none: bool = False) -> None:
@@ -1166,3 +1175,6 @@ def _match_path_segments(segments: Sequence[Any], raw_path: str) -> dict[str, st
     if seg_index != len(path_parts):
         return None
     return params
+
+
+_EMPTY_AUTHORIZATION = AuthorizationSnapshot()

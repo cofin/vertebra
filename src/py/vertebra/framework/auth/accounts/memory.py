@@ -456,20 +456,6 @@ class MemoryAccountStore:
             await self._tokens.issue_verification_token(issue, notification=notification, event=event, now=occurred_at)
         return RegistrationOutcome(RegistrationStatus.CREATED, account=account)
 
-    def _insert_account_locked(
-        self,
-        account: LocalAccountState[Any],
-        *,
-        password_hash: str,
-        created_at: datetime,
-    ) -> None:
-        self._accounts_by_id[account.account_id] = account
-        self._id_by_identifier[account.normalized_identifier] = account.account_id
-        self._passwords[account.account_id] = password_hash
-        self._methods[account.account_id] = {
-            "password": LoginMethod(method_id="password", kind="password", created_at=created_at)
-        }
-
     async def issue_verification_token(
         self,
         issue: TokenIssue,
@@ -612,3 +598,17 @@ class MemoryAccountStore:
             del methods[method_id]
             self._events.append(event)
             return RevokeLoginMethodOutcome(RevokeLoginMethodStatus.REVOKED)
+
+    def _insert_account_locked(
+        self,
+        account: LocalAccountState[Any],
+        *,
+        password_hash: str,
+        created_at: datetime,
+    ) -> None:
+        self._accounts_by_id[account.account_id] = account
+        self._id_by_identifier[account.normalized_identifier] = account.account_id
+        self._passwords[account.account_id] = password_hash
+        self._methods[account.account_id] = {
+            "password": LoginMethod(method_id="password", kind="password", created_at=created_at)
+        }

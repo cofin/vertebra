@@ -161,9 +161,18 @@ class DependencyDefaults:
         clean_prefix = self.prefix.rstrip("_") if self.prefix else ""
         prefix_clean = f"{clean_prefix}_" if clean_prefix else ""
         cls = type(self)
-        local_args = locals()
+        explicit_keys: dict[str, str | None] = {
+            "filters_key": filters_key,
+            "created_filter_key": created_filter_key,
+            "id_filter_key": id_filter_key,
+            "limit_offset_filter_key": limit_offset_filter_key,
+            "updated_filter_key": updated_filter_key,
+            "order_by_filter_key": order_by_filter_key,
+            "search_filter_key": search_filter_key,
+            "cursor_filter_key": cursor_filter_key,
+        }
         for attr, kwarg in _DEP_KEY_ATTRS:
-            explicit_key = local_args[kwarg]
+            explicit_key = explicit_keys[kwarg]
             if explicit_key is not None or prefix_clean:
                 base = explicit_key if explicit_key is not None else cast("str", getattr(cls, attr))
                 object.__setattr__(self, attr, f"{prefix_clean}{base}" if prefix_clean else base)

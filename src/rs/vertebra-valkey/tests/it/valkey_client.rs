@@ -531,7 +531,7 @@ async fn live_resp3_handshake_tracking_lua_hash_ttl_and_pipelines() {
         .unwrap();
     assert_eq!(txn_res[1].1.as_bytes(), Some(b"bar".as_slice()));
 
-    // Verify HELLO 3 + CLIENT CAPA redirect + CLIENT TRACKING ON PREFIX app: BCAST were sent.
+    // Verify HELLO 3 + CLIENT CAPA redirect + CLIENT TRACKING ON PREFIX app: BCAST NOLOOP were sent.
     let recorded = seen_cmds.lock().clone();
     assert!(
         recorded
@@ -544,11 +544,10 @@ async fn live_resp3_handshake_tracking_lua_hash_ttl_and_pipelines() {
             .iter()
             .any(|c| c == &["CLIENT", "CAPA", "redirect"])
     );
-    assert!(
-        recorded
-            .iter()
-            .any(|c| c == &["CLIENT", "TRACKING", "ON", "PREFIX", "app:", "BCAST"])
-    );
+    assert!(recorded.iter().any(|c| c
+        == &[
+            "CLIENT", "TRACKING", "ON", "PREFIX", "app:", "BCAST", "NOLOOP"
+        ]));
     assert!(
         recorded
             .iter()

@@ -516,3 +516,59 @@ def test_sql_large_batch_get_many_and_delete_many_chunks_over_parameter_limit() 
         assert store.stats().size == 0
     finally:
         store.close()
+
+
+def test_sql_sync_incr_existing_semantics_and_ttl() -> None:
+    """Sync SQL incr_existing leaves missing/expired keys absent, validates ints, and preserves TTL."""
+    now = [1000.0]
+    store = SyncCacheStore("sqlite:///:memory:", _clock=lambda: now[0])
+    try:
+        assert store.incr_existing("missing", 1) is None
+        assert store.incr_existing("missing", 0) is None
+        assert store.get("missing") is None
+
+        store.set("n", b"10", ttl=20.0)
+        now[0] = 1005.0
+        assert store.incr_existing("n", 0) == 10
+        assert store.incr_existing("n", 5) == 15
+        assert store.incr_existing("n", -20) == -5
+        assert store.get("n") == b"-5"
+
+        now[0] = 1020.0
+        assert store.incr_existing("n", 1) is None
+        assert store.get("n") is None
+
+        store.set("bad", b"not-an-int")
+        with pytest.raises(ValueError, match="not a valid|invalid literal|integer"):
+            store.incr_existing("bad", 0)
+        with pytest.raises(ValueError, match="not a valid|invalid literal|integer"):
+            store.incr_existing("bad", 1)
+    finally:
+        store.close()
+
+
+async def test_sql_async_incr_existing_semantics_and_ttl(tmp_path: "Path") -> None:
+    """Async SQL incr_existing leaves missing/expired keys absent, validates ints, and preserves TTL."""
+    now = [1000.0]
+    store = AsyncCacheStore(_sqlite_url("file", tmp_path), _clock=lambda: now[0])
+    try:
+        assert await store.incr_existing("missing", 1) is None
+        assert await store.incr_existing("missing", 0) is None
+        assert await store.get("missing") is None
+
+        await store.set("n", b"10", ttl=20.0)
+        now[0] = 1005.0
+        assert await store.incr_existing("n", 0) == 10
+        assert await store.incr_existing("n", 5) == 15
+        assert await store.incr_existing("n", -20) == -5
+        assert await store.get("n") == b"-5"
+
+        now[0] = 1020.0
+        assert await store.incr_existing("n", 1) is None
+        assert await store.get("n") is None
+
+        await store.set("bad", b"abc")
+        with pytest.raises(ValueError, match="not a valid|invalid literal|integer"):
+            await store.incr_existing("bad", 1)
+    finally:
+        await store.aclose()

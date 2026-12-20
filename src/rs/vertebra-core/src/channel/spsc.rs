@@ -932,9 +932,8 @@ impl SpscRing {
     /// exceeding [`Self::payload_capacity`]. Any slots validated prior to the corrupted slot are
     /// committed to `read_head`; `read_head` does not advance past the corrupted slot.
     pub fn try_recv_batch(&self, max: usize) -> Result<Vec<(Vec<u8>, u32)>, ChannelError> {
-        let mut results = Vec::with_capacity(max.min(self.layout.slots));
-        if self.slot_borrowed.load(Ordering::Acquire) {
-            return Ok(results);
+        if max == 0 || self.slot_borrowed.load(Ordering::Acquire) {
+            return Ok(Vec::new());
         }
 
         // PERF: Relaxed loads for availability check
@@ -942,8 +941,11 @@ impl SpscRing {
         let tail = self.write_head().load(Ordering::Relaxed);
 
         if head == tail {
-            return Ok(results); // Empty - fast return
+            return Ok(Vec::new()); // Empty - fast return
         }
+
+        let available = (tail.wrapping_sub(head) & self.mask) as usize;
+        let mut results = Vec::with_capacity(max.min(available));
 
         // CRITICAL: Acquire fence before reading any slot data
         std::sync::atomic::fence(Ordering::Acquire);

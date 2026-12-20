@@ -213,51 +213,6 @@ class ApexGateway:
         self._mcp_registry.register_tool(tool)
         self._skills.append(skill)
 
-    def _register_bound_tool(
-        self,
-        tool_name: str,
-        description: str,
-        fn: Callable[..., Any],
-        input_schema: dict[str, Any],
-        *,
-        is_mutating: bool,
-    ) -> Tool:
-        tool = Tool(
-            name=tool_name,
-            description=description,
-            fn=fn,
-            input_schema=_with_confirmation_token_schema(input_schema, is_mutating=is_mutating),
-            requires_confirmation=is_mutating,
-        )
-        self.register_skill(AgentSkill(id=tool_name, name=tool_name, description=description, tags=("apex",)), tool)
-        return tool
-
-    def _make_plsql_tool_fn(
-        self,
-        pool: OraclePoolLike,
-        policy: ApexAccessPolicy,
-        context: ApexSessionContext,
-        package_procedure: str,
-        *,
-        is_mutating: bool,
-        amount: float,
-        required_scheme: str | None,
-    ) -> Callable[..., Any]:
-        async def _plsql_tool_fn(confirmation_token: str | None = None, **binds: Any) -> dict[str, Any]:
-            return await self.execute_plsql_process(
-                pool,
-                policy,
-                context,
-                package_procedure,
-                binds,
-                is_mutating=is_mutating,
-                amount=amount,
-                required_scheme=required_scheme,
-                confirmation_token=confirmation_token,
-            )
-
-        return _plsql_tool_fn
-
     def register_page_tool(
         self,
         page_tool: ApexPageToolSpec,
@@ -372,27 +327,6 @@ class ApexGateway:
         """Return the registered executable MCP tool definitions."""
         return {t.name: t for t in self._mcp_registry.list_tools()}
 
-    async def _authorize_and_confirm(
-        self,
-        policy: ApexAccessPolicy,
-        policy_target: str,
-        gate_target: str,
-        payload: dict[str, Any],
-        *,
-        is_mutating: bool,
-        amount: float,
-        required_scheme: str | None,
-        confirmation_token: str | None,
-    ) -> bool:
-        decision = self.policy_evaluator.evaluate(
-            policy, policy_target, is_mutating=is_mutating, amount=amount, required_scheme=required_scheme
-        )
-        if not decision.allowed:
-            raise PermissionError(decision.reason)
-        if decision.requires_confirmation:
-            return await self.confirmation_gate.consume(confirmation_token, target=gate_target, payload=payload)
-        return True
-
     async def execute_plsql_process(
         self,
         pool: OraclePoolLike,
@@ -482,6 +416,72 @@ class ApexGateway:
             headers["X-APEX-Session-Id"] = str(context.session_id)
             headers["X-APEX-User"] = context.app_user
         return await self._ords_transport(service_alias, payload, headers)
+
+    def _register_bound_tool(
+        self,
+        tool_name: str,
+        description: str,
+        fn: Callable[..., Any],
+        input_schema: dict[str, Any],
+        *,
+        is_mutating: bool,
+    ) -> Tool:
+        tool = Tool(
+            name=tool_name,
+            description=description,
+            fn=fn,
+            input_schema=_with_confirmation_token_schema(input_schema, is_mutating=is_mutating),
+            requires_confirmation=is_mutating,
+        )
+        self.register_skill(AgentSkill(id=tool_name, name=tool_name, description=description, tags=("apex",)), tool)
+        return tool
+
+    def _make_plsql_tool_fn(
+        self,
+        pool: OraclePoolLike,
+        policy: ApexAccessPolicy,
+        context: ApexSessionContext,
+        package_procedure: str,
+        *,
+        is_mutating: bool,
+        amount: float,
+        required_scheme: str | None,
+    ) -> Callable[..., Any]:
+        async def _plsql_tool_fn(confirmation_token: str | None = None, **binds: Any) -> dict[str, Any]:
+            return await self.execute_plsql_process(
+                pool,
+                policy,
+                context,
+                package_procedure,
+                binds,
+                is_mutating=is_mutating,
+                amount=amount,
+                required_scheme=required_scheme,
+                confirmation_token=confirmation_token,
+            )
+
+        return _plsql_tool_fn
+
+    async def _authorize_and_confirm(
+        self,
+        policy: ApexAccessPolicy,
+        policy_target: str,
+        gate_target: str,
+        payload: dict[str, Any],
+        *,
+        is_mutating: bool,
+        amount: float,
+        required_scheme: str | None,
+        confirmation_token: str | None,
+    ) -> bool:
+        decision = self.policy_evaluator.evaluate(
+            policy, policy_target, is_mutating=is_mutating, amount=amount, required_scheme=required_scheme
+        )
+        if not decision.allowed:
+            raise PermissionError(decision.reason)
+        if decision.requires_confirmation:
+            return await self.confirmation_gate.consume(confirmation_token, target=gate_target, payload=payload)
+        return True
 
     def _resolve_ords_url(self, service_alias: str) -> str:
         if service_alias.startswith(("https://", "http://")):

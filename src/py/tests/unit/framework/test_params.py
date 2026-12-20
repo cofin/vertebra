@@ -3,6 +3,7 @@
 import re
 import subprocess
 import sys
+import typing
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Any, NewType, cast, get_args, get_origin
@@ -11,6 +12,7 @@ from uuid import UUID
 import msgspec
 import pytest
 
+from vertebra import UploadFile
 from vertebra._vertebra import Request
 from vertebra.build.codegen._ir import AnnotatedType, PrimitiveType
 from vertebra.build.codegen._json_schema import resolve_parameter_node
@@ -46,6 +48,7 @@ from vertebra.framework.params import (
     compile_request_params,
     extract_param_declaration,
 )
+from vertebra.framework.params import _multipart as multipart_mod
 from vertebra.framework.params._multipart import decode_multipart_body
 from vertebra.framework.params.declaration import _attach_merged_meta
 from vertebra.framework.routing.router import (
@@ -63,6 +66,7 @@ from vertebra.server.routing.compiled import coerce_path_param
 from vertebra.server.routing.paths import normalize_path_for_matchit
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import Empty, EmptyType, VertebraError
+from vertebra.utils.serializers import encode_json_bytes
 
 
 class ItemPayload(msgspec.Struct, frozen=True):
@@ -916,6 +920,7 @@ class _CountingHeaders:
         )
         self._lower: dict[str, str] = dict(self._pairs)
         self.get_calls = 0
+        self.get_last_calls = 0
         self.get_all_calls = 0
         self.as_dict_calls = 0
 
@@ -926,6 +931,15 @@ class _CountingHeaders:
             if k == target:
                 return v
         return default
+
+    def get_last(self, key: str) -> str | None:
+        self.get_last_calls += 1
+        target = key.lower()
+        found: str | None = None
+        for k, v in self._pairs:
+            if k == target:
+                found = v
+        return found
 
     def get_all(self, key: str) -> list[str]:
         self.get_all_calls += 1
@@ -2365,10 +2379,6 @@ def test_custom_path_converter_rejects_invalid_regex_eagerly() -> None:
 
 def test_precompiled_body_decoders_avoid_per_request_get_type_hints(monkeypatch: pytest.MonkeyPatch) -> None:
     """JSON Struct and multipart model body decoders invoke zero get_type_hints calls after compile_request_params."""
-    import typing
-
-    from vertebra import UploadFile
-    from vertebra.framework.params import _multipart as multipart_mod
 
     class UploadModel(msgspec.Struct, frozen=True):
         title: str
@@ -2383,14 +2393,7 @@ def test_precompiled_body_decoders_avoid_per_request_get_type_hints(monkeypatch:
     json_compiled = compile_request_params([json_decl])
     mp_compiled = compile_request_params([mp_decl])
 
-    assert json_compiled._is_multipart_target is False
-    assert json_compiled._is_static_multipart_media is False
-    assert json_compiled._allows_none_body is False
     assert json_compiled._body_decoder is not None
-
-    assert mp_compiled._is_multipart_target is True
-    assert mp_compiled._is_static_multipart_media is True
-    assert mp_compiled._allows_none_body is False
     assert mp_compiled._body_decoder is not None
 
     calls = 0
@@ -2404,7 +2407,7 @@ def test_precompiled_body_decoders_avoid_per_request_get_type_hints(monkeypatch:
     monkeypatch.setattr(typing, "get_type_hints", _spy_get_type_hints)
     monkeypatch.setattr(multipart_mod, "get_type_hints", _spy_get_type_hints)
 
-    json_body = msgspec.json.encode({"name": "gear", "quantity": 5})
+    json_body = encode_json_bytes({"name": "gear", "quantity": 5})
     boundary = "----ZeroHintsBoundary"
     mp_body = (
         f"--{boundary}\r\n"
@@ -2596,23 +2599,8 @@ def test_scalar_positional_extractor_parity_with_extract_and_validate(
     assert default_pos(empty_req, {}) == (expected_val,)
 
 
-def test_header_get_last_vs_get_all_fallback_and_sequence_headers() -> None:
-    """Scalar FromHeader prefers get_last(), falls back to get_all()[-1], and sequence headers keep get_all()."""
-
-    class _GetLastHeaders(_CountingHeaders):
-        def __init__(self, pairs: Sequence[tuple[str, str]]) -> None:
-            super().__init__(pairs)
-            self.get_last_calls = 0
-
-        def get_last(self, key: str) -> str | None:
-            self.get_last_calls += 1
-            target = key.lower()
-            found: str | None = None
-            for k, v in self._pairs:
-                if k == target:
-                    found = v
-            return found
-
+def test_header_get_last_and_sequence_headers() -> None:
+    """Scalar FromHeader calls get_last() directly, and sequence headers keep get_all()."""
     scalar_decl = extract_param_declaration("x_token", FromHeader[str])
     assert scalar_decl is not None
     scalar_compiled = compile_request_params([scalar_decl])
@@ -2621,27 +2609,17 @@ def test_header_get_last_vs_get_all_fallback_and_sequence_headers() -> None:
 
     pairs = [("X-Token", "first"), ("x-token", "last")]
 
-    gl_dict = _GetLastHeaders(pairs)
+    gl_dict = _CountingHeaders(pairs)
     assert scalar_compiled.extract_and_validate(cast("Request", _HeaderOnlyRequest(gl_dict))) == {
         ("header", "x-token"): "last",
     }
     assert gl_dict.get_last_calls == 1
     assert gl_dict.get_all_calls == 0
 
-    gl_pos = _GetLastHeaders(pairs)
+    gl_pos = _CountingHeaders(pairs)
     assert scalar_pos(cast("Request", _HeaderOnlyRequest(gl_pos)), {}) == ("last",)
     assert gl_pos.get_last_calls == 1
     assert gl_pos.get_all_calls == 0
-
-    fallback_dict = _CountingHeaders(pairs)
-    assert scalar_compiled.extract_and_validate(cast("Request", _HeaderOnlyRequest(fallback_dict))) == {
-        ("header", "x-token"): "last",
-    }
-    assert fallback_dict.get_all_calls == 1
-
-    fallback_pos = _CountingHeaders(pairs)
-    assert scalar_pos(cast("Request", _HeaderOnlyRequest(fallback_pos)), {}) == ("last",)
-    assert fallback_pos.get_all_calls == 1
 
     seq_decl = extract_param_declaration("x_tag", FromHeader[list[str]])
     assert seq_decl is not None
@@ -2650,14 +2628,14 @@ def test_header_get_last_vs_get_all_fallback_and_sequence_headers() -> None:
     assert seq_pos is not None
 
     seq_pairs = [("X-Tag", "a"), ("x-tag", "b")]
-    seq_gl_dict = _GetLastHeaders(seq_pairs)
+    seq_gl_dict = _CountingHeaders(seq_pairs)
     assert seq_compiled.extract_and_validate(cast("Request", _HeaderOnlyRequest(seq_gl_dict))) == {
         ("header", "x-tag"): ["a", "b"],
     }
     assert seq_gl_dict.get_all_calls == 1
     assert seq_gl_dict.get_last_calls == 0
 
-    seq_gl_pos = _GetLastHeaders(seq_pairs)
+    seq_gl_pos = _CountingHeaders(seq_pairs)
     assert seq_pos(cast("Request", _HeaderOnlyRequest(seq_gl_pos)), {}) == (["a", "b"],)
     assert seq_gl_pos.get_all_calls == 1
     assert seq_gl_pos.get_last_calls == 0
@@ -2669,8 +2647,6 @@ def test_header_get_last_vs_get_all_fallback_and_sequence_headers() -> None:
 
 def test_empty_body_missing_boundary_multipart_still_fails_with_400() -> None:
     """Empty body with multipart/form-data missing boundary raises 400 even when target allows None or has default."""
-    from vertebra import UploadFile
-
     opt_decl = extract_param_declaration("file", cast("Any", MultipartBody)[UploadFile | None])
     factory_decl = extract_param_declaration(
         "files",

@@ -17,6 +17,7 @@ from vertebra.utils.concurrency import checkpoint, run_sync, shield_cleanup
 if TYPE_CHECKING:
     from vertebra.storage._native import AsyncObjectStore as NativeAsyncObjectStore
     from vertebra.storage._native import StorageBuffer
+    from vertebra.storage._native import SyncObjectStore as NativeSyncObjectStore
     from vertebra.storage._sync import SyncObjectStore
     from vertebra.storage.signing import SigningConfig
 
@@ -26,7 +27,7 @@ __all__ = ("AsyncObjectStore",)
 class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
     """Asynchronous object store supporting zero-copy buffers, Tokio awaitables, and multi-cloud URL signing."""
 
-    __slots__ = ()
+    __slots__ = ("_sync_native", "_sync_native_source")
 
     def __init__(
         self,
@@ -37,6 +38,8 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
         token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None = None,
         _native_instance: "NativeAsyncObjectStore | None" = None,
     ) -> None:
+        self._sync_native: NativeSyncObjectStore | None = None
+        self._sync_native_source: NativeAsyncObjectStore | None = None
         self._init_native_store(
             target,
             options=options,
@@ -45,6 +48,12 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
             native_instance=_native_instance,
             asynchronous=True,
         )
+
+    def close(self) -> None:
+        """Close the object store handle and release resources."""
+        self._sync_native = None
+        self._sync_native_source = None
+        super().close()
 
     async def aclose(self) -> None:
         """Asynchronously close the object store handle and release resources."""
@@ -104,7 +113,7 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
         ):
             if self._scheme == "memory" and type(payload) is bytes:
                 await checkpoint()
-                return self._native_to_put_result(native.to_sync().put(key, payload))
+                return self._native_to_put_result(self._require_sync_native().put(key, payload))
             return self._native_to_put_result(await native.put(key, payload))
         return self._native_to_put_result(
             await native.put(
@@ -150,7 +159,12 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
     async def upload_many(
         self, paths: Sequence[str | Path], destination_prefix: str = "", *, concurrency: int = 16
     ) -> list[PutResult]:
-        """Asynchronously upload local files to keys formed from `destination_prefix` and each file name."""
+        """Asynchronously upload local files to keys formed from `destination_prefix` and each file name.
+
+        Raises:
+            ValueError: If two files map to the same key; raised before any transfer starts.
+            FileNotFoundError: If a local source file does not exist.
+        """
         sources = await run_sync(self._upload_sources, paths, destination_prefix)
         if not sources:
             return []
@@ -182,7 +196,11 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
         )
 
     async def compose(self, sources: Sequence[str], dst: str, *, content_type: str | None = None) -> PutResult:
-        """Asynchronously concatenate `sources` in order into `dst` through the backend's native compose path."""
+        """Asynchronously concatenate `sources` in order into `dst` through the backend's native compose path.
+
+        Raises:
+            ValueError: If `sources` is empty.
+        """
         source_keys, dst_key = self._compose_keys(sources, dst)
         return self._native_to_put_result(
             await self._require_native().compose(source_keys, dst_key, content_type=content_type)
@@ -204,7 +222,11 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
         expected_md5: str | None = None,
         kms_key_name: str | None = None,
     ) -> PutResult:
-        """Asynchronously stream sync or async buffer chunks into an incremental multipart upload."""
+        """Asynchronously stream sync or async buffer chunks into an incremental multipart upload.
+
+        Each chunk passes through the same buffer normalization as `put`, so typed buffers such as
+        `array("I")`, NumPy arrays, and `pyarrow.Buffer` upload as their raw bytes.
+        """
         upload = await self._require_native().create_multipart(
             self._key(path),
             content_type=content_type,
@@ -238,7 +260,8 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
         native = self._native or self._require_native()
         if self._scheme == "memory" and expected_sha256 is None:
             await checkpoint()
-            return native.to_sync().get(key)
+            raw = self._require_sync_native().get(key)
+            return raw if type(raw) is bytes else bytes(raw)
         raw = await (native.get(key) if expected_sha256 is None else native.get(key, expected_sha256=expected_sha256))
         return raw if type(raw) is bytes else bytes(raw)
 
@@ -251,7 +274,11 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
         )
 
     async def download_many(self, keys: Sequence[str], destination: str | Path, *, concurrency: int = 16) -> list[Path]:
-        """Asynchronously download objects into `destination`, naming each file after its key basename."""
+        """Asynchronously download objects into `destination`, naming each file after its key basename.
+
+        Raises:
+            ValueError: If two keys share a basename; raised before any transfer starts.
+        """
         targets = self._download_targets(keys)
         if not targets:
             return []
@@ -267,7 +294,17 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
     async def staged_download(
         self, keys: Sequence[str], destination: str | Path | None = None, *, concurrency: int = 16
     ) -> AsyncGenerator[list[Path]]:
-        """Asynchronously download objects into a staging directory and remove the staged files on exit."""
+        """Asynchronously download objects into a staging directory and remove the staged files on exit.
+
+        Without `destination`, files stage in a unique directory under `/dev/shm` (when writable) or the
+        system temporary directory, and that directory is removed on exit. With `destination`, the
+        directory is kept and only staged paths that did not exist before the call are unlinked on exit,
+        so pre-existing files with the same names survive. Cleanup is shielded from cancellation and
+        runs on a worker thread.
+
+        Raises:
+            ValueError: If two keys share a basename; raised before any transfer starts.
+        """
         targets = self._download_targets(keys)
         owned_dir, staging_dir, staged, created = await run_sync(self._prepare_staged_download, targets, destination)
         try:
@@ -284,7 +321,11 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
     async def get_stream(
         self, path: str, *, chunk_size: int | None = None, expected_sha256: str | None = None
     ) -> "AsyncIterator[StorageBuffer]":
-        """Asynchronously stream object payload chunks as zero-copy StorageBuffer instances."""
+        """Asynchronously stream object payload chunks as zero-copy StorageBuffer instances.
+
+        If an unclosed generator is garbage-collected after event-loop shutdown, ``reader.close()``
+        detaches the native stream synchronously without requiring a running asyncio loop.
+        """
         reader = self._require_native().get_stream(
             self._key(path), chunk_size=chunk_size, expected_sha256=expected_sha256
         )
@@ -303,7 +344,7 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
         key = self._key(path)
         if self._scheme == "memory" and expected_sha256 is None:
             await checkpoint()
-            return native.to_sync().get_range(key, offset, length)
+            return self._require_sync_native().get_range(key, offset, length)
         return bytes(await native.get_range(key, offset, length, expected_sha256=expected_sha256))
 
     async def head(self, path: str) -> ObjectMeta:
@@ -328,7 +369,11 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
         return int(await self._require_native().delete_many(normalized, batch_size=batch_size))
 
     async def copy(self, src: str, dst: str, *, overwrite: bool = True) -> None:
-        """Asynchronously copy an object within the store via Rust Tokio awaitable."""
+        """Asynchronously copy an object within the store via Rust Tokio awaitable.
+
+        Raises:
+            FileExistsError: If `overwrite` is False and `dst` already exists.
+        """
         await self._require_native().copy(self._key(src), self._key(dst), if_not_exists=not overwrite)
 
     async def rename(self, src: str, dst: str, *, overwrite: bool = True, atomic_only: bool = False) -> None:
@@ -355,7 +400,15 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
         return [self._native_to_object_meta(item) for item in items], [str(p) for p in prefixes]
 
     async def glob(self, pattern: str) -> list[ObjectMeta]:
-        """Asynchronously return objects whose keys match a shell-style `*`, `?`, or `[...]` pattern."""
+        """Asynchronously return objects whose keys match a shell-style `*`, `?`, or `[...]` pattern.
+
+        Literal patterns resolve with a single `head` call; wildcard patterns list the segment-aligned
+        literal prefix and filter full keys with `fnmatch.fnmatchcase`. Matching is not segment-aware:
+        `*` and `?` also match `/`, so `runs/*` matches nested keys such as `runs/a/b.json`. Narrow a
+        match with explicit literal segments (`runs/2024/part-*.json` lists only `runs/2024/` and
+        requires the `part-` and `.json` anchors), and use `list_with_delimiter` when exactly one level
+        is required. Keys ending in `/` are never returned.
+        """
         key_pattern, list_prefix = self._glob_query(pattern)
         if list_prefix is not None:
             return self._glob_matches(await self.list(list_prefix), key_pattern)
@@ -374,7 +427,11 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
     async def write_arrow(
         self, key: str, data: Any, *, batch_size: int = 65536, options: Mapping[str, Any] | None = None
     ) -> PutResult:
-        """Write batch-bounded Arrow IPC through native multipart upload."""
+        """Write batch-bounded Arrow IPC through native multipart upload.
+
+        ``options`` keys such as ``compression`` build ``pyarrow.ipc.IpcWriteOptions``;
+        a prebuilt ``options`` entry passes through unchanged.
+        """
         return await arrow.write_batches_async(
             self, key, data, file_format="arrow-ipc", batch_size=batch_size, options=options
         )
@@ -391,7 +448,11 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
         use_byte_stream_split: bool | Sequence[str] = False,
         options: Mapping[str, Any] | None = None,
     ) -> PutResult:
-        """Write batch-bounded Parquet rowgroups through native multipart upload."""
+        """Write batch-bounded Parquet rowgroups through native multipart upload.
+
+        ``options`` is forwarded to ``pyarrow.parquet.ParquetWriter`` and overrides
+        ``compression``, ``row_group_size``, ``use_dictionary``, and ``use_byte_stream_split``.
+        """
         return await arrow.write_batches_async(
             self,
             key,
@@ -405,7 +466,10 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
     def iter_arrow_batches(
         self, key: str, *, batch_size: int = 65536, options: Mapping[str, Any] | None = None
     ) -> AsyncGenerator[Any, None]:
-        """Yield Arrow IPC RecordBatch objects through native asynchronous streaming reads."""
+        """Yield Arrow IPC RecordBatch objects through native asynchronous streaming reads.
+
+        ``options`` keys such as ``use_threads`` build ``pyarrow.ipc.IpcReadOptions``.
+        """
         return arrow.iter_batches_async(self, key, file_format="arrow-ipc", batch_size=batch_size, options=options)
 
     def iter_parquet_batches(
@@ -416,7 +480,11 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
         columns: Sequence[str] | None = None,
         options: Mapping[str, Any] | None = None,
     ) -> AsyncGenerator[Any, None]:
-        """Yield projected Parquet batches through bounded native range reads."""
+        """Yield projected Parquet batches through bounded native range reads.
+
+        ``options`` is forwarded to ``pyarrow.parquet.ParquetFile``, except ``row_groups``
+        and ``use_threads``, which select and decode rowgroups in ``iter_batches``.
+        """
         return arrow.iter_batches_async(
             self, key, file_format="parquet", batch_size=batch_size, columns=columns, options=options
         )
@@ -430,7 +498,12 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
         read_ahead: int = 4_194_304,
         expected_sha256: str | None = None,
     ) -> AsyncReadableFile:
-        """Open a seekable read-only AsyncReadableFile stream over the given object key."""
+        """Open a seekable read-only AsyncReadableFile stream over the given object key.
+
+        Reads shorter than ``read_ahead`` are served from one cached ``read_ahead``-byte range window;
+        ``read_ahead=0`` issues one range request per read. When ``expected_sha256`` is supplied, full
+        sequential reads verify the SHA-256 digest at EOF and raise ``IntegrityError`` on mismatch.
+        """
         return AsyncReadableFile(
             self, path, size=size, chunk_size=chunk_size, read_ahead=read_ahead, expected_sha256=expected_sha256
         )
@@ -451,7 +524,11 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
         expected_md5: str | None = None,
         kms_key_name: str | None = None,
     ) -> AsyncWritableFile:
-        """Open a write-only AsyncWritableFile that streams buffered ``part_size`` slices into a multipart upload."""
+        """Open a write-only AsyncWritableFile that streams buffered ``part_size`` slices into a multipart upload.
+
+        The upload is created lazily on the first full part or on close, completed by closing the
+        writer, and aborted by ``abort()`` or an exception escaping the context manager.
+        """
         return AsyncWritableFile(
             self,
             path,
@@ -479,3 +556,14 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
     async def presign_put(self, path: str, *, expires_in_secs: int = 3600, timestamp: int | None = None) -> str:
         """Asynchronously generate a presigned PUT URL via Rust Tokio awaitable without blocking the GIL."""
         return await self._presign_async(path, method="PUT", expires_in_secs=expires_in_secs, timestamp=timestamp)
+
+    def _require_sync_native(self) -> "NativeSyncObjectStore":
+        """Return a cached synchronous native handle for the currently open store."""
+        native = self._require_native()
+        sync_native = self._sync_native
+        if sync_native is None or self._sync_native_source is not native:
+            sync_native = native.to_sync()
+            if self._native is native:
+                self._sync_native = sync_native
+                self._sync_native_source = native
+        return sync_native

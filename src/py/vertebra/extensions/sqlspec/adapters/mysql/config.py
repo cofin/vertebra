@@ -127,7 +127,6 @@ class _MySQLConfigMixin(_AdapterLifecycleMixin):
         )
         if self._user_connection_hook is not None:
             self.driver_features["on_connection_create"] = self._user_connection_hook
-            self._init_cached_feature_flags()
 
     def derive_pool(self, **overrides: Any) -> Self:
         """Clone this MySQL configuration with non-mutating connection or feature overrides."""

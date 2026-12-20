@@ -6,6 +6,7 @@ import queue
 import re
 import threading
 import time
+import traceback
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final
 
@@ -473,14 +474,15 @@ class BrokerHost:
             try:
                 callback(lease, exc)
             except Exception as cb_exc:
+                safe_cb_msg = _sanitize_recovery_message(str(cb_exc))
                 logger.warning(
-                    "Broker on_disposal_error callback failed (stage=%s slot=%s generation=%s error_type=%s): %s",
+                    "Broker on_disposal_error callback failed (stage=%s slot=%s generation=%s error_type=%s): %s\n%s",
                     stage,
                     lease.slot_index,
                     lease.generation,
                     type(cb_exc).__name__,
-                    _sanitize_recovery_message(str(cb_exc)),
-                    exc_info=True,
+                    safe_cb_msg,
+                    _format_traceback(cb_exc),
                 )
 
     def _recover_single_lease(self, lease: ReclaimedLease) -> None:
@@ -519,13 +521,14 @@ class BrokerHost:
                 with self._lock:
                     self._rolled_back_leases += 1
         except Exception as exc:
+            safe_msg = _sanitize_recovery_message(str(exc))
             logger.debug(
-                "Broker rollback failed for reclaimed lease %s (error_type=%s sqlstate=%s): %s",
+                "Broker rollback failed for reclaimed lease %s (error_type=%s sqlstate=%s): %s\n%s",
                 lease.slot_index,
                 type(exc).__name__,
                 getattr(exc, "sqlstate", None),
-                _sanitize_recovery_message(str(exc)),
-                exc_info=True,
+                safe_msg,
+                _format_traceback(exc),
             )
             with self._lock:
                 self._rollback_errors += 1
@@ -536,13 +539,23 @@ class BrokerHost:
                 dispose_fn(lease)
             except Exception as exc:
                 dispose_hook_failed = True
-                logger.debug("Broker on_dispose callback failed", exc_info=True)
+                logger.debug(
+                    "Broker on_dispose callback failed (error_type=%s): %s\n%s",
+                    type(exc).__name__,
+                    _sanitize_recovery_message(str(exc)),
+                    _format_traceback(exc),
+                )
                 self._record_disposal_error(lease=lease, stage="on_dispose", exc=exc, callback=disposal_error_fn)
 
         try:
             self._transport.dispose_quarantined(lease.slot_index, lease.generation)
         except Exception as exc:
-            logger.debug("Broker dispose_quarantined failed", exc_info=True)
+            logger.debug(
+                "Broker dispose_quarantined failed (error_type=%s): %s\n%s",
+                type(exc).__name__,
+                _sanitize_recovery_message(str(exc)),
+                _format_traceback(exc),
+            )
             self._record_disposal_error(lease=lease, stage="dispose_quarantined", exc=exc, callback=disposal_error_fn)
         else:
             if not dispose_hook_failed:
@@ -622,6 +635,11 @@ def _sanitize_recovery_message(message: str) -> str:
     return cleaned or "recovery error"
 
 
+def _format_traceback(exc: BaseException) -> str:
+    """Format traceback frames without retaining live frame objects or local variables."""
+    return "".join(traceback.format_tb(exc.__traceback__))
+
+
 class _SessionRegistration(msgspec.Struct, frozen=True):
     """Registered rollback and disposal metadata for a leased slot."""
 
@@ -652,15 +670,6 @@ class _HostExecutor:
         with self._lock:
             return self._thread_id
 
-    def _wait_ready(self, ready_evt: threading.Event, timeout: float = 5.0) -> bool:
-        return ready_evt.wait(timeout=timeout)
-
-    def _clear_thread_if_match(self, thread: threading.Thread | None) -> None:
-        with self._lock:
-            if self._thread is thread:
-                self._thread = None
-                self._thread_id = None
-
     def start(self) -> None:
         """Start the dedicated single-thread executor if not already active."""
         with self._lock:
@@ -681,8 +690,11 @@ class _HostExecutor:
                 self._thread = thread
                 thread.start()
         if not self._wait_ready(ready_evt, timeout=5.0):
-            aborted_evt.set()
-            self._clear_thread_if_match(thread)
+            with self._lock:
+                aborted_evt.set()
+                if self._thread is thread:
+                    self._thread = None
+                    self._thread_id = None
             q.put(None)
             raise BrokerAttachError("broker host executor failed to become ready within 5.0s")
 
@@ -715,6 +727,15 @@ class _HostExecutor:
             return False, 1 + self._drain_pending_count(q)
         self._clear_thread_if_match(thread)
         return True, 0
+
+    def _wait_ready(self, ready_evt: threading.Event, timeout: float = 5.0) -> bool:
+        return ready_evt.wait(timeout=timeout)
+
+    def _clear_thread_if_match(self, thread: threading.Thread | None) -> None:
+        with self._lock:
+            if self._thread is thread:
+                self._thread = None
+                self._thread_id = None
 
     def _run_loop(
         self,

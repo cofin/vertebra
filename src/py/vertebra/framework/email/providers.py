@@ -130,10 +130,6 @@ class AsyncHttpTransportClient:
             if self._owns_client:
                 self._client.close()
 
-    async def close(self) -> None:
-        """Alias for ``aclose()``."""
-        await self.aclose()
-
 
 class UrllibHttpTransportClient:
     """Standard library HTTP client executing requests in background thread."""
@@ -190,20 +186,6 @@ class WebhookVerifier:
     """Constant-time HMAC cryptographic verifier for provider incoming webhooks."""
 
     __slots__ = ()
-
-    @staticmethod
-    def _parse_timestamp(raw: Any, label: str, *, now: int | None, tolerance_seconds: int) -> int:
-        """Parse webhook timestamp and verify it falls within tolerance."""
-        now_ts = int(time.time()) if now is None else now
-        try:
-            ts_int = int(raw)
-        except (TypeError, ValueError) as exc:
-            msg = f"Invalid {label} timestamp"
-            raise ValueError(msg) from exc
-        if abs(now_ts - ts_int) > tolerance_seconds:
-            msg = f"{label} webhook timestamp expired or out of tolerance"
-            raise ValueError(msg)
-        return ts_int
 
     @staticmethod
     def verify_resend(
@@ -341,6 +323,20 @@ class WebhookVerifier:
         )
 
     @staticmethod
+    def _parse_timestamp(raw: Any, label: str, *, now: int | None, tolerance_seconds: int) -> int:
+        """Parse webhook timestamp and verify it falls within tolerance."""
+        now_ts = int(time.time()) if now is None else now
+        try:
+            ts_int = int(raw)
+        except (TypeError, ValueError) as exc:
+            msg = f"Invalid {label} timestamp"
+            raise ValueError(msg) from exc
+        if abs(now_ts - ts_int) > tolerance_seconds:
+            msg = f"{label} webhook timestamp expired or out of tolerance"
+            raise ValueError(msg)
+        return ts_int
+
+    @staticmethod
     def _normalize_payload(payload: bytes | str) -> bytes:
         """Convert payload to raw UTF-8 bytes."""
         return payload if isinstance(payload, bytes) else payload.encode("utf-8")
@@ -387,7 +383,15 @@ class _RetryableRestTransport:
             async with semaphore:
                 return await self.send(message)
 
-        return list(await asyncio.gather(*(_send_one(msg) for msg in messages)))
+        tasks = [asyncio.create_task(_send_one(msg)) for msg in messages]
+        try:
+            return list(await asyncio.gather(*tasks))
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
 
     async def close(self) -> None:
         """Close owned HTTP client resources without closing caller-injected clients."""
@@ -513,32 +517,6 @@ class _JsonRestEmailTransport(_RetryableRestTransport):
             headers["accept"] = "application/json"
         self._base_headers = headers
 
-    def _request_headers(self, message: EmailMessage) -> dict[str, str]:
-        """Return HTTP headers for a single message dispatch."""
-        return self._base_headers
-
-    def _build_payload(self, message: EmailMessage) -> dict[str, Any]:
-        """Convert EmailMessage into provider-specific JSON payload."""
-        raise NotImplementedError
-
-    def _validate_response_payload(self, payload: Mapping[str, Any], *, status_code: int) -> None:
-        """Validate decoded JSON response for provider-specific logical errors."""
-
-    def _extract_message_id(self, raw_dict: Mapping[str, Any]) -> str:
-        """Extract provider message identifier from decoded JSON body."""
-        for key in self._message_id_keys:
-            val = raw_dict.get(key)
-            if val:
-                return str(val)
-        return uuid.uuid4().hex
-
-    def _parse_response(self, resp: HttpResponseData, message: EmailMessage) -> EmailReceipt:
-        """Decode JSON response body and construct EmailReceipt."""
-        data = decode_json(resp.body)
-        raw_dict = data if isinstance(data, dict) else {}
-        self._validate_response_payload(raw_dict, status_code=resp.status_code)
-        return self._build_receipt(message, raw_dict, self._extract_message_id(raw_dict))
-
     async def send(self, message: EmailMessage) -> EmailReceipt:
         """Dispatch single message via provider JSON REST endpoint."""
         url = f"{self._base_url}{self._send_path}"
@@ -578,6 +556,32 @@ class _JsonRestEmailTransport(_RetryableRestTransport):
             self._validate_response_payload(item_dict, status_code=resp.status_code)
             receipts.append(self._build_receipt(msg, item_dict, self._extract_message_id(item_dict)))
         return receipts
+
+    def _request_headers(self, message: EmailMessage) -> dict[str, str]:
+        """Return HTTP headers for a single message dispatch."""
+        return self._base_headers
+
+    def _build_payload(self, message: EmailMessage) -> dict[str, Any]:
+        """Convert EmailMessage into provider-specific JSON payload."""
+        raise NotImplementedError
+
+    def _validate_response_payload(self, payload: Mapping[str, Any], *, status_code: int) -> None:
+        """Validate decoded JSON response for provider-specific logical errors."""
+
+    def _extract_message_id(self, raw_dict: Mapping[str, Any]) -> str:
+        """Extract provider message identifier from decoded JSON body."""
+        for key in self._message_id_keys:
+            val = raw_dict.get(key)
+            if val:
+                return str(val)
+        return uuid.uuid4().hex
+
+    def _parse_response(self, resp: HttpResponseData, message: EmailMessage) -> EmailReceipt:
+        """Decode JSON response body and construct EmailReceipt."""
+        data = decode_json(resp.body)
+        raw_dict = data if isinstance(data, dict) else {}
+        self._validate_response_payload(raw_dict, status_code=resp.status_code)
+        return self._build_receipt(message, raw_dict, self._extract_message_id(raw_dict))
 
 
 class ResendEmailTransport(_JsonRestEmailTransport):
@@ -788,10 +792,6 @@ class PostmarkEmailTransport(_JsonRestEmailTransport):
     _message_id_keys = ("MessageID", "id")
 
     def _validate_response_payload(self, payload: Mapping[str, Any], *, status_code: int) -> None:
-        """Raise EmailDeliveryError when Postmark returns a non-zero ErrorCode on HTTP 2xx."""
-        self._raise_if_logical_error(payload, status_code=status_code)
-
-    def _raise_if_logical_error(self, payload: Mapping[str, Any], *, status_code: int) -> None:
         """Raise EmailDeliveryError when Postmark returns a non-zero ErrorCode on HTTP 2xx."""
         err_code = payload.get("ErrorCode")
         if err_code is None or isinstance(err_code, bool):

@@ -11,7 +11,9 @@ use rquickjs::{
     CatchResultExt, CaughtError, Context, Function, Module, Object, Runtime, String as JsString,
     Value,
 };
+use std::borrow::Borrow;
 use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -37,7 +39,15 @@ impl SSRResult {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+const DEFAULT_SSR_CACHE_CAPACITY: usize = 256;
+const DEFAULT_SSR_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_SSR_CACHE_TTL: Duration = Duration::from_secs(60);
+
+trait RenderCacheKeyRef {
+    fn parts(&self) -> (&str, &str);
+}
+
+#[derive(Clone, Debug)]
 struct RenderCacheKey {
     component: Arc<str>,
     page_json: Arc<str>,
@@ -52,12 +62,71 @@ impl RenderCacheKey {
     }
 }
 
-/// Cached render entry with TTL tracking.
+impl RenderCacheKeyRef for RenderCacheKey {
+    fn parts(&self) -> (&str, &str) {
+        (&self.component, &self.page_json)
+    }
+}
+
+impl RenderCacheKeyRef for (&str, &str) {
+    fn parts(&self) -> (&str, &str) {
+        *self
+    }
+}
+
+impl PartialEq for RenderCacheKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for RenderCacheKey {}
+
+impl Hash for RenderCacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl PartialEq for dyn RenderCacheKeyRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn RenderCacheKeyRef + '_ {}
+
+impl Hash for dyn RenderCacheKeyRef + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl<'a> Borrow<dyn RenderCacheKeyRef + 'a> for RenderCacheKey {
+    fn borrow(&self) -> &(dyn RenderCacheKeyRef + 'a) {
+        self
+    }
+}
+
+fn render_entry_bytes(component: &str, page_json: &str, result: &SSRResult) -> usize {
+    let head_bytes = result
+        .head
+        .iter()
+        .fold(0usize, |acc, tag| acc.saturating_add(tag.len()));
+    component
+        .len()
+        .saturating_add(page_json.len())
+        .saturating_add(result.body.len())
+        .saturating_add(head_bytes)
+}
+
+/// Cached render entry with TTL and byte-size tracking.
 #[derive(Clone)]
 struct CachedRender {
     result: SSRResult,
     created_at: Instant,
     generation: u64,
+    byte_size: usize,
 }
 
 enum CacheLookup {
@@ -70,90 +139,128 @@ struct BoundedRenderCache {
     entries: HashMap<RenderCacheKey, CachedRender>,
     order: VecDeque<RenderCacheKey>,
     capacity: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    highest_generation: u64,
     ttl: Duration,
 }
 
 impl BoundedRenderCache {
     fn new(capacity: usize, ttl: Duration) -> Self {
+        Self::with_max_bytes(capacity, DEFAULT_SSR_CACHE_MAX_BYTES, ttl)
+    }
+
+    fn with_max_bytes(capacity: usize, max_bytes: usize, ttl: Duration) -> Self {
         Self {
             entries: HashMap::with_capacity(capacity),
             order: VecDeque::with_capacity(capacity),
             capacity,
+            max_bytes,
+            total_bytes: 0,
+            highest_generation: 0,
             ttl,
         }
     }
 
-    fn get_fresh(&self, key: &RenderCacheKey, generation: u64) -> CacheLookup {
-        if let Some(entry) = self.entries.get(key) {
-            if entry.generation == generation && entry.created_at.elapsed() < self.ttl {
+    fn get_fresh(&self, component: &str, page_json: &str, generation: u64) -> CacheLookup {
+        let lookup = (component, page_json);
+        if let Some(entry) = self.entries.get(&lookup as &dyn RenderCacheKeyRef) {
+            if entry.created_at.elapsed() >= self.ttl || entry.generation < generation {
+                return CacheLookup::Expired;
+            }
+            if entry.generation == generation {
                 return CacheLookup::Hit(entry.result.clone());
             }
-            return CacheLookup::Expired;
+            return CacheLookup::Miss;
         }
         CacheLookup::Miss
     }
 
-    fn remove_if_stale(&mut self, key: &RenderCacheKey, generation: u64) {
+    fn remove_if_stale(&mut self, component: &str, page_json: &str, generation: u64) {
+        let lookup = (component, page_json);
+        let key_ref: &dyn RenderCacheKeyRef = &lookup;
         let is_stale = self
             .entries
-            .get(key)
-            .is_some_and(|e| e.generation != generation || e.created_at.elapsed() >= self.ttl);
-        if is_stale {
-            self.entries.remove(key);
-            self.order.retain(|existing| existing != key);
+            .get(key_ref)
+            .is_some_and(|e| e.generation < generation || e.created_at.elapsed() >= self.ttl);
+        if is_stale && let Some(removed) = self.entries.remove(key_ref) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.byte_size);
+            self.order.retain(|existing| existing.parts() != lookup);
         }
     }
 
-    fn insert(&mut self, key: RenderCacheKey, result: SSRResult, generation: u64) {
-        if self.capacity == 0 {
+    fn insert(&mut self, component: &str, page_json: &str, result: &SSRResult, generation: u64) {
+        if self.capacity == 0 || self.max_bytes == 0 || generation < self.highest_generation {
             return;
         }
 
-        if self.entries.contains_key(&key) {
-            self.order.retain(|existing| existing != &key);
-            self.entries.insert(
-                key.clone(),
-                CachedRender {
-                    result,
-                    created_at: Instant::now(),
-                    generation,
-                },
-            );
-            self.order.push_back(key);
+        let lookup = (component, page_json);
+        let key_ref: &dyn RenderCacheKeyRef = &lookup;
+        if let Some(existing) = self.entries.get(key_ref) {
+            if existing.generation > generation {
+                return;
+            }
+            if let Some(removed) = self.entries.remove(key_ref) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_size);
+            }
+            self.order.retain(|existing| existing.parts() != lookup);
+        }
+
+        let entry_bytes = render_entry_bytes(component, page_json, result);
+        if entry_bytes > self.max_bytes {
             return;
         }
 
-        if self.entries.len() >= self.capacity {
+        self.highest_generation = self.highest_generation.max(generation);
+
+        if self.entries.len() >= self.capacity
+            || self.total_bytes.saturating_add(entry_bytes) > self.max_bytes
+        {
             let ttl = self.ttl;
-            self.entries
-                .retain(|_, v| v.generation == generation && v.created_at.elapsed() < ttl);
+            let total_bytes = &mut self.total_bytes;
+            self.entries.retain(|_, v| {
+                let keep = v.generation >= generation && v.created_at.elapsed() < ttl;
+                if !keep {
+                    *total_bytes = total_bytes.saturating_sub(v.byte_size);
+                }
+                keep
+            });
             self.order
                 .retain(|existing| self.entries.contains_key(existing));
 
-            while self.entries.len() >= self.capacity {
+            while self.entries.len() >= self.capacity
+                || self.total_bytes.saturating_add(entry_bytes) > self.max_bytes
+            {
                 if let Some(oldest_key) = self.order.pop_front() {
-                    self.entries.remove(&oldest_key);
+                    if let Some(removed) = self.entries.remove(&oldest_key) {
+                        self.total_bytes = self.total_bytes.saturating_sub(removed.byte_size);
+                    }
                 } else {
                     self.entries.clear();
+                    self.total_bytes = 0;
                     break;
                 }
             }
         }
 
+        let key = RenderCacheKey::new(component, page_json);
         self.entries.insert(
             key.clone(),
             CachedRender {
-                result,
+                result: result.clone(),
                 created_at: Instant::now(),
                 generation,
+                byte_size: entry_bytes,
             },
         );
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
         self.order.push_back(key);
     }
 
     fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
+        self.total_bytes = 0;
     }
 
     fn len(&self) -> usize {
@@ -238,7 +345,10 @@ impl SSRPool {
             condvar: Condvar::new(),
             acquire_timeout: Duration::from_millis(500),
             render_timeout: Duration::from_millis(timeout_ms.max(1)),
-            cache: RwLock::new(BoundedRenderCache::new(256, Duration::from_secs(60))),
+            cache: RwLock::new(BoundedRenderCache::new(
+                DEFAULT_SSR_CACHE_CAPACITY,
+                DEFAULT_SSR_CACHE_TTL,
+            )),
         })
     }
 
@@ -321,10 +431,9 @@ impl SSRPool {
     /// Render a component to HTML, rebuilding the checked-out slot if its generation is stale.
     pub fn render(&self, component: &str, page_json: &str) -> Result<SSRResult> {
         let current_gen = self.generation.load(Ordering::Acquire);
-        let cache_key = self.cache_key(component, page_json);
 
         let expired = if let Ok(cache_guard) = self.cache.read() {
-            match cache_guard.get_fresh(&cache_key, current_gen) {
+            match cache_guard.get_fresh(component, page_json, current_gen) {
                 CacheLookup::Hit(res) => return Ok(res),
                 CacheLookup::Expired => true,
                 CacheLookup::Miss => false,
@@ -333,7 +442,7 @@ impl SSRPool {
             false
         };
         if expired && let Ok(mut cache_guard) = self.cache.write() {
-            cache_guard.remove_if_stale(&cache_key, current_gen);
+            cache_guard.remove_if_stale(component, page_json, current_gen);
         }
 
         let slot_idx = {
@@ -496,8 +605,10 @@ impl SSRPool {
         drop(slot_guard);
         drop(lease);
 
-        if let Ok(mut cache_guard) = self.cache.write() {
-            cache_guard.insert(cache_key, render_result.clone(), current_gen);
+        if let Ok(mut cache_guard) = self.cache.write()
+            && self.generation.load(Ordering::Acquire) == current_gen
+        {
+            cache_guard.insert(component, page_json, &render_result, current_gen);
         }
 
         Ok(render_result)
@@ -538,10 +649,6 @@ impl SSRPool {
     /// Return the number of cached render entries.
     pub fn cache_len(&self) -> usize {
         self.cache.read().map(|c| c.len()).unwrap_or(0)
-    }
-
-    fn cache_key(&self, component: &str, page_json: &str) -> RenderCacheKey {
-        RenderCacheKey::new(component, page_json)
     }
 }
 
@@ -650,12 +757,9 @@ mod tests {
 
     #[test]
     fn test_ssr_cache_key_different_for_different_input() {
-        let bundle = create_bundle_file(MOCK_BUNDLE);
-        let pool = SSRPool::new(bundle.path().to_str().unwrap(), 1).unwrap();
-
-        let key1 = pool.cache_key("Home", r#"{"a":1}"#);
-        let key2 = pool.cache_key("About", r#"{"a":1}"#);
-        let key3 = pool.cache_key("Home", r#"{"a":2}"#);
+        let key1 = RenderCacheKey::new("Home", r#"{"a":1}"#);
+        let key2 = RenderCacheKey::new("About", r#"{"a":1}"#);
+        let key3 = RenderCacheKey::new("Home", r#"{"a":2}"#);
 
         assert_ne!(key1, key2);
         assert_ne!(key1, key3);
@@ -931,47 +1035,136 @@ mod tests {
         let k2 = RenderCacheKey::new("a", "b:c");
         assert_ne!(k1, k2);
 
-        cache.insert(k1.clone(), SSRResult::new(vec![], "first".to_string()), 0);
-        cache.insert(k2.clone(), SSRResult::new(vec![], "second".to_string()), 0);
-        assert!(matches!(cache.get_fresh(&k1, 0), CacheLookup::Hit(ref r) if r.body == "first"));
-        assert!(matches!(cache.get_fresh(&k2, 0), CacheLookup::Hit(ref r) if r.body == "second"));
+        cache.insert("a:b", "c", &SSRResult::new(vec![], "first".to_string()), 0);
+        cache.insert("a", "b:c", &SSRResult::new(vec![], "second".to_string()), 0);
+        assert!(
+            matches!(cache.get_fresh("a:b", "c", 0), CacheLookup::Hit(ref r) if r.body == "first")
+        );
+        assert!(
+            matches!(cache.get_fresh("a", "b:c", 0), CacheLookup::Hit(ref r) if r.body == "second")
+        );
         assert_eq!(cache.order.len(), 2);
 
         for i in 0..50 {
             cache.insert(
-                k1.clone(),
-                SSRResult::new(vec![], format!("overwrite-{i}")),
+                "a:b",
+                "c",
+                &SSRResult::new(vec![], format!("overwrite-{i}")),
                 0,
             );
             assert!(cache.order.len() <= cache.capacity);
             assert_eq!(cache.order.len(), cache.entries.len());
         }
         assert!(
-            matches!(cache.get_fresh(&k1, 0), CacheLookup::Hit(ref r) if r.body == "overwrite-49")
+            matches!(cache.get_fresh("a:b", "c", 0), CacheLookup::Hit(ref r) if r.body == "overwrite-49")
         );
 
         // Generation mismatch reports Expired and remove_if_stale() removes from both entries and order.
-        assert!(matches!(cache.get_fresh(&k1, 1), CacheLookup::Expired));
-        cache.remove_if_stale(&k1, 1);
+        assert!(matches!(
+            cache.get_fresh("a:b", "c", 1),
+            CacheLookup::Expired
+        ));
+        cache.remove_if_stale("a:b", "c", 1);
         assert_eq!(cache.entries.len(), 1);
         assert_eq!(cache.order.len(), 1);
 
         // Stale-generation churn during insert() prunes order alongside entries.
         for i in 0..32 {
-            let key = RenderCacheKey::new("Comp", &format!(r#"{{"i":{i}}}"#));
-            cache.insert(key, SSRResult::new(vec![], format!("body-{i}")), i as u64);
+            let props = format!(r#"{{"i":{i}}}"#);
+            cache.insert(
+                "Comp",
+                &props,
+                &SSRResult::new(vec![], format!("body-{i}")),
+                i as u64,
+            );
             assert!(cache.order.len() <= cache.capacity);
             assert_eq!(cache.order.len(), cache.entries.len());
         }
 
         // TTL expiry reports Expired and remove_if_stale() removes from both entries and order.
         let mut zero_ttl = BoundedRenderCache::new(2, Duration::ZERO);
-        let ek = RenderCacheKey::new("Expired", "{}");
-        zero_ttl.insert(ek.clone(), SSRResult::new(vec![], "gone".to_string()), 0);
-        assert!(matches!(zero_ttl.get_fresh(&ek, 0), CacheLookup::Expired));
-        zero_ttl.remove_if_stale(&ek, 0);
+        zero_ttl.insert(
+            "Expired",
+            "{}",
+            &SSRResult::new(vec![], "gone".to_string()),
+            0,
+        );
+        assert!(matches!(
+            zero_ttl.get_fresh("Expired", "{}", 0),
+            CacheLookup::Expired
+        ));
+        zero_ttl.remove_if_stale("Expired", "{}", 0);
         assert!(zero_ttl.entries.is_empty());
         assert!(zero_ttl.order.is_empty());
+        assert_eq!(zero_ttl.total_bytes, 0);
+    }
+
+    #[test]
+    fn test_bounded_render_cache_rejects_stale_generation_and_enforces_byte_cap() {
+        let mut cache = BoundedRenderCache::new(2, Duration::from_secs(60));
+        cache.insert("A", "{}", &SSRResult::new(vec![], "fresh-a".to_string()), 1);
+        cache.insert("B", "{}", &SSRResult::new(vec![], "fresh-b".to_string()), 1);
+
+        // A lagging gen=0 reader must not mark or evict a fresh gen=1 entry.
+        assert!(matches!(cache.get_fresh("A", "{}", 0), CacheLookup::Miss));
+        cache.remove_if_stale("A", "{}", 0);
+        assert!(
+            matches!(cache.get_fresh("A", "{}", 1), CacheLookup::Hit(ref r) if r.body == "fresh-a")
+        );
+
+        // A lagging gen=0 insert must neither overwrite an existing key nor wipe/evict gen=1 entries.
+        cache.insert("A", "{}", &SSRResult::new(vec![], "stale-a".to_string()), 0);
+        cache.insert("C", "{}", &SSRResult::new(vec![], "stale-c".to_string()), 0);
+        assert_eq!(cache.len(), 2);
+        assert!(
+            matches!(cache.get_fresh("A", "{}", 1), CacheLookup::Hit(ref r) if r.body == "fresh-a")
+        );
+        assert!(
+            matches!(cache.get_fresh("B", "{}", 1), CacheLookup::Hit(ref r) if r.body == "fresh-b")
+        );
+        assert!(matches!(cache.get_fresh("C", "{}", 0), CacheLookup::Miss));
+
+        // Byte cap evicts oldest entries and skips oversized items without clearing unrelated entries.
+        let mut byte_cache = BoundedRenderCache::with_max_bytes(16, 20, Duration::from_secs(60));
+        let res_6 = SSRResult::new(vec!["h".to_string()], "12345".to_string());
+        // Entry size: "k1"(2) + "{}"(2) + head(1) + body(5) = 10 bytes.
+        byte_cache.insert("k1", "{}", &res_6, 0);
+        byte_cache.insert("k2", "{}", &res_6, 0);
+        assert_eq!(byte_cache.total_bytes, 20);
+        assert_eq!(byte_cache.len(), 2);
+
+        byte_cache.insert("k3", "{}", &res_6, 0);
+        assert_eq!(byte_cache.total_bytes, 20);
+        assert!(matches!(
+            byte_cache.get_fresh("k1", "{}", 0),
+            CacheLookup::Miss
+        ));
+        assert!(matches!(
+            byte_cache.get_fresh("k2", "{}", 0),
+            CacheLookup::Hit(_)
+        ));
+        assert!(matches!(
+            byte_cache.get_fresh("k3", "{}", 0),
+            CacheLookup::Hit(_)
+        ));
+
+        let huge = SSRResult::new(vec![], "x".repeat(32));
+        byte_cache.insert("huge", "{}", &huge, 0);
+        assert_eq!(byte_cache.len(), 2);
+        assert_eq!(byte_cache.total_bytes, 20);
+
+        // Overwriting an existing key with an oversized render drops the stale value.
+        byte_cache.insert("k2", "{}", &huge, 0);
+        assert_eq!(byte_cache.len(), 1);
+        assert_eq!(byte_cache.total_bytes, 10);
+        assert!(matches!(
+            byte_cache.get_fresh("k2", "{}", 0),
+            CacheLookup::Miss
+        ));
+
+        byte_cache.clear();
+        assert_eq!(byte_cache.total_bytes, 0);
+        assert_eq!(byte_cache.len(), 0);
     }
 
     #[test]
@@ -1004,6 +1197,35 @@ mod tests {
 
         pool.invalidate();
         assert_eq!(pool.generation(), 1);
+        assert_eq!(pool.cache_len(), 0);
+    }
+
+    #[test]
+    fn test_ssr_pool_in_flight_render_does_not_cache_after_invalidate() {
+        let bundle = create_bundle_file(MOCK_BUNDLE);
+        let pool = Arc::new(SSRPool::new(bundle.path().to_str().unwrap(), 1).unwrap());
+
+        // Hold slot 0's engine lock so the worker records generation 0, misses the cache,
+        // pops slot 0, and pauses before finishing the render.
+        let slot_guard = pool.slots[0].engine.lock().unwrap();
+        let worker_pool = Arc::clone(&pool);
+        let handle = std::thread::spawn(move || worker_pool.render("App", r#"{"msg":"old"}"#));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pool.available.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "worker did not acquire slot 0 before deadline"
+            );
+            std::thread::yield_now();
+        }
+
+        pool.invalidate();
+        assert_eq!(pool.generation(), 1);
+        drop(slot_guard);
+
+        let res = handle.join().expect("worker panicked").expect("render ok");
+        assert!(res.body.contains("old"));
         assert_eq!(pool.cache_len(), 0);
     }
 }

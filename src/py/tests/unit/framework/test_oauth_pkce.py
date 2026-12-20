@@ -22,6 +22,7 @@ from vertebra._vertebra import HttpResponse, Request
 from vertebra.framework import Vertebra
 from vertebra.framework.app import _make_handler_id
 from vertebra.framework.auth import OAuthPlugin, oauth
+from vertebra.framework.auth import oauth as oauth_mod
 from vertebra.framework.auth.oauth import (
     AppleNotificationEvent,
     MemoryOAuthTransactionStore,
@@ -40,6 +41,7 @@ from vertebra.framework.auth.oauth import (
     verify_apple_notification_sync,
 )
 from vertebra.framework.di import TypeDependency
+from vertebra.framework.security import jwt as jwt_mod
 from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.utils.concurrency import TaskGroup
 from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
@@ -1404,9 +1406,6 @@ async def test_verify_apple_notification_rejects_invalid_tokens_and_claims(
 
 def test_verify_apple_notification_caches_jwks_across_loops(monkeypatch: pytest.MonkeyPatch) -> None:
     """verify_apple_notification and verify_apple_notification_sync reuse cached JWKSVerifiers when http_client is None."""
-    from vertebra.framework.auth import oauth as oauth_mod
-    from vertebra.framework.security import jwt as jwt_mod
-
     fixture = _AppleECFixture()
     token = fixture.sign_notification(
         events={"type": "consent-revoked", "sub": "001.cached", "event_time": 1700000000000},
@@ -1469,3 +1468,41 @@ def test_verify_apple_notification_caches_jwks_across_loops(monkeypatch: pytest.
         assert custom_stub.calls == 1
     finally:
         oauth_mod._APPLE_JWKS_VERIFIERS.clear()
+
+
+def test_apple_jwks_verifier_eviction_closes_idle_and_defers_in_use(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Evicting a cached Apple JWKSVerifier closes idle entries immediately and in-use entries once released."""
+    created: list[Any] = []
+
+    class _FakeVerifier:
+        def __init__(self, config: Any) -> None:
+            self.config = config
+            self.closed = 0
+            created.append(self)
+
+        def close(self) -> None:
+            self.closed += 1
+
+    monkeypatch.setattr(oauth_mod, "JWKSVerifier", _FakeVerifier)
+    monkeypatch.setattr(oauth_mod, "_APPLE_JWKS_CACHE_MAX", 2)
+    oauth_mod._APPLE_JWKS_VERIFIERS.clear()
+    oauth_mod._APPLE_JWKS_IN_USE.clear()
+    oauth_mod._APPLE_JWKS_EVICTED.clear()
+    try:
+        with oauth_mod._borrow_apple_jwks_verifier("https://apple.example/1", ("aud",), ("ES256",), 60):
+            pass
+        with oauth_mod._borrow_apple_jwks_verifier("https://apple.example/2", ("aud",), ("ES256",), 60):
+            with oauth_mod._borrow_apple_jwks_verifier("https://apple.example/3", ("aud",), ("ES256",), 60):
+                assert created[0].closed == 1
+                assert created[1].closed == 0
+            with oauth_mod._borrow_apple_jwks_verifier("https://apple.example/4", ("aud",), ("ES256",), 60):
+                assert created[1].closed == 0
+        assert created[1].closed == 1
+        assert created[2].closed == 0
+        assert created[3].closed == 0
+        assert oauth_mod._APPLE_JWKS_IN_USE == {}
+        assert set() == oauth_mod._APPLE_JWKS_EVICTED
+    finally:
+        oauth_mod._APPLE_JWKS_VERIFIERS.clear()
+        oauth_mod._APPLE_JWKS_IN_USE.clear()
+        oauth_mod._APPLE_JWKS_EVICTED.clear()

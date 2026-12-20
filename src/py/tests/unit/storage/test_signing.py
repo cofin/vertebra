@@ -9,6 +9,7 @@ import os
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -1148,8 +1149,6 @@ async def test_signer_concurrent_gcs_token_cache_init_and_sync_async_separation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify concurrent presign() builds one SyncGcpTokenCache and keeps sync/async caches isolated."""
-    from concurrent.futures import ThreadPoolExecutor
-
     store = SyncObjectStore.from_gcs(
         "keyless-bucket",
         service_account_email="signer@proj.iam.gserviceaccount.com",
@@ -1170,9 +1169,13 @@ async def test_signer_concurrent_gcs_token_cache_init_and_sync_async_separation(
         def _capsule(self) -> str:
             return f"capsule:{self.kind}"
 
+    init_entered = threading.Event()
+    init_release = threading.Event()
+
     def fake_sync_token_cache(self: GCSConfig, *, allow_ambient_adc: bool = True) -> Any:
         _ = (self, allow_ambient_adc)
-        time.sleep(0.02)
+        init_entered.set()
+        assert init_release.wait(timeout=10.0)
         cache = _FakeCache("sync")
         with count_lock:
             sync_creations.append(cache)
@@ -1199,14 +1202,20 @@ async def test_signer_concurrent_gcs_token_cache_init_and_sync_async_separation(
     monkeypatch.setattr(native_storage_mod, "sign_gcs_v4_iam_url_async", fake_sign_async)
 
     workers = 8
-    barrier = threading.Barrier(workers)
+    barrier = threading.Barrier(workers + 1)
 
     def worker(_idx: int) -> str:
         barrier.wait(timeout=10.0)
         return store.presign_get("obj", timestamp=1_700_000_000)
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        urls = list(pool.map(worker, range(workers)))
+        futures = [pool.submit(worker, idx) for idx in range(workers)]
+        try:
+            barrier.wait(timeout=10.0)
+            assert init_entered.wait(timeout=10.0)
+        finally:
+            init_release.set()
+        urls = [fut.result(timeout=10.0) for fut in futures]
 
     assert all(url.endswith("sync=1") for url in urls)
     assert len(sync_creations) == 1

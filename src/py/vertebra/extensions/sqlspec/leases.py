@@ -276,15 +276,15 @@ async def release_lease_async(
     if isinstance(lease, SyncConnectionLease):
         await SyncPool.default().submit_async(lease.release)
         return
+    release_fn: Any = getattr(lease, "release", None)
+    if callable(release_fn) and _is_async_callable(release_fn):
+        await cast("Any", release_fn)()
+        return
     release_sync_fn: Any = getattr(lease, "release_sync", None)
     if callable(release_sync_fn):
         await SyncPool.default().submit_async(release_sync_fn)
         return
-    release_fn: Any = getattr(lease, "release", None)
     if callable(release_fn):
-        if _is_async_callable(release_fn):
-            await cast("Any", release_fn)()
-            return
         res = await SyncPool.default().submit_async(release_fn)
         if isinstance(res, Awaitable):
             await res

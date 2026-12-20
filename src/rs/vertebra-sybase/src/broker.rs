@@ -56,6 +56,7 @@ impl Drop for ActiveUnpinnedCancelGuard {
 struct PooledSybaseSession {
     pool: Arc<SybaseBrokerPool>,
     session: Option<SybaseSession>,
+    dirty: bool,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -65,7 +66,7 @@ impl PooledSybaseSession {
     }
 
     fn is_broken(&self) -> bool {
-        self.session.as_ref().is_none_or(SybaseSession::is_broken)
+        self.dirty || self.session.as_ref().is_none_or(SybaseSession::is_broken)
     }
 
     fn cancel_state(&self) -> Arc<SybaseCancelState> {
@@ -77,7 +78,17 @@ impl PooledSybaseSession {
 
     async fn release(mut self) {
         if let Some(session) = self.session.take() {
-            self.pool.release(session).await;
+            if self.dirty {
+                session.close().await;
+            } else {
+                self.pool.release(session).await;
+            }
+        }
+    }
+
+    async fn discard(mut self) {
+        if let Some(session) = self.session.take() {
+            session.close().await;
         }
     }
 }
@@ -162,6 +173,7 @@ impl SybaseBrokerPool {
         Ok(PooledSybaseSession {
             pool: Arc::clone(self),
             session: Some(session),
+            dirty: false,
             _permit: permit,
         })
     }
@@ -208,7 +220,7 @@ impl SybaseBrokerPool {
         }
     }
 
-    async fn close_all(&self) {
+    fn begin_close(&self) {
         self.closed.store(true, Ordering::Release);
         self.permits.close();
         let targets: Vec<Arc<SybaseCancelState>> = {
@@ -221,6 +233,10 @@ impl SybaseBrokerPool {
         for cancel in targets {
             cancel.trigger();
         }
+    }
+
+    async fn close_all(&self) {
+        self.begin_close();
         let idle_sessions: Vec<SybaseSession> = {
             let mut idle = self.idle.lock().await;
             idle.drain(..).collect()
@@ -402,6 +418,10 @@ impl BrokerDialect for SybaseBrokerDialect {
         Ok(Arc::new(pool))
     }
 
+    fn begin_close_pool(&self, pool: &Arc<Self::Pool>) {
+        pool.begin_close();
+    }
+
     fn close_pool(&self, pool: Arc<Self::Pool>) {
         block_on_db(async move {
             pool.close_all().await;
@@ -426,7 +446,10 @@ impl BrokerDialect for SybaseBrokerDialect {
     ) -> Result<BrokerExecOutcome, Self::Error> {
         match op {
             BrokerPinnedOp::Begin(_) => {
-                block_on_db(conn.session_mut().begin(None))?;
+                if let Err(err) = block_on_db(conn.session_mut().begin(None)) {
+                    conn.dirty = true;
+                    return Err(err);
+                }
                 Ok(BrokerExecOutcome::Count {
                     rowcount: 0,
                     lastrowid: None,
@@ -450,15 +473,19 @@ impl BrokerDialect for SybaseBrokerDialect {
                 false,
             )),
             BrokerPinnedOp::Commit => {
-                block_on_db(conn.session_mut().commit())?;
+                if let Err(err) = block_on_db(conn.session_mut().commit()) {
+                    conn.dirty = true;
+                    return Err(err);
+                }
                 Ok(BrokerExecOutcome::Count {
                     rowcount: 0,
                     lastrowid: None,
                 })
             }
             BrokerPinnedOp::Rollback => {
-                if !conn.is_broken() {
-                    block_on_db(conn.session_mut().rollback())?;
+                if let Err(err) = block_on_db(conn.session_mut().rollback()) {
+                    conn.dirty = true;
+                    return Err(err);
                 }
                 Ok(BrokerExecOutcome::Count {
                     rowcount: 0,
@@ -533,15 +560,22 @@ impl BrokerDialect for SybaseBrokerDialect {
     }
 
     fn discard_connection(&self, _pool: &Arc<Self::Pool>, conn: Self::Conn) {
-        block_on_db(conn.release());
+        block_on_db(conn.discard());
     }
 
     fn cancel_handle(&self, conn: &Self::Conn) -> Option<Self::CancelToken> {
         conn.session.as_ref().map(SybaseSession::cancel_state)
     }
 
-    fn trigger_cancel(&self, token: &Self::CancelToken) {
+    fn trigger_cancel(&self, token: &Self::CancelToken) -> Result<(), Self::Error> {
         token.trigger();
+        Ok(())
+    }
+
+    fn clear_cancel(&self, conn: &mut Self::Conn) {
+        if let Some(ref sess) = conn.session {
+            sess.cancel.clear();
+        }
     }
 
     fn cancel_request(

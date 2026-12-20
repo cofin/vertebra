@@ -282,7 +282,14 @@ struct HttpProtocolState {
 }
 
 /// RSGI v1.6 HTTP protocol handler supporting single-call unary, file, file-range, and streaming responses.
-#[pyclass(name = "RsgiHttpProtocol", frozen, immutable_type)]
+#[cfg_attr(
+    not(Py_GIL_DISABLED),
+    pyclass(name = "RsgiHttpProtocol", frozen, freelist = 128, immutable_type)
+)]
+#[cfg_attr(
+    Py_GIL_DISABLED,
+    pyclass(name = "RsgiHttpProtocol", frozen, immutable_type)
+)]
 pub struct RsgiHttpProtocol {
     body_source: AsgiBodySource,
     request_id: u64,
@@ -714,39 +721,44 @@ impl RsgiHttpProtocol {
 impl RsgiHttpProtocol {
     #[new]
     #[pyo3(signature = (body=None, request_id=0, *, direct_submit=false))]
-    pub fn py_new(
-        py: Python<'_>,
+    pub fn py_new<'py>(
+        py: Python<'py>,
         body: Option<&Bound<'_, PyAny>>,
         request_id: u64,
         direct_submit: bool,
-    ) -> PyResult<Self> {
+    ) -> PyResult<Bound<'py, Self>> {
         let owned = match body {
             Some(b) if !b.is_none() => crate::response::extract_buffer_bytes(py, b)?,
             _ => Bytes::new(),
         };
-        Ok(Self {
-            body_source: AsgiBodySource::Owned(owned),
-            request_id,
-            direct_submit,
-            disconnected: AtomicBool::new(false),
-            state: Mutex::new(HttpProtocolState {
-                status: 200,
-                immediate_submit: direct_submit,
-                ..HttpProtocolState::default()
-            }),
-        })
+        crate::request::new_gc_tracked(
+            py,
+            Self {
+                body_source: AsgiBodySource::Owned(owned),
+                request_id,
+                direct_submit,
+                disconnected: AtomicBool::new(false),
+                state: Mutex::new(HttpProtocolState {
+                    status: 200,
+                    immediate_submit: direct_submit,
+                    ..HttpProtocolState::default()
+                }),
+            },
+        )
     }
 
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-        if let Ok(st) = self.state.try_lock() {
+        if let Ok(mut st) = self.state.try_lock() {
             visit.call(&st.single_body_py)?;
             visit.call(&st.loop_obj)?;
             visit.call(&st.disconnect_future)?;
-            if let Some(ref stream) = st.stream {
-                if let Ok(inner) = stream.inner.try_lock() {
+            // Only claim GC ownership of stream-held Python objects when no `RsgiTransport`
+            // (or other caller) shares the `Arc`; `Arc::get_mut` also provides Acquire ordering.
+            if let Some(stream) = st.stream.as_mut().and_then(Arc::get_mut) {
+                if let Ok(inner) = stream.inner.get_mut() {
                     visit.call(&inner.disconnect_future)?;
                 }
-                if let Ok(stream_loop) = stream.loop_obj.try_lock() {
+                if let Ok(stream_loop) = stream.loop_obj.get_mut() {
                     visit.call(&*stream_loop)?;
                 }
             }
@@ -767,21 +779,19 @@ impl RsgiHttpProtocol {
                 st.stream.take(),
             )
         };
-        if let Some(ref stream) = stream {
-            let stream_disconnect = stream
+        if let Some(owned) = stream.and_then(Arc::into_inner) {
+            let stream_disconnect = owned
                 .inner
-                .lock()
+                .into_inner()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .disconnect_future
-                .take();
-            let stream_loop = stream
+                .disconnect_future;
+            let stream_loop = owned
                 .loop_obj
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             drop((stream_disconnect, stream_loop));
         }
-        drop((single_body, loop_obj, disconnect_future, stream));
+        drop((single_body, loop_obj, disconnect_future));
     }
 
     /// Await the complete request body (`raw = await protocol()`).
@@ -1159,7 +1169,7 @@ fn drive_rsgi_targets_inline(
             false,
             loop_py_opt.as_ref().map(|l| l.clone_ref(py)),
         );
-        let proto_py = Py::new(py, proto)?;
+        let proto_py = crate::request::new_gc_tracked(py, proto)?.unbind();
         let proto_bound = proto_py.bind(py);
 
         let coro = match target_callable.call1((scope_py.bind(py), proto_bound)) {
@@ -1424,6 +1434,93 @@ mod tests {
             let tls_scope = RsgiScope::from_batch_with_meta(&tls_snap, 0, meta);
             assert_eq!(tls_scope.scheme(py).to_str().unwrap(), "https");
             assert_eq!(tls_scope.path(py).to_str().unwrap(), "/secure");
+        });
+    }
+
+    #[test]
+    fn rsgi_stream_gc_preserves_live_transport_and_reclaims_after_drop() {
+        use pyo3::types::PyDict;
+
+        Python::attach(|py| {
+            let proto = RsgiHttpProtocol::py_new(py, None, 99, false).unwrap();
+            let empty_hdrs = PyList::empty(py);
+            let transport = proto
+                .get()
+                .response_stream_with_ref(py, 200, empty_hdrs.as_any(), Some(&proto))
+                .unwrap();
+            let sentinel_fut = PyDict::new(py).into_any().unbind();
+            let sentinel_loop = PyDict::new(py).into_any().unbind();
+            transport.stream.inner.lock().unwrap().disconnect_future =
+                Some(sentinel_fut.clone_ref(py));
+            *transport.stream.loop_obj.lock().unwrap() = Some(sentinel_loop.clone_ref(py));
+
+            proto.get().__clear__();
+            assert!(
+                transport
+                    .stream
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .disconnect_future
+                    .is_some()
+            );
+            assert!(transport.stream.loop_obj.lock().unwrap().is_some());
+            drop((transport, proto, sentinel_fut, sentinel_loop));
+
+            let locals = PyDict::new(py);
+            locals
+                .set_item("RsgiHttpProtocol", py.get_type::<RsgiHttpProtocol>())
+                .unwrap();
+            locals
+                .set_item("Request", py.get_type::<crate::request::Request>())
+                .unwrap();
+            py.run(
+                c"
+import asyncio, gc, weakref
+
+class Node:
+    pass
+
+async def main():
+    proto = RsgiHttpProtocol(body=b'', request_id=101)
+    transport = proto.response_stream(200, [])
+    fut = proto.client_disconnect()
+    node = Node()
+    fut.add_done_callback(lambda _f, p=proto, n=node: (p, n))
+    node.owner = proto
+    ref = weakref.ref(node)
+    del fut, proto, node
+
+    gc.collect()
+    assert ref() is not None, 'live RsgiTransport must keep shared stream future alive'
+
+    del transport
+    gc.collect()
+    assert ref() is None, 'stream cycle must be reclaimed once RsgiTransport drops'
+
+    req = Request.from_parts('GET', '/warm')
+    warm = [RsgiHttpProtocol(body=b'', request_id=i) for i in range(140)]
+    del warm
+    for round_idx in range(2):
+        refs = []
+        for i in range(140):
+            p = RsgiHttpProtocol(body=b'', request_id=500 + i) if i % 2 == 0 else req.rsgi_protocol()
+            assert gc.is_tracked(p)
+            f = p.client_disconnect()
+            n = Node()
+            f.add_done_callback(lambda _f, p=p, n=n: (p, n))
+            n.owner = p
+            refs.append(weakref.ref(n))
+            del f, p, n
+        gc.collect()
+        assert all(r() is None for r in refs), f'leaked cycle in round {round_idx}'
+
+asyncio.run(main())
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .unwrap();
         });
     }
 }

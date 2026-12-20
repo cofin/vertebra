@@ -74,6 +74,12 @@ end
 return seq
 """
 _READ_CAPPED_SCRIPT = "return {redis.call('GET', KEYS[2]) or '0', redis.call('LRANGE', KEYS[1], 0, -1)}"
+_INCR_EXISTING_SCRIPT = (
+    "if redis.call('EXISTS', KEYS[1]) == 0 then return false end; "
+    "local v = redis.call('INCRBY', KEYS[1], ARGV[1]); "
+    "local p = redis.call('PTTL', KEYS[1]); "
+    "return {v, p}"
+)
 
 
 def parse_url_scheme(url: str) -> str:
@@ -283,11 +289,15 @@ def _resolve_px_ms(ttl: float) -> int:
 def _parse_int_bytes(raw: bytes, key: str) -> int:
     """Strictly parse UTF-8 ASCII integer bytes or raise ``ValueError``."""
     try:
-        text = raw.decode("utf-8").strip()
+        decoded = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         msg = f"Cache value for key {key!r} is not valid UTF-8 integer bytes"
         raise ValueError(msg) from exc
-    if not text or "_" in text or not text.isascii():
+    if not decoded.isascii():
+        msg = f"Cache value for key {key!r} is not a valid integer"
+        raise ValueError(msg)
+    text = decoded.strip(" \t\n\r\f")
+    if not text or "_" in text or text[0].isspace() or text[-1].isspace():
         msg = f"Cache value for key {key!r} is not a valid integer"
         raise ValueError(msg)
     return int(text, 10)

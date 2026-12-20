@@ -1,10 +1,15 @@
 """Tests for SSR execution backends."""
 
 import asyncio
+import os
+import signal
+import socket
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -15,6 +20,7 @@ from vertebra.framework.app import _make_handler_id
 from vertebra.framework.di import TypeDependency
 from vertebra.framework.frontend import ssr as ssr_module
 from vertebra.framework.frontend.ssr import (
+    AsyncSidecarSSRClient,
     AsyncSSRClient,
     AsyncStdioSSRClient,
     CircuitBreakerOpenError,
@@ -74,6 +80,9 @@ def _make_sidecar_client(port: int = 13714) -> SyncSidecarSSRClient:
     client._port = port
     client._process = None
     client._entry = "ssr.js"
+    client._sync_http = None
+    client._stdout_thread = None
+    client._stderr_thread = None
     return client
 
 
@@ -579,8 +588,6 @@ def test_native_ssr_pool_concurrent_render_invalidate_and_full_key_isolation(tmp
                 rendered = pool.render(f"Comp{idx}", f'{{"step":{step}}}')
                 assert rendered.body == f'Comp{idx}|{{"step":{step}}}'
 
-        from concurrent.futures import ThreadPoolExecutor
-
         with ThreadPoolExecutor(max_workers=thread_count) as executor:
             futures = [executor.submit(_worker, i) for i in range(thread_count)]
             for future in futures:
@@ -593,10 +600,6 @@ def test_native_ssr_pool_concurrent_render_invalidate_and_full_key_isolation(tmp
 
 async def test_sidecar_ssr_clients_reuse_pooled_http_client_and_close_on_stop() -> None:
     """SyncSidecarSSRClient and AsyncSidecarSSRClient reuse pooled native HTTP clients and close them on stop/aclose."""
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-    from vertebra.framework.frontend.ssr import AsyncSidecarSSRClient
-
     request_count = 0
 
     class _Handler(BaseHTTPRequestHandler):
@@ -641,6 +644,8 @@ async def test_sidecar_ssr_clients_reuse_pooled_http_client_and_close_on_stop() 
         async_client._entry = "ssr.js"
         async_client._sync_http = None
         async_client._async_http = None
+        async_client._stdout_thread = None
+        async_client._stderr_thread = None
         ar1 = await async_client.render({"component": "Async1"})
         rendered_async: AsyncSidecarSSRClient = async_client
         async_pool_ref = rendered_async._async_http
@@ -682,13 +687,22 @@ async def test_stdio_ipc_transport_resets_worker_on_drain_timeout_and_preserves_
 
         write_lock = transport._get_write_lock()
         await write_lock.acquire()
+        waiting_on_lock = asyncio.Event()
+        orig_acquire = write_lock.acquire
+
+        async def _tracked_acquire() -> bool:
+            waiting_on_lock.set()
+            return await orig_acquire()
+
+        monkeypatch.setattr(write_lock, "acquire", _tracked_acquire)
         try:
             blocked_task = asyncio.create_task(transport.send_request({"tag": "blocked"}, timeout=2.0))
-            await asyncio.sleep(0.02)
+            await asyncio.wait_for(waiting_on_lock.wait(), timeout=2.0)
             blocked_task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await blocked_task
         finally:
+            monkeypatch.setattr(write_lock, "acquire", orig_acquire)
             write_lock.release()
 
         still_same = await transport.send_request({"tag": "after-lock-cancel"})
@@ -698,7 +712,7 @@ async def test_stdio_ipc_transport_resets_worker_on_drain_timeout_and_preserves_
         assert proc is not None and proc.stdin is not None
 
         async def _stalled_drain() -> None:
-            await asyncio.sleep(5.0)
+            await asyncio.Event().wait()
 
         monkeypatch.setattr(proc.stdin, "drain", _stalled_drain)
         with pytest.raises(IPCTimeoutError):
@@ -712,3 +726,129 @@ async def test_stdio_ipc_transport_resets_worker_on_drain_timeout_and_preserves_
         assert transport.restart_count == 1
     finally:
         await transport.close()
+
+
+def test_ssr_sidecar_drains_large_stdout_and_stderr_without_deadlock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SyncSidecarSSRClient drains >128 KiB on stdout and stderr pipes without hanging and joins threads on stop."""
+    with socket.create_server(("127.0.0.1", 0)) as ready_server:
+        ready_port = ready_server.getsockname()[1]
+        script = tmp_path / "noisy_ssr_sidecar.py"
+        script.write_text(
+            "import socket, sys\n"
+            "payload = 'y' * 1024\n"
+            "for i in range(160):\n"
+            "    sys.stdout.write(f'ssr-stdout-{i}: {payload}\\n')\n"
+            "    sys.stderr.write(f'ssr-stderr-{i}: {payload}\\n')\n"
+            "sys.stdout.flush()\n"
+            "sys.stderr.flush()\n"
+            f"with socket.create_connection(('127.0.0.1', {ready_port}), timeout=10.0) as sock:\n"
+            "    sock.sendall(b'ready')\n"
+            "    sock.recv(1)\n",
+            encoding="utf-8",
+        )
+        accepted: list[socket.socket] = []
+
+        def _wait_ready(self: SyncSidecarSSRClient, timeout: float | None = None) -> bool:
+            _ = self
+            ready_server.settimeout(timeout if timeout is not None else 10.0)
+            try:
+                conn, _addr = ready_server.accept()
+            except TimeoutError:
+                return False
+            conn.settimeout(10.0)
+            accepted.append(conn)
+            received = bytearray()
+            while len(received) < 5:
+                chunk = conn.recv(5 - len(received))
+                if not chunk:
+                    break
+                received.extend(chunk)
+            return bytes(received) == b"ready"
+
+        monkeypatch.setattr("vertebra.framework.frontend.ssr.shutil.which", lambda _name: sys.executable)
+        monkeypatch.setattr(SyncSidecarSSRClient, "_wait_for_health", _wait_ready)
+
+        client: SyncSidecarSSRClient | None = None
+        try:
+            client = SyncSidecarSSRClient(str(script), port=ready_port)
+            assert client._process is not None
+            assert client._stdout_thread is not None
+            assert client._stderr_thread is not None
+        finally:
+            try:
+                if client is not None:
+                    client.stop()
+            finally:
+                for conn in accepted:
+                    conn.close()
+
+    assert client is not None
+    stopped: SyncSidecarSSRClient = client
+    assert stopped._process is None
+    assert stopped._stdout_thread is None
+    assert stopped._stderr_thread is None
+    assert len(client.stdout_lines) <= 100
+    assert len(client.stderr_lines) <= 100
+    assert any(line.startswith("ssr-stdout-159:") for line in client.stdout_lines)
+    assert any(line.startswith("ssr-stderr-159:") for line in client.stderr_lines)
+
+
+def test_ssr_sidecar_startup_failure_reports_stderr_tail_and_cleans_up(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SyncSidecarSSRClient includes captured stderr tail when the sidecar exits during startup."""
+    script = tmp_path / "failing_ssr_sidecar.py"
+    script.write_text(
+        "import sys\nsys.stderr.write('boom-startup-error\\n')\nsys.stderr.flush()\nsys.exit(1)\n",
+        encoding="utf-8",
+    )
+    with socket.create_server(("127.0.0.1", 0)) as probe:
+        unused_port = probe.getsockname()[1]
+
+    monkeypatch.setattr("vertebra.framework.frontend.ssr.shutil.which", lambda _name: sys.executable)
+    with pytest.raises(RuntimeError, match="boom-startup-error"):
+        SyncSidecarSSRClient(str(script), port=unused_port)
+
+
+@pytest.mark.parametrize(("force", "expected_call"), [(False, "terminate"), (True, "kill")])
+def test_ssr_signal_process_falls_back_without_killpg_and_sigkill(
+    monkeypatch: pytest.MonkeyPatch,
+    force: bool,
+    expected_call: str,
+) -> None:
+    """_signal_process falls back to terminate/kill without os.killpg and to SIGTERM without SIGKILL."""
+    calls: list[str] = []
+
+    class _FakeProcess:
+        pid = 4321
+
+        def terminate(self) -> None:
+            calls.append("terminate")
+
+        def kill(self) -> None:
+            calls.append("kill")
+
+    monkeypatch.delattr(os, "killpg", raising=False)
+    monkeypatch.delattr(signal, "SIGKILL", raising=False)
+    assert SyncSidecarSSRClient._signal_process(cast("Any", _FakeProcess()), force=force) is True
+    assert calls == [expected_call]
+
+
+def test_ssr_signal_process_uses_sigterm_when_sigkill_absent_with_killpg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_signal_process passes SIGTERM to os.killpg when force=True and signal.SIGKILL is absent."""
+    sent: list[tuple[int, int]] = []
+
+    class _FakeProcess:
+        pid = 4321
+
+    monkeypatch.delattr(signal, "SIGKILL", raising=False)
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid + 1, raising=False)
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: sent.append((pgid, sig)), raising=False)
+    assert SyncSidecarSSRClient._signal_process(cast("Any", _FakeProcess()), force=True) is True
+    assert sent == [(4322, signal.SIGTERM)]

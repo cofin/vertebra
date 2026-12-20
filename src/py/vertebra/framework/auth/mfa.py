@@ -21,7 +21,6 @@ from vertebra.framework.auth._common import (
     aware_utc,
     emit_auth_event,
     encode_b64url,
-    maybe_await,
     new_event_id,
     set_utc_field,
     utc_now,
@@ -45,6 +44,7 @@ from vertebra.framework.security.operations import (
 )
 from vertebra.framework.security.policy import InvalidCredentials, VerificationUnavailable
 from vertebra.framework.security.principal import AssuranceTrait, AuthenticationEvidence
+from vertebra.framework.store_utils import maybe_await
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = (
@@ -434,7 +434,7 @@ class MemoryMFAStore:
             return tuple(self._events)
 
     async def create_totp_enrollment(self, enrollment: PendingTOTPEnrollment) -> None:
-        """Persist a pending TOTP enrollment, pruning expired enrollments lazily."""
+        """Persist a pending TOTP enrollment, pruning expired rows and evicting the earliest-expiring entry at capacity."""
         with self._lock:
             _put_expiring(
                 self._enrollments,
@@ -469,6 +469,7 @@ class MemoryMFAStore:
             if enrollment is None or enrollment.account_id != account_id or enrollment.expires_at <= current:
                 return None
             del self._enrollments[enrollment_id]
+            _compact_expiring(self._enrollments, self._enrollment_expiry)
             method = TOTPMethod(
                 method_id=enrollment.method_id,
                 account_id=account_id,
@@ -1037,7 +1038,7 @@ class MemoryMFALoginChallengeStore:
         self._expiry_heap: list[tuple[datetime, bytes]] = []
 
     async def put(self, challenge: MFALoginChallenge) -> None:
-        """Persist ``challenge`` keyed by its HMAC digest, pruning expired challenges lazily."""
+        """Persist ``challenge`` keyed by its HMAC digest, pruning expired rows and evicting the earliest-expiring entry at capacity."""
         with self._lock:
             _put_expiring(
                 self._challenges,
@@ -1064,6 +1065,7 @@ class MemoryMFALoginChallengeStore:
             if record is None or not hmac.compare_digest(record.challenge_digest, challenge_digest):
                 return None
             del self._challenges[challenge_digest]
+            _compact_expiring(self._challenges, self._expiry_heap)
         if record.account_id != account_id or record.security_epoch != security_epoch or record.expires_at <= current:
             return None
         return record
@@ -1223,6 +1225,17 @@ _TOTP_ALGORITHMS: dict[str, Callable[[], Any]] = {
 _logger = logging.getLogger(__name__)
 
 
+def _compact_expiring[K, V: PendingTOTPEnrollment | MFALoginChallenge](
+    table: dict[K, V],
+    heap: list[tuple[datetime, K]],
+) -> None:
+    if not table:
+        heap.clear()
+    elif len(heap) > 2 * len(table) + 64:
+        heap[:] = [(entry.expires_at, live_key) for live_key, entry in table.items()]
+        heapq.heapify(heap)
+
+
 def _prune_expiring[K, V: PendingTOTPEnrollment | MFALoginChallenge](
     table: dict[K, V],
     heap: list[tuple[datetime, K]],
@@ -1233,6 +1246,7 @@ def _prune_expiring[K, V: PendingTOTPEnrollment | MFALoginChallenge](
         existing = table.get(key)
         if existing is not None and existing.expires_at == expires_at:
             del table[key]
+    _compact_expiring(table, heap)
 
 
 def _put_expiring[K, V: PendingTOTPEnrollment | MFALoginChallenge](
@@ -1253,6 +1267,7 @@ def _put_expiring[K, V: PendingTOTPEnrollment | MFALoginChallenge](
                 del table[old_key]
     table[key] = value
     heapq.heappush(heap, (value.expires_at, key))
+    _compact_expiring(table, heap)
 
 
 def _validate_totp_params(*, period: object, digits: object, error_cls: type[Exception] = ValueError) -> None:

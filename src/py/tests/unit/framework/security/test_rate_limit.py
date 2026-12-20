@@ -11,6 +11,7 @@ import pytest
 from tests._support.http import status_route
 from vertebra._vertebra import Request, SharedCache
 from vertebra.cache import AsyncCacheStore
+from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteAsyncConfig, SQLiteSyncConfig
 from vertebra.framework import TooManyRequestsException
 from vertebra.framework.app import Vertebra
 from vertebra.framework.security import (
@@ -21,7 +22,14 @@ from vertebra.framework.security import (
     SecurityConfig,
     SecurityPlugin,
 )
-from vertebra.framework.security.rate_limit import CacheRateLimitStore, _hashed_bucket_key, resolve_rate_limit_store
+from vertebra.framework.security.rate_limit import (
+    CacheRateLimitStore,
+    KVRateLimitStore,
+    SQLSpecRateLimitStore,
+    _hashed_bucket_key,
+    resolve_rate_limit_store,
+)
+from vertebra.framework.stores import MemoryStore
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
@@ -395,9 +403,6 @@ async def test_sqlspec_rate_limit_store_preformats_sql_and_uses_select_value(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """SQLSpecRateLimitStore caches DDL/upsert/purge SQL in __init__ and uses select_value on hit."""
-    from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteAsyncConfig, SQLiteSyncConfig
-    from vertebra.framework.security.rate_limit import SQLSpecRateLimitStore
-
     now = [1000.0]
     cfg: Any = (
         SQLiteAsyncConfig(connection_config={"database": ":memory:"})
@@ -406,12 +411,13 @@ async def test_sqlspec_rate_limit_store_preformats_sql_and_uses_select_value(
     )
     store = SQLSpecRateLimitStore(cfg, table_name="rl_buckets", clock=lambda: now[0])
     assert store.ddl() is store.ddl()
-    assert store._upsert_sql() is store._upsert_sql()
-    assert store._purge_sql() is store._purge_sql()
+    assert "rl_buckets" in store._upsert_sql_cached
+    assert "rl_buckets" in store._purge_sql_cached
     await store.create_table()
 
     select_value_calls = 0
     select_one_calls = 0
+    seen_upsert_sql: list[Any] = []
     driver_cls = cfg.driver_type
     real_select_value = driver_cls.select_value
     real_select_one = driver_cls.select_one
@@ -421,6 +427,7 @@ async def test_sqlspec_rate_limit_store_preformats_sql_and_uses_select_value(
         async def _counting_select_value_async(self: Any, *args: Any, **kwargs: Any) -> Any:
             nonlocal select_value_calls
             select_value_calls += 1
+            seen_upsert_sql.append(args[0])
             return await real_select_value(self, *args, **kwargs)
 
         async def _counting_select_one_async(self: Any, *args: Any, **kwargs: Any) -> Any:
@@ -435,6 +442,7 @@ async def test_sqlspec_rate_limit_store_preformats_sql_and_uses_select_value(
         def _counting_select_value_sync(self: Any, *args: Any, **kwargs: Any) -> Any:
             nonlocal select_value_calls
             select_value_calls += 1
+            seen_upsert_sql.append(args[0])
             return real_select_value(self, *args, **kwargs)
 
         def _counting_select_one_sync(self: Any, *args: Any, **kwargs: Any) -> Any:
@@ -455,6 +463,7 @@ async def test_sqlspec_rate_limit_store_preformats_sql_and_uses_select_value(
         assert d3.retry_after is not None and d3.retry_after >= 1
         assert select_value_calls == 3
         assert select_one_calls == 0
+        assert all(sql is store._upsert_sql_cached for sql in seen_upsert_sql)
 
         now[0] += 15.0
         purged = await store.purge_expired()
@@ -471,8 +480,6 @@ async def test_sqlspec_rate_limit_store_preformats_sql_and_uses_select_value(
 
 async def test_kv_rate_limit_store_runs_disjoint_keys_concurrently_and_is_multiloop_safe() -> None:
     """KVRateLimitStore overlaps disjoint keys in flight, serializes same-key hits, and works across loops."""
-    from vertebra.framework.security.rate_limit import KVRateLimitStore
-    from vertebra.framework.stores import MemoryStore
 
     class _BarrierKVStore:
         def __init__(self) -> None:

@@ -14,6 +14,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:executor
+    at: "2026-12-20T20:55:00Z"
+    commit: "712f80c60"
   - by: agent:flow-learn
     at: "2026-12-19T23:45:00Z"
     commit: "1a00d9f8"
@@ -196,8 +199,9 @@ sources:
 ## 1. Embedded Split-Globals & Free-Threaded `3.14t`/`3.15t` Discipline
 
 - **Dual `.so` Split-Globals in `Topology::Embedded`**: `vertebra-server` statically links `vertebra-py` (`_vertebra`), whereas `.venv` holds a separate `_vertebra.cpython-*.so` with its own uninitialized `static BRIDGE: OnceLock<BatchBridge>`. [`main.rs`](../../../../src/rs/vertebra-http/src/main.rs)[^src-vertebra-http-src-main-rs] must call `pyo3::append_to_inittab!(pymodule_init)` before the first `Python::attach` and alias `sys.modules["vertebra._vertebra"] = sys.modules["_vertebra"]` before importing Vertebra Python modules.
-- **Cyclic GC vs. Freelists & 23 `frozen` `#[pyclass]` Invariants**: Disable PyO3 `freelist = 128` under `Py_GIL_DISABLED` (to avoid free-threaded global mutex contention). For objects that retain arbitrary Python object references and can participate in reference cycles (`AsgiScope`, `WsgiEnviron`, `RsgiHttpProtocol`, `SteppedCoroutine`, `CachedCallableBox`), implement `__traverse__` and `__clear__` and omit `freelist = 128` completely so CPython cyclic GC tracks and clears them safely without `PyGC_Head` corruption [^src-vertebra-py-src-asgi-rs][^src-vertebra-py-src-rsgi-http-rs][^src-vertebra-py-src-msgspec-bridge-rs]. All 23 thread-shared read-only/interior-synchronized `#[pyclass]` structs across the extensions declare `frozen` so concurrent `3.14t`/`3.15t` callers never trigger `PyBorrowMutError`.
+- **Cyclic GC vs. Freelists & 23 `frozen` `#[pyclass]` Invariants**: Disable PyO3 `freelist = 128` under `Py_GIL_DISABLED` to avoid free-threaded global mutex contention. `AsgiScope`, `AsgiProtocol`, `WsgiEnviron`, and `RsgiHttpProtocol` implement `__traverse__` and `__clear__`, keep `freelist = 128` gated on `not(Py_GIL_DISABLED)`, and call `ensure_gc_tracked` so recycled instances stay tracked by CPython cyclic GC. `SteppedCoroutine` implements `__traverse__` and `__clear__`, while `CachedCallableBox` implements `__traverse__` only. Neither uses `freelist` [^src-vertebra-py-src-asgi-rs][^src-vertebra-py-src-rsgi-http-rs][^src-vertebra-py-src-msgspec-bridge-rs]. All 23 thread-shared read-only or interior-synchronized `#[pyclass]` structs across the extensions declare `frozen` so concurrent `3.14t`/`3.15t` callers never trigger `PyBorrowMutError`.
 - **`RsgiReadyAwaitable` Must Be `frozen`**: In [`rsgi/http.rs`](../../../../src/rs/vertebra-py/src/rsgi/http.rs)[^src-vertebra-py-src-rsgi-http-rs], `_RsgiReadyAwaitable` is shared across concurrent coroutines on `3.14t`/`3.15t`; `__await__` and `__next__` must take `&self` (`frozen`) to avoid `PyBorrowMutError`.
+- **Free-Threaded Buffer Copy Lock Scope**: Under `Py_GIL_DISABLED`, `with_buffer_read_lock` in [`response.rs`](../../../../src/rs/vertebra-py/src/response.rs) acquires a per-object critical section for `bytearray`, `array.array`, and `memoryview` objects whose `.obj` resolves to either type. Plain `bytes` and `memoryview(bytes)` skip the lock and avoid importing `array`. Custom Python PEP 688 `__buffer__` wrappers fall outside that lock guarantee because CPython sets `memoryview(wrapper).obj` to an internal `_buffer_wrapper` instance rather than the underlying `bytearray` or `array.array`.
 
 ## 2. Coroutine Stepping, PEP 3333 State, Buffer Refcounts, Executor Lifecycle & Stubs
 

@@ -135,6 +135,7 @@ pub(crate) fn rows_to_python_tuples_with_mode<'py>(
     PyList::new(py, rows)
 }
 
+#[cfg(test)]
 pub(crate) fn rows_to_python_structs<'py>(
     py: Python<'py>,
     result: &QueryResult,
@@ -143,25 +144,20 @@ pub(crate) fn rows_to_python_structs<'py>(
 ) -> PyResult<Bound<'py, PyList>> {
     let types = resolve_python_types(py).map_err(|e| postgres_error_to_py(py, e))?;
     let columns: Vec<&str> = result.columns.iter().map(|c| c.name.as_str()).collect();
-    vertebra_db::py_cursor::rows_to_structs(
+    vertebra_db::py_cursor::rows_to_structs_or_raw(
         py,
         &columns,
         &result.rows,
         schema_type,
+        false,
         |py, _, cell| project_cell(py, cell, types, mode),
-    )
+    )?
+    .cast_into::<PyList>()
+    .map_err(Into::into)
 }
 
 type RowBuilder = fn(Python<'_>, &QueryResult) -> PyResult<Py<PyAny>>;
 
-pub(crate) fn rows_builder(mode: Option<&str>) -> PyResult<RowBuilder> {
-    rows_builder_with_options(mode, false)
-}
-
-#[allow(
-    dead_code,
-    reason = "consumed by ch03:t05 Postgres client/pool fetch_rows opt-in list_names path"
-)]
 pub(crate) fn rows_builder_with_options(
     mode: Option<&str>,
     list_names: bool,
@@ -181,14 +177,23 @@ pub(crate) fn rows_builder_with_options(
 pub(crate) fn struct_builder(
     schema: &Bound<'_, PyAny>,
     mode: Option<&str>,
+    return_raw_on_mismatch: bool,
 ) -> PyResult<impl FnOnce(Python<'_>, &QueryResult) -> PyResult<Py<PyAny>> + Send + 'static + use<>>
 {
     let mode = JsonDecodeMode::parse(mode)?;
     let schema = schema.clone().unbind();
     Ok(move |py: Python<'_>, result: &QueryResult| {
-        Ok(rows_to_python_structs(py, result, schema.bind(py), mode)?
-            .into_any()
-            .unbind())
+        let types = resolve_python_types(py).map_err(|e| postgres_error_to_py(py, e))?;
+        let columns: Vec<&str> = result.columns.iter().map(|c| c.name.as_str()).collect();
+        Ok(vertebra_db::py_cursor::rows_to_structs_or_raw(
+            py,
+            &columns,
+            &result.rows,
+            schema.bind(py),
+            return_raw_on_mismatch,
+            |py, _, cell| project_cell(py, cell, types, mode),
+        )?
+        .unbind())
     })
 }
 
@@ -196,10 +201,6 @@ pub(crate) fn rows_and_names(py: Python<'_>, result: &QueryResult) -> PyResult<P
     rows_and_names_with_mode(py, result, JsonDecodeMode::Decode, false)
 }
 
-#[allow(
-    dead_code,
-    reason = "consumed by ch03:t05 Postgres client/pool fetch_rows opt-in list_names path"
-)]
 pub(crate) fn rows_and_names_list(py: Python<'_>, result: &QueryResult) -> PyResult<Py<PyAny>> {
     rows_and_names_with_mode(py, result, JsonDecodeMode::Decode, true)
 }
@@ -2800,7 +2801,7 @@ mod tests {
             )
             .expect("res");
 
-            let default_builder = rows_builder(None).expect("default builder");
+            let default_builder = rows_builder_with_options(None, false).expect("default builder");
             let default_out = default_builder(py, &res).expect("default");
             let default_pair = default_out.bind(py).cast::<PyTuple>().expect("pair");
             assert!(
@@ -2841,6 +2842,24 @@ mod tests {
             assert_eq!(
                 item.getattr("b").unwrap().extract::<String>().unwrap(),
                 "ok"
+            );
+
+            let mismatch_script =
+                std::ffi::CString::new("class Other(msgspec.Struct):\n    x: int\n").unwrap();
+            py.run(&mismatch_script, Some(&globals), None).unwrap();
+            let other = globals.get_item("Other").unwrap().unwrap();
+            let raw_builder = struct_builder(&other, Some("decode"), true).expect("raw builder");
+            let raw_out = raw_builder(py, &res).expect("raw fallback");
+            let (raw_rows, raw_cols): (Vec<(i32, String)>, (String, String)) =
+                raw_out.bind(py).extract().expect("tuple");
+            assert_eq!(raw_rows, vec![(10, "ok".to_owned())]);
+            assert_eq!(raw_cols, ("a".to_owned(), "b".to_owned()));
+            let strict_builder =
+                struct_builder(&other, Some("decode"), false).expect("strict builder");
+            assert!(
+                strict_builder(py, &res)
+                    .unwrap_err()
+                    .is_instance_of::<pyo3::exceptions::PyTypeError>(py)
             );
         });
     }

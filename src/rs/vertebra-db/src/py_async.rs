@@ -515,6 +515,17 @@ mod tests {
 
         let _guard = mt.enter();
         assert_eq!(block_on_db(async { 7_u64 }), 7);
+
+        let panic_payload = std::panic::catch_unwind(|| {
+            block_on_db(async {
+                std::panic::panic_any(String::from("sentinel-db-panic"));
+            })
+        })
+        .expect_err("panic inside nested block_on_db must unwind");
+        assert_eq!(
+            panic_payload.downcast_ref::<String>().map(String::as_str),
+            Some("sentinel-db-panic")
+        );
     }
 
     #[test]

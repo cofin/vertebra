@@ -1,12 +1,9 @@
 """OAuth account linking, token refresh, and revocation."""
 
-import asyncio
 import logging
-import threading
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Any
-from weakref import WeakKeyDictionary
 
 import msgspec
 
@@ -34,6 +31,7 @@ from vertebra.framework.auth.oauth_accounts.tokens import (
 )
 from vertebra.framework.security.crypto import ProtectedSecret, SecretProtector
 from vertebra.framework.security.events import SecurityEventSink
+from vertebra.framework.security.operations import _KeyedAsyncLocks
 from vertebra.framework.security.revocation import SecurityEpochStore
 
 __all__ = ("OAuthAccountService",)
@@ -50,7 +48,6 @@ class OAuthAccountService:
         "_protector",
         "_provision_unknown",
         "_refresh_locks",
-        "_refresh_locks_guard",
         "_store",
     )
 
@@ -83,10 +80,7 @@ class OAuthAccountService:
         self._event_sink = event_sink
         self._provision_unknown = provision_unknown
         self._clock: Callable[[], datetime] = clock or utc_now
-        self._refresh_locks: WeakKeyDictionary[
-            asyncio.AbstractEventLoop, dict[tuple[str, str, str], _RefreshLockEntry]
-        ] = WeakKeyDictionary()
-        self._refresh_locks_guard = threading.Lock()
+        self._refresh_locks = _KeyedAsyncLocks()
 
     @property
     def store(self) -> OAuthAccountStore:
@@ -355,86 +349,82 @@ class OAuthAccountService:
         observed = await self._store.get_tokens(account_id, provider, provider_subject)
         if observed is None:
             raise OAuthAccountError("oauth_reauthorization_required", "No stored OAuth tokens available to refresh")
-        lock_key = (account_id, provider, provider_subject)
-        loop, entry = self._acquire_refresh_lock(lock_key)
-        try:
-            async with entry.lock:
-                stored = await self._store.get_tokens(account_id, provider, provider_subject)
-                if stored is None:
-                    raise OAuthAccountError(
-                        "oauth_reauthorization_required",
-                        "No stored OAuth tokens available to refresh",
-                    )
-                current_tokens = self._decode_tokens(stored.protected, account_id=account_id, provider=provider)
-                if stored.reference.version != observed.reference.version:
-                    if _needs_rotation(self._protector, stored.protected):
-                        await self._reencrypt_stored(stored, current_tokens, now=now)
-                    return current_tokens
-                if current_tokens.refresh_token is None:
-                    raise OAuthAccountError(
-                        "oauth_reauthorization_required",
-                        "Stored OAuth tokens do not include a refresh token",
-                    )
-                rotated_key = _needs_rotation(self._protector, stored.protected)
-                try:
-                    refreshed = await self._oauth_client.refresh_token(provider, current_tokens.refresh_token)
-                except InvalidProviderGrantError:
-                    await self._store.discard_tokens(
-                        account_id, provider, provider_subject, expected_version=stored.reference.version
-                    )
-                    await self._emit(
-                        operation="oauth.token.refresh",
-                        outcome="reauthorization_required",
-                        occurred_at=now,
-                        account_id=account_id,
-                        correlation={
-                            "provider": provider,
-                            "provider_account_id": stored.reference.provider_account_id,
-                        },
-                    )
-                    raise
-                new_protected = self._encode_tokens(refreshed, account_id=account_id, provider=provider)
-                next_scopes = refreshed.scopes or stored.reference.scopes
-                swapped = await self._store.replace_tokens(
-                    account_id,
-                    provider,
-                    provider_subject,
-                    expected_version=stored.reference.version,
-                    protected=new_protected,
-                    scopes=next_scopes,
-                    expires_at=refreshed.expires_at,
-                    now=now,
+        lock_key = f"{len(account_id)}:{account_id}:{len(provider)}:{provider}:{provider_subject}"
+        async with self._refresh_locks.lock(lock_key):
+            stored = await self._store.get_tokens(account_id, provider, provider_subject)
+            if stored is None:
+                raise OAuthAccountError(
+                    "oauth_reauthorization_required",
+                    "No stored OAuth tokens available to refresh",
                 )
-                if not swapped:
-                    await self._emit(
-                        operation="oauth.token.refresh",
-                        outcome="raced",
-                        occurred_at=now,
-                        account_id=account_id,
-                        correlation={
-                            "provider": provider,
-                            "provider_account_id": stored.reference.provider_account_id,
-                        },
-                    )
-                    raise OAuthAccountError(
-                        "oauth_refresh_raced",
-                        "Stored OAuth token version changed concurrently during refresh",
-                    )
+            current_tokens = self._decode_tokens(stored.protected, account_id=account_id, provider=provider)
+            if stored.reference.version != observed.reference.version:
+                if _needs_rotation(self._protector, stored.protected):
+                    await self._reencrypt_stored(stored, current_tokens, now=now)
+                return current_tokens
+            if current_tokens.refresh_token is None:
+                raise OAuthAccountError(
+                    "oauth_reauthorization_required",
+                    "Stored OAuth tokens do not include a refresh token",
+                )
+            rotated_key = _needs_rotation(self._protector, stored.protected)
+            try:
+                refreshed = await self._oauth_client.refresh_token(provider, current_tokens.refresh_token)
+            except InvalidProviderGrantError:
+                await self._store.discard_tokens(
+                    account_id, provider, provider_subject, expected_version=stored.reference.version
+                )
                 await self._emit(
                     operation="oauth.token.refresh",
-                    outcome="success",
+                    outcome="reauthorization_required",
                     occurred_at=now,
                     account_id=account_id,
                     correlation={
                         "provider": provider,
                         "provider_account_id": stored.reference.provider_account_id,
-                        "key_rotated": rotated_key,
-                        "version": stored.reference.version + 1,
                     },
                 )
-                return refreshed
-        finally:
-            self._release_refresh_lock(loop, lock_key, entry)
+                raise
+            new_protected = self._encode_tokens(refreshed, account_id=account_id, provider=provider)
+            next_scopes = refreshed.scopes or stored.reference.scopes
+            swapped = await self._store.replace_tokens(
+                account_id,
+                provider,
+                provider_subject,
+                expected_version=stored.reference.version,
+                protected=new_protected,
+                scopes=next_scopes,
+                expires_at=refreshed.expires_at,
+                now=now,
+            )
+            if not swapped:
+                await self._emit(
+                    operation="oauth.token.refresh",
+                    outcome="raced",
+                    occurred_at=now,
+                    account_id=account_id,
+                    correlation={
+                        "provider": provider,
+                        "provider_account_id": stored.reference.provider_account_id,
+                    },
+                )
+                raise OAuthAccountError(
+                    "oauth_refresh_raced",
+                    "Stored OAuth token version changed concurrently during refresh",
+                )
+            await self._emit(
+                operation="oauth.token.refresh",
+                outcome="success",
+                occurred_at=now,
+                account_id=account_id,
+                correlation={
+                    "provider": provider,
+                    "provider_account_id": stored.reference.provider_account_id,
+                    "key_rotated": rotated_key,
+                    "version": stored.reference.version + 1,
+                },
+            )
+            return refreshed
 
     async def revoke(
         self,
@@ -662,42 +652,5 @@ class OAuthAccountService:
             correlation=correlation,
         )
 
-    def _acquire_refresh_lock(self, key: tuple[str, str, str]) -> tuple[asyncio.AbstractEventLoop, "_RefreshLockEntry"]:
-        loop = asyncio.get_running_loop()
-        with self._refresh_locks_guard:
-            loop_locks = self._refresh_locks.get(loop)
-            if loop_locks is None:
-                loop_locks = {}
-                self._refresh_locks[loop] = loop_locks
-            entry = loop_locks.get(key)
-            if entry is None:
-                entry = _RefreshLockEntry()
-                loop_locks[key] = entry
-            entry.references += 1
-            return loop, entry
-
-    def _release_refresh_lock(
-        self,
-        loop: asyncio.AbstractEventLoop,
-        key: tuple[str, str, str],
-        entry: "_RefreshLockEntry",
-    ) -> None:
-        with self._refresh_locks_guard:
-            entry.references -= 1
-            if entry.references == 0:
-                loop_locks = self._refresh_locks.get(loop)
-                if loop_locks is not None and loop_locks.get(key) is entry:
-                    del loop_locks[key]
-                if loop_locks is not None and not loop_locks:
-                    self._refresh_locks.pop(loop, None)
-
 
 _logger = logging.getLogger(__name__)
-
-
-class _RefreshLockEntry:
-    __slots__ = ("lock", "references")
-
-    def __init__(self) -> None:
-        self.lock = asyncio.Lock()
-        self.references = 0

@@ -16,6 +16,7 @@ from vertebra.agent.mcp.client import (
     MCPClientError,
     MCPStreamableHttpClient,
 )
+from vertebra.agent.mcp.client.models import _events as _iter_mcp_sse_events
 from vertebra.agent.mcp.stdio_bridge import PooledBridgeTransport
 from vertebra.utils.concurrency import TaskGroup
 from vertebra.utils.http_client import AsyncHttpClient
@@ -816,3 +817,71 @@ async def test_mcp_client_get_sse_spawns_server_requests_without_stalling_reader
     assert len(posted_replies) == 1
     assert posted_replies[0]["result"] == {"roots": [{"uri": "file:///workspace"}]}
     assert not client._get_sse_callback_tasks
+
+
+async def test_post_and_listen_sse_do_not_overwrite_get_last_event_id_and_eof_without_blank_line() -> None:
+    """POST and subscriptions/listen SSE IDs do not overwrite GET Last-Event-ID, and unterminated EOF IDs are skipped."""
+
+    async def _transport(method: str, _url: str, _headers: dict[str, str], body: bytes) -> Any:
+        if method == "DELETE":
+            return 200, {}, b""
+        assert method == "POST"
+        frame = decode_json(body)
+        if frame.get("method") == "initialize":
+            return (
+                200,
+                {"Content-Type": "application/json", "Mcp-Session-Id": "sess-id-iso"},
+                encode_json_bytes(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": frame["id"],
+                        "result": {"protocolVersion": "2025-11-25", "capabilities": {}},
+                    }
+                ),
+            )
+        if frame.get("method") == "ping":
+            sse_body = (
+                b"id: post-99\ndata: "
+                + encode_json_bytes({"jsonrpc": "2.0", "id": frame["id"], "result": {"ok": True}})
+                + b"\n\n"
+            )
+            return 200, {"Content-Type": "text/event-stream"}, sse_body
+        listen_body = (
+            b"id: listen-77\ndata: "
+            + encode_json_bytes({"jsonrpc": "2.0", "method": "notifications/message", "params": {"n": 1}})
+            + b"\n\n"
+        )
+        return 200, {"Content-Type": "text/event-stream"}, listen_body
+
+    client = MCPStreamableHttpClient(
+        "http://example.test/mcp",
+        mode="session",
+        enable_get_sse=False,
+        transport=_transport,
+    )
+    try:
+        await client.initialize()
+        await client._drain_get_sse_events(
+            b'id: get-42\ndata: {"jsonrpc":"2.0","method":"notifications/message","params":{}}\n\n'
+        )
+        assert client._last_event_id == "get-42"
+
+        assert await client.ping() == {"ok": True}
+        assert client._last_event_id == "get-42"
+
+        frames = [item async for item in client.subscriptions_listen({})]
+        assert len(frames) == 1
+        assert client._last_event_id == "get-42"
+    finally:
+        await client.aclose()
+
+    recorded_ids: list[str | None] = []
+    events = [
+        item
+        async for item in _iter_mcp_sse_events(
+            b"id: complete-1\ndata: first\n\nid: trailing-2\ndata: second\n",
+            on_event_id=recorded_ids.append,
+        )
+    ]
+    assert events == [(None, "first"), (None, "second")]
+    assert recorded_ids == ["complete-1"]

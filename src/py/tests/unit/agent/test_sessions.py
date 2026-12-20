@@ -3,7 +3,7 @@
 import asyncio
 import sqlite3
 from collections.abc import AsyncIterator, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -29,6 +29,7 @@ from vertebra.agent.sessions import (
     ScopedSessionStore,
     SessionRevisionConflictError,
 )
+from vertebra.agent.sessions.sql import _next_cas_timestamp
 from vertebra.framework.security import KVSessionStore as SecurityKVSessionStore
 from vertebra.framework.stores import KeyValueStore
 from vertebra.storage import AsyncObjectStore, MemoryConfig
@@ -63,43 +64,26 @@ async def test_all_five_session_stores() -> None:
     await cache_store.delete("charlie", "s2")
     assert await cache_store.load("charlie", "s2") is None
 
-    conn = sqlite3.connect(":memory:")
-    conn.execute(
-        "CREATE TABLE vertebra_agent_sessions ("
-        "owner VARCHAR, session_id VARCHAR, messages TEXT, updated_at TIMESTAMP, "
-        "PRIMARY KEY (owner, session_id))"
-    )
-
-    class AsyncSQLiteDriver:
-        def __init__(self, db: sqlite3.Connection) -> None:
-            self.db = db
-
-        async def execute(self, query: str, params: dict[str, Any]) -> Any:
-            cur = self.db.execute(query, params)
-            return SimpleNamespace(rows_affected=cur.rowcount)
-
-        async def select_one_or_none(self, query: str, params: dict[str, Any]) -> dict[str, Any] | None:
-            cur = self.db.execute(query, params)
-            row = cur.fetchone()
-            if row is None:
-                return None
-            columns = [col[0] for col in cur.description]
-            return dict(zip(columns, row, strict=True))
-
-    sql_store = SQLSpecSessionStore(cast("Any", AsyncSQLiteDriver(conn)))
-    await sql_store.save("elena", "s3", msgs)
-    loaded_sql = await sql_store.load("elena", "s3")
-    assert loaded_sql is not None
-    assert loaded_sql[0].content == "Hello, agent!"
-    updated_msgs = [*msgs, AgentMessage(role="user", content="Follow-up")]
-    await sql_store.save("elena", "s3", updated_msgs)
-    reloaded_sql = await sql_store.load("elena", "s3")
-    assert reloaded_sql is not None
-    assert len(reloaded_sql) == 3
-    assert reloaded_sql[2].content == "Follow-up"
-    assert await sql_store.load("frank", "s3") is None
-    await sql_store.delete("elena", "s3")
-    assert await sql_store.load("elena", "s3") is None
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute(
+            "CREATE TABLE vertebra_agent_sessions ("
+            "owner VARCHAR, session_id VARCHAR, messages TEXT, updated_at TIMESTAMP, "
+            "PRIMARY KEY (owner, session_id))"
+        )
+        sql_store = SQLSpecSessionStore(cast("Any", _RealSQLiteDriver(conn)))
+        await sql_store.save("elena", "s3", msgs)
+        loaded_sql = await sql_store.load("elena", "s3")
+        assert loaded_sql is not None
+        assert loaded_sql[0].content == "Hello, agent!"
+        updated_msgs = [*msgs, AgentMessage(role="user", content="Follow-up")]
+        await sql_store.save("elena", "s3", updated_msgs)
+        reloaded_sql = await sql_store.load("elena", "s3")
+        assert reloaded_sql is not None
+        assert len(reloaded_sql) == 3
+        assert reloaded_sql[2].content == "Follow-up"
+        assert await sql_store.load("frank", "s3") is None
+        await sql_store.delete("elena", "s3")
+        assert await sql_store.load("elena", "s3") is None
 
     class MockAsyncSession:
         def __init__(self, storage_dict: dict[str, str]) -> None:
@@ -116,7 +100,10 @@ async def test_all_five_session_stores() -> None:
             if "SELECT" in text_str:
                 key = f"{params['owner']}:{params['session_id']}"
                 val = self.storage.get(key)
-                return SimpleNamespace(fetchone=lambda: (val,) if val else None)
+                if not val:
+                    return SimpleNamespace(fetchone=lambda: None)
+                row: tuple[Any, ...] = (val, None) if "updated_at" in text_str else (val,)
+                return SimpleNamespace(fetchone=lambda: row)
             if "UPDATE" in text_str or "INSERT" in text_str:
                 key = f"{params['owner']}:{params['session_id']}"
                 self.storage[key] = params["messages"]
@@ -272,6 +259,11 @@ class _RealSQLiteDriver:
         cur = self.db.execute(query, params)
         self.db.commit()
         return SimpleNamespace(rows_affected=cur.rowcount)
+
+    async def select(self, query: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        cur = self.db.execute(query, params)
+        columns = [col[0] for col in cur.description]
+        return [dict(zip(columns, row, strict=True)) for row in cur.fetchall()]
 
     async def select_one_or_none(self, query: str, params: dict[str, Any]) -> dict[str, Any] | None:
         cur = self.db.execute(query, params)
@@ -971,8 +963,8 @@ async def test_buffered_session_store_concurrent_flush_and_save_generation() -> 
     assert [m.content for m in final_msgs] == ["rewritten", "after-rewrite"]
 
 
-async def test_sql_load_state_executes_single_select_and_uses_timestamp_cas() -> None:
-    """SQLSpecSessionStore.load_state executes one SELECT and save avoids full-blob WHERE messages compare."""
+async def test_sql_load_state_executes_single_select_and_uses_payload_cas() -> None:
+    """SQLSpecSessionStore.load_state executes one 3-row SELECT without MAX() and updates use payload CAS."""
     conn = sqlite3.connect(":memory:")
     conn.execute(
         "CREATE TABLE vertebra_agent_sessions ("
@@ -980,6 +972,7 @@ async def test_sql_load_state_executes_single_select_and_uses_timestamp_cas() ->
         "PRIMARY KEY (owner, session_id))"
     )
     executed_queries: list[str] = []
+    selected_row_counts: list[int] = []
 
     class _RecordingSQLiteDriver:
         def __init__(self, db: sqlite3.Connection) -> None:
@@ -990,6 +983,14 @@ async def test_sql_load_state_executes_single_select_and_uses_timestamp_cas() ->
             cur = self.db.execute(query, params)
             self.db.commit()
             return SimpleNamespace(rows_affected=cur.rowcount)
+
+        async def select(self, query: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            executed_queries.append(query)
+            cur = self.db.execute(query, params)
+            columns = [col[0] for col in cur.description]
+            rows = [dict(zip(columns, row, strict=True)) for row in cur.fetchall()]
+            selected_row_counts.append(len(rows))
+            return rows
 
         async def select_one_or_none(self, query: str, params: dict[str, Any]) -> dict[str, Any] | None:
             executed_queries.append(query)
@@ -1008,12 +1009,28 @@ async def test_sql_load_state_executes_single_select_and_uses_timestamp_cas() ->
 
         update_queries = [q for q in executed_queries if q.startswith("UPDATE")]
         assert update_queries
-        assert all("expected_messages" not in q for q in update_queries)
+        assert all("expected_messages" in q for q in update_queries)
         assert all("updated_at" in q for q in update_queries)
 
         executed_queries.clear()
         merged = await store.load_state("alice", "s1")
         assert merged == {"app:k": "a", "user:k": "u", "local": "s"}
         assert len(executed_queries) == 1
+        assert "MAX(" not in executed_queries[0]
+        assert selected_row_counts == [3]
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize(
+    ("existing", "expected"),
+    [
+        ("2099-05-01 12:00:00.000000", "2099-05-01T12:00:00.000001+00:00"),
+        ("2099-05-01T12:00:00Z", "2099-05-01T12:00:00.000001+00:00"),
+        ("2099-05-01T14:00:00+02:00", "2099-05-01T12:00:00.000001+00:00"),
+    ],
+    ids=["space-naive", "z-suffix", "tz-offset"],
+)
+def test_next_cas_timestamp_normalizes_space_z_and_offset(existing: str, expected: str) -> None:
+    """_next_cas_timestamp parses space-separated, Z-suffixed, and offset ISO timestamps into UTC."""
+    assert _next_cas_timestamp(existing) == expected

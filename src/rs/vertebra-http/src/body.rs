@@ -22,7 +22,7 @@ enum FrameSource {
 /// Progressive multi-chunk and trailer body stream backed either by an `mpsc::Receiver`
 /// or an inline queue of pre-encoded frames.
 pub struct FrameReceiver {
-    source: Option<FrameSource>,
+    source: FrameSource,
     on_drop: Option<Box<dyn FnOnce() + Send>>,
 }
 
@@ -31,7 +31,7 @@ impl FrameReceiver {
     #[inline]
     pub fn new(rx: mpsc::Receiver<Result<Frame<Bytes>, Infallible>>) -> Self {
         Self {
-            source: Some(FrameSource::Channel(rx)),
+            source: FrameSource::Channel(rx),
             on_drop: None,
         }
     }
@@ -40,7 +40,7 @@ impl FrameReceiver {
     #[inline]
     pub fn from_frames(frames: VecDeque<Frame<Bytes>>) -> Self {
         Self {
-            source: Some(FrameSource::Inline(frames)),
+            source: FrameSource::Inline(frames),
             on_drop: None,
         }
     }
@@ -52,18 +52,21 @@ impl FrameReceiver {
         on_drop: impl FnOnce() + Send + 'static,
     ) -> Self {
         Self {
-            source: Some(FrameSource::Channel(rx)),
+            source: FrameSource::Channel(rx),
             on_drop: Some(Box::new(on_drop)),
         }
     }
 
     /// Return the underlying `mpsc::Receiver` if channel-backed, or `None` for inline frame queues.
+    #[cfg(test)]
     #[inline]
-    pub fn try_into_channel(mut self) -> Option<mpsc::Receiver<Result<Frame<Bytes>, Infallible>>> {
+    pub(crate) fn try_into_channel(
+        mut self,
+    ) -> Option<mpsc::Receiver<Result<Frame<Bytes>, Infallible>>> {
         self.on_drop = None;
-        match self.source.take() {
-            Some(FrameSource::Channel(rx)) => Some(rx),
-            Some(FrameSource::Inline(_)) | None => None,
+        match std::mem::replace(&mut self.source, FrameSource::Inline(VecDeque::new())) {
+            FrameSource::Channel(rx) => Some(rx),
+            FrameSource::Inline(_) => None,
         }
     }
 
@@ -76,11 +79,7 @@ impl FrameReceiver {
     #[inline]
     pub fn into_inner(mut self) -> mpsc::Receiver<Result<Frame<Bytes>, Infallible>> {
         self.on_drop = None;
-        match self
-            .source
-            .take()
-            .expect("FrameReceiver inner source already taken")
-        {
+        match std::mem::replace(&mut self.source, FrameSource::Inline(VecDeque::new())) {
             FrameSource::Channel(rx) => rx,
             FrameSource::Inline(frames) => {
                 let (tx, rx) = mpsc::channel(frames.len().max(1));
@@ -115,18 +114,16 @@ impl Body for FrameReceiver {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        match self.source.as_mut() {
-            Some(FrameSource::Channel(rx)) => rx.poll_recv(cx),
-            Some(FrameSource::Inline(frames)) => Poll::Ready(frames.pop_front().map(Ok)),
-            None => Poll::Ready(None),
+        match &mut self.source {
+            FrameSource::Channel(rx) => rx.poll_recv(cx),
+            FrameSource::Inline(frames) => Poll::Ready(frames.pop_front().map(Ok)),
         }
     }
 
     fn is_end_stream(&self) -> bool {
-        match self.source.as_ref() {
-            Some(FrameSource::Inline(frames)) => frames.is_empty(),
-            Some(FrameSource::Channel(_)) => false,
-            None => true,
+        match &self.source {
+            FrameSource::Inline(frames) => frames.is_empty(),
+            FrameSource::Channel(_) => false,
         }
     }
 }

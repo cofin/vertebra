@@ -56,6 +56,12 @@ class _FakeStatementCache:
         self._hits = 0
         self._misses = 0
         self._evictions = 0
+        self._invalidation_epoch = 0
+
+    @property
+    def invalidation_epoch(self) -> int:
+        """Return the monotonic invalidation epoch."""
+        return self._invalidation_epoch
 
     def lookup(self, dialect_tag: int, raw_sql: bytes) -> _FakeCachedStatement | None:
         """Return cached statement or record a miss."""
@@ -77,23 +83,29 @@ class _FakeStatementCache:
     ) -> None:
         """Insert a compiled statement plan."""
         _ = param_count
-        self._entries[(dialect_tag, raw_sql)] = _FakeCachedStatement(
+        key = (dialect_tag, raw_sql)
+        overwriting = key in self._entries
+        self._entries[key] = _FakeCachedStatement(
             sql_hash=stable_hash64(bytes((dialect_tag,)) + raw_sql),
             compiled_sql=compiled_sql,
             param_plan=param_plan,
         )
+        if overwriting:
+            self._invalidation_epoch += 1
 
     def invalidate(self, dialect_tag: int, raw_sql: bytes | None = None) -> None:
         """Invalidate one statement or an entire dialect."""
         if raw_sql is not None:
             self._entries.pop((dialect_tag, raw_sql), None)
-            return
-        for key in [k for k in self._entries if k[0] == dialect_tag]:
-            del self._entries[key]
+        else:
+            for key in [k for k in self._entries if k[0] == dialect_tag]:
+                del self._entries[key]
+        self._invalidation_epoch += 1
 
     def invalidate_all(self) -> None:
         """Clear all cached statements."""
         self._entries.clear()
+        self._invalidation_epoch += 1
 
     def stats(self) -> _FakeStatementStats:
         """Return cache hit/miss/eviction counters."""
@@ -245,7 +257,8 @@ def test_statement_cache_none_falls_back_to_local_cache(monkeypatch: pytest.Monk
     assert first.compiled_sql == "COMPILED:SELECT $1"
     assert second == first
     snap = transport.metrics()
-    assert snap.statement_cache_hits == 1
+    assert snap.statement_cache_hits == 0
+    assert snap.statement_cache_l1_hits == 1
     assert snap.statement_cache_misses == 1
 
     transport.invalidate_statements(dialect="postgres", raw_sql="SELECT $1")

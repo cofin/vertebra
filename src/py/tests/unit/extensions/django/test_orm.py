@@ -3,6 +3,7 @@
 import dataclasses
 import subprocess
 import sys
+import threading
 from types import GenericAlias, MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -35,11 +36,11 @@ from vertebra.extensions.django.db.backends._cursor import (
     bind_named_args,
 )
 from vertebra.extensions.django.db.backends.bigquery import DatabaseWrapper as BigQueryDatabaseWrapper
-from vertebra.extensions.django.db.backends.bigquery.base import BigQueryCursorWrapper
+from vertebra.extensions.django.db.backends.bigquery.base import BigQueryCursorWrapper, _format_to_bigquery
 from vertebra.extensions.django.db.backends.duckdb import DatabaseWrapper as DuckDBDatabaseWrapper
 from vertebra.extensions.django.db.backends.duckdb.base import DuckDBCursorWrapper
 from vertebra.extensions.django.db.backends.mssql import DatabaseWrapper as MSSQLDatabaseWrapper
-from vertebra.extensions.django.db.backends.mssql.base import MSSQLCursorWrapper
+from vertebra.extensions.django.db.backends.mssql.base import MSSQLCursorWrapper, _format_to_qmark_mssql
 from vertebra.extensions.django.db.backends.mysql import DatabaseWrapper as MySQLDatabaseWrapper
 from vertebra.extensions.django.db.backends.mysql.base import MySQLCursorWrapper, _format_to_qmark
 from vertebra.extensions.django.db.backends.oracle import DatabaseWrapper as OracleDatabaseWrapper
@@ -49,9 +50,11 @@ from vertebra.extensions.django.db.backends.spanner import DatabaseWrapper as Sp
 from vertebra.extensions.django.db.backends.spanner.base import (
     SpangresCursorWrapper,
     SpannerCursorWrapper,
+    _format_to_spangres,
     _format_to_spanner,
 )
 from vertebra.extensions.django.db.backends.sqlite3 import DatabaseWrapper as SQLiteDatabaseWrapper
+from vertebra.extensions.django.db.models import ArrowModel
 from vertebra.extensions.fastapi import provide_driver as fastapi_provide_driver
 from vertebra.extensions.flask import provide_driver as flask_provide_driver
 from vertebra.extensions.litestar import provide_driver as litestar_provide_driver
@@ -1518,7 +1521,6 @@ def test_django_oracle_limit_offset_sql_handles_zero_fetch(
 
 def test_django_arrow_model_subclasses_own_independent_records() -> None:
     """ArrowModel subclasses and ArrowManager.contribute_to_class never share _records lists."""
-    from vertebra.extensions.django.db.models import ArrowModel
 
     class _ModelA(ArrowModel):
         def __init__(self, **kwargs: Any) -> None:
@@ -1554,8 +1556,6 @@ def test_django_arrow_model_subclasses_own_independent_records() -> None:
 
 def test_django_wrapper_acquire_lease_releases_prior_and_schema_editor_is_thread_isolated() -> None:
     """acquire_lease releases any held lease before overwriting, and schema_editor isolates direct settings per thread."""
-    import threading
-
     pg_wrapper = PostgresDatabaseWrapper(
         {
             "NAME": "appdb",
@@ -1624,10 +1624,6 @@ def test_django_wrapper_acquire_lease_releases_prior_and_schema_editor_is_thread
 
 def test_django_unified_placeholder_translation_across_four_backends() -> None:
     """BigQuery, Spanner GoogleSQL, Spangres, and MSSQL scanners handle comments, triple quotes, brackets, and %%."""
-    from vertebra.extensions.django.db.backends.bigquery.base import _format_to_bigquery
-    from vertebra.extensions.django.db.backends.mssql.base import _format_to_qmark_mssql
-    from vertebra.extensions.django.db.backends.spanner.base import _format_to_spangres, _format_to_spanner
-
     bq_sql = "SELECT '''keep %s and %%''' AS s, `col%s` -- %s\n# %s\n/* %s */ FROM t WHERE a = %s AND b = %s AND c LIKE '%%foo%%'"
     bq_out, bq_count = _format_to_bigquery(bq_sql)
     assert bq_count == 2
@@ -1652,3 +1648,77 @@ def test_django_unified_placeholder_translation_across_four_backends() -> None:
     assert '"q%s"' in ms_out
     assert "'lit % %s'" in ms_out
     assert "WHERE a = ? AND b = ?" in ms_out
+
+
+def test_django_schema_editor_releases_ddl_lock_on_error_and_reuses_nested_direct_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """schema_editor releases _ddl_lock when derive_direct_settings raises and reuses nested direct connections."""
+    pg_wrapper = PostgresDatabaseWrapper(
+        {
+            "NAME": "appdb",
+            "HOST": "10.0.0.5",
+            "PORT": 6432,
+            "OPTIONS": {
+                "pgbouncer": True,
+                "pooler_mode": "transaction",
+                "direct_host": "10.0.0.6",
+                "direct_port": 5432,
+                "share_pool": False,
+                "max_connections": 2,
+            },
+        },
+        alias="ddl_lock_and_nested",
+    )
+    editor = pg_wrapper.schema_editor(atomic=False)
+    orig_derive = pg_wrapper.derive_direct_settings
+
+    def _boom() -> dict[str, Any]:
+        raise RuntimeError("direct lookup failed")
+
+    monkeypatch.setattr(pg_wrapper, "derive_direct_settings", _boom)
+    with pytest.raises(RuntimeError, match="direct lookup failed"):
+        editor.__enter__()
+
+    acquired_from_other_thread: list[bool] = []
+
+    def _probe_lock() -> None:
+        got = pg_wrapper._ddl_lock.acquire(blocking=False)
+        acquired_from_other_thread.append(got)
+        if got:
+            pg_wrapper._ddl_lock.release()
+
+    probe = threading.Thread(target=_probe_lock)
+    probe.start()
+    probe.join(timeout=5.0)
+    assert acquired_from_other_thread == [True]
+    assert pg_wrapper.settings_dict["HOST"] == "10.0.0.5"
+
+    monkeypatch.setattr(pg_wrapper, "derive_direct_settings", orig_derive)
+    closed_conns: list[str] = []
+
+    class _FakeConn:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+        def close(self) -> None:
+            closed_conns.append(self.label)
+
+    pooled_conn = _FakeConn("pooled")
+    direct_conn = _FakeConn("direct")
+    pg_wrapper.connection = cast("Any", pooled_conn)
+
+    with pg_wrapper.schema_editor(atomic=False):
+        assert pg_wrapper.connection is None
+        assert pg_wrapper.settings_dict["HOST"] == "10.0.0.6"
+        assert pg_wrapper.pooler_config.needs_direct_for_ddl() is False
+        pg_wrapper.connection = cast("Any", direct_conn)
+        with pg_wrapper.schema_editor(atomic=False):
+            assert pg_wrapper.connection is direct_conn
+            assert pg_wrapper.settings_dict["HOST"] == "10.0.0.6"
+        assert pg_wrapper.connection is direct_conn
+        assert closed_conns == []
+
+    assert pg_wrapper.connection is pooled_conn
+    assert closed_conns == ["direct"]
+    assert pg_wrapper.settings_dict["HOST"] == "10.0.0.5"

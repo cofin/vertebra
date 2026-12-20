@@ -245,6 +245,25 @@ impl MongoEngine {
         .await
     }
 
+    /// Run an already-validated raw BSON command buffer and return the decoded reply document
+    /// without re-serializing the reply to bytes.
+    pub(crate) async fn run_raw_command_doc(
+        &self,
+        database: Option<&str>,
+        raw_cmd: RawDocumentBuf,
+    ) -> Result<Document, MongoError> {
+        let client = self.ensure_client().await?;
+        let db_name = self.resolve_database_name(database)?;
+        self.with_socket_timeout(async {
+            client
+                .database(&db_name)
+                .run_raw_command(raw_cmd)
+                .await
+                .map_err(MongoError::from)
+        })
+        .await
+    }
+
     /// Validate and run a raw BSON command buffer, returning the server reply as raw BSON bytes.
     pub async fn run_raw_command(
         &self,
@@ -257,30 +276,22 @@ impl MongoEngine {
             let _ = entry.map_err(MongoError::from)?;
         }
         let db_name = self.resolve_database_name(database)?;
-        let client = self.ensure_client().await?;
-        let reply = self
-            .with_socket_timeout(async {
-                client
-                    .database(&db_name)
-                    .run_raw_command(raw_cmd)
-                    .await
-                    .map_err(MongoError::from)
-            })
-            .await?;
+        let reply = self.run_raw_command_doc(Some(&db_name), raw_cmd).await?;
         reply.to_vec().map_err(MongoError::from)
     }
 
-    /// Run a database-level cursor-producing command and return a raw-BSON [`MongoCursorHandle`].
-    pub async fn run_cursor_command(
+    /// Run an already-validated raw BSON cursor-producing command and return a raw-BSON
+    /// [`MongoCursorHandle`].
+    pub(crate) async fn run_raw_cursor_command(
         &self,
         database: Option<&str>,
-        command: Document,
+        raw_cmd: RawDocumentBuf,
         batch_size: Option<u32>,
     ) -> Result<MongoCursorHandle, MongoError> {
         let client = self.ensure_client().await?;
         let db_name = self.resolve_database_name(database)?;
         let db = client.database(&db_name);
-        let mut action = db.run_cursor_command(command);
+        let mut action = db.run_raw_cursor_command(raw_cmd);
         if let Some(bs) = batch_size {
             action = action.batch_size(bs);
         }

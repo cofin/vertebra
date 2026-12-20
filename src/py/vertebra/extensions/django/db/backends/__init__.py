@@ -274,13 +274,6 @@ class DatabaseWrapperMixin:
         conn.autocommit = True
         return conn
 
-    def _open_cursor(self) -> Any:
-        """Return a raw DB-API cursor from ``self.connection``, raising ``InterfaceError`` when closed."""
-        if self.connection is None:
-            msg = "Database connection is not open"
-            raise self.Database.InterfaceError(msg)
-        return self.connection.cursor()
-
     def derive_direct_settings(self) -> dict[str, Any]:
         """Return a copy of ``settings_dict`` routed to the direct non-pooled endpoint for migrations."""
         derived = dict(self._base_settings_dict)
@@ -297,18 +290,28 @@ class DatabaseWrapperMixin:
         return derived
 
     def schema_editor(self, *args: Any, **kwargs: Any) -> Any:
-        """Delegate to Django's ``schema_editor``, isolating direct-DDL settings on the editor context."""
+        """Delegate to Django's ``schema_editor``, isolating direct-DDL settings on the editor context.
+
+        ``settings_dict`` and ``pooler_config`` overrides are thread-local and nested calls
+        on an already-active direct-DDL thread reuse the open direct connection without
+        re-wrapping. ``self.connection`` itself remains per-wrapper, matching Django's
+        single-thread-per-``BaseDatabaseWrapper`` contract, so callers must not issue
+        concurrent queries on the same wrapper instance while a direct schema editor is open.
+        """
         super_schema_editor = getattr(super(), "schema_editor", None)
         if not callable(super_schema_editor):
             msg = f"{type(self).__name__} does not inherit a Django schema_editor() implementation"
             raise ImproperConfigurationError(msg)
-        if not self._base_pooler_config.needs_direct_for_ddl():
+        if getattr(self._ddl_local, "active", False) or not self.pooler_config.needs_direct_for_ddl():
             return super_schema_editor(*args, **kwargs)
         direct_settings = self.derive_direct_settings()
         direct_pooler = msgspec.structs.replace(
             self._base_pooler_config,
             pooler_mode="session",
             pgbouncer=False,
+            direct_dsn=None,
+            direct_host=None,
+            direct_port=None,
         )
         with self._ddl_lock:
             prev_active = getattr(self._ddl_local, "active", False)
@@ -385,6 +388,13 @@ class DatabaseWrapperMixin:
             return False
         else:
             return True
+
+    def _open_cursor(self) -> Any:
+        """Return a raw DB-API cursor from ``self.connection``, raising ``InterfaceError`` when closed."""
+        if self.connection is None:
+            msg = "Database connection is not open"
+            raise self.Database.InterfaceError(msg)
+        return self.connection.cursor()
 
     def _release_lease_locked(self) -> None:
         if self._active_lease is not None:
@@ -578,25 +588,36 @@ def _direct_schema_editor_class(base_cls: type[Any]) -> type[Any]:
             if wrapper is None:
                 return base_cls.__enter__(self)
             wrapper._ddl_lock.acquire()
-            prev_active = getattr(wrapper._ddl_local, "active", False)
-            prev_settings = getattr(wrapper._ddl_local, "settings_dict", None)
-            prev_pooler = getattr(wrapper._ddl_local, "pooler_config", None)
-            orig_conn = getattr(wrapper, "connection", None)
-            self._vtb_saved_state = (prev_active, prev_settings, prev_pooler, orig_conn)
-            wrapper._ddl_local.settings_dict = wrapper.derive_direct_settings()
-            wrapper._ddl_local.pooler_config = msgspec.structs.replace(
-                wrapper._base_pooler_config,
-                pooler_mode="session",
-                pgbouncer=False,
-            )
-            wrapper._ddl_local.active = True
-            if hasattr(wrapper, "connection"):
-                wrapper.connection = None
+            saved: tuple[bool, Any, Any, Any] | None = None
             try:
+                prev_active = bool(getattr(wrapper._ddl_local, "active", False))
+                prev_settings = getattr(wrapper._ddl_local, "settings_dict", None)
+                prev_pooler = getattr(wrapper._ddl_local, "pooler_config", None)
+                orig_conn = getattr(wrapper, "connection", None)
+                saved = (prev_active, prev_settings, prev_pooler, orig_conn)
+                self._vtb_saved_state = saved
+                if not prev_active:
+                    direct_settings = wrapper.derive_direct_settings()
+                    direct_pooler = msgspec.structs.replace(
+                        wrapper._base_pooler_config,
+                        pooler_mode="session",
+                        pgbouncer=False,
+                        direct_dsn=None,
+                        direct_host=None,
+                        direct_port=None,
+                    )
+                    wrapper._ddl_local.settings_dict = direct_settings
+                    wrapper._ddl_local.pooler_config = direct_pooler
+                    wrapper._ddl_local.active = True
+                    if hasattr(wrapper, "connection"):
+                        wrapper.connection = None
                 return base_cls.__enter__(self)
             except BaseException:
-                _restore_direct_ddl(wrapper, self._vtb_saved_state)
                 self._vtb_saved_state = None
+                if saved is not None:
+                    _restore_direct_ddl(wrapper, saved)
+                else:
+                    wrapper._ddl_lock.release()
                 raise
 
         def _exit(self: Any, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
@@ -627,12 +648,13 @@ def _restore_direct_ddl(wrapper: Any, saved: tuple[bool, Any, Any, Any]) -> None
     """Restore thread-local DDL overrides, close any temporary direct connection, and release ``_ddl_lock``."""
     prev_active, prev_settings, prev_pooler, orig_conn = saved
     try:
-        temp_conn = getattr(wrapper, "connection", None)
-        if temp_conn is not None and temp_conn is not orig_conn:
-            with contextlib.suppress(Exception):
-                temp_conn.close()
-        if hasattr(wrapper, "connection"):
-            wrapper.connection = orig_conn
+        if not prev_active:
+            temp_conn = getattr(wrapper, "connection", None)
+            if temp_conn is not None and temp_conn is not orig_conn:
+                with contextlib.suppress(Exception):
+                    temp_conn.close()
+            if hasattr(wrapper, "connection"):
+                wrapper.connection = orig_conn
         wrapper._ddl_local.active = prev_active
         wrapper._ddl_local.settings_dict = prev_settings
         wrapper._ddl_local.pooler_config = prev_pooler

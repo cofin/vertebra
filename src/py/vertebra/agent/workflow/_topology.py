@@ -1,9 +1,8 @@
 """Graph topology analysis, frame keying, and state-delta utilities for the workflow scheduler."""
 
 from collections import deque
-from collections.abc import Iterator, Mapping, MutableMapping, MutableSet, Sequence
-from collections.abc import Set as AbstractSet
-from typing import Any, cast
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 import msgspec
 
@@ -17,7 +16,7 @@ from vertebra.agent.workflow.graph import (
     _FrameStore,
 )
 from vertebra.agent.workflow.nodes import JoinNode
-from vertebra.utils.serializers import decode_json, encode_json
+from vertebra.utils.serializers import encode_json
 
 __all__ = (
     "GraphTopology",
@@ -208,115 +207,7 @@ def error_message(exc: BaseException) -> str:
     return detail or type(exc).__name__
 
 
-class _CowDict[K, V](MutableMapping[K, V]):
-    """Copy-on-write mapping sharing a read-only parent until the first mutation."""
-
-    __slots__ = ("_base", "_data")
-
-    def __init__(self, base: Mapping[K, V]) -> None:
-        self._base: Mapping[K, V] = base
-        self._data: dict[K, V] | None = None
-
-    def _ensure_owned(self) -> dict[K, V]:
-        if self._data is None:
-            self._data = dict(self._base)
-        return self._data
-
-    def __getitem__(self, key: K) -> V:
-        target = self._data if self._data is not None else self._base
-        return target[key]
-
-    def __setitem__(self, key: K, value: V) -> None:
-        self._ensure_owned()[key] = value
-
-    def __delitem__(self, key: K) -> None:
-        del self._ensure_owned()[key]
-
-    def __iter__(self) -> Iterator[K]:
-        target = self._data if self._data is not None else self._base
-        return iter(target)
-
-    def __len__(self) -> int:
-        target = self._data if self._data is not None else self._base
-        return len(target)
-
-    def __contains__(self, key: object) -> bool:
-        target = self._data if self._data is not None else self._base
-        return key in target
-
-    def get(self, key: K, default: Any = None) -> Any:
-        target = self._data if self._data is not None else self._base
-        return target.get(key, default)
-
-    def copy(self) -> dict[K, V]:
-        target = self._data if self._data is not None else self._base
-        return dict(target)
-
-    def clear(self) -> None:
-        self._data = {}
-
-
-class _CowListDict(_CowDict[str, list[str]]):
-    """Copy-on-write mapping of list values that isolates nested list mutations."""
-
-    __slots__ = ()
-
-    def _ensure_owned(self) -> dict[str, list[str]]:
-        if self._data is None:
-            self._data = {key: list(values) for key, values in self._base.items()}
-        return self._data
-
-    def __getitem__(self, key: str) -> list[str]:
-        if self._data is None:
-            return list(self._base[key])
-        return self._data[key]
-
-
-class _CowSet[T](MutableSet[T]):
-    """Copy-on-write set sharing a read-only parent until the first mutation."""
-
-    __slots__ = ("_base", "_data")
-
-    def __init__(self, base: AbstractSet[T]) -> None:
-        self._base: AbstractSet[T] = base
-        self._data: set[T] | None = None
-
-    def _ensure_owned(self) -> set[T]:
-        if self._data is None:
-            self._data = set(self._base)
-        return self._data
-
-    def __contains__(self, value: object) -> bool:
-        target = self._data if self._data is not None else self._base
-        return value in target
-
-    def __iter__(self) -> Iterator[T]:
-        target = self._data if self._data is not None else self._base
-        return iter(target)
-
-    def __len__(self) -> int:
-        target = self._data if self._data is not None else self._base
-        return len(target)
-
-    def add(self, value: T) -> None:
-        self._ensure_owned().add(value)
-
-    def discard(self, value: T) -> None:
-        if self._data is None and value not in self._base:
-            return
-        self._ensure_owned().discard(value)
-
-    def clear(self) -> None:
-        self._data = set()
-
-    def copy(self) -> set[T]:
-        target = self._data if self._data is not None else self._base
-        return set(target)
-
-
 def compute_state_delta(base_state: Mapping[str, Any], current_state: Mapping[str, Any]) -> StateDelta:
-    if isinstance(current_state, _CowDict) and current_state._data is None and current_state._base is base_state:
-        return StateDelta(updated={}, deleted=())
     updated = {
         key: value for key, value in current_state.items() if key not in base_state or base_state[key] is not value
     }
@@ -353,22 +244,17 @@ def build_local_context(
     local.run_id = source_ctx.run_id
     local.workflow_name = source_ctx.workflow_name
     local.status = source_ctx.status
-    local.state = cast("dict[str, Any]", _CowDict(source_ctx.state if state is None else state))
-    local.node_outputs = cast(
-        "dict[str, Any]", _CowDict(source_ctx.node_outputs if node_outputs is None else node_outputs)
-    )
-    local.completed_nodes = cast("set[str]", _CowSet(source_ctx.completed_nodes))
-    local.failed_nodes = cast("set[str]", _CowSet(source_ctx.failed_nodes))
-    local.skipped_nodes = cast("set[str]", _CowSet(source_ctx.skipped_nodes))
-    local.resume_inputs = cast("dict[str, Any]", _CowDict(source_ctx.resume_inputs))
-    local.pending_interrupts = cast("dict[str, PendingInterrupt]", _CowDict(source_ctx.pending_interrupts))
-    local.node_errors = cast("dict[str, str]", _CowDict(source_ctx.node_errors))
-    local.node_visits = cast("dict[str, int]", _CowDict(source_ctx.node_visits))
-    local.active_routes = cast("dict[str, list[str]]", _CowListDict(source_ctx.active_routes))
-    local.replay_log = cast(
-        "dict[str, DynamicRunRecord]",
-        _CowDict(source_ctx.replay_log if replay_log is None else replay_log),
-    )
+    local.state = dict(source_ctx.state if state is None else state)
+    local.node_outputs = dict(source_ctx.node_outputs if node_outputs is None else node_outputs)
+    local.completed_nodes = set(source_ctx.completed_nodes)
+    local.failed_nodes = set(source_ctx.failed_nodes)
+    local.skipped_nodes = set(source_ctx.skipped_nodes)
+    local.resume_inputs = dict(source_ctx.resume_inputs)
+    local.pending_interrupts = dict(source_ctx.pending_interrupts)
+    local.node_errors = dict(source_ctx.node_errors)
+    local.node_visits = dict(source_ctx.node_visits)
+    local.active_routes = {key: list(targets) for key, targets in source_ctx.active_routes.items()}
+    local.replay_log = dict(source_ctx.replay_log if replay_log is None else replay_log)
     local.agent_context = source_ctx.agent_context
     local.input = source_ctx.input
     local.last_output = source_ctx.last_output
@@ -394,29 +280,12 @@ def empty_frame(node_input: Any = None, *, status: str = "collecting") -> dict[s
 
 
 def find_latest_node_frame(
-    frames: Mapping[str, dict[str, Any]],
+    frames: _FrameStore,
     path: Sequence[str],
     node_name: str,
 ) -> tuple[int, str, dict[str, Any]] | None:
-    if isinstance(frames, _FrameStore):
-        path_tuple = path if isinstance(path, tuple) else tuple(path)
-        return frames.latest_for_node(path_tuple, node_name)
-    target_path = list(path)
-    best: tuple[int, str, dict[str, Any]] | None = None
-    for key, value in frames.items():
-        decoded = decode_json(key)
-        if (
-            isinstance(decoded, list)
-            and len(decoded) == 4
-            and decoded[0] == target_path
-            and decoded[1] == node_name
-            and isinstance(decoded[2], int)
-            and decoded[3] is None
-        ):
-            visit = decoded[2]
-            if best is None or visit > best[0]:
-                best = (visit, key, value)
-    return best
+    path_tuple = path if isinstance(path, tuple) else tuple(path)
+    return frames.latest_for_node(path_tuple, node_name)
 
 
 def find_dynamic_interrupt_frame(
@@ -429,23 +298,9 @@ def find_dynamic_interrupt_frame(
     return None
 
 
-def clear_frames_for_prefix(frames: dict[str, dict[str, Any]], path_prefix: Sequence[str]) -> None:
-    if isinstance(frames, _FrameStore):
-        prefix_tuple = path_prefix if isinstance(path_prefix, tuple) else tuple(path_prefix)
-        frames.clear_prefix(prefix_tuple)
-        return
-    prefix_list = list(path_prefix)
-    prefix_len = len(prefix_list)
-    to_remove = [
-        key
-        for key in frames
-        if isinstance((decoded := decode_json(key)), list)
-        and len(decoded) == 4
-        and isinstance(decoded[0], list)
-        and decoded[0][:prefix_len] == prefix_list
-    ]
-    for key in to_remove:
-        frames.pop(key, None)
+def clear_frames_for_prefix(frames: _FrameStore, path_prefix: Sequence[str]) -> None:
+    prefix_tuple = path_prefix if isinstance(path_prefix, tuple) else tuple(path_prefix)
+    frames.clear_prefix(prefix_tuple)
 
 
 def node_input_from_arrivals(

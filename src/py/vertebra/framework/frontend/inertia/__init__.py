@@ -7,10 +7,10 @@ enforcement, page object construction, circuit-broken SSR integration with CSR
 fallback, and struct alias preservation.
 """
 
-import asyncio
 import hashlib
 import inspect
 import logging
+import os
 import threading
 from collections.abc import AsyncIterable, Callable, Mapping
 from pathlib import Path
@@ -51,6 +51,7 @@ from vertebra.framework.frontend.ssr import (
     render_page_shell,
 )
 from vertebra.framework.plugins import InitPlugin
+from vertebra.utils._weak_cache import CopyOnWriteBoundedCache
 from vertebra.utils.serializers import encode_json
 
 if TYPE_CHECKING:
@@ -624,32 +625,23 @@ class _BaseInertiaMiddleware:
         *,
         shared_keys: frozenset[str] = frozenset(),
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Resolve sync/async props and async iterables concurrently while preserving key order."""
+        """Resolve sync/async props and async iterables sequentially while preserving key order."""
         to_resolve, metadata = self._plan_props(request, props, component, shared_keys=shared_keys)
         resolved: dict[str, Any] = {}
-        pending: list[tuple[str, Any]] = []
-        try:
-            for key, raw_value, _ in to_resolve:
+        for idx, (key, raw_value, _) in enumerate(to_resolve):
+            try:
                 val = raw_value() if callable(raw_value) else raw_value
                 if inspect.isawaitable(val) or (
                     isinstance(val, AsyncIterable) and not isinstance(val, (str, bytes, bytearray))
                 ):
-                    resolved[key] = None
-                    pending.append((key, val))
+                    resolved[key] = await _finish_async_value(val)
                 else:
                     resolved[key] = val
-        except BaseException:
-            for _, val in pending:
-                if inspect.iscoroutine(val):
-                    val.close()
-            raise
-        if len(pending) == 1:
-            key, val = pending[0]
-            resolved[key] = await _finish_async_value(val)
-        elif pending:
-            values = await asyncio.gather(*(_finish_async_value(val) for _, val in pending))
-            for (key, _), resolved_val in zip(pending, values, strict=True):
-                resolved[key] = resolved_val
+            except BaseException:
+                for _, remaining, _ in to_resolve[idx + 1 :]:
+                    if inspect.iscoroutine(remaining):
+                        remaining.close()
+                raise
         return resolved, metadata
 
     def build_page_object(self, request: Any, response: InertiaResponse) -> dict[str, Any]:
@@ -922,24 +914,29 @@ class _BaseInertiaMiddleware:
         )
 
     def _compute_manifest_version(self) -> str:
-        manifest_path = self._config.manifest_path
-        path = Path(manifest_path)
+        cache_key = os.path.normpath(Path(self._config.manifest_path).absolute())
+        manifest_path = Path(cache_key)
         try:
-            stat_res = path.stat()
+            stat_res = manifest_path.stat()
         except OSError:
             return "dev"
-        sig = (stat_res.st_mtime_ns, stat_res.st_size)
-        with _MANIFEST_VERSION_LOCK:
-            cached = _MANIFEST_VERSION_CACHE.get(manifest_path)
-            if cached is not None and cached[0] == sig[0] and cached[1] == sig[1]:
-                return cached[2]
+        sig = (stat_res.st_dev, stat_res.st_ino, stat_res.st_mtime_ns, stat_res.st_size)
+        cached = _MANIFEST_VERSION_CACHE.get(cache_key)
+        if cached is not None and cached[:4] == sig:
+            return cached[4]
         try:
-            content = path.read_bytes()
+            with manifest_path.open("rb") as fh:
+                fd_stat = os.fstat(fh.fileno())
+                fd_sig = (fd_stat.st_dev, fd_stat.st_ino, fd_stat.st_mtime_ns, fd_stat.st_size)
+                fd_cached = _MANIFEST_VERSION_CACHE.get(cache_key)
+                if fd_cached is not None and fd_cached[:4] == fd_sig:
+                    return fd_cached[4]
+                content = fh.read()
         except OSError:
             return "dev"
         version = hashlib.blake2b(content, digest_size=4).hexdigest()
-        with _MANIFEST_VERSION_LOCK:
-            _MANIFEST_VERSION_CACHE[manifest_path] = (sig[0], sig[1], version)
+        if len(content) == fd_sig[3]:
+            _MANIFEST_VERSION_CACHE.set(cache_key, (*fd_sig, version))
         return version
 
     def _parse_partial(self, request: Any) -> tuple[str | None, list[str], list[str]]:
@@ -1196,8 +1193,10 @@ def _build_once_meta(key: str, expires_in: int | None) -> dict[str, Any]:
     return meta
 
 
-_MANIFEST_VERSION_LOCK = threading.Lock()
-_MANIFEST_VERSION_CACHE: dict[str, tuple[int, int, str]] = {}
+_MANIFEST_VERSION_CACHE_MAX = 256
+_MANIFEST_VERSION_CACHE: CopyOnWriteBoundedCache[str, tuple[int, int, int, int, str]] = CopyOnWriteBoundedCache(
+    maxsize=_MANIFEST_VERSION_CACHE_MAX
+)
 
 
 def _resolve_circuit_breaker(

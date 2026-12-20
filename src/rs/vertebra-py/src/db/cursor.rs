@@ -4,8 +4,8 @@ use std::ffi::{CStr, c_int, c_void};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::msgspec_bridge::hydrate_rows_vectorcall;
-use crate::response::{RawJsonResponse, RawMsgPackResponse};
+use crate::msgspec_bridge::RowVectorcallHydrator;
+use crate::response::{RawJsonResponse, RawMsgPackResponse, copy_pybuffer_to_vec};
 use arrow_array::RecordBatchReader;
 use arrow_array::ffi::FFI_ArrowSchema;
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
@@ -29,7 +29,7 @@ use super::arrow_ipc::{
 };
 use super::arrow_py::{
     MAX_PYLIST_ROWS, PYLIST_BATCH_SIGNAL_CHECK_MASK, PyArrowDecodeHelpers,
-    append_record_batch_to_pylist, build_record_batch_tuples, concat_pylists, pylist_from_vec,
+    append_record_batch_to_pylist, append_record_batch_to_structs, pylist_from_vec,
 };
 
 pub(super) const ARROW_ARRAY_STREAM_CAPSULE_NAME: &CStr = c"arrow_array_stream";
@@ -37,24 +37,14 @@ pub(super) const ARROW_SCHEMA_CAPSULE_NAME: &CStr = c"arrow_schema";
 const MAX_ARROW_CURSOR_BYTE_LEN: usize = (isize::MAX as usize) - ShmArrowFrameHeader::SIZE;
 
 fn extract_ipc_buffer_arc(py: Python<'_>, payload: &Bound<'_, PyAny>) -> PyResult<Arc<[u8]>> {
-    if let Ok(py_bytes) = payload.cast::<PyBytes>() {
+    if let Ok(py_bytes) = payload.cast_exact::<PyBytes>() {
         return Ok(Arc::<[u8]>::from(py_bytes.as_bytes()));
     }
     if let Ok(py_buf) = PyBuffer::<u8>::get(payload) {
-        if py_buf.is_c_contiguous() {
-            let len = py_buf.item_count();
-            if len == 0 {
-                return Ok(Arc::<[u8]>::from(&[][..]));
-            }
-            let ptr = py_buf.buf_ptr() as *const u8;
-            if !ptr.is_null() {
-                // SAFETY: The GIL is held (`py`), and `py_buf` pins a valid C-contiguous `u8`
-                // buffer of `len > 0` bytes for the duration of this copy.
-                let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
-                return Ok(Arc::<[u8]>::from(slice));
-            }
+        if py_buf.item_count() == 0 {
+            return Ok(Arc::<[u8]>::from(&[][..]));
         }
-        let vec = py_buf.to_vec(py)?;
+        let vec = copy_pybuffer_to_vec(py, payload, &py_buf)?;
         return Ok(Arc::<[u8]>::from(vec));
     }
     // SAFETY: `payload.as_ptr()` is a valid borrowed `PyObject*` while the GIL is held; fallback
@@ -67,7 +57,7 @@ fn extract_ipc_buffer_arc(py: Python<'_>, payload: &Bound<'_, PyAny>) -> PyResul
     let mv = unsafe { Bound::from_owned_ptr(py, mv_ptr) };
     let byte_mv = mv.call_method1(pyo3::intern!(py, "cast"), ("B",))?;
     let py_buf = PyBuffer::<u8>::get(&byte_mv)?;
-    let vec = py_buf.to_vec(py)?;
+    let vec = copy_pybuffer_to_vec(py, &byte_mv, &py_buf)?;
     Ok(Arc::<[u8]>::from(vec))
 }
 
@@ -477,7 +467,7 @@ impl ArrowCursor {
         payload: &Bound<'_, PyAny>,
         row_count: usize,
     ) -> PyResult<Self> {
-        if let Ok(bytes) = payload.cast::<PyBytes>() {
+        if let Ok(bytes) = payload.cast_exact::<PyBytes>() {
             return Self::write_ipc_to_shm(py, shm_name, bytes.as_bytes(), row_count);
         }
         let view = PyMemoryView::from(payload)?;
@@ -493,20 +483,21 @@ impl ArrowCursor {
         let buffer = PyBuffer::<u8>::get(&bytes)?;
         let owner = view.getattr(pyo3::intern!(py, "obj"))?;
         if buffer.readonly()
-            && (owner.is_instance_of::<PyBytes>() || owner.is_instance_of::<Self>())
+            && (owner.is_exact_instance_of::<PyBytes>() || owner.is_exact_instance_of::<Self>())
         {
-            // SAFETY: The view pins an immutable bytes object or native Arrow backing
-            // across the detached write. A readonly view of a bytearray is excluded.
             let data = if buffer.len_bytes() == 0 {
                 &[]
             } else {
+                // SAFETY: `buffer` is C-contiguous with non-zero length and pins an exact
+                // immutable `bytes` object (excluding subclasses that override `__buffer__`) or
+                // a native `ArrowCursor` backing across the detached write.
                 unsafe {
                     std::slice::from_raw_parts(buffer.buf_ptr().cast::<u8>(), buffer.len_bytes())
                 }
             };
             return Self::write_ipc_to_shm(py, shm_name, data, row_count);
         }
-        let snapshot = buffer.to_vec(py)?;
+        let snapshot = copy_pybuffer_to_vec(py, &bytes, &buffer)?;
         drop(buffer);
         Self::write_ipc_to_shm(py, shm_name, &snapshot, row_count)
     }
@@ -830,28 +821,36 @@ impl ArrowCursor {
         let schema = reader.schema();
         let names = PyTuple::new(py, schema.fields().iter().map(|field| field.name()))?;
         let mut helpers = PyArrowDecodeHelpers::new();
-        let mut first_batch: Option<Bound<'py, PyList>> = None;
-        let mut extra_batches: Vec<Bound<'py, PyList>> = Vec::new();
+        let mut hydrator: Option<RowVectorcallHydrator<'py>> = None;
+        let mut rows: Vec<Bound<'py, PyAny>> = Vec::new();
+        let mut processed_rows = 0usize;
         while let Some(batch) = py.detach(|| reader.next()) {
             let batch = batch.map_err(|err| PyValueError::new_err(err.to_string()))?;
-            let rows = build_record_batch_tuples(py, &batch, &mut helpers)?;
-            let records = hydrate_rows_vectorcall(py, schema_type, &rows, Some(&names))?;
-            if let Some(first) = first_batch.take() {
-                extra_batches.push(first);
-                extra_batches.push(records);
-            } else if !extra_batches.is_empty() {
-                extra_batches.push(records);
-            } else {
-                first_batch = Some(records);
+            let hydrator = match hydrator {
+                Some(ref mut h) => h,
+                None => hydrator.insert(RowVectorcallHydrator::new(py, schema_type, &names)?),
+            };
+            if processed_rows
+                .checked_add(batch.num_rows())
+                .is_none_or(|total| total > MAX_PYLIST_ROWS)
+            {
+                return Err(PyValueError::new_err(
+                    "Arrow result exceeds maximum Python list size",
+                ));
             }
+            append_record_batch_to_structs(
+                py,
+                &batch,
+                hydrator,
+                &mut helpers,
+                &mut rows,
+                &mut processed_rows,
+            )?;
         }
-        if let Some(single) = first_batch {
-            return Ok(single);
-        }
-        if extra_batches.is_empty() {
+        if rows.is_empty() {
             return Ok(PyList::empty(py));
         }
-        concat_pylists(py, extra_batches)
+        pylist_from_vec(py, rows)
     }
 
     pub fn release(&self, py: Python<'_>) -> bool {
@@ -937,4 +936,156 @@ impl ArrowCursor {
     // SAFETY: Paired PEP 3118 release hook invoked by CPython on `PyBuffer_Release`; `ArrowCursor`
     // allocates no per-view state and `(*view).obj` drop releases the pinned exporter reference.
     unsafe fn __releasebuffer__(&self, _view: *mut ffi::Py_buffer) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+    use arrow_ipc::writer::StreamWriter;
+    use pyo3::exceptions::PyTypeError;
+
+    use super::*;
+
+    fn sample_ipc_bytes(batches: &[RecordBatch]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        {
+            let mut writer = StreamWriter::try_new(&mut buf, &batches[0].schema()).unwrap();
+            for batch in batches {
+                writer.write(batch).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        buf
+    }
+
+    #[test]
+    fn extract_ipc_buffer_and_write_ipc_honor_bytes_subclass_buffer_protocol() {
+        Python::attach(|py| {
+            let batch = RecordBatch::try_from_iter(vec![(
+                "id",
+                Arc::new(Int64Array::from(vec![42])) as ArrayRef,
+            )])
+            .unwrap();
+            let ipc = sample_ipc_bytes(&[batch]);
+            let locals = PyDict::new(py);
+            locals.set_item("ipc", PyBytes::new(py, &ipc)).unwrap();
+            py.run(
+                c"
+class CustomBytes(bytes):
+    def __new__(cls, raw, backing):
+        obj = super().__new__(cls, raw)
+        obj._backing = backing
+        return obj
+    def __buffer__(self, flags):
+        return memoryview(self._backing).toreadonly()
+
+backing = bytearray(ipc)
+sub = CustomBytes(b'ignored', backing)
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .unwrap();
+            let sub = locals.get_item("sub").unwrap().unwrap();
+            let backing = locals.get_item("backing").unwrap().unwrap();
+
+            let extracted = extract_ipc_buffer_arc(py, &sub).unwrap();
+            assert_eq!(&*extracted, ipc.as_slice());
+
+            crate::transport::with_buffer_slice(py, &sub, |slice| {
+                backing.set_item(0, 0x00)?;
+                assert_eq!(slice, ipc.as_slice());
+                Ok(())
+            })
+            .unwrap();
+            backing.set_item(0, ipc[0]).unwrap();
+
+            let shm_name = format!("/vtb-cur-sub-{}", std::process::id());
+            let cursor = ArrowCursor::write_ipc_buffer(py, &shm_name, &sub, 1).unwrap();
+            let rows = cursor
+                .to_structs(py, py.get_type::<PyDict>().as_any())
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows.get_item(0)
+                    .unwrap()
+                    .get_item("id")
+                    .unwrap()
+                    .extract::<i64>()
+                    .unwrap(),
+                42
+            );
+            cursor.release(py);
+        });
+    }
+
+    #[test]
+    fn to_structs_hydrates_multi_batch_structs_tuples_and_rejects_duplicate_columns() {
+        Python::attach(|py| {
+            let b1 = RecordBatch::try_from_iter(vec![
+                ("c", Arc::new(Int64Array::from(vec![7])) as ArrayRef),
+                ("a", Arc::new(StringArray::from(vec!["x"])) as ArrayRef),
+            ])
+            .unwrap();
+            let b2 = RecordBatch::try_from_iter(vec![
+                ("c", Arc::new(Int64Array::from(vec![9])) as ArrayRef),
+                ("a", Arc::new(StringArray::from(vec!["y"])) as ArrayRef),
+            ])
+            .unwrap();
+            let ipc = sample_ipc_bytes(&[b1, b2]);
+            let cursor = ArrowCursor::from_ipc_bytes(py, PyBytes::new(py, &ipc).as_any()).unwrap();
+
+            let locals = PyDict::new(py);
+            py.run(
+                c"
+import msgspec
+
+class Item(msgspec.Struct):
+    a: str
+    b: int = 2
+    c: int = 3
+
+class Named(msgspec.Struct, kw_only=True):
+    a: str
+    c: int
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .unwrap();
+            let item_cls = locals.get_item("Item").unwrap().unwrap();
+            let named_cls = locals.get_item("Named").unwrap().unwrap();
+            let items = cursor.to_structs(py, &item_cls).unwrap();
+            let named = cursor.to_structs(py, &named_cls).unwrap();
+            let tuples = cursor
+                .to_structs(py, py.get_type::<PyTuple>().as_any())
+                .unwrap();
+            locals.set_item("items", items).unwrap();
+            locals.set_item("named", named).unwrap();
+            locals.set_item("tuples", tuples).unwrap();
+            py.run(
+                c"
+assert items == [Item('x', 2, 7), Item('y', 2, 9)]
+assert named == [Named(a='x', c=7), Named(a='y', c=9)]
+assert tuples == [(7, 'x'), (9, 'y')]
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .unwrap();
+
+            let dup = RecordBatch::try_from_iter(vec![
+                ("id", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
+                ("id", Arc::new(Int64Array::from(vec![2])) as ArrayRef),
+            ])
+            .unwrap();
+            let dup_ipc = sample_ipc_bytes(&[dup]);
+            let dup_cursor =
+                ArrowCursor::from_ipc_bytes(py, PyBytes::new(py, &dup_ipc).as_any()).unwrap();
+            let err = dup_cursor
+                .to_structs(py, py.get_type::<PyDict>().as_any())
+                .unwrap_err();
+            assert!(err.is_instance_of::<PyTypeError>(py));
+        });
+    }
 }

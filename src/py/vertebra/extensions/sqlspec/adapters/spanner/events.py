@@ -60,11 +60,6 @@ class SpannerEventQueueStore(AdapterEventQueueStore[Any]):
         self._reject_spangres_ddl_options(dialect, "table_options", self._table_options)
         self._reject_spangres_ddl_options(dialect, "index_options", self._index_options)
 
-    def _schema_target(self) -> SchemaTarget:
-        schema_name, bare_table = self._split_table_name()
-        parse_dialect = "postgres" if self._dialect() == "spangres" else "spanner"
-        return SchemaTarget.from_ddl(bare_table, self.create_statements()[0], schema=schema_name, dialect=parse_dialect)
-
     def ddl_statements(self) -> tuple[str, ...]:
         """Return idempotent Cloud Spanner queue table and covering index DDL statements."""
         return tuple(self.create_statements())
@@ -157,6 +152,11 @@ class SpannerEventQueueStore(AdapterEventQueueStore[Any]):
         async with self._config.provide_session(transaction=True) as driver:
             res = await driver.execute(sql, params)
         return self._rows_affected_positive(res)
+
+    def _schema_target(self) -> SchemaTarget:
+        schema_name, bare_table = self._split_table_name()
+        parse_dialect = "postgres" if self._dialect() == "spangres" else "spanner"
+        return SchemaTarget.from_ddl(bare_table, self.create_statements()[0], schema=schema_name, dialect=parse_dialect)
 
     def _prepare_publish(
         self,

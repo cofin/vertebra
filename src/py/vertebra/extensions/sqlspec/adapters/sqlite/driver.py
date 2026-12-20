@@ -24,6 +24,7 @@ class _SQLiteDriverMixin:
     __slots__ = ()
 
     dialect: Any = "sqlite"
+    _cache_hit_supports_list_names: ClassVar[bool] = True
     _enable_raw_select_executor: ClassVar[bool] = True
     _execution_parameter_style: ClassVar[ParameterStyle | None] = ParameterStyle.QMARK
 

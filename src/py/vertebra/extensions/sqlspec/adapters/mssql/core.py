@@ -4,6 +4,7 @@ import re
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any, Final
+from urllib.parse import parse_qs, urlsplit
 
 from sqlspec.core import (
     DriverParameterProfile,
@@ -37,11 +38,10 @@ from vertebra.db.adapters.mssql.core import MSSQLCore
 from vertebra.db.cloud import AzureEntraTokenProvider
 from vertebra.db.rls import TenantPredicate, TenantScopeConfig
 from vertebra.extensions.sqlspec.driver._helpers import (
-    build_adapter_statement_config,
     ensure_utc,
     escape_sql_literal,
-    parse_url_query_params,
 )
+from vertebra.extensions.sqlspec.statement import build_cached_statement_config
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -97,7 +97,7 @@ def build_statement_config(
     json_deserializer: Callable[[str], Any] | None = None,
 ) -> StatementConfig:
     """Build a ``tsql`` statement configuration with optional JSON codecs."""
-    return build_adapter_statement_config(
+    return build_cached_statement_config(
         "tsql",
         driver_profile,
         json_serializer=json_serializer,
@@ -313,7 +313,15 @@ def build_connection_config(
     raw_url = merged.pop("url", None)
     raw_dsn = merged.pop("dsn", None)
     url = raw_url or raw_dsn
-    url_query_params = {k.strip().lower(): v for k, v in parse_url_query_params(url).items()}
+    url_query_params = (
+        {
+            key.strip().lower(): values[-1]
+            for key, values in parse_qs(urlsplit(url.strip()).query, keep_blank_values=True).items()
+            if values
+        }
+        if isinstance(url, str) and "?" in url
+        else {}
+    )
 
     _extract_entra_auth_config(merged, odbc_parsed, url_query_params)
 

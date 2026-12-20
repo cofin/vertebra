@@ -1310,3 +1310,45 @@ async def test_queue_service_bounded_results_cache_and_event_log_thread_safety_a
     flushed = await batched_log.flush()
     assert flushed == 1
     assert len(persisted_calls) == 4
+
+
+async def test_queue_event_log_flush_cancellation_requeues_and_aclose_flushes() -> None:
+    """QueueEventLog.flush re-queues remaining events in order on cancellation, and aclose flushes them."""
+    persisted: list[str] = []
+    second_started = asyncio.Event()
+    block_second = True
+
+    class _GatedBackend:
+        async def append_event(
+            self,
+            task_id: str,
+            event_type: str,
+            payload: dict[str, Any],
+            *,
+            event_id: str,
+            sequence: int | None,
+            created_at_ms: int,
+        ) -> dict[str, Any]:
+            del task_id, payload, event_id, sequence, created_at_ms
+            if block_second and event_type == "e2":
+                second_started.set()
+                await asyncio.Event().wait()
+            persisted.append(event_type)
+            return {"sequence": len(persisted)}
+
+    log = QueueEventLog(backend=_GatedBackend(), persist_events=True, persist_batch_size=10)
+    await log.emit("t1", "e1", {})
+    await log.emit("t1", "e2", {})
+    await log.emit("t1", "e3", {})
+
+    flush_task = asyncio.create_task(log.flush())
+    await asyncio.wait_for(second_started.wait(), timeout=2.0)
+    await log.emit("t1", "e4", {})
+    flush_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await flush_task
+
+    assert persisted == ["e1"]
+    block_second = False
+    await log.aclose()
+    assert persisted == ["e1", "e2", "e3", "e4"]

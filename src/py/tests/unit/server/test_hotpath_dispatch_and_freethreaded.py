@@ -1,17 +1,25 @@
 """Unit tests for server hot-path dispatch and free-threaded sharding."""
 
+import array
 import asyncio
 import datetime
 import decimal
+import gc
 import importlib
 import importlib.util
+import inspect
 import logging
+import math
 import os
 import socket
+import struct
 import sys
 import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import msgspec
@@ -20,7 +28,18 @@ from advanced_alchemy.types.file_object import FileObject
 
 import vertebra
 import vertebra.framework as vertebra_framework
-from vertebra._vertebra import AsgiScope, Request, Response, drive_native_batch, init_transport
+import vertebra.server.worker as worker_mod
+from tests.unit.shm_test_support import unique_shm_name
+from vertebra._vertebra import (
+    AsgiScope,
+    Headers,
+    Request,
+    Response,
+    SharedCache,
+    VectorBatchView,
+    drive_native_batch,
+    init_transport,
+)
 from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.framework.di import DIRegistrationError
 from vertebra.framework.frontend.htmx import HTMXResponse
@@ -53,8 +72,9 @@ from vertebra.utils.concurrency import (
     async_,
     run_,
 )
+from vertebra.utils.lifecycle import LameDuckController
 from vertebra.utils.module_loader import import_optional
-from vertebra.utils.serializers import encode_json_bytes
+from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.serializers._json import JSONSerializer
 
 
@@ -861,7 +881,7 @@ async def test_drive_native_batch_struct_fastpath_and_direct_encoder(
 
     direct_encoded = JSONSerializer.default().encode_bytes(payload)
     assert direct_encoded == encode_json_bytes(payload)
-    decoded = msgspec.json.decode(direct_encoded)
+    decoded = decode_json(direct_encoded)
     if isinstance(payload, _OrderStatusWithCode):
         assert decoded == {"order_id": 17, "status": "ready", "status_code": 200}
     elif isinstance(payload, _RichStructPayload):
@@ -1530,18 +1550,15 @@ def test_worker_handle_sigterm_is_lock_free_and_defers_zpages_update() -> None:
     assert validated == [True]
     assert stop_event.is_set() is True
     _, varz_body = worker.zpages.handle_zpage("/varz")
-    assert msgspec.json.decode(varz_body)["worker_state"] == "draining"
+    assert decode_json(varz_body)["worker_state"] == "draining"
 
 
-async def test_lame_duck_tracks_async_batch_tasks_until_completion_and_cancellation(
+@pytest.mark.parametrize("use_drive_native", [False, True], ids=["scheduled", "drive-native"])
+async def test_lame_duck_tracks_async_batch_tasks_until_completion(
     monkeypatch: pytest.MonkeyPatch,
+    use_drive_native: bool,
 ) -> None:
-    """Verify LameDuckController keeps in_flight >= 1 across yielding async dispatches until done or cancelled."""
-    from concurrent.futures import ThreadPoolExecutor
-
-    import vertebra.server.worker as worker_mod
-    from vertebra.utils.lifecycle import LameDuckController
-
+    """Verify LameDuckController keeps in_flight == 1 across yielding async dispatches until completion."""
     submitted: list[Any] = []
     monkeypatch.setattr(worker_mod.runner, "submit_response", submitted.append)
     monkeypatch.setattr(worker_mod.runner, "submit_response_raw", lambda *args: submitted.append(args))
@@ -1553,52 +1570,50 @@ async def test_lame_duck_tracks_async_batch_tasks_until_completion_and_cancellat
     pool._close_on_exit = False
     original_loop.close()
     try:
+        gate = asyncio.Event()
+        started = asyncio.Event()
 
-        def _make_slow_handler(
-            gate_event: asyncio.Event,
-            started_event: asyncio.Event,
-        ) -> Any:
-            async def slow_handler() -> bytes:
-                started_event.set()
-                await gate_event.wait()
-                return b"done"
+        async def slow_handler() -> bytes:
+            started.set()
+            await gate.wait()
+            return b"done"
 
-            return slow_handler
+        worker = Worker({1: slow_handler})
+        compiled = compile_handler_table({1: slow_handler})
+        req = Request.from_parts("GET", "/slow", b"", request_id=301, handler_id=1)
+        before_tasks = set(asyncio.all_tasks(loop))
 
-        for use_drive_native in (False, True):
-            gate = asyncio.Event()
-            started = asyncio.Event()
-            handler = _make_slow_handler(gate, started)
+        worker._process_batch(
+            [req],
+            compiled_handlers=compiled,
+            mount_runners=[],
+            mount_lookup={},
+            all_sync_native=False,
+            native_only=True,
+            can_use_drive_native=use_drive_native,
+            loop_pool=pool,
+            contexts_premerged=True,
+        )
 
-            worker = Worker({1: handler})
-            compiled = compile_handler_table({1: handler})
-            req = Request.from_parts("GET", "/slow", b"", request_id=301, handler_id=1)
+        assert worker.lame_duck.in_flight == 1
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        assert worker.lame_duck.in_flight == 1
 
-            worker._process_batch(
-                [req],
-                compiled_handlers=compiled,
-                mount_runners=[],
-                mount_lookup={},
-                all_sync_native=False,
-                native_only=True,
-                can_use_drive_native=use_drive_native,
-                loop_pool=pool,
-                contexts_premerged=True,
-            )
-
-            assert worker.lame_duck.in_flight == 1
-            await asyncio.wait_for(started.wait(), timeout=2.0)
-            assert worker.lame_duck.in_flight == 1
-
-            gate.set()
-            for _ in range(50):
-                if worker.lame_duck.in_flight == 0:
-                    break
-                await asyncio.sleep(0.01)
-            assert worker.lame_duck.in_flight == 0
+        spawned = [task for task in asyncio.all_tasks(loop) if task not in before_tasks]
+        gate.set()
+        if spawned:
+            await asyncio.wait_for(asyncio.gather(*spawned), timeout=2.0)
+        drained: asyncio.Future[None] = loop.create_future()
+        loop.call_soon(drained.set_result, None)
+        await drained
+        assert worker.lame_duck.in_flight == 0
     finally:
         pool.stop()
 
+
+async def test_lame_duck_tracks_cancellation_unstarted_coros_and_contention() -> None:
+    """Verify LameDuckController releases slots on cancellation, unstarted close/drop, and thread contention."""
+    loop = asyncio.get_running_loop()
     controller = LameDuckController()
     cancel_gate = asyncio.Event()
 
@@ -1611,9 +1626,22 @@ async def test_lame_duck_tracks_async_batch_tasks_until_completion_and_cancellat
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    await asyncio.sleep(0)
+    drained: asyncio.Future[None] = loop.create_future()
+    loop.call_soon(drained.set_result, None)
+    await drained
     assert controller.in_flight == 0
     controller.release_request(5)
+    assert controller.in_flight == 0
+
+    closed_coro = controller.track_coro(_cancellable())
+    assert controller.in_flight == 1
+    closed_coro.close()
+    assert controller.in_flight == 0
+
+    dropped_coro = controller.track_coro(_cancellable())
+    assert controller.in_flight == 1
+    del dropped_coro
+    gc.collect()
     assert controller.in_flight == 0
 
     thread_count = 8
@@ -1632,12 +1660,53 @@ async def test_lame_duck_tracks_async_batch_tasks_until_completion_and_cancellat
     assert controller.in_flight == 0
 
 
+def test_lame_duck_inline_drive_native_batch_uses_unwrapped_coro_and_closes_on_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inline _drive_tracked_native_batch avoids wrapper coroutines and closes unstarted coroutines on failure."""
+    pool = EventLoopPool(size=1, inline_single_loop=True)
+    try:
+        assert pool.has_active_shard_factory(0) is True
+        worker = Worker({})
+        seen_coros: list[Any] = []
+        hook_active: list[bool] = []
+
+        async def _sample() -> bytes:
+            return b"ok"
+
+        def _fake_drive(items: list[Any], *, loop_obj: Any = None) -> int:
+            _ = loop_obj
+            hook_active.append(pool._stepped_task_hooks[0] is not None)
+            for item in items:
+                seen_coros.append(item[1])
+                item[1].close()
+            return len(items)
+
+        monkeypatch.setattr(worker_mod.runner, "drive_native_batch", _fake_drive)
+        raw_coro = _sample()
+        worker._drive_tracked_native_batch(pool, [(1, raw_coro, 200, None)])
+        assert seen_coros == [raw_coro]
+        assert hook_active == [True]
+        assert pool._stepped_task_hooks[0] is None
+        assert worker.lame_duck.in_flight == 0
+
+        def _failing_drive(_items: list[Any], *, loop_obj: Any = None) -> int:
+            _ = loop_obj
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(worker_mod.runner, "drive_native_batch", _failing_drive)
+        err_coro = _sample()
+        with pytest.raises(RuntimeError, match="boom"):
+            worker._drive_tracked_native_batch(pool, [(2, err_coro, 200, None)])
+        assert inspect.getcoroutinestate(err_coro) == inspect.CORO_CLOSED
+        assert pool._stepped_task_hooks[0] is None
+        assert worker.lame_duck.in_flight == 0
+    finally:
+        pool.stop()
+
+
 def test_headers_get_last_and_multithreaded_path_params_tls() -> None:
     """Verify Headers.get_last last-wins lookup and thread-local path_params across worker threads."""
-    from concurrent.futures import ThreadPoolExecutor
-
-    from vertebra._vertebra import Headers
-
     headers = Headers.from_pairs(
         [
             ("X-Forwarded-For", "10.0.0.1"),
@@ -1671,32 +1740,46 @@ def test_headers_get_last_and_multithreaded_path_params_tls() -> None:
     assert [r["user_id"] for r in results] == [str(i) for i in range(thread_count)]
 
 
+@pytest.mark.parametrize("source_kind", ["array", "memoryview", "list"])
+def test_vector_batch_view_from_flat_f32_sources(source_kind: str) -> None:
+    """Verify VectorBatchView.from_flat_f32 accepts PEP 3118 float32 buffers and Python lists."""
+    vals = [3.0, 4.0, 0.0, 5.0]
+    sources: dict[str, Any] = {
+        "array": array.array("f", vals),
+        "memoryview": memoryview(struct.pack("=4f", *vals)).cast("f"),
+        "list": vals,
+    }
+    batch = VectorBatchView.from_flat_f32(sources[source_kind], 2, 2)
+    assert batch.count == 2
+    assert batch.dimensions == 2
+    assert batch.to_list() == [[3.0, 4.0], [0.0, 5.0]]
+
+
+@pytest.mark.parametrize("buffer_kind", ["bytes", "bytearray", "memoryview-u8", "array-f32", "memoryview-f32"])
+def test_vector_batch_view_from_f32_bytes_sources(buffer_kind: str) -> None:
+    """Verify VectorBatchView.from_f32_bytes accepts contiguous byte and native float32 buffers."""
+    vals = [3.0, 4.0, 0.0, 5.0]
+    raw_bytes = struct.pack("<4f", *vals)
+    sources: dict[str, Any] = {
+        "bytes": raw_bytes,
+        "bytearray": bytearray(raw_bytes),
+        "memoryview-u8": memoryview(raw_bytes),
+        "array-f32": array.array("f", vals),
+        "memoryview-f32": memoryview(struct.pack("=4f", *vals)).cast("f"),
+    }
+    bytes_batch = VectorBatchView.from_f32_bytes(sources[buffer_kind], 2, 2)
+    assert bytes_batch.to_list() == [[3.0, 4.0], [0.0, 5.0]]
+
+
 def test_vector_batch_view_zero_copy_buffer_and_bytes_ingestion() -> None:
-    """Verify VectorBatchView.from_flat_f32 PEP 3118 fast path and from_f32_bytes validation."""
-    import array
-    import math
-    import struct
-
-    from vertebra._vertebra import VectorBatchView
-
+    """Verify VectorBatchView normalization, SHM allocation, and invalid buffer rejection."""
     vals = [3.0, 4.0, 0.0, 5.0]
     arr = array.array("f", vals)
     raw_bytes = struct.pack("<4f", *vals)
-    ro_view = memoryview(raw_bytes).cast("f")
-
-    for source in (arr, ro_view, vals):
-        batch = VectorBatchView.from_flat_f32(source, 2, 2)
-        assert batch.count == 2
-        assert batch.dimensions == 2
-        assert batch.to_list() == [[3.0, 4.0], [0.0, 5.0]]
 
     norm_batch = VectorBatchView.from_flat_f32(arr, 2, 2, normalize=True)
     assert math.isclose(norm_batch[0].norm(), 1.0, rel_tol=1e-5)
     assert math.isclose(norm_batch[1].norm(), 1.0, rel_tol=1e-5)
-
-    for raw_source in (raw_bytes, bytearray(raw_bytes), memoryview(raw_bytes)):
-        bytes_batch = VectorBatchView.from_f32_bytes(raw_source, 2, 2)
-        assert bytes_batch.to_list() == [[3.0, 4.0], [0.0, 5.0]]
 
     norm_bytes_batch = VectorBatchView.from_f32_bytes(raw_bytes, 2, 2, normalize=True)
     assert math.isclose(norm_bytes_batch[0].norm(), 1.0, rel_tol=1e-5)
@@ -1707,14 +1790,13 @@ def test_vector_batch_view_zero_copy_buffer_and_bytes_ingestion() -> None:
     with pytest.raises(ValueError, match="expected 16 bytes"):
         VectorBatchView.from_f32_bytes(raw_bytes[:-4], 2, 2)
 
+    with pytest.raises(BufferError):
+        VectorBatchView.from_f32_bytes(array.array("d", vals), 2, 2)
+
 
 def test_shared_cache_inline_arena_miss_and_expired_paths() -> None:
     """Verify SharedCache.get inline fast path, arena overflow path, misses, expiry, and has_key."""
-    import time
-
-    from vertebra._vertebra import SharedCache
-
-    cache_name = f"vtb-t07-cache-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    cache_name = unique_shm_name("scache")
     cache = SharedCache(cache_name, capacity_bytes=262_144, max_entries=64, max_value_bytes=8192, arena_bytes=131_072)
     try:
         inline_payload = b"i" * 856
@@ -1738,3 +1820,102 @@ def test_shared_cache_inline_arena_miss_and_expired_paths() -> None:
         assert cache.has_key("short_ttl") is False
     finally:
         cache.unlink()
+
+
+def test_lame_duck_tracked_coroutine_reentrant_close_under_locks() -> None:
+    """_TrackedCoroutine.close() does not deadlock when called while holding controller and shard locks."""
+    controller = LameDuckController()
+    errors: list[BaseException] = []
+
+    async def _noop() -> None:
+        return None
+
+    def _run() -> None:
+        try:
+            tracked = controller.track_coro(_noop())
+            shard = cast("Any", tracked)._shard
+            assert shard is not None
+            with controller._lock, shard.lock:
+                tracked.close()
+            assert controller.in_flight == 0
+
+            tracked_cross = controller.track_coro(_noop())
+            cross_shard = cast("Any", tracked_cross)._shard
+            assert cross_shard is not None
+            other_shard = next(candidate for candidate in controller._shards if candidate is not cross_shard)
+            with controller._lock, cross_shard.lock, other_shard.lock:
+                cross_shard.value -= 1
+                other_shard.value += 1
+                tracked_cross.close()
+            assert controller.in_flight == 0
+        except (AssertionError, LookupError, RuntimeError, StopIteration, TypeError, ValueError) as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=_run, daemon=True)
+    thread.start()
+    thread.join(timeout=5.0)
+    assert not thread.is_alive()
+    assert errors == []
+
+
+def test_event_loop_pool_spawn_batch_closes_only_undispatched_and_inline_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """spawn_batch closes failing and later shards while leaving shard 0 open, and closes inline driver on failure."""
+
+    async def _noop() -> None:
+        return None
+
+    pool = EventLoopPool(size=3)
+    coros = [_noop() for _ in range(5)]
+    try:
+        shard0_calls: list[Any] = []
+        shard2_calls: list[Any] = []
+
+        def _fail_shard1(*_args: Any) -> None:
+            raise RuntimeError("shard 1 closed")
+
+        fake_loops = [
+            SimpleNamespace(call_soon_threadsafe=lambda *args: shard0_calls.append(args)),
+            SimpleNamespace(call_soon_threadsafe=_fail_shard1),
+            SimpleNamespace(call_soon_threadsafe=lambda *args: shard2_calls.append(args)),
+        ]
+        with monkeypatch.context() as mp:
+            mp.setattr(pool, "_loops", fake_loops)
+            with pytest.raises(RuntimeError, match="shard 1 closed"):
+                pool.spawn_batch(coros)
+
+        assert len(shard0_calls) == 1
+        assert shard2_calls == []
+        assert inspect.getcoroutinestate(coros[0]) == inspect.CORO_CREATED
+        assert inspect.getcoroutinestate(coros[3]) == inspect.CORO_CREATED
+        assert inspect.getcoroutinestate(coros[1]) == inspect.CORO_CLOSED
+        assert inspect.getcoroutinestate(coros[2]) == inspect.CORO_CLOSED
+        assert inspect.getcoroutinestate(coros[4]) == inspect.CORO_CLOSED
+    finally:
+        for coro in coros:
+            coro.close()
+        pool.stop()
+
+    inline_pool = EventLoopPool(size=1, inline_single_loop=True)
+    items = [_noop(), _noop()]
+    captured_drivers: list[Any] = []
+    try:
+
+        def _fail_create_task(coro: Any, **_kwargs: Any) -> Any:
+            captured_drivers.append(coro)
+            raise RuntimeError("create_task boom")
+
+        fake_inline = SimpleNamespace(is_running=lambda: False, create_task=_fail_create_task)
+        with monkeypatch.context() as mp:
+            mp.setattr(inline_pool, "_loops", [fake_inline])
+            with pytest.raises(RuntimeError, match="create_task boom"):
+                inline_pool.spawn_batch(items)
+
+        assert len(captured_drivers) == 1
+        assert inspect.getcoroutinestate(captured_drivers[0]) == inspect.CORO_CLOSED
+        assert all(inspect.getcoroutinestate(item) == inspect.CORO_CLOSED for item in items)
+    finally:
+        for coro in (*captured_drivers, *items):
+            coro.close()
+        inline_pool.stop()

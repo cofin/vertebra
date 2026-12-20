@@ -595,10 +595,15 @@ class HttpHandlers(CoreBase):
             session=session,
         )
 
-    @classmethod
-    def _session_supports_lazy_sse(cls, session: "MCPSession", context: AgentContext) -> bool:
-        caps = cls._client_capabilities(context) or session.client_capabilities
-        return isinstance(caps.get("sampling"), Mapping) or isinstance(caps.get("elicitation"), Mapping)
+    def _session_supports_lazy_sse(self, session: "MCPSession", context: AgentContext) -> bool:
+        caps = self._client_capabilities(context) or session.client_capabilities
+        if (
+            isinstance(caps.get("sampling"), Mapping)
+            or isinstance(caps.get("elicitation"), Mapping)
+            or isinstance(caps.get("roots"), Mapping)
+        ):
+            return True
+        return self.config.logging and not self.stream_broker.has_subscribers(session.session_id)
 
     @staticmethod
     def _header_error(message: str, req_id: str | int | None) -> MCPHttpResponse:

@@ -141,7 +141,12 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
     def upload_many(
         self, paths: Sequence[str | Path], destination_prefix: str = "", *, concurrency: int = 16
     ) -> list[PutResult]:
-        """Upload local files concurrently to keys formed from `destination_prefix` and each file name."""
+        """Upload local files concurrently to keys formed from `destination_prefix` and each file name.
+
+        Raises:
+            ValueError: If two files map to the same key; raised before any transfer starts.
+            FileNotFoundError: If a local source file does not exist.
+        """
         sources = self._upload_sources(paths, destination_prefix)
         if not sources:
             return []
@@ -173,7 +178,11 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
         )
 
     def compose(self, sources: Sequence[str], dst: str, *, content_type: str | None = None) -> PutResult:
-        """Concatenate `sources` in order into `dst` through the backend's native compose path."""
+        """Concatenate `sources` in order into `dst` through the backend's native compose path.
+
+        Raises:
+            ValueError: If `sources` is empty.
+        """
         source_keys, dst_key = self._compose_keys(sources, dst)
         return self._native_to_put_result(
             self._require_native().compose(source_keys, dst_key, content_type=content_type)
@@ -195,7 +204,11 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
         expected_md5: str | None = None,
         kms_key_name: str | None = None,
     ) -> PutResult:
-        """Stream an iterable of buffer chunks into an incremental multipart upload."""
+        """Stream an iterable of buffer chunks into an incremental multipart upload.
+
+        Each chunk passes through the same buffer normalization as `put`, so typed buffers such as
+        `array("I")`, NumPy arrays, and `pyarrow.Buffer` upload as their raw bytes.
+        """
         upload = self._require_native().create_multipart(
             self._key(path),
             content_type=content_type,
@@ -233,7 +246,11 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
         )
 
     def download_many(self, keys: Sequence[str], destination: str | Path, *, concurrency: int = 16) -> list[Path]:
-        """Download objects concurrently into `destination`, naming each file after its key basename."""
+        """Download objects concurrently into `destination`, naming each file after its key basename.
+
+        Raises:
+            ValueError: If two keys share a basename; raised before any transfer starts.
+        """
         targets = self._download_targets(keys)
         if not targets:
             return []
@@ -249,7 +266,16 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
     def staged_download(
         self, keys: Sequence[str], destination: str | Path | None = None, *, concurrency: int = 16
     ) -> Generator[list[Path]]:
-        """Download objects into a staging directory and remove the staged files when the context exits."""
+        """Download objects into a staging directory and remove the staged files when the context exits.
+
+        Without `destination`, files stage in a unique directory under `/dev/shm` (when writable) or the
+        system temporary directory, and that directory is removed on exit. With `destination`, the
+        directory is kept and only staged paths that did not exist before the call are unlinked on exit,
+        so pre-existing files with the same names survive.
+
+        Raises:
+            ValueError: If two keys share a basename; raised before any transfer starts.
+        """
         targets = self._download_targets(keys)
         owned_dir, staging_dir, staged, created = self._prepare_staged_download(targets, destination)
         try:
@@ -305,7 +331,11 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
         return int(self._require_native().delete_many(normalized, batch_size=batch_size))
 
     def copy(self, src: str, dst: str, *, overwrite: bool = True) -> None:
-        """Copy an object within the store from src to dst."""
+        """Copy an object within the store from src to dst.
+
+        Raises:
+            FileExistsError: If `overwrite` is False and `dst` already exists.
+        """
         self._require_native().copy(self._key(src), self._key(dst), if_not_exists=not overwrite)
 
     def rename(self, src: str, dst: str, *, overwrite: bool = True, atomic_only: bool = False) -> None:
@@ -332,7 +362,15 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
         return [self._native_to_object_meta(item) for item in items], [str(p) for p in prefixes]
 
     def glob(self, pattern: str) -> list[ObjectMeta]:
-        """Return objects whose keys match a shell-style `*`, `?`, or `[...]` pattern."""
+        """Return objects whose keys match a shell-style `*`, `?`, or `[...]` pattern.
+
+        Literal patterns resolve with a single `head` call; wildcard patterns list the segment-aligned
+        literal prefix and filter full keys with `fnmatch.fnmatchcase`. Matching is not segment-aware:
+        `*` and `?` also match `/`, so `runs/*` matches nested keys such as `runs/a/b.json`. Narrow a
+        match with explicit literal segments (`runs/2024/part-*.json` lists only `runs/2024/` and
+        requires the `part-` and `.json` anchors), and use `list_with_delimiter` when exactly one level
+        is required. Keys ending in `/` are never returned.
+        """
         key_pattern, list_prefix = self._glob_query(pattern)
         if list_prefix is not None:
             return self._glob_matches(self.list(list_prefix), key_pattern)
@@ -351,7 +389,11 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
     def write_arrow(
         self, key: str, data: Any, *, batch_size: int = 65536, options: Mapping[str, Any] | None = None
     ) -> PutResult:
-        """Write batch-bounded Arrow IPC through native multipart upload."""
+        """Write batch-bounded Arrow IPC through native multipart upload.
+
+        ``options`` keys such as ``compression`` build ``pyarrow.ipc.IpcWriteOptions``;
+        a prebuilt ``options`` entry passes through unchanged.
+        """
         return arrow.write_batches_sync(
             self, key, data, file_format="arrow-ipc", batch_size=batch_size, options=options
         )
@@ -368,7 +410,11 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
         use_byte_stream_split: bool | Sequence[str] = False,
         options: Mapping[str, Any] | None = None,
     ) -> PutResult:
-        """Write batch-bounded Parquet rowgroups through native multipart upload."""
+        """Write batch-bounded Parquet rowgroups through native multipart upload.
+
+        ``options`` is forwarded to ``pyarrow.parquet.ParquetWriter`` and overrides
+        ``compression``, ``row_group_size``, ``use_dictionary``, and ``use_byte_stream_split``.
+        """
         return arrow.write_batches_sync(
             self,
             key,
@@ -382,7 +428,10 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
     def iter_arrow_batches(
         self, key: str, *, batch_size: int = 65536, options: Mapping[str, Any] | None = None
     ) -> Generator[Any, None, None]:
-        """Yield Arrow IPC RecordBatch objects through native streaming reads."""
+        """Yield Arrow IPC RecordBatch objects through native streaming reads.
+
+        ``options`` keys such as ``use_threads`` build ``pyarrow.ipc.IpcReadOptions``.
+        """
         return arrow.iter_batches_sync(self, key, file_format="arrow-ipc", batch_size=batch_size, options=options)
 
     def iter_parquet_batches(
@@ -393,7 +442,11 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
         columns: Sequence[str] | None = None,
         options: Mapping[str, Any] | None = None,
     ) -> Generator[Any, None, None]:
-        """Yield projected Parquet batches through bounded native range reads."""
+        """Yield projected Parquet batches through bounded native range reads.
+
+        ``options`` is forwarded to ``pyarrow.parquet.ParquetFile``, except ``row_groups``
+        and ``use_threads``, which select and decode rowgroups in ``iter_batches``.
+        """
         return arrow.iter_batches_sync(
             self, key, file_format="parquet", batch_size=batch_size, columns=columns, options=options
         )
@@ -407,7 +460,12 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
         read_ahead: int = 4_194_304,
         expected_sha256: str | None = None,
     ) -> SyncReadableFile:
-        """Open a seekable read-only SyncReadableFile stream over the given object key."""
+        """Open a seekable read-only SyncReadableFile stream over the given object key.
+
+        Reads shorter than ``read_ahead`` are served from one cached ``read_ahead``-byte range window;
+        ``read_ahead=0`` issues one range request per read. When ``expected_sha256`` is supplied, full
+        sequential reads verify the SHA-256 digest at EOF and raise ``IntegrityError`` on mismatch.
+        """
         return SyncReadableFile(
             self, path, size=size, chunk_size=chunk_size, read_ahead=read_ahead, expected_sha256=expected_sha256
         )
@@ -428,7 +486,11 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
         expected_md5: str | None = None,
         kms_key_name: str | None = None,
     ) -> SyncWritableFile:
-        """Open a write-only SyncWritableFile that streams buffered ``part_size`` slices into a multipart upload."""
+        """Open a write-only SyncWritableFile that streams buffered ``part_size`` slices into a multipart upload.
+
+        The upload is created lazily on the first full part or on close, completed by closing the
+        writer, and aborted by ``abort()`` or an exception escaping the context manager.
+        """
         return SyncWritableFile(
             self,
             path,

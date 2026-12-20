@@ -1,5 +1,6 @@
 """Unit tests for zero-copy Py_buffer response submission and Request.body_view."""
 
+import contextlib
 import dataclasses
 import gc
 import struct
@@ -1123,18 +1124,21 @@ def test_hydrate_vectorcall_sqlalchemy_sqlite_baserow_and_rowmapping(
 ) -> None:
     """Verify SQLAlchemy Row and RowMapping unpack _data tuples across exact, reversed, and extra SQL columns."""
     engine = sa.create_engine("sqlite://")
-    with engine.connect() as conn:
-        result = conn.execute(sa.text(sql))
-        sa_rows: list[Any] = list(result.mappings() if use_mapping else result)
-        assert len(sa_rows) == 1
-        row_obj = sa_rows[0]
-        expected = _DefaultedRow(
-            a=row_obj["a"] if use_mapping else row_obj.a,
-            b=row_obj["b"] if use_mapping else row_obj.b,
-            c=row_obj["c"] if use_mapping else row_obj.c,
-        )
-        assert hydrate_one_vectorcall(_DefaultedRow, row_obj, columns) == expected
-        assert hydrate_rows_vectorcall(_DefaultedRow, sa_rows, columns) == [expected]
+    try:
+        with engine.connect() as conn:
+            result = conn.execute(sa.text(sql))
+            sa_rows: list[Any] = list(result.mappings() if use_mapping else result)
+            assert len(sa_rows) == 1
+            row_obj = sa_rows[0]
+            expected = _DefaultedRow(
+                a=row_obj["a"] if use_mapping else row_obj.a,
+                b=row_obj["b"] if use_mapping else row_obj.b,
+                c=row_obj["c"] if use_mapping else row_obj.c,
+            )
+            assert hydrate_one_vectorcall(_DefaultedRow, row_obj, columns) == expected
+            assert hydrate_rows_vectorcall(_DefaultedRow, sa_rows, columns) == [expected]
+    finally:
+        engine.dispose()
 
 
 def test_hydrate_vectorcall_does_not_import_sqlalchemy_when_absent() -> None:
@@ -1205,22 +1209,25 @@ class _PydanticSingleOrm(pydantic.BaseModel):
     name: str
 
 
-def _create_seeded_parent_engine() -> sa.Engine:
+@contextlib.contextmanager
+def _create_seeded_parent_engine() -> Iterator[sa.Engine]:
     engine = sa.create_engine("sqlite://")
-    _OrmBase.metadata.create_all(engine)
-    with Session(engine) as session:
-        p1 = _SaParent(name="ada", secret="alpha", children=[_SaChild(label="c1"), _SaChild(label="c2")])
-        p2 = _SaParent(name="grace", secret="beta", children=[_SaChild(label="c3")])
-        session.add_all([p1, p2])
-        session.commit()
-    return engine
+    try:
+        _OrmBase.metadata.create_all(engine)
+        with Session(engine) as session:
+            p1 = _SaParent(name="ada", secret="alpha", children=[_SaChild(label="c1"), _SaChild(label="c2")])
+            p2 = _SaParent(name="grace", secret="beta", children=[_SaChild(label="c3")])
+            session.add_all([p1, p2])
+            session.commit()
+        yield engine
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.parametrize("schema_type", [_ParentScalarOut, _ParentScalarDataclass, _ParentScalarAttrs])
 def test_orm_to_struct_vectorcall_scalar_projection_and_iterables(schema_type: type[Any]) -> None:
     """Verify scalar ColumnProperty projection, ScalarResult, generator, deque, and single BaseModel paths."""
-    engine = _create_seeded_parent_engine()
-    with Session(engine) as session:
+    with _create_seeded_parent_engine() as engine, Session(engine) as session:
         scalar_result = session.scalars(sa.select(_SaParent).order_by(_SaParent.id))
         projected_sr = orm_to_struct_vectorcall(schema_type, scalar_result, no_lazy_load=True)
         assert projected_sr == [schema_type(id=1, name="ada"), schema_type(id=2, name="grace")]
@@ -1254,54 +1261,54 @@ def test_orm_to_struct_vectorcall_sqlalchemy_no_lazy_load_blocks_queries(
     schema_type: type[Any],
 ) -> None:
     """Verify no_lazy_load=True raises LazyLoadError with zero SQL queries, while False loads normally."""
-    engine = _create_seeded_parent_engine()
     sql_count = 0
 
     def _count_sql(*_args: Any) -> None:
         nonlocal sql_count
         sql_count += 1
 
-    sa.event.listen(engine, "before_cursor_execute", _count_sql)
+    with _create_seeded_parent_engine() as engine:
+        sa.event.listen(engine, "before_cursor_execute", _count_sql)
 
-    with Session(engine) as session:
-        parent = session.scalars(sa.select(_SaParent).order_by(_SaParent.id)).first()
-        assert parent is not None
-        if scenario == "expired_after_commit":
-            session.commit()
+        with Session(engine) as session:
+            parent = session.scalars(sa.select(_SaParent).order_by(_SaParent.id)).first()
+            assert parent is not None
+            if scenario == "expired_after_commit":
+                session.commit()
 
-        sql_count = 0
-        with pytest.raises(NativeLazyLoadError):
-            orm_to_struct_vectorcall(schema_type, parent, no_lazy_load=True)
-        assert sql_count == 0
+            sql_count = 0
+            with pytest.raises(NativeLazyLoadError):
+                orm_to_struct_vectorcall(schema_type, parent, no_lazy_load=True)
+            assert sql_count == 0
 
-        hydrated = orm_to_struct_vectorcall(schema_type, parent, no_lazy_load=False)
-        assert sql_count >= 1
-        assert hydrated.id == 1
-        assert hydrated.name == "ada"
+            hydrated = orm_to_struct_vectorcall(schema_type, parent, no_lazy_load=False)
+            assert sql_count >= 1
+            assert hydrated.id == 1
+            assert hydrated.name == "ada"
 
 
 def test_orm_to_struct_vectorcall_sqlalchemy_selectinload_succeeds_with_no_lazy_load() -> None:
     """Verify eagerly loaded SQLAlchemy relationships succeed under no_lazy_load=True with zero extra SQL."""
-    engine = _create_seeded_parent_engine()
     sql_count = 0
 
     def _count_sql(*_args: Any) -> None:
         nonlocal sql_count
         sql_count += 1
 
-    sa.event.listen(engine, "before_cursor_execute", _count_sql)
+    with _create_seeded_parent_engine() as engine:
+        sa.event.listen(engine, "before_cursor_execute", _count_sql)
 
-    with Session(engine) as session:
-        parent = session.scalars(
-            sa.select(_SaParent).options(selectinload(_SaParent.children)).order_by(_SaParent.id)
-        ).first()
-        assert parent is not None
-        sql_count = 0
-        hydrated = orm_to_struct_vectorcall(_ParentWithChildrenOut, parent, no_lazy_load=True)
-        assert sql_count == 0
-        assert hydrated.id == 1
-        assert hydrated.name == "ada"
-        assert len(hydrated.children) == 2
+        with Session(engine) as session:
+            parent = session.scalars(
+                sa.select(_SaParent).options(selectinload(_SaParent.children)).order_by(_SaParent.id)
+            ).first()
+            assert parent is not None
+            sql_count = 0
+            hydrated = orm_to_struct_vectorcall(_ParentWithChildrenOut, parent, no_lazy_load=True)
+            assert sql_count == 0
+            assert hydrated.id == 1
+            assert hydrated.name == "ada"
+            assert len(hydrated.children) == 2
 
 
 def test_orm_to_struct_vectorcall_synthetic_django_descriptors_no_lazy_load() -> None:

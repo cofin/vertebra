@@ -1455,3 +1455,33 @@ def test_telemetry_request_span_hook_direct_submit_matches_span_id_and_preserves
     hook(resp, req_buffered)
     header_map = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in resp.headers}
     assert header_map["traceparent"] == custom_tp
+
+
+@pytest.mark.parametrize(
+    "traceparent",
+    [
+        "00-short-01",
+        f"01-{'a' * 32}-{'b' * 16}-01-extra-vendor-suffix",
+        f"01-{'a' * 32}-{'b' * 16}-01-{'x' * 260}",
+    ],
+    ids=["shorter-than-55", "longer-than-55", "multi-byte-length"],
+)
+def test_telemetry_direct_submit_encodes_non_55_byte_traceparent_length(
+    monkeypatch: pytest.MonkeyPatch,
+    traceparent: str,
+) -> None:
+    """Unified on_direct_submit encodes a 2-byte little-endian length for non-55-byte traceparent values."""
+    plugin = TelemetryPlugin(TelemetryConfig(propagate_trace_headers=True))
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/items")
+    def items() -> dict[str, bool]:
+        return {"ok": True}
+
+    monkeypatch.setattr(TraceContext, "format", lambda _self: traceparent)
+    hook: Any = plugin._make_before_send_hook()
+    req = _route_request("GET", "/items", request_id=205)
+    assert plugin._open_request_span(req) is True
+    compact = hook.on_direct_submit(req, 200)
+    encoded = traceparent.encode("ascii")
+    assert compact == b"\x0btraceparent" + len(encoded).to_bytes(2, "little") + encoded

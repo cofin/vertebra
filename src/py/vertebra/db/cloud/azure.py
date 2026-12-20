@@ -83,17 +83,6 @@ def _validate_tenant_id(tenant_id: str) -> str:
     return normalized
 
 
-def _detect_fetcher_mode(fetcher: Callable[..., Any]) -> str:
-    """Inspect a custom Entra token fetcher once to select its invocation mode."""
-    params = inspect.signature(fetcher).parameters
-    if not params:
-        return "no_args"
-    scope_param = params.get("scope")
-    if scope_param is not None and scope_param.kind == inspect.Parameter.KEYWORD_ONLY:
-        return "kw_scope"
-    return "pos_scope"
-
-
 class AzureEntraTokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict=True):
     """Azure Entra ID database token provider supporting client secret, Workload Identity, MSI, and IMDS.
 
@@ -817,3 +806,14 @@ class AsyncAzureEntraDialer(_AsyncTokenDialerMixin, _BaseAzureEntraDialer):
     """Asynchronous Microsoft Azure Entra ID `verify-full` TLS and OAuth2 database dialer."""
 
     __slots__ = ()
+
+
+def _detect_fetcher_mode(fetcher: Callable[..., Any]) -> str:
+    """Inspect a custom Entra token fetcher once to select its invocation mode."""
+    params = inspect.signature(fetcher).parameters
+    if not params:
+        return "no_args"
+    scope_param = params.get("scope")
+    if scope_param is not None and scope_param.kind == inspect.Parameter.KEYWORD_ONLY:
+        return "kw_scope"
+    return "pos_scope"

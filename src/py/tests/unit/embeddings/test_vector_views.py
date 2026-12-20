@@ -15,6 +15,7 @@ from vertebra._vertebra import (
     format_gemma_prompt,
     splice_prefix_tokens,
 )
+from vertebra.embeddings._base import Embedder
 
 
 def test_vector_view_1d_pep3118_zero_copy_and_l2_normalization() -> None:
@@ -191,7 +192,6 @@ def test_seqlock_vector_cache_and_static_embedder_and_gemma_splicer() -> None:
 
 async def test_embed_many_zero_copy_cache_hit_assembly_skips_to_list() -> None:
     """Embedder.embed_many assembles VectorCache hits via memoryview without calling .to_list()."""
-    from vertebra.embeddings._base import Embedder
 
     class _NoToListVectorProxy:
         """Proxy exposing PEP 3118 buffer protocol of a VectorView while failing if .to_list() is called."""

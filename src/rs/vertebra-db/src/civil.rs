@@ -196,8 +196,8 @@ fn write_time_us_into(buf: &mut [u8], mut pos: usize, micros_since_midnight: i64
 /// Format a proleptic Gregorian `(year, month, day)` triple as ISO-8601 `YYYY-MM-DD` on the stack.
 #[inline]
 #[must_use]
-pub fn format_iso_date_ymd(year: i64, month: u32, day: u32) -> IsoStackStr<16> {
-    let mut buf = [0u8; 16];
+pub fn format_iso_date_ymd(year: i64, month: u32, day: u32) -> IsoStackStr<26> {
+    let mut buf = [0u8; 26];
     let len = write_ymd_into(&mut buf, 0, year, month, day);
     IsoStackStr {
         buf,
@@ -208,7 +208,7 @@ pub fn format_iso_date_ymd(year: i64, month: u32, day: u32) -> IsoStackStr<16> {
 /// Format days since `1970-01-01` as ISO-8601 `YYYY-MM-DD` on the stack without heap allocation.
 #[inline]
 #[must_use]
-pub fn format_iso_date(days_since_epoch: i64) -> IsoStackStr<16> {
+pub fn format_iso_date(days_since_epoch: i64) -> IsoStackStr<26> {
     let (year, month, day) = civil_from_days(days_since_epoch);
     format_iso_date_ymd(year, month, day)
 }
@@ -256,6 +256,14 @@ mod tests {
         assert_eq!(EPOCH, (1970, 1, 1));
         assert_eq!(civil_from_days(-1), (1969, 12, 31));
         assert_eq!(civil_from_days(19_723), (2024, 1, 1));
+        assert_eq!(
+            super::format_iso_date_ymd(i64::MIN, 1, 1).as_str(),
+            "-9223372036854775808-01-01"
+        );
+        assert_eq!(
+            super::format_iso_date_ymd(i64::MAX, 12, 31).as_str(),
+            "+9223372036854775807-12-31"
+        );
     }
 
     #[test]

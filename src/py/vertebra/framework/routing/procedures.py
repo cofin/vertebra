@@ -321,33 +321,6 @@ class ProcedureRouter:
             }
             self._registry_cache = {}
 
-    def _register_decorator(
-        self,
-        kind: ProcedureKind,
-        *,
-        name: str | None = None,
-        input_type: type[Any] | None = None,
-        output_type: type[Any] | None = None,
-        dependencies: DependencyInput = None,
-        guards: "Sequence[Callable[..., Any]] | None" = None,
-        opt: "Mapping[str, Any] | None" = None,
-    ) -> "Callable[[Callable[..., Any]], Procedure]":
-        """Construct a decorator defining and registering a procedure of ``kind`` on this router."""
-        build_proc = Procedure.decorator(
-            kind,
-            name=name,
-            input_type=input_type,
-            output_type=output_type,
-            dependencies=dependencies,
-            guards=guards,
-            opt=opt,
-        )
-
-        def _decorator(fn: "Callable[..., Any]") -> Procedure:
-            return self._register_procedure(build_proc(fn))
-
-        return _decorator
-
     def query(
         self,
         *,
@@ -607,6 +580,33 @@ class ProcedureRouter:
                     )
                     router._register_procedure(alias_proc)
         return router
+
+    def _register_decorator(
+        self,
+        kind: ProcedureKind,
+        *,
+        name: str | None = None,
+        input_type: type[Any] | None = None,
+        output_type: type[Any] | None = None,
+        dependencies: DependencyInput = None,
+        guards: "Sequence[Callable[..., Any]] | None" = None,
+        opt: "Mapping[str, Any] | None" = None,
+    ) -> "Callable[[Callable[..., Any]], Procedure]":
+        """Construct a decorator defining and registering a procedure of ``kind`` on this router."""
+        build_proc = Procedure.decorator(
+            kind,
+            name=name,
+            input_type=input_type,
+            output_type=output_type,
+            dependencies=dependencies,
+            guards=guards,
+            opt=opt,
+        )
+
+        def _decorator(fn: "Callable[..., Any]") -> Procedure:
+            return self._register_procedure(build_proc(fn))
+
+        return _decorator
 
     def _register_procedure(self, proc: Procedure) -> Procedure:
         """Bind router-level dependencies, guards, and metadata to a Procedure and publish it atomically."""

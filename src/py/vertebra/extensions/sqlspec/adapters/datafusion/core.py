@@ -25,10 +25,10 @@ from vertebra.db.adapters.datafusion.config import DataFusionConfig, TableRegist
 from vertebra.db.adapters.datafusion.core import DataFusionCore
 from vertebra.db.driver import ConnectionFailure, NotSupportedError, QueryCancelledError, SerializationFailure
 from vertebra.extensions.sqlspec.driver._helpers import (
-    build_adapter_statement_config,
     ensure_utc,
     escape_sql_literal,
 )
+from vertebra.extensions.sqlspec.statement import build_cached_statement_config
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -109,7 +109,7 @@ def build_statement_config(
     json_deserializer: Callable[[str], Any] | None = None,
 ) -> StatementConfig:
     """Construct an isolated DataFusion `StatementConfig` targeting SQLGlot dialect `'postgres'`."""
-    return build_adapter_statement_config(
+    return build_cached_statement_config(
         "postgres",
         driver_profile,
         json_serializer=json_serializer,

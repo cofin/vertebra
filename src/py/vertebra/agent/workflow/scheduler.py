@@ -28,7 +28,6 @@ from vertebra.agent.workflow.graph import (
     RouteResult,
     Workflow,
     WorkflowContext,
-    _FrameStore,
     route_token,
 )
 from vertebra.agent.workflow.nodes import JoinNode
@@ -41,7 +40,6 @@ from vertebra.utils.concurrency import (
     checkpoint,
     create_memory_channel,
 )
-from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
     from vertebra.agent.workflow.plan import WorkflowEngine
@@ -93,14 +91,7 @@ class _GraphDriver:
     def initialize(self) -> list[NodeCompletion]:
         """Populate initial or resumed work items and return any immediately resolved completions."""
         resolved_completions: list[NodeCompletion] = []
-        if isinstance(self.ctx.frames, _FrameStore):
-            has_existing_at_path = self.ctx.frames.has_path(self.path)
-        else:
-            target_path = list(self.path)
-            has_existing_at_path = any(
-                isinstance((decoded := decode_json(key)), list) and len(decoded) == 4 and decoded[0] == target_path
-                for key in self.ctx.frames
-            )
+        has_existing_at_path = self.ctx.frames.has_path(self.path)
 
         if not has_existing_at_path:
             if self.ctx.completed_nodes or self.ctx.skipped_nodes:

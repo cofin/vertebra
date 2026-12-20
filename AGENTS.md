@@ -44,7 +44,7 @@ make py-test     # Run Python pytest suite in 3 parallel -n auto --dist loadscop
 make <engine>-test # Unified per-engine Rust, stubtest, and Python suite rule for sqlite, duckdb, mysql, mssql, oracle, postgres, redis, valkey, databricks, mongodb, db2, sybase, bigquery, spanner, and datafusion (e.g., make postgres-test, make bigquery-test, make spanner-test, make datafusion-test; make <pkg>-wheel-check verifies wheel isolation)
 make db-conformance # Run live database conformance suite (ENGINE=<duckdb|mysql|mariadb|mssql|oracle|redis|sqlite|valkey|mongodb|db2|sybase|cockroachdb|bigquery|spanner> [VERSION=<v>] required)
 make live-cloud-test # Run opt-in live cloud and GCP integration tests (`-m "live_cloud or live_gcp"`)
-make postgres-bench-check # Run Criterion postgres_native test mode and comparator unit suite
+make postgres-bench-check # Run Criterion postgres_native benches in test mode
 make core-wheel-check # Build slim vertebra-core wheel (includes framework-free sqlalchemy/sqlspec/alchemy/broker extensions, storage_common, and sqlalchemy.dialects; plus make server-wheel-check for vertebra-server + vtb run smoke test, and make <pkg>-wheel-check via verify_wheels.py for all 16 companion crates, 18 total wheel checks)
 make ts-test     # Run the TypeScript Vitest suite with isolated localstorage
 make ts-coverage # Run TypeScript Vitest V8 coverage gate (vitest.config.ts: lines >= 85, branches >= 80)
@@ -66,9 +66,9 @@ make bench-report # Show latest benchmark report (make bench-diff compares lates
 make rs-bench    # Run Rust Criterion microbenchmarks across vertebra-core, vertebra-http, and vertebra-postgres
 make bench-micro # Run Python microbenchmarks across hot-path primitives and warm import times
 make bench-baseline # Run rs-bench and record baseline performance metrics (NAME=pre-refactor by default)
-make bench-check # Run rs-bench, compare current benchmarks against baseline (BASELINE=pre-refactor by default), and enforce regression thresholds
+make bench-check # Run rs-bench and compare against baseline (BASELINE=pre-refactor; requires tools/benchmarks/results/current/ when a baseline has supplemental reports; BENCH_ARGS= to customize)
 make bench-pg-ablation # Run PostgreSQL SHM ablation benchmarks (pg-ablation targets, http_arena_db scenarios; BENCH_ARGS= to customize)
-make bench-external-check # Run per-entry mypy over tools/benchmarks/external/ and offline external driver and submission contract tests
+make bench-external-check # Run per-entry mypy over tools/benchmarks/external/
 make release     # On a non-main branch: check package metadata, bump versions (bump=patch|minor|major, or no bump to finalize a pre-release), relock uv/cargo, build docs, print next steps (make pre-release version=X.Y.Z-alpha.N for pre-releases; release.yaml blocks git pins and tag/version mismatches)
 make upgrade     # Upgrade uv, cargo, and bun dependencies
 ```

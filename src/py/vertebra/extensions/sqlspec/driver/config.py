@@ -9,12 +9,14 @@ import weakref
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from typing import TYPE_CHECKING, Any, ClassVar, Final, NamedTuple, Self, cast
+from urllib.parse import parse_qs, urlsplit
 
 import msgspec
 from msgspec.inspect import is_struct
 
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
 from vertebra.db.registry import DatabaseRegistry
+from vertebra.extensions.sqlspec.driver._helpers import URL_ALIAS_KEYS
 from vertebra.extensions.sqlspec.driver.contexts import (
     _AdapterAsyncConnectionContext,
     _AdapterAsyncSessionContext,
@@ -96,7 +98,7 @@ class _AdapterLifecycleMixin:
         }
     )
     _DERIVE_META_KEYS: ClassVar[frozenset[str]] = _ADAPTER_META_KEYS | frozenset({"reset_session_on_release"})
-    _URL_ALIAS_KEYS: ClassVar[tuple[str, ...]] = ("url", "dsn", "conninfo", "connection_string")
+    _URL_ALIAS_KEYS: ClassVar[tuple[str, ...]] = URL_ALIAS_KEYS
     _RETRY_FEATURE_KEYS: ClassVar[tuple[str, ...]] = (
         "connector_retry_count",
         "connector_retry_delay",
@@ -120,8 +122,6 @@ class _AdapterLifecycleMixin:
         driver_features: dict[str, Any]
         _cached_pool_ref: Any
         _cached_pool_mode: int
-        _on_connection_create: Callable[..., Any] | None
-        _reset_session_on_release: bool
 
     def _on_pool_close(self) -> None:
         """Clear adapter-specific per-pool tracking state before releasing or closing the pool."""
@@ -131,16 +131,6 @@ class _AdapterLifecycleMixin:
         adapter: Any = self
         adapter._cached_pool_ref = None
         adapter._cached_pool_mode = 0
-
-    def _init_cached_feature_flags(self) -> None:
-        """Cache hot-path pool dispatch and connection hook settings from ``driver_features``."""
-        adapter: Any = self
-        adapter._cached_pool_ref = None
-        adapter._cached_pool_mode = 0
-        features = self.driver_features
-        adapter._reset_session_on_release = bool(features.get("reset_session_on_release"))
-        hook = features.get("on_connection_create")
-        adapter._on_connection_create = hook if callable(hook) else None
 
     def _resolve_pool_dispatch_mode(self, pool: Any) -> int:
         """Return and cache the connection acquisition dispatch mode for ``pool``."""
@@ -190,8 +180,8 @@ class _AdapterLifecycleMixin:
 
     @staticmethod
     def _is_memory_connection_target(raw_conn: Mapping[str, Any]) -> bool:
-        """Return whether `raw_conn` targets an in-memory database such as `:memory:` or `file::memory:`."""
-        for key in ("database", "path", "url", "dsn", "conninfo", "connection_string"):
+        """Return whether `raw_conn` targets an in-memory database such as `:memory:`, `file::memory:`, or `mode=memory`."""
+        for key in ("database", "path", *URL_ALIAS_KEYS):
             candidate = raw_conn.get(key)
             if not isinstance(candidate, str):
                 continue
@@ -202,6 +192,8 @@ class _AdapterLifecycleMixin:
                 or normalized.endswith(":memory:")
                 or "/:memory:" in normalized
             ):
+                return True
+            if "?" in normalized and "memory" in parse_qs(urlsplit(normalized).query).get("mode", ()):
                 return True
         return False
 
@@ -748,10 +740,8 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
         "__weakref__",
         "_cached_pool_mode",
         "_cached_pool_ref",
-        "_on_connection_create",
         "_pool_finalizer",
         "_pool_is_shared",
-        "_reset_session_on_release",
         "arrow_threshold_rows",
         "broker",
         "driver_config",
@@ -819,7 +809,8 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
             replicas=replicas,
             is_replica=is_replica,
         )
-        self._init_cached_feature_flags()
+        self._cached_pool_ref: Any = None
+        self._cached_pool_mode: int = 0
 
     def create_driver(self) -> DriverT:
         """Construct a fresh synchronous adapter driver over the active pool."""
@@ -953,10 +944,8 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
         "__weakref__",
         "_cached_pool_mode",
         "_cached_pool_ref",
-        "_on_connection_create",
         "_pool_finalizer",
         "_pool_is_shared",
-        "_reset_session_on_release",
         "arrow_threshold_rows",
         "broker",
         "driver_config",
@@ -1024,7 +1013,8 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
             replicas=replicas,
             is_replica=is_replica,
         )
-        self._init_cached_feature_flags()
+        self._cached_pool_ref: Any = None
+        self._cached_pool_mode: int = 0
 
     def create_driver(self) -> DriverT:
         """Construct a fresh asynchronous adapter driver over the active pool."""

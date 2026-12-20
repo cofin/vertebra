@@ -1518,3 +1518,45 @@ async def test_google_embedder_deque_micro_batch_preserves_per_task_fifo_for_500
         observed_by_task[task_name].extend(texts)
     assert observed_by_task == expected_by_task
     assert len(embedder._queues) == 0
+
+
+async def test_google_embedder_micro_batch_rotates_tasks_round_robin_and_rejects_empty_multimodal() -> None:
+    """Google embedder alternates across queued task buckets to prevent starvation and rejects empty multimodal items."""
+    dispatched: list[tuple[str, list[str]]] = []
+
+    class _RecordingGoogleEmbedder(VertexEmbedder):
+        async def _embed_batch_impl(
+            self,
+            texts: list[str],
+            *,
+            task: str = "document",
+            titles: list[str | None] | None = None,
+        ) -> VectorBatchView:
+            _ = titles
+            dispatched.append((task, list(texts)))
+            return VectorBatchView.from_f32_rows([[1.0, 0.0, 0.0, 0.0] for _ in texts], normalize=False)
+
+    embedder = _RecordingGoogleEmbedder(
+        "gemini-embedding-001",
+        dimensions=4,
+        project="p1",
+        token_cache=_FakeTokenCache(),
+        max_batch_size=2,
+        max_batch_tokens=16_384,
+        coalesce_window_ms=10.0,
+    )
+    coros = [
+        *(embedder._embed_single_impl(f"q{i}", task="query") for i in range(4)),
+        *(embedder._embed_single_impl(f"d{i}", task="document") for i in range(4)),
+    ]
+    await asyncio.gather(*coros)
+    assert [task_name for task_name, _ in dispatched] == ["query", "document", "query", "document"]
+
+    multimodal = VertexEmbedder(
+        "gemini-embedding-2",
+        dimensions=4,
+        project="p1",
+        token_cache=_FakeTokenCache(),
+    )
+    with pytest.raises(ValueError, match="items must not be empty"):
+        await multimodal.embed_multimodal([])

@@ -1,5 +1,6 @@
 """ORDS REST catalog and Oracle 26ai JSON Relational Duality View OpenAPI/MCP generator."""
 
+import copy
 import re
 import threading
 import urllib.parse
@@ -31,14 +32,6 @@ _COLON_SEGMENT_RE = re.compile(r"^:([^/{}:]+)$")
 _READ_ONLY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
 _HTTP_OPERATION_KEYS = frozenset({"get", "put", "post", "delete", "options", "head", "patch", "trace"})
-_DEFAULT_DUALITY_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "id": {"type": "string", "description": "Document identifier"},
-        "document": {"type": "object", "description": "Document payload for updates"},
-        "etag": {"type": "string", "description": "Optimistic concurrency ETag"},
-    },
-}
 
 
 def _encode_path_segment(value: Any, *, name: str) -> str:
@@ -334,6 +327,21 @@ class DualityViewMCPHandler:
         if self._owned_transport is not None:
             self._owned_transport.close()
 
+    async def get_document(self, id: str | int, context: Any = None) -> dict[str, Any]:
+        """Fetch a duality view document by its root key."""
+        return await self._request_document("GET", id, {"Accept": "application/json"}, context=context)
+
+    async def put_document(
+        self, id: str | int, document: dict[str, Any], etag: str | None = None, context: Any = None
+    ) -> dict[str, Any]:
+        """Update a duality view document with optimistic concurrency ETag enforcement."""
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if self.spec.etag_checked:
+            if not isinstance(etag, str) or not etag.strip() or etag.strip() == "*":
+                raise ValueError(f"Nonblank non-wildcard ETag is required for duality view {self.spec.view_name!r}")
+            headers["If-Match"] = etag.strip()
+        return await self._request_document("PUT", id, headers, body=encode_json_bytes(document), context=context)
+
     async def _request_document(
         self, method: str, id: str | int, headers: dict[str, str], *, body: bytes | None = None, context: Any = None
     ) -> dict[str, Any]:
@@ -349,21 +357,6 @@ class DualityViewMCPHandler:
             return {}
         res = decode_json(resp_body)
         return dict(res) if isinstance(res, dict) else {"data": res}
-
-    async def get_document(self, id: str | int, context: Any = None) -> dict[str, Any]:
-        """Fetch a duality view document by its root key."""
-        return await self._request_document("GET", id, {"Accept": "application/json"}, context=context)
-
-    async def put_document(
-        self, id: str | int, document: dict[str, Any], etag: str | None = None, context: Any = None
-    ) -> dict[str, Any]:
-        """Update a duality view document with optimistic concurrency ETag enforcement."""
-        headers: dict[str, str] = {"Content-Type": "application/json"}
-        if self.spec.etag_checked:
-            if not isinstance(etag, str) or not etag.strip() or etag.strip() == "*":
-                raise ValueError(f"Nonblank non-wildcard ETag is required for duality view {self.spec.view_name!r}")
-            headers["If-Match"] = etag.strip()
-        return await self._request_document("PUT", id, headers, body=encode_json_bytes(document), context=context)
 
 
 class ORDSMCPSynthesizer:
@@ -414,11 +407,38 @@ class ORDSMCPSynthesizer:
                         f"over {dv.root_table} (ETag optimistic concurrency: {dv.etag_checked})"
                     ),
                     fn=self._make_duality_fn(handler),
-                    input_schema=dict(dv.json_schema) if dv.json_schema else _DEFAULT_DUALITY_SCHEMA,
+                    input_schema=copy.deepcopy(dv.json_schema) if dv.json_schema else self._default_duality_schema(),
                     requires_confirmation=True,
                 )
             )
         return tools
+
+    def build_resources(self) -> list[ResourceEntry]:
+        """Construct ResourceEntry descriptors for all registered duality views."""
+        resources: list[ResourceEntry] = []
+        for dv in self.generator.duality_views:
+            payload = encode_json_bytes(
+                {
+                    "viewName": dv.view_name,
+                    "rootTable": dv.root_table,
+                    "etagChecked": dv.etag_checked,
+                    "schema": dv.json_schema,
+                }
+            ).decode("utf-8")
+
+            async def _dv_reader(_text: str = payload) -> str:
+                return _text
+
+            resources.append(
+                ResourceEntry(
+                    uri=f"ords://duality/{dv.view_name.lower()}",
+                    name=dv.view_name,
+                    description=f"Oracle 26ai Duality View {dv.view_name} over {dv.root_table}",
+                    mimeType="application/json",
+                    reader=_dv_reader,
+                )
+            )
+        return resources
 
     def _make_endpoint_fn(
         self,
@@ -482,32 +502,17 @@ class ORDSMCPSynthesizer:
 
         return _dv_fn
 
-    def build_resources(self) -> list[ResourceEntry]:
-        """Construct ResourceEntry descriptors for all registered duality views."""
-        resources: list[ResourceEntry] = []
-        for dv in self.generator.duality_views:
-            payload = encode_json_bytes(
-                {
-                    "viewName": dv.view_name,
-                    "rootTable": dv.root_table,
-                    "etagChecked": dv.etag_checked,
-                    "schema": dv.json_schema,
-                }
-            ).decode("utf-8")
-
-            async def _dv_reader(_text: str = payload) -> str:
-                return _text
-
-            resources.append(
-                ResourceEntry(
-                    uri=f"ords://duality/{dv.view_name.lower()}",
-                    name=dv.view_name,
-                    description=f"Oracle 26ai Duality View {dv.view_name} over {dv.root_table}",
-                    mimeType="application/json",
-                    reader=_dv_reader,
-                )
-            )
-        return resources
+    @staticmethod
+    def _default_duality_schema() -> dict[str, Any]:
+        """Return a fresh default JSON schema dictionary for a duality view tool."""
+        return {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Document identifier"},
+                "document": {"type": "object", "description": "Document payload for updates"},
+                "etag": {"type": "string", "description": "Optimistic concurrency ETag"},
+            },
+        }
 
 
 class ApexOpenAPIGenerator:
@@ -523,30 +528,6 @@ class ApexOpenAPIGenerator:
         self._transport_lock = threading.Lock()
         self._closed = False
 
-    async def aclose(self) -> None:
-        """Close the generator's lazily created default ORDS transport."""
-        with self._transport_lock:
-            if self._closed:
-                return
-            self._closed = True
-            transport = self._default_transport
-        if transport is not None:
-            transport.close()
-
-    def _get_default_transport(self) -> _DefaultAsyncHttpORDSTransport:
-        if self._closed:
-            raise RuntimeError("ApexOpenAPIGenerator default transport is closed")
-        transport = self._default_transport
-        if transport is None:
-            with self._transport_lock:
-                if self._closed:
-                    raise RuntimeError("ApexOpenAPIGenerator default transport is closed")
-                transport = self._default_transport
-                if transport is None:
-                    transport = _DefaultAsyncHttpORDSTransport()
-                    self._default_transport = transport
-        return transport
-
     @property
     def endpoints(self) -> tuple[ORDSEndpointSpec, ...]:
         """Registered ORDS endpoint specifications."""
@@ -556,6 +537,16 @@ class ApexOpenAPIGenerator:
     def duality_views(self) -> tuple[DualityViewSpec, ...]:
         """Registered Oracle 26ai JSON Relational Duality View specifications."""
         return tuple(self._duality_views)
+
+    async def aclose(self) -> None:
+        """Close the generator's lazily created default ORDS transport."""
+        with self._transport_lock:
+            if self._closed:
+                return
+            self._closed = True
+            transport = self._default_transport
+        if transport is not None:
+            transport.close()
 
     def register_endpoint(self, spec: ORDSEndpointSpec) -> None:
         """Register an ORDS REST endpoint specification."""
@@ -594,6 +585,53 @@ class ApexOpenAPIGenerator:
 
         self._endpoints.extend(discovered)
         return discovered
+
+    def to_mcp_tools(self, transport: ORDSTransportProtocol | None = None) -> list[Tool]:
+        """Convert registered ORDS endpoints and Duality Views into executable MCP tools."""
+        resolved_transport = transport if transport is not None else self._get_default_transport()
+        return ORDSMCPSynthesizer(self, transport=resolved_transport).build_tools()
+
+    def to_mcp_resources(self, transport: ORDSTransportProtocol | None = None) -> list[ResourceEntry]:
+        """Convert registered Duality Views into static MCP ResourceEntry descriptors."""
+        resolved_transport = transport if transport is not None else self._get_default_transport()
+        return ORDSMCPSynthesizer(self, transport=resolved_transport).build_resources()
+
+    def to_a2a_skills(self) -> list[AgentSkill]:
+        """Convert registered ORDS endpoints and Duality Views into A2A agent skills."""
+        return [
+            *(
+                AgentSkill(
+                    id=ep.operation_id,
+                    name=ep.operation_id,
+                    description=ep.description or f"ORDS {ep.method} {ep.uri_template}",
+                    tags=("oracle", "ords", ep.module_name),
+                )
+                for ep in self._endpoints
+            ),
+            *(
+                AgentSkill(
+                    id=f"duality_{dv.view_name.lower()}",
+                    name=dv.view_name,
+                    description=f"Duality view over {dv.root_table}",
+                    tags=("oracle", "26ai", "duality-view"),
+                )
+                for dv in self._duality_views
+            ),
+        ]
+
+    def _get_default_transport(self) -> _DefaultAsyncHttpORDSTransport:
+        if self._closed:
+            raise RuntimeError("ApexOpenAPIGenerator default transport is closed")
+        transport = self._default_transport
+        if transport is None:
+            with self._transport_lock:
+                if self._closed:
+                    raise RuntimeError("ApexOpenAPIGenerator default transport is closed")
+                transport = self._default_transport
+                if transport is None:
+                    transport = _DefaultAsyncHttpORDSTransport()
+                    self._default_transport = transport
+        return transport
 
     @staticmethod
     def _parse_operation(
@@ -678,34 +716,3 @@ class ApexOpenAPIGenerator:
             input_schema=input_schema,
             query_params=tuple(query_param_names),
         )
-
-    def to_mcp_tools(self, transport: ORDSTransportProtocol | None = None) -> list[Tool]:
-        """Convert registered ORDS endpoints and Duality Views into executable MCP tools."""
-        return ORDSMCPSynthesizer(self, transport=transport or self._get_default_transport()).build_tools()
-
-    def to_mcp_resources(self, transport: ORDSTransportProtocol | None = None) -> list[ResourceEntry]:
-        """Convert registered Duality Views into static MCP ResourceEntry descriptors."""
-        return ORDSMCPSynthesizer(self, transport=transport or self._get_default_transport()).build_resources()
-
-    def to_a2a_skills(self) -> list[AgentSkill]:
-        """Convert registered ORDS endpoints and Duality Views into A2A agent skills."""
-        return [
-            *(
-                AgentSkill(
-                    id=ep.operation_id,
-                    name=ep.operation_id,
-                    description=ep.description or f"ORDS {ep.method} {ep.uri_template}",
-                    tags=("oracle", "ords", ep.module_name),
-                )
-                for ep in self._endpoints
-            ),
-            *(
-                AgentSkill(
-                    id=f"duality_{dv.view_name.lower()}",
-                    name=dv.view_name,
-                    description=f"Duality view over {dv.root_table}",
-                    tags=("oracle", "26ai", "duality-view"),
-                )
-                for dv in self._duality_views
-            ),
-        ]

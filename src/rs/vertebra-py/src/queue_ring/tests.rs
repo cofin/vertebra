@@ -39,7 +39,7 @@ fn ring_persists_across_drop_and_supports_push_pop_records_and_wait_wake() {
         assert_eq!(ring.capacity(), 8);
         assert_eq!(ring.slot_bytes(), 64);
         assert_eq!(ring.spill_dir(), None);
-        assert_eq!(ring.pending_len().expect("len"), 0);
+        assert_eq!(ring.pending_len_inner().expect("len"), 0);
         assert!(ring.push_inner(b"msg-1").expect("push") == 1);
         assert!(ring.put_record_inner("task:1", b"payload-1").expect("put"));
         assert!(ring.put_record_inner("other:2", b"payload-2").expect("put"));
@@ -48,12 +48,12 @@ fn ring_persists_across_drop_and_supports_push_pop_records_and_wait_wake() {
 
     {
         let ring = Arc::new(SharedQueue::new_inner(&name, 8, 64, None).expect("reattach"));
-        assert_eq!(ring.pending_len().expect("len"), 1);
+        assert_eq!(ring.pending_len_inner().expect("len"), 1);
         assert_eq!(
             ring.pop_inner().expect("pop").as_deref(),
             Some(b"msg-1".as_slice())
         );
-        assert_eq!(ring.pending_len().expect("len"), 0);
+        assert_eq!(ring.pending_len_inner().expect("len"), 0);
         assert_eq!(
             ring.get_record_inner("task:1").expect("get").as_deref(),
             Some(b"payload-1".as_slice())
@@ -213,7 +213,7 @@ fn ring_spill_shm_and_file_roundtrip_and_cleanup() {
         .path();
     std::fs::write(&spill_path, b"short").unwrap();
     assert!(file_ring.pop_inner().is_err());
-    assert_eq!(file_ring.pending_len().unwrap(), 1);
+    assert_eq!(file_ring.pending_len_inner().unwrap(), 1);
     assert!(spill_path.exists());
     std::fs::write(&spill_path, &big_a).unwrap();
     assert_eq!(
@@ -480,6 +480,241 @@ fn spilled_pop_get_and_cas_succeed_under_concurrency() {
     assert_eq!(cas_wins.load(Ordering::Acquire), 1);
     assert_eq!(popped_count.load(Ordering::Acquire), 16);
     assert_eq!(queue.get_record_inner("cas-key").expect("final"), Some(v1));
+
+    drop(queue);
+    SharedQueue::unlink_inner(&name).expect("unlink");
+    let _ = std::fs::remove_dir_all(&spill_root);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn close_wakes_blocked_waiter_without_blocking_wake_or_pending_len() {
+    let name = unique_name("close-wake");
+    let queue = Arc::new(SharedQueue::new_inner(&name, 4, 64, None).expect("create"));
+    let weak = {
+        let guard = queue.ring().expect("mapped");
+        Arc::downgrade(&guard.state)
+    };
+    let waiter_q = Arc::clone(&queue);
+    let waiter = thread::spawn(move || {
+        let ring = waiter_q.ring().expect("mapped");
+        waiter_q.wait_inner(&ring, 30_000).expect("wait")
+    });
+
+    let park_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let waiters = {
+            let guard = queue.ring().expect("mapped");
+            guard.active_waiters.load(Ordering::Acquire)
+        };
+        if waiters == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < park_deadline,
+            "waiter did not enter wait loop in time"
+        );
+        thread::yield_now();
+    }
+
+    let start = Instant::now();
+    queue.close_inner();
+    assert!(
+        weak.upgrade().is_none(),
+        "close() must unmap state before returning"
+    );
+    assert!(queue.wake_inner(false).is_err());
+    assert!(queue.pending_len_inner().is_err());
+    let woke = waiter.join().expect("waiter join");
+    assert!(!woke);
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "close() must promptly wake blocked waiter"
+    );
+
+    drop(queue);
+    SharedQueue::unlink_inner(&name).expect("unlink");
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn close_drains_inflight_holders_and_rejects_spilled_writes_without_orphans() {
+    let spill_root = std::env::temp_dir().join(format!(
+        "vtb-q-close-drain-{}-{}",
+        std::process::id(),
+        SPILL_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let spill_dir_str = spill_root.to_string_lossy().into_owned();
+    let name = unique_name("close-drain");
+    let big = vec![0x7E; 2048];
+
+    // 1. close_inner drains an active holder before unmapping, while wake/pending_len fail fast.
+    let queue =
+        Arc::new(SharedQueue::new_inner(&name, 4, 64, Some(&spill_dir_str)).expect("create"));
+    let held = queue.ring().expect("mapped");
+    let weak = Arc::downgrade(&held.state);
+    let close_done = Arc::new(AtomicBool::new(false));
+    let close_done_c = Arc::clone(&close_done);
+    let close_q = Arc::clone(&queue);
+    let closer = thread::spawn(move || {
+        close_q.close_inner();
+        close_done_c.store(true, Ordering::Release);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !held.closed.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "close_inner did not mark closed");
+        thread::yield_now();
+    }
+    assert!(queue.wake_inner(false).is_err());
+    assert!(queue.pending_len_inner().is_err());
+    assert!(!close_done.load(Ordering::Acquire));
+    assert!(weak.upgrade().is_some());
+
+    drop(held);
+    closer.join().expect("closer join");
+    assert!(close_done.load(Ordering::Acquire));
+    assert!(weak.upgrade().is_none());
+    drop(queue);
+
+    // 2. Closing during push/put_record spill creation does not deadlock, commit, or leak spills.
+    let q_push = SharedQueue::new_inner(&name, 4, 64, Some(&spill_dir_str)).expect("reopen push");
+    let push_res = q_push.push_with_hook(&big, || {
+        assert_eq!(std::fs::read_dir(&spill_root).expect("dir").count(), 1);
+        q_push.close_inner();
+    });
+    assert!(push_res.is_err());
+    assert_eq!(std::fs::read_dir(&spill_root).expect("dir").count(), 0);
+    drop(q_push);
+
+    let q_put = SharedQueue::new_inner(&name, 4, 64, Some(&spill_dir_str)).expect("reopen put");
+    let put_res = q_put.put_record_with_hook("k", &big, || {
+        assert_eq!(std::fs::read_dir(&spill_root).expect("dir").count(), 1);
+        q_put.close_inner();
+    });
+    assert!(put_res.is_err());
+    assert_eq!(std::fs::read_dir(&spill_root).expect("dir").count(), 0);
+    drop(q_put);
+
+    // 3. A writer that already re-acquired the ring before close aborts on ring.closed under lock.
+    let q_race =
+        Arc::new(SharedQueue::new_inner(&name, 4, 64, Some(&spill_dir_str)).expect("reopen race"));
+    let lock_holder = q_race.ring().expect("holder");
+    let ring_lock = ShmMutex(&lock_holder.header().ring_lock).lock();
+    let writer_q = Arc::clone(&q_race);
+    let writer = thread::spawn(move || writer_q.push_inner(b"late"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while q_race.state.lock().unwrap().active_ops < 2 {
+        assert!(Instant::now() < deadline, "writer did not acquire ring");
+        thread::yield_now();
+    }
+    let closer_q = Arc::clone(&q_race);
+    let closer = thread::spawn(move || closer_q.close_inner());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !lock_holder.closed.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "closer did not mark closed");
+        thread::yield_now();
+    }
+    drop(ring_lock);
+    drop(lock_holder);
+    assert!(writer.join().expect("writer join").is_err());
+    closer.join().expect("closer join");
+    drop(q_race);
+
+    let check = SharedQueue::new_inner(&name, 4, 64, Some(&spill_dir_str)).expect("verify");
+    assert_eq!(check.pending_len_inner().expect("len"), 0);
+    assert_eq!(check.get_record_inner("k").expect("get"), None);
+    drop(check);
+
+    SharedQueue::unlink_inner(&name).expect("unlink");
+    let _ = std::fs::remove_dir_all(&spill_root);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn cas_retries_when_spilled_record_replaced_with_identical_bytes() {
+    let spill_root = std::env::temp_dir().join(format!(
+        "vtb-q-cas-retry-{}-{}",
+        std::process::id(),
+        SPILL_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let spill_dir_str = spill_root.to_string_lossy().into_owned();
+    let name = unique_name("cas-retry");
+    let queue = SharedQueue::new_inner(&name, 8, 64, Some(&spill_dir_str)).expect("create");
+
+    let exp = vec![0x33; 512];
+    let next = vec![0x44; 512];
+    let other = vec![0x55; 512];
+    assert!(queue.put_record_inner("k", &exp).expect("seed"));
+
+    let mut replaced = false;
+    let ok = queue
+        .cas_record_with_hook("k", Some(&exp), Some(&next), || {
+            if !replaced {
+                replaced = true;
+                assert!(queue.put_record_inner("k", &exp).expect("replace same"));
+            }
+        })
+        .expect("cas same");
+    assert!(replaced);
+    assert!(ok);
+    assert_eq!(
+        queue.get_record_inner("k").expect("get"),
+        Some(next.clone())
+    );
+
+    let mut replaced_diff = false;
+    let ok_diff = queue
+        .cas_record_with_hook("k", Some(&next), Some(&exp), || {
+            if !replaced_diff {
+                replaced_diff = true;
+                assert!(queue.put_record_inner("k", &other).expect("replace diff"));
+            }
+        })
+        .expect("cas diff");
+    assert!(!ok_diff);
+    assert_eq!(queue.get_record_inner("k").expect("get"), Some(other));
+    assert_eq!(std::fs::read_dir(&spill_root).expect("dir").count(), 1);
+
+    drop(queue);
+    SharedQueue::unlink_inner(&name).expect("unlink");
+    let _ = std::fs::remove_dir_all(&spill_root);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn list_records_batches_spilled_records_past_pin_limit() {
+    let spill_root = std::env::temp_dir().join(format!(
+        "vtb-q-list-batch-{}-{}",
+        std::process::id(),
+        SPILL_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let spill_dir_str = spill_root.to_string_lossy().into_owned();
+    let total = LIST_SPILL_PIN_BATCH * 2 + 5;
+    let name = unique_name("list-batch");
+    let queue = SharedQueue::new_inner(&name, (total + 4) as isize, 64, Some(&spill_dir_str))
+        .expect("create");
+
+    for idx in 0..total {
+        let key = format!("item:{idx:03}");
+        let val = vec![(idx % 251) as u8; 256];
+        assert!(queue.put_record_inner(&key, &val).expect("put"));
+    }
+    assert!(
+        queue
+            .put_record_inner("item:inline", b"ok")
+            .expect("inline")
+    );
+    assert!(queue.put_record_inner("other:0", b"skip").expect("other"));
+
+    let mut listed = queue.list_records_inner("item:").expect("list");
+    listed.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(listed.len(), total + 1);
+    for (idx, (key, val)) in listed.iter().take(total).enumerate() {
+        assert_eq!(key, &format!("item:{idx:03}"));
+        assert_eq!(val, &vec![(idx % 251) as u8; 256]);
+    }
+    assert_eq!(listed[total], ("item:inline".to_owned(), b"ok".to_vec()));
 
     drop(queue);
     SharedQueue::unlink_inner(&name).expect("unlink");

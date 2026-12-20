@@ -1,18 +1,15 @@
 """Middleware and static-route extraction from Flask applications into Rust specs."""
 
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 from vertebra.extensions.web.wsgi_offload import (
     DEFAULT_CORS_METHODS,
-    build_compression_offload_spec,
     build_cors_offload_spec,
     build_static_mount_spec,
     build_wsgi_offload_plan,
     normalize_static_prefix,
-    normalize_str_tuple,
-    resolve_compression_backend,
-    resolve_max_age,
 )
 from vertebra.server.offload import (
     CompressionOffloadSpec,
@@ -32,6 +29,13 @@ __all__ = (
     "is_rust_offload_active",
     "offload_middlewares",
 )
+
+_ALGORITHM_MAP: dict[str, str] = {
+    "zstd": "zstd",
+    "br": "brotli",
+    "brotli": "brotli",
+    "gzip": "gzip",
+}
 
 
 def offload_middlewares(
@@ -72,26 +76,29 @@ def offload_middlewares(
     config = getattr(app, "config", {}) or {}
     extensions = getattr(app, "extensions", {}) or {}
     if config.get("COMPRESS_REGISTER") or "compress" in extensions:
-        compression_spec = build_compression_offload_spec(
-            backend=resolve_compression_backend(config.get("COMPRESS_ALGORITHM")),
+        compression_spec = CompressionOffloadSpec(
+            backend=_resolve_compression_backend(config.get("COMPRESS_ALGORITHM")),
             minimum_size=int(config.get("COMPRESS_MIN_SIZE", 500)),
             gzip_compress_level=int(config.get("COMPRESS_LEVEL", 6)),
             brotli_quality=int(config.get("COMPRESS_BR_LEVEL", 4)),
             zstd_level=int(config.get("COMPRESS_ZSTD_LEVEL", 3)),
+            exclude_patterns=(),
+            exclude_opt_key=None,
+            excluded_paths=(),
         )
 
     if "cors" in extensions or config.get("CORS_ORIGINS"):
-        origins = normalize_str_tuple(config.get("CORS_ORIGINS"), default=("*",))
+        origins = _normalize_str_tuple(config.get("CORS_ORIGINS"), default=("*",))
         methods = tuple(
-            m.upper() for m in normalize_str_tuple(config.get("CORS_METHODS"), default=DEFAULT_CORS_METHODS)
+            m.upper() for m in _normalize_str_tuple(config.get("CORS_METHODS"), default=DEFAULT_CORS_METHODS)
         )
         cors_spec = build_cors_offload_spec(
             allow_origins=origins,
             allow_methods=methods,
-            allow_headers=normalize_str_tuple(config.get("CORS_ALLOW_HEADERS"), default=("*",)),
+            allow_headers=_normalize_str_tuple(config.get("CORS_ALLOW_HEADERS"), default=("*",)),
             allow_credentials=bool(config.get("CORS_SUPPORTS_CREDENTIALS", False)),
-            expose_headers=normalize_str_tuple(config.get("CORS_EXPOSE_HEADERS"), default=()),
-            max_age=resolve_max_age(config.get("CORS_MAX_AGE")),
+            expose_headers=_normalize_str_tuple(config.get("CORS_EXPOSE_HEADERS"), default=()),
+            max_age=_resolve_max_age(config.get("CORS_MAX_AGE")),
         )
 
     if strip_python_middleware and is_rust_offload_active():
@@ -108,6 +115,39 @@ def offload_middlewares(
         openapi_schema=openapi_schema,
         openapi_path=openapi_path,
     )
+
+
+def _resolve_compression_backend(raw_algorithm: Any) -> str:
+    """Resolve a compression algorithm string or sequence to a canonical backend name."""
+    if isinstance(raw_algorithm, str):
+        candidates = [part.strip().lower() for part in raw_algorithm.split(",") if part.strip()]
+    elif isinstance(raw_algorithm, (list, tuple, set)):
+        candidates = [str(part).strip().lower() for part in raw_algorithm if str(part).strip()]
+    else:
+        return "gzip"
+    for candidate in candidates:
+        mapped = _ALGORITHM_MAP.get(candidate)
+        if mapped is not None:
+            return mapped
+    return "gzip"
+
+
+def _normalize_str_tuple(raw: Any, *, default: tuple[str, ...]) -> tuple[str, ...]:
+    """Normalize a string, iterable, or ``None`` into a ``tuple[str, ...]``."""
+    if raw is None:
+        return default
+    if isinstance(raw, str):
+        return (raw,)
+    return tuple(str(item) for item in raw)
+
+
+def _resolve_max_age(raw: Any, *, default: int = 600) -> int:
+    """Convert an integer, ``timedelta``, or ``None`` CORS max-age setting to whole seconds."""
+    if raw is None:
+        return default
+    if isinstance(raw, timedelta):
+        return int(raw.total_seconds())
+    return int(raw)
 
 
 def _extract_blueprint_static_mounts(app: Any) -> list[tuple[str, str]]:

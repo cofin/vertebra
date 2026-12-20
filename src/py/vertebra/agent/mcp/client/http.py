@@ -51,7 +51,7 @@ from vertebra.agent.mcp.protocol import (
     mcp_parameter_headers,
     stateless_request_meta,
 )
-from vertebra.agent.mcp.transports._mixin import _MCPTransportMethodsMixin
+from vertebra.agent.mcp.transports._mixin import MAX_SERVER_REQUEST_TASKS, _MCPTransportMethodsMixin
 from vertebra.utils.concurrency import fail_after, shield_cleanup
 from vertebra.utils.http_client import AsyncHttpClient, HttpResponseStream
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -277,30 +277,6 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
         if callbacks:
             await shield_cleanup(asyncio.gather(*callbacks, return_exceptions=True))
 
-    async def _transport_rpc(
-        self,
-        method: str,
-        params: dict[str, Any],
-        *,
-        enable_progress: bool = False,
-    ) -> dict[str, Any]:
-        return await self.call(method, params)
-
-    def _default_include_output_schema(self) -> bool | None:
-        return self._include_output_schema
-
-    def _max_output_schema_chars_limit(self) -> int:
-        return self._max_output_schema_chars
-
-    async def _after_subscribe_resource(self) -> None:
-        if (
-            self._session_mode
-            and self.session_id is not None
-            and self._enable_get_sse is not False
-            and (self.transport is None or self._transport_accepts_method)
-        ):
-            self._ensure_get_sse_task()
-
     async def call_tool(
         self,
         name: str,
@@ -415,47 +391,6 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
         async for frame in self._open_sse_stream("events/stream", params):
             yield frame
 
-    async def _open_sse_stream(
-        self,
-        method: str,
-        params: Mapping[str, Any],
-    ) -> AsyncIterator[dict[str, Any]]:
-        await self._prepare()
-        req_id = secrets.token_hex(8)
-        payload_params = dict(params)
-        payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": payload_params}
-        token = await self._current_bearer_token()
-        headers = mcp_request_headers(
-            payload,
-            protocol_version=self.protocol_version,
-            session_id=self.session_id,
-            bearer_token=token,
-        )
-        if not self._session_mode:
-            meta = stateless_request_meta(
-                client_info=self._client_info or None,
-                capabilities=self._capabilities,
-                protocol_version=self.protocol_version,
-            )
-            payload_params = {**payload_params, "_meta": meta}
-            if "traceparent" in headers:
-                payload_params["_meta"]["traceparent"] = headers["traceparent"]
-            payload["params"] = payload_params
-        headers = self._wire_headers(headers)
-        body = encode_json_bytes(payload)
-
-        if self.transport is not None:
-            raw = await self._invoke_transport("POST", headers, body)
-            status, response_headers, content = raw if isinstance(raw, tuple) else (200, {}, raw)
-            async for frame in self._consume_listen_response(content, status, response_headers, req_id):
-                yield frame
-            return
-
-        async with await self._http_client().stream("POST", self.base_url, headers=headers, body=body) as response:
-            response_headers = dict(response.headers)
-            async for frame in self._consume_listen_response(response, response.status, response_headers, req_id):
-                yield frame
-
     async def list_skills(self, cursor: str | None = None) -> dict[str, Any]:
         """List the peer's advertised skills."""
         await self._require_skills()
@@ -510,6 +445,71 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
                         submitted.update(outstanding)
                 interval = task.get("pollIntervalMs")
                 await asyncio.sleep(max(0.001, interval / 1000) if type(interval) is int and interval >= 0 else 0.25)
+
+    async def _transport_rpc(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        enable_progress: bool = False,
+    ) -> dict[str, Any]:
+        return await self.call(method, params)
+
+    def _default_include_output_schema(self) -> bool | None:
+        return self._include_output_schema
+
+    def _max_output_schema_chars_limit(self) -> int:
+        return self._max_output_schema_chars
+
+    async def _after_subscribe_resource(self) -> None:
+        if (
+            self._session_mode
+            and self.session_id is not None
+            and self._enable_get_sse is not False
+            and (self.transport is None or self._transport_accepts_method)
+        ):
+            self._ensure_get_sse_task()
+
+    async def _open_sse_stream(
+        self,
+        method: str,
+        params: Mapping[str, Any],
+    ) -> AsyncIterator[dict[str, Any]]:
+        await self._prepare()
+        req_id = secrets.token_hex(8)
+        payload_params = dict(params)
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": payload_params}
+        token = await self._current_bearer_token()
+        headers = mcp_request_headers(
+            payload,
+            protocol_version=self.protocol_version,
+            session_id=self.session_id,
+            bearer_token=token,
+        )
+        if not self._session_mode:
+            meta = stateless_request_meta(
+                client_info=self._client_info or None,
+                capabilities=self._capabilities,
+                protocol_version=self.protocol_version,
+            )
+            payload_params = {**payload_params, "_meta": meta}
+            if "traceparent" in headers:
+                payload_params["_meta"]["traceparent"] = headers["traceparent"]
+            payload["params"] = payload_params
+        headers = self._wire_headers(headers)
+        body = encode_json_bytes(payload)
+
+        if self.transport is not None:
+            raw = await self._invoke_transport("POST", headers, body)
+            status, response_headers, content = raw if isinstance(raw, tuple) else (200, {}, raw)
+            async for frame in self._consume_listen_response(content, status, response_headers, req_id):
+                yield frame
+            return
+
+        async with await self._http_client().stream("POST", self.base_url, headers=headers, body=body) as response:
+            response_headers = dict(response.headers)
+            async for frame in self._consume_listen_response(response, response.status, response_headers, req_id):
+                yield frame
 
     def _http_client(self) -> AsyncHttpClient:
         """Return the injected client or the one native client this instance owns."""
@@ -616,7 +616,6 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
             observer=self._dispatch_notification,
             allow_requests=self._session_mode,
             on_server_request=self._handle_server_request if self._session_mode else None,
-            on_event_id=self._record_event_id,
         )
 
     async def _dispatch_notification(self, frame: dict[str, Any]) -> None:
@@ -723,6 +722,13 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
                 ready.set()
 
     def _spawn_get_sse_callback(self, coro: Coroutine[Any, Any, None]) -> None:
+        if len(self._get_sse_callback_tasks) >= MAX_SERVER_REQUEST_TASKS:
+            coro.close()
+            logger.warning(
+                "MCP GET SSE server-request limit reached (max=%d); dropping incoming request",
+                MAX_SERVER_REQUEST_TASKS,
+            )
+            return
         task = asyncio.create_task(coro)
         self._get_sse_callback_tasks.add(task)
         task.add_done_callback(self._get_sse_callback_tasks.discard)
@@ -735,7 +741,7 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
         except asyncio.CancelledError:
             raise
         except Exception:
-            logger.debug("MCP GET SSE server-request callback failed", exc_info=True)
+            logger.warning("MCP GET SSE server-request callback failed", exc_info=True)
 
     async def _drain_get_sse_events(self, response: bytes | HttpResponseStream | AsyncIterable[bytes]) -> None:
         async for _, event in _events(response, on_event_id=self._record_event_id):
@@ -772,7 +778,7 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
         if not 200 <= status < 300:
             raise MCPClientError(f"MCP subscriptions/listen failed with HTTP {status}", status=status)
 
-        async for _, event in _events(response, on_event_id=self._record_event_id):
+        async for _, event in _events(response):
             if not event.strip():
                 continue
             frame = decode_json(event)

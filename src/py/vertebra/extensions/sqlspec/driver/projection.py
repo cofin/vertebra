@@ -255,10 +255,6 @@ class SyncProjection(SyncDriverAdapterBase):
 
     __slots__ = ()
 
-    def _cache_hit_owner(self) -> type[SyncDriverAdapterBase]:
-        """Return the driver class whose ``execute`` identity guards raw-select fast paths."""
-        return SyncProjection
-
     @overload
     def execute(
         self,
@@ -310,37 +306,6 @@ class SyncProjection(SyncDriverAdapterBase):
         validate_projection(return_format, json_decode_mode)
         return self._execute_projection(
             statement, parameters, statement_config, kwargs, return_format, json_decode_mode
-        )
-
-    @abstractmethod
-    def _execute_projection(
-        self,
-        statement: "Statement | QueryBuilder",
-        parameters: tuple[Any, ...],
-        statement_config: "StatementConfig | None",
-        kwargs: dict[str, Any],
-        return_format: WireFormat | None,
-        json_decode_mode: JsonMode,
-    ) -> "SQLResult | RawJsonResponse | RawMsgPackResponse": ...
-
-    def _try_raw_select_hit(
-        self,
-        statement: Any,
-        parameters: tuple[Any, ...],
-        statement_config: "StatementConfig | None",
-        kwargs: dict[str, Any],
-    ) -> tuple[list[Any], list[str], Literal["tuple"]] | None:
-        prepared = _prepare_raw_select_hit(
-            self, self._cache_hit_owner().execute, statement, parameters, statement_config, kwargs
-        )
-        if prepared is None:
-            return None
-        raw_executor, seq_params, cached, raw_state = prepared
-        if self._auto_begin_on_write:
-            self._ensure_transaction_for_operation(cached.operation_type, cached.operation_profile.modifies_rows)
-        return cast(
-            "tuple[list[Any], list[str], Literal['tuple']] | None",
-            raw_executor(self.connection, statement, seq_params, cached, self.statement_config, raw_state),
         )
 
     def select_raw_json_value(
@@ -502,6 +467,41 @@ class SyncProjection(SyncDriverAdapterBase):
             statement, parameters, statement_config, kwargs, schema_type, json_decode_mode, one=True, optional=True
         )
 
+    def _cache_hit_owner(self) -> type[SyncDriverAdapterBase]:
+        """Return the driver class whose ``execute`` identity guards raw-select fast paths."""
+        return SyncProjection
+
+    @abstractmethod
+    def _execute_projection(
+        self,
+        statement: "Statement | QueryBuilder",
+        parameters: tuple[Any, ...],
+        statement_config: "StatementConfig | None",
+        kwargs: dict[str, Any],
+        return_format: WireFormat | None,
+        json_decode_mode: JsonMode,
+    ) -> "SQLResult | RawJsonResponse | RawMsgPackResponse": ...
+
+    def _try_raw_select_hit(
+        self,
+        statement: Any,
+        parameters: tuple[Any, ...],
+        statement_config: "StatementConfig | None",
+        kwargs: dict[str, Any],
+    ) -> tuple[list[Any], list[str], Literal["tuple"]] | None:
+        prepared = _prepare_raw_select_hit(
+            self, self._cache_hit_owner().execute, statement, parameters, statement_config, kwargs
+        )
+        if prepared is None:
+            return None
+        raw_executor, seq_params, cached, raw_state = prepared
+        if self._auto_begin_on_write:
+            self._ensure_transaction_for_operation(cached.operation_type, cached.operation_profile.modifies_rows)
+        return cast(
+            "tuple[list[Any], list[str], Literal['tuple']] | None",
+            raw_executor(self.connection, statement, seq_params, cached, self.statement_config, raw_state),
+        )
+
     @abstractmethod
     def _select_structs(
         self,
@@ -521,10 +521,6 @@ class AsyncProjection(AsyncDriverAdapterBase):
     """Shared SQLSpec projections for native and broker sessions."""
 
     __slots__ = ()
-
-    def _cache_hit_owner(self) -> type[AsyncDriverAdapterBase]:
-        """Return the driver class whose ``execute`` identity guards raw-select fast paths."""
-        return AsyncProjection
 
     @overload
     async def execute(
@@ -578,37 +574,6 @@ class AsyncProjection(AsyncDriverAdapterBase):
         return await self._execute_projection(
             statement, parameters, statement_config, kwargs, return_format, json_decode_mode
         )
-
-    @abstractmethod
-    async def _execute_projection(
-        self,
-        statement: "Statement | QueryBuilder",
-        parameters: tuple[Any, ...],
-        statement_config: "StatementConfig | None",
-        kwargs: dict[str, Any],
-        return_format: WireFormat | None,
-        json_decode_mode: JsonMode,
-    ) -> "SQLResult | RawJsonResponse | RawMsgPackResponse": ...
-
-    async def _try_raw_select_hit(
-        self,
-        statement: Any,
-        parameters: tuple[Any, ...],
-        statement_config: "StatementConfig | None",
-        kwargs: dict[str, Any],
-    ) -> tuple[list[Any], list[str], Literal["tuple"]] | None:
-        prepared = _prepare_raw_select_hit(
-            self, self._cache_hit_owner().execute, statement, parameters, statement_config, kwargs
-        )
-        if prepared is None:
-            return None
-        raw_executor, seq_params, cached, raw_state = prepared
-        if self._auto_begin_on_write:
-            await self._ensure_transaction_for_operation(cached.operation_type, cached.operation_profile.modifies_rows)
-        outcome = raw_executor(self.connection, statement, seq_params, cached, self.statement_config, raw_state)
-        if isawaitable(outcome):
-            return cast("tuple[list[Any], list[str], Literal['tuple']] | None", await outcome)
-        return cast("tuple[list[Any], list[str], Literal['tuple']] | None", outcome)
 
     async def select_raw_json_value(
         self,
@@ -768,6 +733,41 @@ class AsyncProjection(AsyncDriverAdapterBase):
         return await self._select_structs(
             statement, parameters, statement_config, kwargs, schema_type, json_decode_mode, one=True, optional=True
         )
+
+    def _cache_hit_owner(self) -> type[AsyncDriverAdapterBase]:
+        """Return the driver class whose ``execute`` identity guards raw-select fast paths."""
+        return AsyncProjection
+
+    @abstractmethod
+    async def _execute_projection(
+        self,
+        statement: "Statement | QueryBuilder",
+        parameters: tuple[Any, ...],
+        statement_config: "StatementConfig | None",
+        kwargs: dict[str, Any],
+        return_format: WireFormat | None,
+        json_decode_mode: JsonMode,
+    ) -> "SQLResult | RawJsonResponse | RawMsgPackResponse": ...
+
+    async def _try_raw_select_hit(
+        self,
+        statement: Any,
+        parameters: tuple[Any, ...],
+        statement_config: "StatementConfig | None",
+        kwargs: dict[str, Any],
+    ) -> tuple[list[Any], list[str], Literal["tuple"]] | None:
+        prepared = _prepare_raw_select_hit(
+            self, self._cache_hit_owner().execute, statement, parameters, statement_config, kwargs
+        )
+        if prepared is None:
+            return None
+        raw_executor, seq_params, cached, raw_state = prepared
+        if self._auto_begin_on_write:
+            await self._ensure_transaction_for_operation(cached.operation_type, cached.operation_profile.modifies_rows)
+        outcome = raw_executor(self.connection, statement, seq_params, cached, self.statement_config, raw_state)
+        if isawaitable(outcome):
+            return cast("tuple[list[Any], list[str], Literal['tuple']] | None", await outcome)
+        return cast("tuple[list[Any], list[str], Literal['tuple']] | None", outcome)
 
     @abstractmethod
     async def _select_structs(

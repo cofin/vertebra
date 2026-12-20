@@ -25,7 +25,7 @@ use crate::cursor::{
 use crate::errors::OracleError;
 use crate::types::{OracleValueOptions, VectorReturnFormat};
 
-fn is_fatal_transport(err: &OracleError) -> bool {
+pub(crate) fn is_fatal_transport(err: &OracleError) -> bool {
     let classification = err.classify();
     classification.sqlstate == "08006"
         || matches!(classification.vendor_code, Some(3113 | 3114 | 3135 | 12537))

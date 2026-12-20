@@ -8,13 +8,14 @@ use vertebra_db::py_async::{
     TaskAwaitable, WireResult, raw_status, spawn_blocking_completion,
     spawn_blocking_completion_with_cancel, spawn_rust_db_task_with_attr,
 };
+use vertebra_db::py_cursor::names_to_py_list;
 use vertebra_db::wire_encode::{WireOutputFormat, WireQuery};
 
 use crate::DUCKDB_COMPLETION_DRAINER_ATTR;
 use crate::cursor::{
-    AsyncDuckDBCursor, JsonDecodeMode, SyncDuckDBCursor, cell_to_py, names_to_py_list,
-    names_to_py_tuple, outcome_to_dicts, outcome_to_dml, outcome_to_rows,
-    outcome_to_rows_list_names, outcome_to_structs, outcome_to_value,
+    AsyncDuckDBCursor, JsonDecodeMode, SyncDuckDBCursor, cell_to_py, names_to_py_tuple,
+    outcome_to_dicts, outcome_to_dml, outcome_to_rows, outcome_to_rows_list_names,
+    outcome_to_structs, outcome_to_value,
 };
 use crate::errors::DuckDBClientError;
 use crate::inner::{DuckDBInner, PointColumnMode, PointQueryResult, StatementOutcome};
@@ -587,7 +588,7 @@ impl_duckdb_client_pymethods!(SyncDuckDBClient, SyncDuckDBCursor, Py<PyAny>, {
         Ok((rows, names).into_pyobject(py)?.into_any().unbind())
     }
 
-    #[pyo3(signature = (sql, params, schema_type, *, json_decode_mode="decode"))]
+    #[pyo3(signature = (sql, params, schema_type, *, json_decode_mode="decode", return_raw_on_mismatch=false))]
     pub fn fetch_structs<'py>(
         &self,
         py: Python<'py>,
@@ -595,10 +596,11 @@ impl_duckdb_client_pymethods!(SyncDuckDBClient, SyncDuckDBCursor, Py<PyAny>, {
         params: Option<&Bound<'py, PyAny>>,
         schema_type: &Bound<'py, PyAny>,
         json_decode_mode: &str,
-    ) -> PyResult<Bound<'py, PyList>> {
+        return_raw_on_mismatch: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let mode = JsonDecodeMode::parse(json_decode_mode)?;
         let outcome = self.run_once(py, sql, params)?;
-        outcome_to_structs(py, outcome, schema_type, mode)
+        outcome_to_structs(py, outcome, schema_type, mode, return_raw_on_mismatch)
     }
 
     #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
@@ -989,7 +991,7 @@ impl_duckdb_client_pymethods!(AsyncDuckDBClient, AsyncDuckDBCursor, AsyncWire<'p
         })
     }
 
-    #[pyo3(signature = (sql, params, schema_type, *, json_decode_mode="decode"))]
+    #[pyo3(signature = (sql, params, schema_type, *, json_decode_mode="decode", return_raw_on_mismatch=false))]
     pub fn fetch_structs<'py>(
         &self,
         py: Python<'py>,
@@ -997,12 +999,18 @@ impl_duckdb_client_pymethods!(AsyncDuckDBClient, AsyncDuckDBCursor, AsyncWire<'p
         params: Option<&Bound<'_, PyAny>>,
         schema_type: Py<PyAny>,
         json_decode_mode: &str,
+        return_raw_on_mismatch: bool,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let mode = JsonDecodeMode::parse(json_decode_mode)?;
         self.spawn_single_call(py, sql, params, move |py, outcome| {
-            Ok(outcome_to_structs(py, outcome, schema_type.bind(py), mode)?
-                .into_any()
-                .unbind())
+            Ok(outcome_to_structs(
+                py,
+                outcome,
+                schema_type.bind(py),
+                mode,
+                return_raw_on_mismatch,
+            )?
+            .unbind())
         })
     }
 

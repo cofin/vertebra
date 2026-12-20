@@ -2,8 +2,10 @@
 
 import asyncio
 import hashlib
+import io
 import subprocess
 import sys
+import threading
 from asyncio import CancelledError
 from collections.abc import AsyncIterator, Iterator
 from io import BytesIO
@@ -16,6 +18,7 @@ from advanced_alchemy.types.file_object import FileObject, StorageBackend, Store
 from advanced_alchemy.types.file_object.registry import StorageRegistry as AlchemyStorageRegistry
 from advanced_alchemy.types.file_object.session_tracker import FileObjectSessionTracker
 
+import vertebra.extensions.alchemy.storage as storage_mod
 from vertebra.extensions.alchemy.plugin import create_async_alchemy_config
 from vertebra.extensions.alchemy.storage import ObjectStoreBackend as AlchemyObjectStoreBackend
 from vertebra.extensions.alchemy.storage import register_storage_backend
@@ -619,11 +622,6 @@ async def test_alchemy_storage_save_object_async_offloads_path_and_sync_reader_i
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify save_object_async offloads Path stat/read/chunk I/O and sync readers via run_sync."""
-    import io
-    import threading
-
-    import vertebra.extensions.alchemy.storage as storage_mod
-
     main_tid = threading.get_ident()
     offloaded_tids: list[int] = []
     orig_run_sync = cast("Any", storage_mod).run_sync
@@ -660,3 +658,32 @@ async def test_alchemy_storage_save_object_async_offloads_path_and_sync_reader_i
 
     assert offloaded_tids
     assert all(tid != main_tid for tid in offloaded_tids)
+
+
+async def test_alchemy_storage_save_object_async_runs_future_reader_on_event_loop() -> None:
+    """Non-io.IOBase readers returning a Future execute on the active event loop without offloading."""
+    loop = asyncio.get_running_loop()
+    main_tid = threading.get_ident()
+    read_tids: list[int] = []
+    chunks = [b"alpha-", b"beta", b""]
+
+    class _FutureReader:
+        def __init__(self) -> None:
+            self._idx = 0
+
+        def read(self, _size: int = -1) -> asyncio.Future[bytes]:
+            assert asyncio.get_running_loop() is loop
+            read_tids.append(threading.get_ident())
+            fut: asyncio.Future[bytes] = loop.create_future()
+            fut.set_result(chunks[self._idx])
+            self._idx += 1
+            return fut
+
+    reader = _FutureReader()
+    assert not isinstance(reader, io.IOBase)
+    async with AlchemyObjectStoreBackend(key="fut-reader", fs="memory://") as backend:
+        obj = FileObject(backend="fut-reader", filename="fut.bin", content_type="application/octet-stream")
+        saved = await backend.save_object_async(obj, cast("Any", reader), chunk_size=6)
+        assert saved.size == len(b"alpha-beta")
+        assert await backend.get_content_async(saved.path) == b"alpha-beta"
+    assert read_tids == [main_tid, main_tid, main_tid]

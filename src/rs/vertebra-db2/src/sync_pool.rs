@@ -48,7 +48,10 @@ impl SyncDB2Pool {
         let sql_owned = sql.to_string();
         let encoded = run_sync_with_completion_queue(py, async move {
             let mut conn = pool.acquire().await?;
-            let res = Db2StatementRunner::run_statement(&mut conn, &sql_owned, &bound, false).await;
+            let res = Db2StatementRunner::run_statement_materializing_lobs(
+                &mut conn, &sql_owned, &bound, false,
+            )
+            .await;
             conn.return_to_pool().await;
             res.map(|outcome| encode_db2_wire(&outcome, query))
         })

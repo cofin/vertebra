@@ -1,8 +1,10 @@
 """Unit tests for the Rust-backed RSGI v1.6 protocol, scope, headers, and adapter."""
 
 import asyncio
+import gc
 import logging
 import traceback
+import weakref
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -745,12 +747,13 @@ async def test_rsgi_custom_method_round_trip(method: str) -> None:
 
 
 async def test_rsgi_http_protocol_cyclic_gc_over_freelist() -> None:
-    """Verify cyclic GC reclaims RsgiHttpProtocol reference cycles across > 128 instances."""
-    import gc
-    import weakref
+    """Verify cyclic GC reclaims RsgiHttpProtocol reference cycles across > 128 freelist-reused instances."""
 
     class _CycleNode:
         owner: Any
+
+    warm_protos = [RsgiHttpProtocol(body=b"", request_id=11_000 + idx) for idx in range(128)]
+    del warm_protos
 
     refs: list[weakref.ReferenceType[_CycleNode]] = []
     for idx in range(140):

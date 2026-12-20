@@ -6,6 +6,7 @@ import socket
 import subprocess
 import textwrap
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1152,8 +1153,6 @@ def test_frozen_bundler_concurrent_access_and_mutable_config_setters(tmp_path: P
         else:
             bundler.poll_events(1)
             _ = bundler.is_dev_mode()
-
-    from concurrent.futures import ThreadPoolExecutor
 
     try:
         with ThreadPoolExecutor(max_workers=thread_count) as executor:

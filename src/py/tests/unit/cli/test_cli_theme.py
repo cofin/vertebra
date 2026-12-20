@@ -1,7 +1,9 @@
 """Tests for Vertebra CLI theme module."""
 
 import io
+import threading
 from collections.abc import Callable, Generator
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
@@ -305,9 +307,6 @@ def test_format_table_and_console_table() -> None:
 
 def test_theme_blocks_and_console_writes_are_thread_safe() -> None:
     """Verify concurrent registration, rendering, and console writes produce complete uncorrupted lines."""
-    import threading
-    from concurrent.futures import ThreadPoolExecutor
-
     buf = io.StringIO()
     vc = Console(file=buf, force_terminal=False)
     barrier = threading.Barrier(8)

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import types
 from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
 import click
@@ -20,6 +21,7 @@ from sqlspec.utils.routing import DEFAULT_BIND_KEY, RoutingContext, verify_prima
 
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response
 from vertebra.cli import cli as root_cli
+from vertebra.cli import sqlspec as cli_sqlspec
 from vertebra.cli.alchemy import db_group
 from vertebra.cli.plugin_registry import VertebraExtensionGroup
 from vertebra.cli.sqlspec import get_sqlspec_plugin, register_sqlspec_cli, sqlspec_group
@@ -41,10 +43,10 @@ from vertebra.framework.queues.background import BackgroundResponse
 from vertebra.storage.streaming import StreamingStorageResponse
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.module_loader import import_module
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Generator
-    from pathlib import Path
 
 
 class RecordingSession:
@@ -1806,7 +1808,8 @@ def test_vtb_sqlspec_cli_root_invocation_for_sqlspec_only_app(
     """Verify ``vtb sqlspec`` and ``vtb db`` both serve SQLSpec commands on a SQLSpec-only app."""
     monkeypatch.delitem(root_cli.commands, "db", raising=False)
     monkeypatch.delitem(root_cli.commands, "sqlspec", raising=False)
-    monkeypatch.setattr(root_cli, "_registered_plugin_ids", set())
+    monkeypatch.setattr(root_cli, "_registered_plugins", {})
+    monkeypatch.setattr(root_cli, "_registered_unweakrefable_plugins", [])
 
     cfg = SQLiteSyncConfig(
         path=":memory:",
@@ -1835,7 +1838,8 @@ def test_vtb_cli_coexistence_between_alchemy_and_sqlspec_plugins(
     """Verify ``vtb db`` stays Alchemy's group and ``vtb sqlspec`` stays SQLSpec's group regardless of order."""
     monkeypatch.delitem(root_cli.commands, "db", raising=False)
     monkeypatch.delitem(root_cli.commands, "sqlspec", raising=False)
-    monkeypatch.setattr(root_cli, "_registered_plugin_ids", set())
+    monkeypatch.setattr(root_cli, "_registered_plugins", {})
+    monkeypatch.setattr(root_cli, "_registered_unweakrefable_plugins", [])
 
     alchemy_cfg = AsyncAlchemyConfig(connection_string="sqlite:///:memory:", bind_key="alchemy_primary")
     sqlspec_cfg = SQLiteSyncConfig(
@@ -1870,6 +1874,31 @@ def test_vtb_cli_coexistence_between_alchemy_and_sqlspec_plugins(
     register_sqlspec_cli(standalone)
     assert standalone.commands["db"] is db_group
     assert standalone.commands["sqlspec"] is sqlspec_group
+
+
+def test_cli_resolve_config_paths_restores_sys_path_when_user_config_prepends(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify _resolve_config_paths removes inserted cwd even when user config prepends to sys.path."""
+    monkeypatch.chdir(tmp_path)
+    cwd = str(Path.cwd())
+    prepended = str(tmp_path / "custom_plugins")
+    monkeypatch.setattr(sys, "path", [entry for entry in sys.path if entry != cwd])
+
+    def _fake_resolve(path: str) -> dict[str, str]:
+        sys.path.insert(0, prepended)
+        return {"resolved": path}
+
+    monkeypatch.setattr(cli_sqlspec, "resolve_config_sync", _fake_resolve)
+    try:
+        resolved = cli_sqlspec._resolve_config_paths("app.config:db")
+        assert resolved == [{"resolved": "app.config:db"}]
+        assert cwd not in sys.path
+        assert sys.path[0] == prepended
+    finally:
+        if prepended in sys.path:
+            sys.path.remove(prepended)
 
 
 def test_standalone_sqlspec_cli_config_flag_and_pyproject_discovery(
@@ -2268,9 +2297,7 @@ def test_all_vertebra_adapters_zero_replicas_register_no_routing_middleware(
 
 
 def _import_adapter_config(adapter: str, attr: str) -> Any:
-    import importlib
-
-    module = importlib.import_module(f"vertebra.extensions.sqlspec.adapters.{adapter}.config")
+    module = import_module(f"vertebra.extensions.sqlspec.adapters.{adapter}.config")
     return getattr(module, attr)
 
 

@@ -139,12 +139,10 @@ class _Projection(msgspec.Struct, frozen=True, kw_only=True):
                 result = SQLResult(data=dict_rows, column_names=columns, row_format="dict")
                 return raw_result(result).raw_data
             return dict_rows, columns
-        if not rows or (not positions and type(rows[0]) is tuple):
+        if not rows or (not positions and all(type(row) is tuple for row in rows)):
             tuples = rows
-        elif positions:
-            tuples = [row if type(row) is tuple else tuple(row) for row in rows]
         else:
-            tuples = [tuple(row) for row in rows]
+            tuples = [row if type(row) is tuple else tuple(row) for row in rows]
         if self.raw and positions is None and tuples:
             result = SQLResult(data=tuples, column_names=columns, row_format="tuple")
             return raw_result(result).raw_data
@@ -177,6 +175,80 @@ class _BaseProxyDriverMixin:
     _transaction_depth: int
     _transport_fn: Callable[[Any], Any]
     _transport_mode: str | None
+
+    @property
+    def in_transaction(self) -> bool:
+        """Return True when the driver has an active transaction pinned to its lease."""
+        return bool(cast("Any", self)._in_tx)
+
+    @property
+    def is_leased(self) -> bool:
+        """Return True when the driver holds an active broker lease."""
+        return bool(cast("Any", self)._leased)
+
+    @property
+    def data_dictionary(self) -> Any:
+        """Return optional metadata dictionary (not exposed over RPC proxy)."""
+        return None
+
+    @staticmethod
+    def compile_with_broker(
+        driver: SyncDriverAdapterBase | AsyncDriverAdapterBase,
+        broker: Any,
+        dialect: str,
+        statement: Any,
+        parameters: tuple[Any, ...] = (),
+        *,
+        statement_config: StatementConfig | None = None,
+        kwargs: dict[str, Any] | None = None,
+    ) -> tuple[str, list[Any] | dict[str, Any], SQL]:
+        """Compile a SQL statement, QueryBuilder, filters, and kwargs via SQLSpec."""
+        effective_cfg = statement_config or driver.statement_config
+        prepared = driver.prepare_statement(
+            statement,
+            parameters,
+            statement_config=effective_cfg,
+            kwargs=kwargs or {},
+        )
+        compiled_sql, compiled_params = prepared.compile()
+        prepared_params = driver.prepare_driver_parameters(
+            compiled_params,
+            prepared.statement_config,
+            prepared_statement=prepared,
+        )
+        unwrapped_params = _unwrap_typed_value(prepared_params)
+        rpc_params = _BaseProxyDriverMixin._coerce_rpc_params(unwrapped_params)
+        return compiled_sql, rpc_params, prepared
+
+    def collect_rows(self, cursor: Any, fetched: list[Any]) -> tuple[list[Any], list[str], int]:
+        """Collect normalized dictionary rows and column names from fetched proxy results."""
+        columns = (
+            list(cursor.columns)
+            if isinstance(cursor, BrokerRPCResponse)
+            else (list(fetched[0].keys()) if fetched and isinstance(fetched[0], dict) else [])
+        )
+        rows = self._rows_to_dicts(fetched, columns)
+        if not columns and rows:
+            columns = list(rows[0].keys())
+        return rows, columns, len(rows)
+
+    def resolve_rowcount(self, cursor: Any) -> int:
+        """Resolve affected row count from a proxy cursor or last RPC response."""
+        driver = cast("Any", self)
+        raw: Any
+        if isinstance(cursor, BrokerRPCResponse):
+            raw = cursor.rowcount
+        elif driver.last_response is not None:
+            raw = driver.last_response.rowcount
+        else:
+            return 0
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            return 0
+        return max(0, raw)
+
+    def resolve_last_inserted_id(self, cursor: Any) -> int | str | None:
+        """Return `None` so cached `INSERT` paths stay aligned with broker `dispatch_execute`."""
+        return None
 
     def _prepare_proxy_init(
         self,
@@ -257,7 +329,14 @@ class _BaseProxyDriverMixin:
         ):
             registered = driver.set_cached_statement_executor(
                 cached_stmt_runner,
-                state=(driver._rpc_cached_fetch_rows, driver._rpc_cached_run_dml, self._map_proxy_exception),
+                state=(
+                    driver._rpc_cached_fetch_rows,
+                    driver._rpc_cached_run_dml,
+                    self._map_proxy_exception,
+                    False,
+                    None,
+                    self,
+                ),
                 owner=owner_cls,
             )
             if registered:
@@ -267,21 +346,6 @@ class _BaseProxyDriverMixin:
         """Raise ImproperConfigurationError when the proxy driver has been closed."""
         if cast("Any", self).connection is _CLOSED_CONNECTION:
             raise SQLSpecImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
-
-    @property
-    def in_transaction(self) -> bool:
-        """Return True when the driver has an active transaction pinned to its lease."""
-        return bool(cast("Any", self)._in_tx)
-
-    @property
-    def is_leased(self) -> bool:
-        """Return True when the driver holds an active broker lease."""
-        return bool(cast("Any", self)._leased)
-
-    @property
-    def data_dictionary(self) -> Any:
-        """Return optional metadata dictionary (not exposed over RPC proxy)."""
-        return None
 
     def _connection_in_transaction(self) -> bool:
         """Return True when the pinned proxy lease holds an active transaction."""
@@ -352,35 +416,6 @@ class _BaseProxyDriverMixin:
             statement_config=statement_config,
             kwargs=kwargs,
         )
-
-    @staticmethod
-    def compile_with_broker(
-        driver: SyncDriverAdapterBase | AsyncDriverAdapterBase,
-        broker: Any,
-        dialect: str,
-        statement: Any,
-        parameters: tuple[Any, ...] = (),
-        *,
-        statement_config: StatementConfig | None = None,
-        kwargs: dict[str, Any] | None = None,
-    ) -> tuple[str, list[Any] | dict[str, Any], SQL]:
-        """Compile a SQL statement, QueryBuilder, filters, and kwargs via SQLSpec."""
-        effective_cfg = statement_config or driver.statement_config
-        prepared = driver.prepare_statement(
-            statement,
-            parameters,
-            statement_config=effective_cfg,
-            kwargs=kwargs or {},
-        )
-        compiled_sql, compiled_params = prepared.compile()
-        prepared_params = driver.prepare_driver_parameters(
-            compiled_params,
-            prepared.statement_config,
-            prepared_statement=prepared,
-        )
-        unwrapped_params = _unwrap_typed_value(prepared_params)
-        rpc_params = _BaseProxyDriverMixin._coerce_rpc_params(unwrapped_params)
-        return compiled_sql, rpc_params, prepared
 
     def _prepare_dispatch_execute(self, statement: SQL) -> tuple[BrokerRPCRequest, bool, str | None]:
         """Compile a single statement into an RPC request plus row-return and JSON mode flags."""
@@ -549,36 +584,6 @@ class _BaseProxyDriverMixin:
             driver.last_response = resp
         return resp
 
-    def collect_rows(self, cursor: Any, fetched: list[Any]) -> tuple[list[Any], list[str], int]:
-        """Collect normalized dictionary rows and column names from fetched proxy results."""
-        columns = (
-            list(cursor.columns)
-            if isinstance(cursor, BrokerRPCResponse)
-            else (list(fetched[0].keys()) if fetched and isinstance(fetched[0], dict) else [])
-        )
-        rows = self._rows_to_dicts(fetched, columns)
-        if not columns and rows:
-            columns = list(rows[0].keys())
-        return rows, columns, len(rows)
-
-    def resolve_rowcount(self, cursor: Any) -> int:
-        """Resolve affected row count from a proxy cursor or last RPC response."""
-        driver = cast("Any", self)
-        raw: Any
-        if isinstance(cursor, BrokerRPCResponse):
-            raw = cursor.rowcount
-        elif driver.last_response is not None:
-            raw = driver.last_response.rowcount
-        else:
-            return 0
-        if isinstance(raw, bool) or not isinstance(raw, int):
-            return 0
-        return max(0, raw)
-
-    def resolve_last_inserted_id(self, cursor: Any) -> int | str | None:
-        """Return `None` so cached `INSERT` paths stay aligned with broker `dispatch_execute`."""
-        return None
-
     def _build_select_execution_result(
         self,
         cursor: Any,
@@ -678,6 +683,15 @@ class _BaseProxyDriverMixin:
             rows=[tuple(r.get(c) for c in columns) for r in cursor.to_pylist()],
             columns=columns,
         )
+
+    @staticmethod
+    def _read_arrow_ipc_table(ipc_bytes: bytes, row_count: int, columns: Sequence[str]) -> Any:
+        """Decode an inline Arrow IPC stream payload preserving its exact schema."""
+        cursor = ArrowCursor(ipc_bytes, columns=columns, used_shm=False, row_count=row_count)
+        if import_optional("pyarrow") is not None:
+            with cursor:
+                return cursor.to_arrow_table()
+        return cursor
 
     @staticmethod
     def _coerce_inline_arrow_table(
@@ -815,6 +829,10 @@ def _validate_rpc_response(response: BrokerRPCResponse) -> None:
     if response.is_arrow_shm:
         if not _is_arrow_segment_name(response.arrow_shm_name) or response.arrow_byte_len < 0 or response.rowcount < 0:
             msg = "Malformed broker Arrow segment metadata"
+            raise DataError(msg)
+    elif response.arrow_ipc is not None:
+        if response.arrow_byte_len < 0 or response.rowcount < 0:
+            msg = "Malformed broker Arrow IPC metadata"
             raise DataError(msg)
     elif response.rows:
         mappings = isinstance(response.rows[0], Mapping)

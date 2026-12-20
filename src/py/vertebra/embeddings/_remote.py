@@ -86,6 +86,18 @@ class RemoteEmbedder(Embedder):
         self._http_client_lock = threading.Lock()
         self._transport = transport or self._default_http_transport
 
+    def close(self) -> None:
+        """Close the pooled HTTP client if initialized."""
+        with self._http_client_lock:
+            client = self._http_client
+            self._http_client = None
+        if client is not None and not client.closed:
+            client.close()
+
+    async def aclose(self) -> None:
+        """Asynchronously close the pooled HTTP client if initialized."""
+        self.close()
+
     def _get_http_client(self, url: str) -> AsyncHttpClient:
         """Lazily create and return the instance-level pooled `AsyncHttpClient`."""
         client = self._http_client
@@ -98,18 +110,6 @@ class RemoteEmbedder(Embedder):
                 client = AsyncHttpClient(trust_env=host not in {"127.0.0.1", "localhost", "::1"}, timeout_s=30.0)
                 self._http_client = client
             return client
-
-    def close(self) -> None:
-        """Close the pooled HTTP client if initialized."""
-        with self._http_client_lock:
-            client = self._http_client
-            self._http_client = None
-        if client is not None and not client.closed:
-            client.close()
-
-    async def aclose(self) -> None:
-        """Asynchronously close the pooled HTTP client if initialized."""
-        self.close()
 
     async def _embed_batch_impl(
         self,

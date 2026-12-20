@@ -9,7 +9,6 @@ use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
 use rusqlite::{Connection, InterruptHandle};
 use vertebra_core::broker::DIALECT_TAG_SQLITE;
-use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_shm::{
     ACTIVE_ARROW_SHM_REGIONS, normalize_shm_name, read_shm_arrow_frame,
     release_owned_shm_arrow_region,
@@ -27,7 +26,9 @@ use crate::arrow_bridge::ArrowResultPayload;
 use crate::config::SqliteClientConfig;
 use crate::errors::SqliteClientError;
 use crate::value::{BoundParams, SqliteValue};
-use crate::worker::{SqlitePool, execute_on_conn, normalize_begin_sql, select_to_arrow_on_conn};
+use crate::worker::{
+    SqlitePool, execute_on_conn, normalize_begin_sql, select_to_arrow_named_on_conn,
+};
 
 fn scalar_to_sqlite_value(scalar: &DbRpcScalar) -> SqliteValue {
     match scalar {
@@ -167,11 +168,16 @@ fn arrow_payload_to_outcome(
     }))
 }
 
+enum ActiveSqliteOp {
+    Pool(u64),
+    Dedicated(Arc<InterruptHandle>),
+}
+
 struct SqliteBrokerPool {
     pool: Arc<SqlitePool>,
     memory_tx_active: AtomicBool,
     memory_gate: Mutex<()>,
-    operations: Mutex<HashMap<(u32, u64, u64), u64>>,
+    operations: Mutex<HashMap<(u32, u64, u64), ActiveSqliteOp>>,
 }
 
 fn cancellation_key(ctx: BrokerRequestContext) -> (u32, u64, u64) {
@@ -191,6 +197,17 @@ impl Drop for BrokerOperation<'_> {
     }
 }
 
+struct DedicatedOperation<'a> {
+    owner: &'a SqliteBrokerPool,
+    key: (u32, u64, u64),
+}
+
+impl Drop for DedicatedOperation<'_> {
+    fn drop(&mut self) {
+        self.owner.operations.lock().remove(&self.key);
+    }
+}
+
 impl SqliteBrokerPool {
     fn register(
         &self,
@@ -204,17 +221,53 @@ impl SqliteBrokerPool {
             ));
         };
         let id = self.pool.next_op_id();
-        entry.insert(id);
+        entry.insert(ActiveSqliteOp::Pool(id));
         Ok(BrokerOperation {
             owner: self,
             key,
             id,
         })
     }
+
+    fn register_dedicated(
+        &self,
+        ctx: BrokerRequestContext,
+        handle: Arc<InterruptHandle>,
+    ) -> Result<DedicatedOperation<'_>, SqliteClientError> {
+        let key = cancellation_key(ctx);
+        let mut operations = self.operations.lock();
+        let std::collections::hash_map::Entry::Vacant(entry) = operations.entry(key) else {
+            return Err(SqliteClientError::operational(
+                "duplicate active SQLite broker request",
+            ));
+        };
+        entry.insert(ActiveSqliteOp::Dedicated(handle));
+        Ok(DedicatedOperation { owner: self, key })
+    }
+
+    fn cancel_all_active(&self) {
+        let pool_ids: Vec<u64> = {
+            let operations = self.operations.lock();
+            let mut ids = Vec::new();
+            for op in operations.values() {
+                match op {
+                    ActiveSqliteOp::Pool(id) => ids.push(*id),
+                    ActiveSqliteOp::Dedicated(handle) => handle.interrupt(),
+                }
+            }
+            ids
+        };
+        for id in pool_ids {
+            self.pool.cancel_operation(id);
+        }
+    }
 }
 
 enum SqlitePinnedConn {
-    Dedicated(Connection),
+    Dedicated {
+        conn: Connection,
+        interrupt: Arc<InterruptHandle>,
+    },
     Memory,
 }
 
@@ -223,7 +276,7 @@ struct SqliteBrokerDialect;
 impl BrokerDialect for SqliteBrokerDialect {
     type Pool = SqliteBrokerPool;
     type Conn = SqlitePinnedConn;
-    type CancelToken = Arc<InterruptHandle>;
+    type CancelToken = ();
     type Error = SqliteClientError;
 
     fn dialect_tag(&self) -> u16 {
@@ -273,7 +326,12 @@ impl BrokerDialect for SqliteBrokerDialect {
         }))
     }
 
+    fn begin_close_pool(&self, pool: &Arc<Self::Pool>) {
+        pool.cancel_all_active();
+    }
+
     fn close_pool(&self, pool: Arc<Self::Pool>) {
+        pool.cancel_all_active();
         pool.pool.close();
     }
 
@@ -304,9 +362,10 @@ impl BrokerDialect for SqliteBrokerDialect {
             }
             Ok(SqlitePinnedConn::Memory)
         } else {
-            pool.pool
-                .open_pinned_connection()
-                .map(SqlitePinnedConn::Dedicated)
+            pool.pool.open_pinned_connection().map(|conn| {
+                let interrupt = Arc::new(conn.get_interrupt_handle());
+                SqlitePinnedConn::Dedicated { conn, interrupt }
+            })
         }
     }
 
@@ -325,98 +384,123 @@ impl BrokerDialect for SqliteBrokerDialect {
             8192
         };
         match conn {
-            SqlitePinnedConn::Dedicated(raw) => match op {
-                BrokerPinnedOp::Begin(sql) => {
-                    let mode = parse_begin_mode(sql, false);
-                    let begin_sql = normalize_begin_sql(&mode)?;
-                    raw.execute_batch(begin_sql)
-                        .map_err(SqliteClientError::from_rusqlite)?;
-                    Ok(BrokerExecOutcome::Count {
-                        rowcount: 0,
-                        lastrowid: None,
-                    })
-                }
-                BrokerPinnedOp::Execute {
-                    sql,
-                    params,
-                    named_params,
-                } => {
-                    let (exec_sql, bound) = prepare_sql_and_params(sql, params, named_params);
-                    if is_select_like(&exec_sql) {
-                        let payload = select_to_arrow_on_conn(raw, &exec_sql, &bound, batch_size)?;
-                        arrow_payload_to_outcome(payload, ctx.chunk_rows)
-                    } else {
+            SqlitePinnedConn::Dedicated {
+                conn: raw,
+                interrupt,
+            } => {
+                // Keep Rollback unregistered so eviction cleanup cannot collide with an active
+                // unpinned (0, 0, 0) request or be aborted mid-rollback.
+                let _operation = if matches!(op, BrokerPinnedOp::Rollback) {
+                    None
+                } else {
+                    Some(pool.register_dedicated(ctx, Arc::clone(interrupt))?)
+                };
+                match op {
+                    BrokerPinnedOp::Begin(sql) => {
+                        let mode = parse_begin_mode(sql, false);
+                        let begin_sql = normalize_begin_sql(&mode)?;
+                        raw.execute_batch(begin_sql)
+                            .map_err(SqliteClientError::from_rusqlite)?;
+                        Ok(BrokerExecOutcome::Count {
+                            rowcount: 0,
+                            lastrowid: None,
+                        })
+                    }
+                    BrokerPinnedOp::Execute {
+                        sql,
+                        params,
+                        named_params,
+                    } => {
+                        let (exec_sql, bound) = prepare_sql_and_params(sql, params, named_params);
+                        if is_select_like(&exec_sql) {
+                            let payload =
+                                select_to_arrow_named_on_conn(raw, &exec_sql, &bound, batch_size)?;
+                            arrow_payload_to_outcome(payload, ctx.chunk_rows)
+                        } else {
+                            let affected = execute_on_conn(raw, &exec_sql, &bound)?;
+                            Ok(BrokerExecOutcome::Count {
+                                rowcount: affected as i64,
+                                lastrowid: None,
+                            })
+                        }
+                    }
+                    BrokerPinnedOp::ExecuteMany {
+                        sql,
+                        params,
+                        named_params,
+                    } => {
+                        let (exec_sql, bound) = prepare_sql_and_params(sql, params, named_params);
                         let affected = execute_on_conn(raw, &exec_sql, &bound)?;
                         Ok(BrokerExecOutcome::Count {
                             rowcount: affected as i64,
                             lastrowid: None,
                         })
                     }
-                }
-                BrokerPinnedOp::ExecuteMany {
-                    sql,
-                    params,
-                    named_params,
-                } => {
-                    let (exec_sql, bound) = prepare_sql_and_params(sql, params, named_params);
-                    let affected = execute_on_conn(raw, &exec_sql, &bound)?;
-                    Ok(BrokerExecOutcome::Count {
-                        rowcount: affected as i64,
-                        lastrowid: None,
-                    })
-                }
-                BrokerPinnedOp::Commit => {
-                    let res = raw
-                        .execute_batch("COMMIT")
-                        .map_err(SqliteClientError::from_rusqlite);
-                    if res.is_err() {
-                        let _ = raw.execute_batch("ROLLBACK");
+                    BrokerPinnedOp::Commit => {
+                        let res = raw
+                            .execute_batch("COMMIT")
+                            .map_err(SqliteClientError::from_rusqlite);
+                        if res.is_err() {
+                            let _ = raw.execute_batch("ROLLBACK");
+                        }
+                        res?;
+                        Ok(BrokerExecOutcome::Count {
+                            rowcount: 0,
+                            lastrowid: None,
+                        })
                     }
-                    res?;
-                    Ok(BrokerExecOutcome::Count {
-                        rowcount: 0,
-                        lastrowid: None,
-                    })
+                    BrokerPinnedOp::Rollback => {
+                        raw.execute_batch("ROLLBACK")
+                            .map_err(SqliteClientError::from_rusqlite)?;
+                        Ok(BrokerExecOutcome::Count {
+                            rowcount: 0,
+                            lastrowid: None,
+                        })
+                    }
+                    BrokerPinnedOp::Savepoint(ident) => {
+                        execute_on_conn(
+                            raw,
+                            &format!("SAVEPOINT \"{ident}\""),
+                            &BoundParams::Empty,
+                        )?;
+                        Ok(BrokerExecOutcome::Count {
+                            rowcount: 0,
+                            lastrowid: None,
+                        })
+                    }
+                    BrokerPinnedOp::ReleaseSavepoint(ident) => {
+                        execute_on_conn(
+                            raw,
+                            &format!("RELEASE SAVEPOINT \"{ident}\""),
+                            &BoundParams::Empty,
+                        )?;
+                        Ok(BrokerExecOutcome::Count {
+                            rowcount: 0,
+                            lastrowid: None,
+                        })
+                    }
+                    BrokerPinnedOp::RollbackToSavepoint(ident) => {
+                        execute_on_conn(
+                            raw,
+                            &format!("ROLLBACK TO SAVEPOINT \"{ident}\""),
+                            &BoundParams::Empty,
+                        )?;
+                        Ok(BrokerExecOutcome::Count {
+                            rowcount: 0,
+                            lastrowid: None,
+                        })
+                    }
                 }
-                BrokerPinnedOp::Rollback => {
-                    raw.execute_batch("ROLLBACK")
-                        .map_err(SqliteClientError::from_rusqlite)?;
-                    Ok(BrokerExecOutcome::Count {
-                        rowcount: 0,
-                        lastrowid: None,
-                    })
-                }
-                BrokerPinnedOp::Savepoint(ident) => {
-                    execute_on_conn(raw, &format!("SAVEPOINT \"{ident}\""), &BoundParams::Empty)?;
-                    Ok(BrokerExecOutcome::Count {
-                        rowcount: 0,
-                        lastrowid: None,
-                    })
-                }
-                BrokerPinnedOp::ReleaseSavepoint(ident) => {
-                    execute_on_conn(
-                        raw,
-                        &format!("RELEASE SAVEPOINT \"{ident}\""),
-                        &BoundParams::Empty,
-                    )?;
-                    Ok(BrokerExecOutcome::Count {
-                        rowcount: 0,
-                        lastrowid: None,
-                    })
-                }
-                BrokerPinnedOp::RollbackToSavepoint(ident) => {
-                    execute_on_conn(
-                        raw,
-                        &format!("ROLLBACK TO SAVEPOINT \"{ident}\""),
-                        &BoundParams::Empty,
-                    )?;
-                    Ok(BrokerExecOutcome::Count {
-                        rowcount: 0,
-                        lastrowid: None,
-                    })
-                }
-            },
+            }
             SqlitePinnedConn::Memory => {
+                if matches!(op, BrokerPinnedOp::Rollback) {
+                    let _gate = pool.memory_gate.lock();
+                    pool.pool.rollback()?;
+                    return Ok(BrokerExecOutcome::Count {
+                        rowcount: 0,
+                        lastrowid: None,
+                    });
+                }
                 let operation = pool.register(ctx)?;
                 let _gate = pool.memory_gate.lock();
                 match op {
@@ -435,7 +519,7 @@ impl BrokerDialect for SqliteBrokerDialect {
                     } => {
                         let (exec_sql, bound) = prepare_sql_and_params(sql, params, named_params);
                         if is_select_like(&exec_sql) {
-                            let payload = pool.pool.select_to_arrow_with_op_id(
+                            let payload = pool.pool.select_to_arrow_named_with_op_id(
                                 operation.id,
                                 exec_sql,
                                 bound,
@@ -478,11 +562,7 @@ impl BrokerDialect for SqliteBrokerDialect {
                         })
                     }
                     BrokerPinnedOp::Rollback => {
-                        pool.pool.rollback_with_op_id(operation.id)?;
-                        Ok(BrokerExecOutcome::Count {
-                            rowcount: 0,
-                            lastrowid: None,
-                        })
+                        unreachable!("handled before registering cancellable operation")
                     }
                     BrokerPinnedOp::Savepoint(ident) => {
                         pool.pool.execute_with_op_id(
@@ -565,9 +645,12 @@ impl BrokerDialect for SqliteBrokerDialect {
         }
 
         if is_query {
-            let payload =
-                pool.pool
-                    .select_to_arrow_with_op_id(operation.id, exec_sql, bound, batch_size)?;
+            let payload = pool.pool.select_to_arrow_named_with_op_id(
+                operation.id,
+                exec_sql,
+                bound,
+                batch_size,
+            )?;
             arrow_payload_to_outcome(payload, ctx.chunk_rows)
         } else {
             let affected = pool
@@ -582,9 +665,14 @@ impl BrokerDialect for SqliteBrokerDialect {
 
     fn reset_connection(&self, pool: &Arc<Self::Pool>, conn: Self::Conn) {
         match conn {
-            SqlitePinnedConn::Dedicated(raw) => drop(raw),
+            SqlitePinnedConn::Dedicated { conn: raw, .. } => drop(raw),
             SqlitePinnedConn::Memory => {
-                pool.memory_tx_active.store(false, Ordering::Release);
+                let _gate = pool.memory_gate.lock();
+                if pool.pool.in_transaction() {
+                    let _ = pool.pool.rollback();
+                }
+                pool.memory_tx_active
+                    .store(pool.pool.in_transaction(), Ordering::Release);
             }
         }
     }
@@ -593,23 +681,25 @@ impl BrokerDialect for SqliteBrokerDialect {
         self.reset_connection(pool, conn);
     }
 
-    fn cancel_handle(&self, conn: &Self::Conn) -> Option<Self::CancelToken> {
-        match conn {
-            SqlitePinnedConn::Dedicated(raw) => Some(Arc::new(raw.get_interrupt_handle())),
-            SqlitePinnedConn::Memory => None,
-        }
-    }
-
-    fn trigger_cancel(&self, token: &Self::CancelToken) {
-        token.interrupt();
-    }
-
     fn cancel_request(
         &self,
         pool: &Arc<Self::Pool>,
         ctx: BrokerRequestContext,
     ) -> Result<(), Self::Error> {
-        if let Some(&id) = pool.operations.lock().get(&cancellation_key(ctx)) {
+        let pool_op_id = {
+            let operations = pool.operations.lock();
+            match operations.get(&cancellation_key(ctx)) {
+                Some(ActiveSqliteOp::Pool(id)) => Some(*id),
+                Some(ActiveSqliteOp::Dedicated(handle)) => {
+                    // Interrupt under the map lock so a completed op cannot drop and let
+                    // the next statement on the same connection observe this signal.
+                    handle.interrupt();
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(id) = pool_op_id {
             pool.pool.cancel_operation(id);
         }
         Ok(())
@@ -638,11 +728,6 @@ impl SqliteBrokerBackend {
         Self {
             engine: GenericBrokerEngine::new(SqliteBrokerDialect),
         }
-    }
-
-    /// Retain `region` in the active SHM map until explicit release or backend/pool close.
-    pub fn retain_shm(&self, pool_id: u64, shm_name: &str, region: Arc<ShmRegion>) -> String {
-        self.engine.retain_shm(pool_id, shm_name, region)
     }
 
     /// Release and unlink a retained `VTBARROW` shared-memory segment by name.
@@ -952,5 +1037,116 @@ mod tests {
 
         backend.close_pool(pool_id);
         assert!(!backend.engine.has_pools());
+    }
+
+    #[test]
+    fn memory_rollback_ignores_colliding_zero_request_and_keeps_tx_flag_accurate() {
+        let dialect = SqliteBrokerDialect;
+        let pool = dialect.open_pool(":memory:", 1).unwrap();
+        let begin_ctx = BrokerRequestContext {
+            pool_id: 1,
+            lease_slot: 1,
+            lease_generation: 1,
+            request_id: 10,
+            chunk_rows: 0,
+        };
+        let mut conn = dialect.acquire_native(&pool, begin_ctx).unwrap();
+        dialect
+            .execute_pinned(&pool, &mut conn, BrokerPinnedOp::Begin(None), begin_ctx)
+            .unwrap();
+        assert!(pool.pool.in_transaction());
+
+        // Simulate an active unpinned (0, 0, 0) request colliding with eviction cleanup ctx.
+        let zero_ctx = BrokerRequestContext {
+            pool_id: 1,
+            lease_slot: 0,
+            lease_generation: 0,
+            request_id: 0,
+            chunk_rows: 0,
+        };
+        let _active_zero = pool.register(zero_ctx).unwrap();
+        dialect
+            .execute_pinned(&pool, &mut conn, BrokerPinnedOp::Rollback, zero_ctx)
+            .expect("rollback must not fail on (0, 0, 0) collision");
+        dialect.reset_connection(&pool, conn);
+        assert!(!pool.pool.in_transaction());
+        assert!(!pool.memory_tx_active.load(Ordering::Acquire));
+
+        // If a :memory: tx is still open when reset_connection runs, it rolls back first.
+        let mut conn2 = dialect.acquire_native(&pool, begin_ctx).unwrap();
+        dialect
+            .execute_pinned(&pool, &mut conn2, BrokerPinnedOp::Begin(None), begin_ctx)
+            .unwrap();
+        dialect.discard_connection(&pool, conn2);
+        assert!(!pool.pool.in_transaction());
+        assert!(!pool.memory_tx_active.load(Ordering::Acquire));
+
+        // If rollback cannot clear an open transaction (pool closed), memory_tx_active stays true.
+        let mut conn3 = dialect.acquire_native(&pool, begin_ctx).unwrap();
+        dialect
+            .execute_pinned(&pool, &mut conn3, BrokerPinnedOp::Begin(None), begin_ctx)
+            .unwrap();
+        pool.pool.close();
+        dialect.discard_connection(&pool, conn3);
+        assert!(pool.pool.in_transaction());
+        assert!(pool.memory_tx_active.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn sqlite_fetch_structs_return_raw_on_mismatch_executes_once_and_max_rows_drains() {
+        Python::initialize();
+        Python::attach(|py| {
+            let client = crate::client::SyncSQLiteClient::new(
+                py, ":memory:", true, "NORMAL", 0, 5000, 1, true, true,
+            )
+            .expect("open client");
+            client
+                .execute(
+                    py,
+                    "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)",
+                    None,
+                )
+                .expect("create table");
+            let module = pyo3::types::PyModule::from_code(
+                py,
+                pyo3::ffi::c_str!(
+                    "import msgspec\nclass Wrong(msgspec.Struct):\n    missing: int\n"
+                ),
+                c"sqlite_mismatch.py",
+                c"sqlite_mismatch",
+            )
+            .unwrap();
+            let wrong = module.getattr("Wrong").unwrap();
+            let raw = client
+                .fetch_structs(
+                    py,
+                    "INSERT INTO items (label) VALUES ('once') RETURNING id, label",
+                    None,
+                    &wrong,
+                    "decode",
+                    true,
+                )
+                .expect("raw fallback");
+            let (rows, cols): (Vec<(i64, String)>, (String, String)) = raw.extract().unwrap();
+            assert_eq!(rows, vec![(1, "once".to_string())]);
+            assert_eq!(cols, ("id".to_string(), "label".to_string()));
+
+            let first = client
+                .fetch_dict(
+                    py,
+                    "INSERT INTO items (label) VALUES ('two'), ('three') RETURNING id, label",
+                    None,
+                )
+                .expect("fetch_dict");
+            let first_label: String = first.bind(py).get_item("label").unwrap().extract().unwrap();
+            assert_eq!(first_label, "two");
+
+            let count_row = client
+                .fetch_dict(py, "SELECT COUNT(*) AS n FROM items", None)
+                .expect("count");
+            let count: i64 = count_row.bind(py).get_item("n").unwrap().extract().unwrap();
+            assert_eq!(count, 3);
+            client.close(py).unwrap();
+        });
     }
 }

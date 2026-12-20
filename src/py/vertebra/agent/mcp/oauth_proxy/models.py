@@ -9,6 +9,7 @@ import logging
 import math
 import re
 import secrets
+import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Literal
 from urllib.parse import parse_qs, quote_plus, unquote_plus, urlencode, urlsplit, urlunsplit
@@ -39,6 +40,7 @@ __all__ = (
     "RegisteredOAuthClient",
     "_AccessTokenRecord",
     "_AuthTransaction",
+    "_AuthorizeHandler",
     "_ProxyAuthCode",
     "_RefreshTokenRecord",
     "_append_query_params",
@@ -97,7 +99,7 @@ type _DnsResolver = Callable[[str], Sequence[str] | Awaitable[Sequence[str]]]
 type _SecretValue = str | Callable[[], str | Awaitable[str]]
 type _UpstreamAuthMethod = Literal["client_secret_basic", "client_secret_post"]
 type _ClientAuthMethod = Literal["none", "client_secret_basic", "client_secret_post"]
-type _AuthorizeHandler = Callable[[PKCEAuthorizationRequest], Awaitable[str | tuple[str, str | None]]]  # noqa: PYI047
+type _AuthorizeHandler = Callable[[PKCEAuthorizationRequest], Awaitable[str | tuple[str, str | None]]]
 
 
 def generate_pkce_verifier(length: int = 64) -> str:
@@ -801,14 +803,19 @@ async def _send_asgi_response(send: Callable[..., Any], response: MCPHttpRespons
     await send({"type": "http.response.body", "body": response.body, "more_body": False})
 
 
+_LOOP_LOCKS_GUARD = threading.Lock()
+
+
 def _get_loop_lock(locks: dict[asyncio.AbstractEventLoop, asyncio.Lock]) -> asyncio.Lock:
     loop = asyncio.get_running_loop()
-    lock = locks.get(loop)
-    if lock is None:
-        for stale in [known for known in list(locks) if known.is_closed()]:
-            locks.pop(stale, None)
-        lock = locks.setdefault(loop, asyncio.Lock())
-    return lock
+    with _LOOP_LOCKS_GUARD:
+        lock = locks.get(loop)
+        if lock is None:
+            for stale in [known for known in locks if known.is_closed()]:
+                locks.pop(stale, None)
+            lock = asyncio.Lock()
+            locks[loop] = lock
+        return lock
 
 
 async def _handle_asgi_lifespan(receive: Callable[..., Any], send: Callable[..., Any]) -> None:

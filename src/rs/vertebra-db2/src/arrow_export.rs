@@ -562,7 +562,6 @@ pub async fn next_shm_batch<S: Db2RowStream>(
         }
     }
 
-    let shm_name = next_shm_name(DB2_SHM_PREFIX, '-');
     let batch_storage;
     let batches: &[RecordBatch] = if rows_in_chunk == 0 {
         if *emitted_any {
@@ -575,6 +574,7 @@ pub async fn next_shm_batch<S: Db2RowStream>(
         batch_storage = finish_record_batch(schema, builders)?;
         std::slice::from_ref(&batch_storage)
     };
+    let shm_name = next_shm_name(DB2_SHM_PREFIX, '-');
 
     match write_batches_to_shm_ipc(&shm_name, schema, batches, 0).map_err(Db2Error::internal)? {
         ArrowIpcDelivery::Shm {

@@ -6,14 +6,14 @@
 // Producer publish sequence:
 // 1. Write payload bytes into slot data region.
 // 2. Write 8-byte SlotHeader { len, flags }.
-// 3. Record active tier flag (mark_tier_active) and publish write_head / sequence with Ordering::Release.
-// 4. Check should_notify_and_clear() / waiter counters with Ordering::SeqCst; wake only when consumer is sleeping.
+// 3. Record active tier flag (mark_tier_active) and publish SpscRing write_head with Ordering::SeqCst (or MPMC sequence with Ordering::Release).
+// 4. Check should_notify_and_clear() / waiter counters with Ordering::SeqCst; when positive, increment wait_write (SeqCst) and wake.
 
 // Consumer acquire sequence:
 // 1. Load write_head or slot sequence with Ordering::Acquire.
 // 2. Validate offset + len <= data_len and slot_len <= payload_capacity() (slot_size - 8).
 // 3. Construct slice via unsafe { std::slice::from_raw_parts(...) } with // SAFETY: comment.
-// 4. Release slot (SlotView::release) with Ordering::Release and increment wait_read with Ordering::SeqCst.
+// 4. Release slot (SlotView::release) with Ordering::SeqCst; when send_waiters (SeqCst) > 0, increment wait_read (SeqCst) and wake.
 ```
 
 ## Cross-Platform Wait Primitives (`platform/{linux,macos,windows}.rs`, `notify.rs`)

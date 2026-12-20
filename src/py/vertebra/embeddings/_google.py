@@ -180,10 +180,18 @@ class _GoogleEmbedder(Embedder):
             text=text, task=task, title=title, estimated_tokens=max(1, len(text) // 4), future=fut
         )
         with self._queues_lock:
-            for closed_loop in [ex for ex in self._queues if ex.is_closed() and ex is not loop]:
-                self._queues.pop(closed_loop, None)
-            queue = self._queues.setdefault(loop, _LoopMicroBatchQueue())
-            queue.by_task.setdefault(task, deque()).append(pending_item)
+            queue = self._queues.get(loop)
+            if len(self._queues) > (0 if queue is None else 1):
+                for closed_loop in [ex for ex in self._queues if ex is not loop and ex.is_closed()]:
+                    self._queues.pop(closed_loop, None)
+            if queue is None:
+                queue = _LoopMicroBatchQueue()
+                self._queues[loop] = queue
+            bucket = queue.by_task.get(task)
+            if bucket is None:
+                bucket = deque()
+                queue.by_task[task] = bucket
+            bucket.append(pending_item)
             start_drain = queue.flush_task is None or queue.flush_task.done()
         if start_drain:
             queue.flush_task = loop.create_task(self._drain_micro_batches(loop, queue))
@@ -206,6 +214,8 @@ class _GoogleEmbedder(Embedder):
                 chunk.append(bucket.popleft())
             if not bucket:
                 del queue.by_task[active_task]
+            elif len(queue.by_task) > 1:
+                queue.by_task[active_task] = queue.by_task.pop(active_task)
             return (active_task, chunk)
 
     async def _drain_micro_batches(self, loop: asyncio.AbstractEventLoop, queue: "_LoopMicroBatchQueue") -> None:
@@ -400,6 +410,8 @@ class VertexEmbedder(_GoogleEmbedder):
                 f"VertexEmbedder.embed_multimodal requires an embedContent model such as gemini-embedding-2, "
                 f"got {self._model!r}"
             )
+        if not items:
+            raise ValueError("items must not be empty")
         api_task = self._resolve_task_type(task)
         _ = self._require_project()
         item_parts: list[list[dict[str, Any]]] = self._prepare_multimodal_items(

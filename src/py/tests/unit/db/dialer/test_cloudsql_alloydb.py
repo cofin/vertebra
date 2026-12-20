@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, cast
 
@@ -22,6 +23,7 @@ from vertebra.db import (
     AsyncCloudSQLDialer,
     CloudSQLInstanceURI,
 )
+from vertebra.db.cloud._common import _BaseGCPDialer, _CredentialResponseRejectedError
 from vertebra.db.cloud.gcp import (
     AlloyDBAuthType,
     AlloyDBConfig,
@@ -979,10 +981,6 @@ async def test_async_alloydb_connect_rejects_oversized_body_len(monkeypatch: pyt
 
 def test_post_urllib_rejects_redirects_and_oversized_responses() -> None:
     """_BaseGCPDialer._post_urllib refuses 302 redirects without forwarding Bearer tokens and caps response size."""
-    from http.server import BaseHTTPRequestHandler, HTTPServer
-
-    from vertebra.db.cloud._common import _BaseGCPDialer, _CredentialResponseRejectedError
-
     redirect_target_hits = 0
 
     class _Handler(BaseHTTPRequestHandler):

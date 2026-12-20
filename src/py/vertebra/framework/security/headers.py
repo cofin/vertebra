@@ -87,9 +87,9 @@ class ContentSecurityPolicy(msgspec.Struct, frozen=True, weakref=True):
         msgspec.structs.force_setattr(self, "nonce_directives", deduped_nonce)
         compiled = _compile_csp_template(sorted_directives, deduped_nonce)
         obj_id = id(self)
+        ref = _make_csp_template_ref(self, obj_id)
         with _CSP_TEMPLATE_LOCK:
-            _CSP_TEMPLATE_CACHE[obj_id] = compiled
-            weakref.finalize(self, _evict_csp_template, obj_id)
+            _CSP_TEMPLATE_CACHE[obj_id] = (ref, compiled)
 
     @property
     def header_name(self) -> str:
@@ -100,8 +100,10 @@ class ContentSecurityPolicy(msgspec.Struct, frozen=True, weakref=True):
 
     def serialize(self, *, nonce: str | None = None) -> str:
         """Serialize directives deterministically, appending ``'nonce-<nonce>'`` to configured nonce directives."""
-        compiled = _CSP_TEMPLATE_CACHE.get(id(self))
-        if compiled is None:
+        entry = _CSP_TEMPLATE_CACHE.get(id(self))
+        if entry is not None and entry[0]() is self:
+            compiled = entry[1]
+        else:
             compiled = _compile_csp_template(self.directives, self.nonce_directives)
         if isinstance(compiled, str):
             return compiled
@@ -210,13 +212,18 @@ _HEADER_TOKEN: Final[re.Pattern[str]] = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z
 _INVALID_NONCE_RE: Final[re.Pattern[str]] = re.compile(r"[\s';\x00-\x1f\x7f]")
 _ASCII_CONTROL_LIMIT: Final[int] = 32
 _ASCII_DELETE: Final[int] = 127
-_CSP_TEMPLATE_CACHE: dict[int, str | tuple[str, ...]] = {}
-_CSP_TEMPLATE_LOCK = threading.Lock()
+_CSP_TEMPLATE_CACHE: dict[int, tuple[weakref.ref[ContentSecurityPolicy], str | tuple[str, ...]]] = {}
+_CSP_TEMPLATE_LOCK = threading.RLock()
 
 
-def _evict_csp_template(obj_id: int) -> None:
-    with _CSP_TEMPLATE_LOCK:
-        _CSP_TEMPLATE_CACHE.pop(obj_id, None)
+def _make_csp_template_ref(policy: ContentSecurityPolicy, obj_id: int) -> weakref.ref[ContentSecurityPolicy]:
+    def _evict(dead_ref: weakref.ref[ContentSecurityPolicy]) -> None:
+        with _CSP_TEMPLATE_LOCK:
+            current = _CSP_TEMPLATE_CACHE.get(obj_id)
+            if current is not None and current[0] is dead_ref:
+                del _CSP_TEMPLATE_CACHE[obj_id]
+
+    return weakref.ref(policy, _evict)
 
 
 def _compile_csp_template(

@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:executor
+    at: "2026-12-20T20:55:00Z"
+    commit: "712f80c60"
   - by: agent:bb-executor
     at: "2026-12-17T23:15:00Z"
     commit: cd553e2a4
@@ -44,7 +47,7 @@ sources:
 
 <!-- truth: start -->
 - `WASMPluginHost`, `WASMModuleConfig`, and `WASMSandboxPolicy` validate the 8-byte WebAssembly core module header (`WASM_MAGIC_HEADER`, `\x00asm\x01\x00\x00\x00`) and Component Model header (`WASM_COMPONENT_MAGIC_HEADER`, `\x00asm\x0d\x00\x01\x00`), share a host `wasmtime.Engine` with cached `InstancePre` (core) and configured `component.Linker` instances, enforce per-call fuel, memory, table-element (`max_table_elements`), and epoch-deadline budgets (`WASMExecutionError`), support `owned-v1` linear-memory ABI parity on core guests, and optionally execute guest modules via the `[wasmtime]` extra (`wasmtime>=25.0`, raising `MissingDependencyError` when absent) [^src-wasm-init-py] [^src-pyproject-toml].
-- `_validate_policy_support` splits policy fields into widening fields and resource bounds. `exports` mode rejects every widening field (`allow_network=True`, `allowed_preopen_dirs`, `allow_preopen_write=True`, `env_vars`) at registration with an `ImproperConfigurationError` that names each field, and Wasmtime mode rejects each one the runtime cannot enforce. Wasmtime mode passes `env_vars` through the `WasiConfig.env` setter (validating keys/values against empty strings, `=`, and NUL), mounts preopens read-only by default (`allow_preopen_write=False`), and applies `max_table_elements` on `Store.set_limits`. Resource bounds (`max_fuel`, `max_memory_bytes`, `max_table_elements`, `epoch_timeout_ms`) are never rejected for being stricter [^src-wasm-init-py].
+- `_validate_policy_support` splits policy fields into widening fields and resource bounds. `exports` mode rejects every widening field (`allow_network=True`, `allowed_preopen_dirs`, `allow_preopen_write=True`, `env_vars`) at registration with an `ImproperConfigurationError` that names each field, and Wasmtime mode rejects each one the runtime cannot enforce. Wasmtime mode passes `env_vars` through the `WasiConfig.env` setter (validating keys/values against empty strings, `=`, and NUL), mounts preopens at `/preopen/{index}` read-only by default (`allow_preopen_write=False`), and applies `max_table_elements` on `Store.set_limits` (failing closed when `table_elements` is unsupported). Resource bounds (`max_fuel`, `max_memory_bytes`, `max_table_elements`, `epoch_timeout_ms`) are never rejected for being stricter [^src-wasm-init-py].
 - `WASMPluginHost(policy=...)` is the default and the ceiling for its modules. `WASMModuleConfig.policy` defaults to `None`, which inherits the host policy, and `_widened_fields` rejects a module policy with a larger numeric limit (`max_memory_bytes`, `max_fuel`, `max_table_elements`, `epoch_timeout_ms`), `allow_network=True` or `allow_preopen_write=True` the host forbids, a resolved `allowed_preopen_dirs` entry outside the host's, or an `env_vars` key the host lacks. `WASMPluginHost()` sets no ceiling [^src-wasm-init-py].
 - `WASMSandboxPolicy` rejects relative `allowed_preopen_dirs` with `ValueError`. Registration stores each preopen as `Path.resolve(strict=True)` (a missing directory raises `ImproperConfigurationError`), checks inherited host directories against the ceiling too, and `_check_preopen_dir` refuses a call with `WASMExecutionError` when a stored directory no longer resolves to itself or leaves the ceiling [^src-wasm-init-py].
 - Core guests importing `wasi_snapshot_preview1` link through `Linker.define_wasi()` and `Store.set_wasi()`, and Component Model guests (`WASM_COMPONENT_MAGIC_HEADER`) link WASI 0.2 through `wasmtime.component.Linker.add_wasip2()` (plus `add_wasi_http()` and `Store.set_wasi_http()` when `allow_network=True`). Components importing `wasi:http/*` or `wasi:sockets/*` are rejected when `allow_network=False`, `wasi:sockets/*` additionally requires `WasiConfig.inherit_network`, and `wasi_unstable` is not linked [^src-wasm-init-py].
@@ -69,7 +72,7 @@ Vertebra provides a capability-scoped WebAssembly plugin host in Python ([`verte
 | Field | Class | Exports mode | Wasmtime mode |
 |---|---|---|---|
 | `allow_network=True` | Widening | Rejected | Core preview1: `WasiConfig.inherit_network`, `Linker.define_wasi`, `Store.set_wasi`. Component: `Linker.add_wasi_http`, `Store.set_wasi_http` (plus `WasiConfig.inherit_network` when importing `wasi:sockets/*`) |
-| `allowed_preopen_dirs` | Widening | Rejected | Read-only by default (`allow_preopen_write=False`); needs `WasiConfig.preopen_dir`, `Store.set_wasi`, and `Linker.define_wasi` (core) or `Linker.add_wasip2` (component) |
+| `allowed_preopen_dirs` | Widening | Rejected | Mounted at `/preopen/{index}`, read-only by default (`allow_preopen_write=False`); needs `WasiConfig.preopen_dir`, `Store.set_wasi`, and `Linker.define_wasi` (core) or `Linker.add_wasip2` (component) |
 | `allow_preopen_write` | Widening | Rejected | Enables writable preopened directories when explicitly opted in (`True`) |
 | `env_vars` | Widening | Rejected | Needs the `WasiConfig.env` setter, `Store.set_wasi`, and `Linker.define_wasi` (core) or `Linker.add_wasip2` (component); the guest sees only these variables |
 | `epoch_timeout_ms` | Resource bound | Post-return deadline via `_invoke_host_export` | Epoch interruption; `set_epoch_deadline(ceil(T / 10) + 1)` per store |

@@ -259,7 +259,17 @@ fn bench_spsc_waiter_cost(c: &mut Criterion) {
     let mut group = c.benchmark_group("spsc_waiter_cost");
     for waiters in [0, 1] {
         let layout = RingLayout::new(256, 64, ChannelMode::Spsc);
-        let region = Arc::new(ShmRegion::create(layout.total_size).unwrap());
+        let region = Arc::new(
+            ShmRegion::create(layout.total_size)
+                .or_else(|err| {
+                    if err.is_permission_error() {
+                        ShmRegion::create_in_process(layout.total_size)
+                    } else {
+                        Err(err)
+                    }
+                })
+                .unwrap(),
+        );
         // SAFETY: The page-aligned region is fresh and sized for this layout.
         let ring = unsafe { SpscRing::initialize(Arc::clone(&region), layout, 0, 0).unwrap() };
         // SAFETY: initialize installed an aligned ShmHeader at the base of the

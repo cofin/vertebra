@@ -140,7 +140,7 @@ class StepUpStore(Protocol):
 
 
 class MemoryStepUpStore:
-    """Thread-safe in-memory ``StepUpStore`` with constant-time digest matching and bounded pruning."""
+    """Thread-safe in-memory ``StepUpStore`` with constant-time digest matching and atomic consumption."""
 
     __slots__ = ("_clock", "_expiry_heap", "_lock", "_max_entries", "_records")
 
@@ -150,7 +150,15 @@ class MemoryStepUpStore:
         clock: Callable[[], datetime] | None = None,
         max_entries: int | None = None,
     ) -> None:
-        """Initialize an empty in-memory step-up grant store."""
+        """Initialize an empty in-memory step-up grant store.
+
+        Args:
+            clock: Callable returning timezone-aware UTC ``datetime``.
+            max_entries: Optional upper bound on retained unconsumed grants.
+
+        Raises:
+            ImproperConfigurationError: When ``max_entries`` is non-positive.
+        """
         if max_entries is not None and (type(max_entries) is not int or max_entries < 1):
             msg = "MemoryStepUpStore.max_entries must be a positive integer"
             raise ImproperConfigurationError(msg)

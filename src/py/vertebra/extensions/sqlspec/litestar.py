@@ -1,10 +1,10 @@
 """Shared SQLSpec Litestar session store base for Vertebra adapters."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar, Final, Literal
 
+import msgspec
 from sqlspec.extensions.litestar.store import (
     MAX_TABLE_NAME_LENGTH,
     VALID_TABLE_NAME_PATTERN,
@@ -21,8 +21,7 @@ _MAX_TABLE_NAME_PARTS: Final[int] = 2
 _MIN_QUOTED_SEGMENT_LENGTH: Final[int] = 2
 
 
-@dataclass(frozen=True, slots=True)
-class LitestarSQLTemplates:
+class LitestarSQLTemplates(msgspec.Struct, frozen=True):
     """Declarative SQL templates formatted once in ``AdapterLitestarStore.__init__``."""
 
     get_sql: str
@@ -37,55 +36,6 @@ class LitestarSQLTemplates:
     delete_expired_param: Literal["none", "encoded_now", "iso_now"] = "none"
     delete_before_set: bool = False
     pass_now_ts: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class _CompiledLitestarSQL:
-    """Pre-formatted Litestar session store SQL strings bound to a validated table reference."""
-
-    templates: LitestarSQLTemplates
-    get: str
-    renew: str
-    set: str
-    delete: str
-    delete_all: str
-    exists: str
-    expires_in: str
-    delete_expired: str
-
-
-def _compile_litestar_sql(templates: LitestarSQLTemplates, table_ref: str) -> _CompiledLitestarSQL:
-    return _CompiledLitestarSQL(
-        templates=templates,
-        get=templates.get_sql.format(table=table_ref),
-        renew=templates.renew_sql.format(table=table_ref),
-        set=templates.set_sql.format(table=table_ref),
-        delete=templates.delete_sql.format(table=table_ref),
-        delete_all=templates.delete_all_sql.format(table=table_ref),
-        exists=templates.exists_sql.format(table=table_ref),
-        expires_in=templates.expires_in_sql.format(table=table_ref),
-        delete_expired=templates.delete_expired_sql.format(table=table_ref),
-    )
-
-
-def _unwrap_quoted_segment(segment: str, *, allow_bracket_quotes: bool) -> str | None:
-    if not segment or segment != segment.strip():
-        return None
-    if allow_bracket_quotes and segment.startswith("["):
-        if len(segment) < _MIN_QUOTED_SEGMENT_LENGTH or not segment.endswith("]"):
-            return None
-        inner = segment[1:-1]
-        if "[" in inner or "]" in inner.replace("]]", ""):
-            return None
-        return inner.replace("]]", "]")
-    if segment.startswith('"'):
-        if len(segment) < _MIN_QUOTED_SEGMENT_LENGTH or not segment.endswith('"'):
-            return None
-        inner = segment[1:-1]
-        if '"' in inner.replace('""', ""):
-            return None
-        return inner.replace('""', '"')
-    return segment
 
 
 def validate_qualified_table_name(
@@ -350,7 +300,7 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
             return (key, encoded_data, encoded_expires_at, self._now_ts())
         return (key, encoded_data, encoded_expires_at)
 
-    def _require_compiled_sql(self) -> _CompiledLitestarSQL:
+    def _require_compiled_sql(self) -> "_CompiledLitestarSQL":
         if self._sql is None:
             raise NotImplementedError
         return self._sql
@@ -455,12 +405,6 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
             return compiled.delete_expired, (self._encode_expires_at(now),)
         return compiled.delete_expired, ()
 
-    def _run_companion_reconcile_sync(self, driver: Any) -> None:
-        super().reconcile_companion_objects_sync(driver)
-
-    async def _run_companion_reconcile_async(self, driver: Any) -> None:
-        await super().reconcile_companion_objects_async(driver)
-
     async def _dispatch_sync[T](self, fn: Callable[..., T], *args: Any) -> T:
         if self._use_threadpool_for_sync:
             return await async_(fn)(*args)
@@ -560,7 +504,10 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
         with self._config.provide_session(**self._ddl_session_kwargs()) as driver:
             self._prepare_driver_sync(driver)
             for stmt in statements:
-                driver.execute_script(stmt) if self._create_uses_script else driver.execute(stmt)
+                if self._create_uses_script:
+                    driver.execute_script(stmt)
+                else:
+                    driver.execute(stmt)
             if self._commit_after_write:
                 driver.commit()
         if self._log_writes:
@@ -675,6 +622,54 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
         if count > 0 and self._log_writes:
             self._log_delete_expired(count)
         return count
+
+
+class _CompiledLitestarSQL(msgspec.Struct, frozen=True):
+    """Pre-formatted Litestar session store SQL strings bound to a validated table reference."""
+
+    templates: LitestarSQLTemplates
+    get: str
+    renew: str
+    set: str
+    delete: str
+    delete_all: str
+    exists: str
+    expires_in: str
+    delete_expired: str
+
+
+def _compile_litestar_sql(templates: LitestarSQLTemplates, table_ref: str) -> _CompiledLitestarSQL:
+    return _CompiledLitestarSQL(
+        templates=templates,
+        get=templates.get_sql.format(table=table_ref),
+        renew=templates.renew_sql.format(table=table_ref),
+        set=templates.set_sql.format(table=table_ref),
+        delete=templates.delete_sql.format(table=table_ref),
+        delete_all=templates.delete_all_sql.format(table=table_ref),
+        exists=templates.exists_sql.format(table=table_ref),
+        expires_in=templates.expires_in_sql.format(table=table_ref),
+        delete_expired=templates.delete_expired_sql.format(table=table_ref),
+    )
+
+
+def _unwrap_quoted_segment(segment: str, *, allow_bracket_quotes: bool) -> str | None:
+    if not segment or segment != segment.strip():
+        return None
+    if allow_bracket_quotes and segment.startswith("["):
+        if len(segment) < _MIN_QUOTED_SEGMENT_LENGTH or not segment.endswith("]"):
+            return None
+        inner = segment[1:-1]
+        if "[" in inner or "]" in inner.replace("]]", ""):
+            return None
+        return inner.replace("]]", "]")
+    if segment.startswith('"'):
+        if len(segment) < _MIN_QUOTED_SEGMENT_LENGTH or not segment.endswith('"'):
+            return None
+        inner = segment[1:-1]
+        if '"' in inner.replace('""', ""):
+            return None
+        return inner.replace('""', '"')
+    return segment
 
 
 def _extract_affected_count(result: Any) -> int:

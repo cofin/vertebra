@@ -8,9 +8,14 @@ from typing import Any
 
 import pytest
 
+import vertebra.testing._common as common_mod
+import vertebra.testing._mounts as mounts_mod
+import vertebra.testing._websocket as ws_mod
+from vertebra._vertebra import Router
 from vertebra.framework.app import Vertebra
 from vertebra.framework.di import Provider, TypeDependency
 from vertebra.framework.exceptions import PermissionDeniedException, WebSocketDisconnect
+from vertebra.framework.middleware.builtin import ProxyHeadersMiddleware
 from vertebra.framework.middleware.config import ProxyHeadersConfig
 from vertebra.framework.routing.websocket import WebSocket
 from vertebra.testing import AsyncTestClient, SyncTestClient, WebSocketDenialError
@@ -438,12 +443,6 @@ def test_parameterized_websocket_mount_resolution(
 
 def test_websocket_router_and_mount_routers_cached_across_handshakes(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify WebSocket and mount PyO3 ``Router`` and ``ProxyHeadersMiddleware`` are cached across handshakes."""
-    import vertebra.testing._common as common_mod
-    import vertebra.testing._mounts as mounts_mod
-    import vertebra.testing._websocket as ws_mod
-    from vertebra._vertebra import Router
-    from vertebra.framework.middleware.builtin import ProxyHeadersMiddleware
-    from vertebra.framework.middleware.config import ProxyHeadersConfig
 
     async def leaf_asgi_ws(scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] == "lifespan":

@@ -2,6 +2,7 @@
 
 import functools
 import inspect
+import logging
 from collections.abc import AsyncIterable, Buffer, Callable, Coroutine
 from typing import TYPE_CHECKING, Any, Final, cast
 
@@ -19,6 +20,7 @@ from vertebra.framework.exceptions import (
     BeforeSendHookHandler,
     HTTPException,
     NotFoundException,
+    ValidationException,
     get_exception_handler,
 )
 from vertebra.server.dispatch.exceptions import (
@@ -199,10 +201,16 @@ async def _observe_native_coro(
         if isinstance(exc, HTTPException):
             status = exc.status_code
         elif isinstance(exc, msgspec.ValidationError):
-            status = 422
+            status = ValidationException.status_code
         else:
             status = 500
-        apply_observation_before_send_sync(request, status, hooks)
+        try:
+            apply_observation_before_send_sync(request, status, hooks)
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "Observation before_send hook failed while handling error for request %s",
+                request.request_id,
+            )
         raise
     if isinstance(raw, Response):
         status = raw.status

@@ -3,7 +3,7 @@
 import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any, Protocol, Self, cast
+from typing import TYPE_CHECKING, Any, Protocol, Self
 
 from vertebra._vertebra import NotFoundError
 from vertebra.db.arrow import (
@@ -13,7 +13,6 @@ from vertebra.db.arrow import (
 from vertebra.db.driver._common import (
     BaseDatabaseConfig,
     CommonDriverMixin,
-    is_msgspec_struct_type,
     prepare_tabular_insert,
 )
 from vertebra.db.driver._sync import SyncDatabaseDriver
@@ -159,14 +158,6 @@ class AsyncDatabaseDriver[ConfigT: BaseDatabaseConfig](CommonDriverMixin[ConfigT
         **kwargs: Any,
     ) -> list[Any]:
         """Execute a `SELECT` query and hydrate rows into dictionaries or `schema_type` instances."""
-        if is_msgspec_struct_type(schema_type):
-            fetch_structs: Any = getattr(self, "fetch_structs", None)
-            if callable(fetch_structs):
-                try:
-                    result: Any = fetch_structs(sql, parameters, schema_type, **kwargs)
-                    return cast("list[Any]", await result)
-                except (TypeError, AttributeError):
-                    pass
         rows, cols = await self.execute_with_description(sql, parameters, **kwargs)
         return self.hydrate_rows(rows, cols, schema_type)
 

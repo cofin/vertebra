@@ -3,11 +3,13 @@
 import asyncio
 import logging
 import re
+import secrets
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import Any, Final, Self
 
-from vertebra.agent.core.cursor import paginate_sequence
-from vertebra.agent.core.jsonrpc import JSONRPCException
+from vertebra.agent.core.cursor import decode_cursor, paginate_sequence
+from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCException
 from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.agent.mcp.client import (
     MCPClientError,
@@ -22,7 +24,7 @@ from vertebra.agent.mcp.client import (
 )
 from vertebra.agent.mcp.client.models import sanitize_tools_list_result
 from vertebra.agent.mcp.models import MCP_SESSION_PROTOCOL_VERSION
-from vertebra.agent.mcp.transports._mixin import collect_paginated_items, validate_mcp_log_level
+from vertebra.agent.mcp.transports._mixin import validate_mcp_log_level
 from vertebra.agent.mcp.transports.memory import InMemoryMCPTransport, is_in_memory_target
 from vertebra.agent.mcp.transports.stdio import StdioMCPTransport, StdioServerConfig
 from vertebra.utils.concurrency import shield_cleanup
@@ -36,6 +38,8 @@ __all__ = (
 _SERVER_NAME_RE: Final = re.compile(r"^[A-Za-z0-9._-]+$")
 _HTTP_TRANSPORT_NAMES: Final[frozenset[str]] = frozenset({"http", "streamable-http", "streamable_http"})
 _MAX_AGGREGATION_PAGES: Final = 1000
+_MAX_PAGE_SNAPSHOTS: Final = 32
+_SNAPSHOT_TOKEN_RE: Final = re.compile(r"^[0-9a-f]{16}$")
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +123,7 @@ class MultiServerMCPTransport:
         timeout_s: float = 30.0,
         http_client: AsyncHttpClient | None = None,
         http_transport: Callable[..., Any] | Mapping[str, Callable[..., Any]] | None = None,
+        page_size: int | None = None,
     ) -> None:
         self._servers: dict[str, MCPTransport] = parse_mcp_servers_config(
             config,
@@ -142,6 +147,8 @@ class MultiServerMCPTransport:
         self._prompt_routes: dict[str, tuple[str, str]] = {}
         self._resource_routes: dict[str, tuple[str, str]] = {}
         self._raw_resource_owners: dict[str, set[str]] = {}
+        self._page_size: int | None = None if page_size is None else require_positive_int(page_size, "page_size")
+        self._page_snapshots: OrderedDict[tuple[str, str], tuple[int, list[dict[str, Any]]]] = OrderedDict()
         self._entered_servers: list[str] = []
         self._closed = False
 
@@ -189,28 +196,32 @@ class MultiServerMCPTransport:
         cursor: str | None = None,
         *,
         include_output_schema: bool | None = None,
+        page_size: int | None = None,
     ) -> dict[str, Any]:
         """Aggregate tools from all servers with ``<server_name>_<tool_name>`` namespacing."""
-        self._ensure_open()
-        per_server = await self._fan_out(
-            lambda _name, transport: self._collect_all_pages(transport.list_tools, "tools")
-        )
-        aggregated: list[dict[str, Any]] = []
-        new_routes: dict[str, tuple[str, str]] = {}
-        for server_name, tools in per_server.items():
-            for raw_tool in tools:
-                if not isinstance(raw_tool, Mapping):
-                    continue
-                orig_name = raw_tool.get("name")
-                if not isinstance(orig_name, str) or not orig_name:
-                    continue
-                namespaced = f"{server_name}_{orig_name}"
-                tool_entry = dict(raw_tool)
-                tool_entry["name"] = namespaced
-                new_routes[namespaced] = (server_name, orig_name)
-                aggregated.append(tool_entry)
-        self._tool_routes = new_routes
-        result = self._paginate_aggregated("tools", aggregated, cursor)
+
+        async def _fetch() -> list[dict[str, Any]]:
+            per_server = await self._fan_out(
+                lambda _name, transport: self._collect_all_pages(transport.list_tools, "tools")
+            )
+            aggregated: list[dict[str, Any]] = []
+            new_routes: dict[str, tuple[str, str]] = {}
+            for server_name, tools in per_server.items():
+                for raw_tool in tools:
+                    if not isinstance(raw_tool, Mapping):
+                        continue
+                    orig_name = raw_tool.get("name")
+                    if not isinstance(orig_name, str) or not orig_name:
+                        continue
+                    namespaced = f"{server_name}_{orig_name}"
+                    tool_entry = dict(raw_tool)
+                    tool_entry["name"] = namespaced
+                    new_routes[namespaced] = (server_name, orig_name)
+                    aggregated.append(tool_entry)
+            self._tool_routes = new_routes
+            return aggregated
+
+        result = await self._list_aggregated("tools", cursor, page_size, _fetch)
         if include_output_schema is None:
             return result
         return sanitize_tools_list_result(result, include_output_schema=include_output_schema)
@@ -226,31 +237,39 @@ class MultiServerMCPTransport:
         server_name, original_name = self._resolve_namespaced_symbol(name, self._tool_routes, kind="tool")
         return await self._servers[server_name].call_tool(original_name, arguments, _meta)
 
-    async def list_resources(self, cursor: str | None = None) -> dict[str, Any]:
+    async def list_resources(
+        self,
+        cursor: str | None = None,
+        *,
+        page_size: int | None = None,
+    ) -> dict[str, Any]:
         """Aggregate resources from all servers with lossless URI namespacing."""
-        self._ensure_open()
-        per_server = await self._fan_out(
-            lambda _name, transport: self._collect_all_pages(transport.list_resources, "resources")
-        )
-        aggregated: list[dict[str, Any]] = []
-        new_routes: dict[str, tuple[str, str]] = {}
-        raw_owners: dict[str, set[str]] = {}
-        for server_name, resources in per_server.items():
-            for raw_resource in resources:
-                if not isinstance(raw_resource, Mapping):
-                    continue
-                orig_uri = raw_resource.get("uri")
-                if not isinstance(orig_uri, str) or not orig_uri:
-                    continue
-                namespaced_uri = _namespace_uri(server_name, orig_uri)
-                entry = dict(raw_resource)
-                entry["uri"] = namespaced_uri
-                new_routes[namespaced_uri] = (server_name, orig_uri)
-                raw_owners.setdefault(orig_uri, set()).add(server_name)
-                aggregated.append(entry)
-        self._resource_routes = new_routes
-        self._raw_resource_owners = raw_owners
-        return self._paginate_aggregated("resources", aggregated, cursor)
+
+        async def _fetch() -> list[dict[str, Any]]:
+            per_server = await self._fan_out(
+                lambda _name, transport: self._collect_all_pages(transport.list_resources, "resources")
+            )
+            aggregated: list[dict[str, Any]] = []
+            new_routes: dict[str, tuple[str, str]] = {}
+            raw_owners: dict[str, set[str]] = {}
+            for server_name, resources in per_server.items():
+                for raw_resource in resources:
+                    if not isinstance(raw_resource, Mapping):
+                        continue
+                    orig_uri = raw_resource.get("uri")
+                    if not isinstance(orig_uri, str) or not orig_uri:
+                        continue
+                    namespaced_uri = _namespace_uri(server_name, orig_uri)
+                    entry = dict(raw_resource)
+                    entry["uri"] = namespaced_uri
+                    new_routes[namespaced_uri] = (server_name, orig_uri)
+                    raw_owners.setdefault(orig_uri, set()).add(server_name)
+                    aggregated.append(entry)
+            self._resource_routes = new_routes
+            self._raw_resource_owners = raw_owners
+            return aggregated
+
+        return await self._list_aggregated("resources", cursor, page_size, _fetch)
 
     async def read_resource(self, uri: str) -> dict[str, Any]:
         """Dispatch a namespaced or unambiguous resource URI read to its owning server."""
@@ -258,24 +277,32 @@ class MultiServerMCPTransport:
         server_name, original_uri = self._resolve_uri(uri)
         return await self._servers[server_name].read_resource(original_uri)
 
-    async def list_resource_templates(self, cursor: str | None = None) -> dict[str, Any]:
+    async def list_resource_templates(
+        self,
+        cursor: str | None = None,
+        *,
+        page_size: int | None = None,
+    ) -> dict[str, Any]:
         """Aggregate resource URI templates from all servers with lossless URI namespacing."""
-        self._ensure_open()
-        per_server = await self._fan_out(
-            lambda _name, transport: self._collect_all_pages(transport.list_resource_templates, "resourceTemplates")
-        )
-        aggregated: list[dict[str, Any]] = []
-        for server_name, templates in per_server.items():
-            for raw_template in templates:
-                if not isinstance(raw_template, Mapping):
-                    continue
-                orig_template = raw_template.get("uriTemplate")
-                if not isinstance(orig_template, str) or not orig_template:
-                    continue
-                entry = dict(raw_template)
-                entry["uriTemplate"] = _namespace_uri(server_name, orig_template)
-                aggregated.append(entry)
-        return self._paginate_aggregated("resourceTemplates", aggregated, cursor)
+
+        async def _fetch() -> list[dict[str, Any]]:
+            per_server = await self._fan_out(
+                lambda _name, transport: self._collect_all_pages(transport.list_resource_templates, "resourceTemplates")
+            )
+            aggregated: list[dict[str, Any]] = []
+            for server_name, templates in per_server.items():
+                for raw_template in templates:
+                    if not isinstance(raw_template, Mapping):
+                        continue
+                    orig_template = raw_template.get("uriTemplate")
+                    if not isinstance(orig_template, str) or not orig_template:
+                        continue
+                    entry = dict(raw_template)
+                    entry["uriTemplate"] = _namespace_uri(server_name, orig_template)
+                    aggregated.append(entry)
+            return aggregated
+
+        return await self._list_aggregated("resourceTemplates", cursor, page_size, _fetch)
 
     async def subscribe_resource(self, uri: str) -> dict[str, Any]:
         """Subscribe to updates for a namespaced resource URI on its owning server."""
@@ -289,28 +316,36 @@ class MultiServerMCPTransport:
         server_name, original_uri = self._resolve_uri(uri)
         return await self._servers[server_name].unsubscribe_resource(original_uri)
 
-    async def list_prompts(self, cursor: str | None = None) -> dict[str, Any]:
+    async def list_prompts(
+        self,
+        cursor: str | None = None,
+        *,
+        page_size: int | None = None,
+    ) -> dict[str, Any]:
         """Aggregate prompt templates from all servers with ``<server_name>_<prompt_name>`` namespacing."""
-        self._ensure_open()
-        per_server = await self._fan_out(
-            lambda _name, transport: self._collect_all_pages(transport.list_prompts, "prompts")
-        )
-        aggregated: list[dict[str, Any]] = []
-        new_routes: dict[str, tuple[str, str]] = {}
-        for server_name, prompts in per_server.items():
-            for raw_prompt in prompts:
-                if not isinstance(raw_prompt, Mapping):
-                    continue
-                orig_name = raw_prompt.get("name")
-                if not isinstance(orig_name, str) or not orig_name:
-                    continue
-                namespaced = f"{server_name}_{orig_name}"
-                entry = dict(raw_prompt)
-                entry["name"] = namespaced
-                new_routes[namespaced] = (server_name, orig_name)
-                aggregated.append(entry)
-        self._prompt_routes = new_routes
-        return self._paginate_aggregated("prompts", aggregated, cursor)
+
+        async def _fetch() -> list[dict[str, Any]]:
+            per_server = await self._fan_out(
+                lambda _name, transport: self._collect_all_pages(transport.list_prompts, "prompts")
+            )
+            aggregated: list[dict[str, Any]] = []
+            new_routes: dict[str, tuple[str, str]] = {}
+            for server_name, prompts in per_server.items():
+                for raw_prompt in prompts:
+                    if not isinstance(raw_prompt, Mapping):
+                        continue
+                    orig_name = raw_prompt.get("name")
+                    if not isinstance(orig_name, str) or not orig_name:
+                        continue
+                    namespaced = f"{server_name}_{orig_name}"
+                    entry = dict(raw_prompt)
+                    entry["name"] = namespaced
+                    new_routes[namespaced] = (server_name, orig_name)
+                    aggregated.append(entry)
+            self._prompt_routes = new_routes
+            return aggregated
+
+        return await self._list_aggregated("prompts", cursor, page_size, _fetch)
 
     async def get_prompt(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         """Dispatch a namespaced ``<server_name>_<prompt_name>`` request to its owning server."""
@@ -435,6 +470,7 @@ class MultiServerMCPTransport:
         if self._closed:
             return
         self._closed = True
+        self._page_snapshots.clear()
         first_error: Exception | None = None
         for transport in self._servers.values():
             try:
@@ -472,33 +508,89 @@ class MultiServerMCPTransport:
             raise
         return {server_name: task.result() for server_name, task in tasks.items()}
 
+    async def _list_aggregated(
+        self,
+        field: str,
+        cursor: str | None,
+        page_size: int | None,
+        fetcher: Callable[[], Awaitable[list[dict[str, Any]]]],
+    ) -> dict[str, Any]:
+        self._ensure_open()
+        effective_page_size = self._page_size if page_size is None else require_positive_int(page_size, "page_size")
+        offset_cursor: str | None = None
+        if cursor is not None:
+            snapshot_token, offset_cursor = self._split_snapshot_cursor(cursor)
+            cached = self._page_snapshots.get((field, snapshot_token))
+            if cached is not None:
+                cached_page_size, cached_items = cached
+                resolved_size = effective_page_size if effective_page_size is not None else cached_page_size
+                return self._paginate_aggregated(field, cached_items, offset_cursor, resolved_size, snapshot_token)
+        items = await fetcher()
+        if effective_page_size is None and cursor is None:
+            return {field: items}
+        resolved_size = effective_page_size if effective_page_size is not None else max(1, len(items))
+        return self._paginate_aggregated(field, items, offset_cursor, resolved_size)
+
     def _paginate_aggregated(
         self,
         field: str,
         items: list[dict[str, Any]],
-        cursor: str | None,
+        offset_cursor: str | None,
+        page_size: int,
+        snapshot_token: str | None = None,
     ) -> dict[str, Any]:
         try:
-            page = paginate_sequence(items, cursor=cursor, page_size=50)
+            page = paginate_sequence(items, cursor=offset_cursor, page_size=page_size)
         except JSONRPCException as exc:
             raise MCPClientError(exc.error.message, code=exc.error.code, data=exc.error.data) from exc
-        result: dict[str, Any] = {field: list(page.items)}
+        result: dict[str, Any] = {field: [dict(item) for item in page.items]}
         if page.next_cursor is not None:
-            result["nextCursor"] = page.next_cursor
+            token = snapshot_token if snapshot_token is not None else secrets.token_hex(8)
+            if not self._closed:
+                key = (field, token)
+                self._page_snapshots[key] = (page_size, items)
+                self._page_snapshots.move_to_end(key)
+                while len(self._page_snapshots) > _MAX_PAGE_SNAPSHOTS:
+                    self._page_snapshots.popitem(last=False)
+            result["nextCursor"] = f"{token}.{page.next_cursor}"
+        elif snapshot_token is not None:
+            self._page_snapshots.pop((field, snapshot_token), None)
         return result
+
+    @staticmethod
+    def _split_snapshot_cursor(cursor: object) -> tuple[str, str]:
+        if not isinstance(cursor, str) or "." not in cursor:
+            raise MCPClientError("Invalid cursor", code=INVALID_PARAMS)
+        token, offset_cursor = cursor.split(".", 1)
+        if not _SNAPSHOT_TOKEN_RE.fullmatch(token):
+            raise MCPClientError("Invalid cursor", code=INVALID_PARAMS)
+        try:
+            decode_cursor(offset_cursor)
+        except JSONRPCException as exc:
+            raise MCPClientError(exc.error.message, code=exc.error.code, data=exc.error.data) from exc
+        return token, offset_cursor
 
     async def _collect_all_pages(
         self,
         lister: Callable[[str | None], Awaitable[dict[str, Any]]],
         field: str,
     ) -> list[Any]:
-        return await collect_paginated_items(
-            lister,
-            field,
-            max_pages=_MAX_AGGREGATION_PAGES,
-            cycle_error="Cyclic pagination cursor detected during multi-server aggregation",
-            limit_error=f"Multi-server pagination exceeded {_MAX_AGGREGATION_PAGES} pages",
-        )
+        collected: list[Any] = []
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        for _ in range(_MAX_AGGREGATION_PAGES):
+            page = await lister(cursor)
+            items = page.get(field)
+            if isinstance(items, list):
+                collected.extend(items)
+            next_cursor = page.get("nextCursor")
+            if not isinstance(next_cursor, str) or not next_cursor:
+                return collected
+            if next_cursor in seen_cursors:
+                raise MCPClientError("Cyclic pagination cursor detected during multi-server aggregation")
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        raise MCPClientError(f"Multi-server pagination exceeded {_MAX_AGGREGATION_PAGES} pages")
 
     def _resolve_namespaced_symbol(
         self,

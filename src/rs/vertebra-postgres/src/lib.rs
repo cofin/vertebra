@@ -299,10 +299,12 @@ fn pg_query_result_to_outcome(qr: QueryResult) -> BrokerExecOutcome {
     }
 }
 
+type UnpinnedPgCancels = HashMap<u64, (u32, u64, u64, PostgresCancelHandle)>;
+
 struct PgBrokerPool {
     pool: Arc<PostgresPool>,
     next_cancel_id: AtomicU64,
-    unpinned_cancels: Mutex<HashMap<u64, (u32, u64, PostgresCancelHandle)>>,
+    unpinned_cancels: Mutex<UnpinnedPgCancels>,
 }
 
 struct UnpinnedPgCancelGuard<'a> {
@@ -325,25 +327,58 @@ impl PgBrokerPool {
         &self,
         slot: u32,
         generation: u64,
+        request_id: u64,
         handle: PostgresCancelHandle,
     ) -> UnpinnedPgCancelGuard<'_> {
         let token = self.next_cancel_id.fetch_add(1, Ordering::Relaxed);
         self.unpinned_cancels
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(token, (slot, generation, handle));
+            .insert(token, (slot, generation, request_id, handle));
         UnpinnedPgCancelGuard { pool: self, token }
     }
 
-    fn snapshot_unpinned_cancels(&self, slot: u32, generation: u64) -> Vec<PostgresCancelHandle> {
+    fn snapshot_unpinned_cancels(
+        &self,
+        slot: u32,
+        generation: u64,
+        request_id: u64,
+    ) -> Vec<PostgresCancelHandle> {
         self.unpinned_cancels
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
-            .filter(|(s, g, _)| generation == 0 || (*s == slot && *g == generation))
-            .map(|(_, _, h)| h.clone())
+            .filter(|(s, g, r, _)| {
+                unpinned_cancel_matches(*s, *g, *r, slot, generation, request_id)
+            })
+            .map(|(_, _, _, h)| h.clone())
             .collect()
     }
+
+    fn drain_unpinned_cancels(&self) -> Vec<PostgresCancelHandle> {
+        self.unpinned_cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain()
+            .map(|(_, (_, _, _, h))| h)
+            .collect()
+    }
+}
+
+fn unpinned_cancel_matches(
+    active_slot: u32,
+    active_gen: u64,
+    active_req: u64,
+    slot: u32,
+    generation: u64,
+    request_id: u64,
+) -> bool {
+    let scope_matches = if generation == 0 {
+        active_gen == 0
+    } else {
+        active_slot == slot && active_gen > 0 && active_gen <= generation
+    };
+    scope_matches && active_req == request_id
 }
 
 struct PostgresBrokerDialect;
@@ -359,7 +394,7 @@ impl BrokerDialect for PostgresBrokerDialect {
     }
 
     fn dialect_name(&self) -> &'static str {
-        "postgres"
+        "postgresql"
     }
 
     fn placeholder_style(&self) -> PlaceholderStyle {
@@ -385,14 +420,19 @@ impl BrokerDialect for PostgresBrokerDialect {
         }))
     }
 
+    fn begin_close_pool(&self, entry: &Arc<Self::Pool>) {
+        let handles = entry.drain_unpinned_cancels();
+        if !handles.is_empty() {
+            block_on_db(async move {
+                for handle in handles {
+                    let _ = handle.cancel_with_disposition().await;
+                }
+            });
+        }
+    }
+
     fn close_pool(&self, entry: Arc<Self::Pool>) {
-        let handles: Vec<PostgresCancelHandle> = entry
-            .unpinned_cancels
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .drain()
-            .map(|(_, (_, _, h))| h)
-            .collect();
+        let handles = entry.drain_unpinned_cancels();
         let pool = Arc::clone(&entry.pool);
         block_on_db(async move {
             for handle in handles {
@@ -420,7 +460,7 @@ impl BrokerDialect for PostgresBrokerDialect {
     ) -> Result<BrokerExecOutcome, Self::Error> {
         match op {
             BrokerPinnedOp::Begin(_) => {
-                block_on_db(conn.simple_query("BEGIN"))?;
+                block_on_db(conn.begin())?;
                 Ok(BrokerExecOutcome::Count {
                     rowcount: 0,
                     lastrowid: None,
@@ -437,14 +477,14 @@ impl BrokerDialect for PostgresBrokerDialect {
                 "EXECUTE_MANY is not supported in PostgreSQL broker pool".to_string(),
             )),
             BrokerPinnedOp::Commit => {
-                block_on_db(conn.simple_query("COMMIT"))?;
+                block_on_db(conn.commit())?;
                 Ok(BrokerExecOutcome::Count {
                     rowcount: 0,
                     lastrowid: None,
                 })
             }
             BrokerPinnedOp::Rollback => {
-                block_on_db(conn.simple_query("ROLLBACK"))?;
+                block_on_db(conn.rollback())?;
                 Ok(BrokerExecOutcome::Count {
                     rowcount: 0,
                     lastrowid: None,
@@ -494,6 +534,7 @@ impl BrokerDialect for PostgresBrokerDialect {
                     let _cancel_guard = entry.register_unpinned_cancel(
                         ctx.lease_slot,
                         ctx.lease_generation,
+                        ctx.request_id,
                         conn.postgres_cancel_handle(),
                     );
                     let res = conn.query(&norm_sql, &bound, None).await;
@@ -528,11 +569,12 @@ impl BrokerDialect for PostgresBrokerDialect {
         Some(conn.postgres_cancel_handle())
     }
 
-    fn trigger_cancel(&self, token: &Self::CancelToken) {
+    fn trigger_cancel(&self, token: &Self::CancelToken) -> Result<(), Self::Error> {
         let handle = token.clone();
         block_on_db(async move {
             let _ = handle.cancel_with_disposition().await;
         });
+        Ok(())
     }
 
     fn cancel_request(
@@ -540,7 +582,8 @@ impl BrokerDialect for PostgresBrokerDialect {
         pool: &Arc<Self::Pool>,
         ctx: BrokerRequestContext,
     ) -> Result<(), Self::Error> {
-        let handles = pool.snapshot_unpinned_cancels(ctx.lease_slot, ctx.lease_generation);
+        let handles =
+            pool.snapshot_unpinned_cancels(ctx.lease_slot, ctx.lease_generation, ctx.request_id);
         if !handles.is_empty() {
             block_on_db(async move {
                 for handle in handles {
@@ -633,4 +676,24 @@ fn _postgres(m: &Bound<'_, PyModule>) -> PyResult<()> {
     python_pool::register(m)?;
     replication::register_pymodule(m)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unpinned_cancel_matches;
+
+    #[test]
+    fn unpinned_cancel_matches_scopes_generation_zero_and_exact_request_id() {
+        assert!(unpinned_cancel_matches(0, 0, 5, 0, 0, 5));
+        assert!(!unpinned_cancel_matches(0, 1, 5, 0, 0, 5));
+        assert!(!unpinned_cancel_matches(2, 3, 5, 0, 0, 5));
+        assert!(!unpinned_cancel_matches(0, 0, 6, 0, 0, 5));
+
+        assert!(unpinned_cancel_matches(1, 2, 9, 1, 2, 9));
+        assert!(unpinned_cancel_matches(1, 1, 9, 1, 2, 9));
+        assert!(!unpinned_cancel_matches(1, 0, 9, 1, 2, 9));
+        assert!(!unpinned_cancel_matches(1, 3, 9, 1, 2, 9));
+        assert!(!unpinned_cancel_matches(2, 2, 9, 1, 2, 9));
+        assert!(!unpinned_cancel_matches(1, 2, 10, 1, 2, 9));
+    }
 }

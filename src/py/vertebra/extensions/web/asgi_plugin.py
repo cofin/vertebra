@@ -28,7 +28,6 @@ __all__ = (
     "BaseAsgiOffloadMiddleware",
     "TrackedAsgiSend",
     "is_asgi_send_started",
-    "routes_signature",
     "wrap_asgi_lifespan",
 )
 
@@ -36,26 +35,40 @@ _WRAPPED_LIFESPANS: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
 class TrackedAsgiSend:
-    """Slotted ASGI ``send`` wrapper tracking ``started`` with optional single-pass CORS injection."""
+    """Slotted ASGI ``send`` wrapper tracking ``started`` with optional lazy CORS injection."""
 
-    __slots__ = ("_cors_headers", "_send", "started")
+    __slots__ = ("_cors_headers", "_cors_spec", "_raw_headers", "_send", "started")
 
     def __init__(
         self,
         send: "Callable[..., Awaitable[Any]]",
         *,
         cors_headers: "Sequence[tuple[str, str]] | None" = None,
+        cors_spec: CorsOffloadSpec | None = None,
+        raw_headers: Any = None,
     ) -> None:
         self._send = send
         self._cors_headers = cors_headers
+        self._cors_spec = cors_spec
+        self._raw_headers = raw_headers
         self.started: bool = False
 
     async def __call__(self, message: Any) -> None:
         """Forward ``message`` to the underlying ``send``, injecting CORS headers once on start."""
         self.started = True
-        if self._cors_headers and isinstance(message, dict) and message.get("type") == "http.response.start":
-            base_hdrs: list[tuple[bytes, bytes]] = list(message.get("headers") or ())
-            message = {**message, "headers": append_missing_byte_headers(base_hdrs, self._cors_headers)}
+        if (
+            (self._cors_headers or self._cors_spec is not None)
+            and isinstance(message, dict)
+            and message.get("type") == "http.response.start"
+        ):
+            cors_headers = self._cors_headers
+            if cors_headers is None and self._cors_spec is not None:
+                cors_headers = evaluate_cors_response_headers(self._cors_spec, self._raw_headers)
+                self._cors_headers = cors_headers
+                self._cors_spec = None
+            if cors_headers:
+                base_hdrs: list[tuple[bytes, bytes]] = list(message.get("headers") or ())
+                message = {**message, "headers": append_missing_byte_headers(base_hdrs, cors_headers)}
         await self._send(message)
 
 
@@ -118,16 +131,6 @@ class BaseAsgiOffloadMiddleware:
         if status_code != 304:
             set_content_length(encoded, len(openapi_spec.body))
         await send_asgi_direct(send, status_code, encoded, payload)
-
-
-def routes_signature(app: Any) -> tuple[int, ...]:
-    """Return a tuple of route object identities for idempotent route-table finalization checks."""
-    routes = getattr(app, "routes", None)
-    if routes is None and hasattr(app, "router"):
-        routes = getattr(app.router, "routes", None)
-    if not routes:
-        return ()
-    return tuple(id(r) for r in routes)
 
 
 def wrap_asgi_lifespan(

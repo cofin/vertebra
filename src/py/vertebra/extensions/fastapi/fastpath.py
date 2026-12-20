@@ -172,6 +172,21 @@ class CompiledRoute(CompiledRouteBase, frozen=True, kw_only=True):
     has_request_params: bool = False
     """Precomputed flag indicating whether the endpoint itself extracts query, header, or cookie parameters."""
 
+    def __post_init__(self) -> None:
+        """Derive ``needs_query`` and ``has_request_params`` from compiled parameter specs."""
+        needs_query = bool(
+            self.query_params
+            or self.list_query_params
+            or (self.dependant_plan is not None and self.dependant_plan.needs_query)
+        )
+        if self.needs_query != needs_query:
+            msgspec.structs.force_setattr(self, "needs_query", needs_query)
+        has_request_params = bool(
+            self.query_params or self.list_query_params or self.header_params or self.cookie_params
+        )
+        if self.has_request_params != has_request_params:
+            msgspec.structs.force_setattr(self, "has_request_params", has_request_params)
+
     @property
     def needs_request(self) -> bool:
         """Whether the endpoint or any sub-dependency accepts a Request parameter."""
@@ -531,6 +546,19 @@ async def _invoke_endpoint(
     return compiled.endpoint(**kwargs)
 
 
+def _decode_pydantic_body_bytes(
+    body_type: Any,
+    body_decoder: Callable[[Any], Any] | None,
+    body: bytes,
+) -> Any:
+    if body_decoder is not None:
+        return body_decoder(body)
+    validator = get_pydantic_validator(body_type)
+    if validator is not None:
+        return validator.validate_json(body)
+    return get_pydantic_type_adapter(body_type).validate_json(body)
+
+
 def _decode_body_payload(
     compiled: CompiledRoute,
     *,
@@ -541,19 +569,18 @@ def _decode_body_payload(
     body_decoder = compiled.body_decoder
     if compiled.body_is_pydantic:
         if native_req is not None and len(body) > 0:
-            with contextlib.suppress(TypeError, RuntimeError, AttributeError):
+            try:
                 return native_req.decode_pydantic_json(body_type)
-        if body_decoder is not None:
-            return body_decoder(body)
-        validator = get_pydantic_validator(body_type)
-        if validator is not None:
-            return validator.validate_json(body)
-        return get_pydantic_type_adapter(body_type).validate_json(body)
+            except (TypeError, RuntimeError, AttributeError):
+                return _decode_pydantic_body_bytes(body_type, body_decoder, body)
+        return _decode_pydantic_body_bytes(body_type, body_decoder, body)
 
     if body_decoder is not None:
         if native_req is not None and len(body) > 0:
-            with contextlib.suppress(TypeError, RuntimeError, AttributeError):
+            try:
                 return native_req.decode_with(body_decoder)
+            except (TypeError, RuntimeError, AttributeError):
+                return body_decoder(body)
         return body_decoder(body)
 
     return decode_json(body, type=body_type) if compiled.body_is_msgspec else decode_json(body)

@@ -697,11 +697,11 @@ async def verify_apple_notification(
             clock_skew_seconds=skew,
         )
     elif http_client is None:
-        verifier = _get_apple_jwks_verifier(jwks_uri, allowed_audiences, validated_algs, skew)
-        try:
-            claims = (await verifier.verify_token(token)).claims
-        except (RuntimeError, ValueError, HttpClientError):
-            raise OAuthError from None
+        with _borrow_apple_jwks_verifier(jwks_uri, allowed_audiences, validated_algs, skew) as verifier:
+            try:
+                claims = (await verifier.verify_token(token)).claims
+            except (RuntimeError, ValueError, HttpClientError):
+                raise OAuthError from None
     else:
         verifier = JWKSVerifier(
             _build_apple_jwks_config(jwks_uri, allowed_audiences, validated_algs, skew),
@@ -744,11 +744,11 @@ def verify_apple_notification_sync(
             clock_skew_seconds=skew,
         )
     elif http_client is None:
-        verifier = _get_apple_jwks_verifier(jwks_uri, allowed_audiences, validated_algs, skew)
-        try:
-            claims = verifier.verify_token_sync(token).claims
-        except (RuntimeError, ValueError, HttpClientError):
-            raise OAuthError from None
+        with _borrow_apple_jwks_verifier(jwks_uri, allowed_audiences, validated_algs, skew) as verifier:
+            try:
+                claims = verifier.verify_token_sync(token).claims
+            except (RuntimeError, ValueError, HttpClientError):
+                raise OAuthError from None
     else:
         verifier = JWKSVerifier(
             _build_apple_jwks_config(jwks_uri, allowed_audiences, validated_algs, skew),
@@ -1744,6 +1744,8 @@ _APPLE_MAX_CLIENT_SECRET_TTL_SECONDS: Final = 15_777_000
 _APPLE_JWKS_CACHE_MAX: Final = 64
 _APPLE_JWKS_CACHE_LOCK = threading.Lock()
 _APPLE_JWKS_VERIFIERS: dict[tuple[str, tuple[str, ...], tuple[str, ...], int], JWKSVerifier] = {}
+_APPLE_JWKS_IN_USE: dict[int, int] = {}
+_APPLE_JWKS_EVICTED: set[int] = set()
 _MAX_APPLE_FORM_USER_BYTES: Final = 8192
 _MAX_NOTIFICATION_TOKEN_BYTES: Final = 16_384
 _DISCOVERY_FRESH_SECONDS: Final = 300.0
@@ -1927,22 +1929,47 @@ def _build_apple_jwks_config(
     )
 
 
-def _get_apple_jwks_verifier(
+@contextmanager
+def _borrow_apple_jwks_verifier(
     jwks_uri: str,
     allowed_audiences: tuple[str, ...],
     validated_algs: tuple[str, ...],
     skew: int,
-) -> JWKSVerifier:
+) -> "Generator[JWKSVerifier]":
+    """Borrow a cached Apple ``JWKSVerifier``, closing evicted owned clients once idle."""
     key = (jwks_uri, allowed_audiences, validated_algs, skew)
+    to_close: JWKSVerifier | None = None
     with _APPLE_JWKS_CACHE_LOCK:
         verifier = _APPLE_JWKS_VERIFIERS.get(key)
-        if verifier is not None:
-            return verifier
-        verifier = JWKSVerifier(_build_apple_jwks_config(jwks_uri, allowed_audiences, validated_algs, skew))
-        if len(_APPLE_JWKS_VERIFIERS) >= _APPLE_JWKS_CACHE_MAX:
-            _APPLE_JWKS_VERIFIERS.pop(next(iter(_APPLE_JWKS_VERIFIERS)))
-        _APPLE_JWKS_VERIFIERS[key] = verifier
-        return verifier
+        if verifier is None:
+            verifier = JWKSVerifier(_build_apple_jwks_config(jwks_uri, allowed_audiences, validated_algs, skew))
+            if len(_APPLE_JWKS_VERIFIERS) >= _APPLE_JWKS_CACHE_MAX:
+                evicted = _APPLE_JWKS_VERIFIERS.pop(next(iter(_APPLE_JWKS_VERIFIERS)))
+                evicted_id = id(evicted)
+                if _APPLE_JWKS_IN_USE.get(evicted_id, 0) > 0:
+                    _APPLE_JWKS_EVICTED.add(evicted_id)
+                else:
+                    to_close = evicted
+            _APPLE_JWKS_VERIFIERS[key] = verifier
+        verifier_id = id(verifier)
+        _APPLE_JWKS_IN_USE[verifier_id] = _APPLE_JWKS_IN_USE.get(verifier_id, 0) + 1
+    try:
+        if to_close is not None:
+            to_close.close()
+        yield verifier
+    finally:
+        close_self = False
+        with _APPLE_JWKS_CACHE_LOCK:
+            remaining = _APPLE_JWKS_IN_USE.get(verifier_id, 1) - 1
+            if remaining <= 0:
+                _APPLE_JWKS_IN_USE.pop(verifier_id, None)
+                if verifier_id in _APPLE_JWKS_EVICTED:
+                    _APPLE_JWKS_EVICTED.discard(verifier_id)
+                    close_self = True
+            else:
+                _APPLE_JWKS_IN_USE[verifier_id] = remaining
+        if close_self:
+            verifier.close()
 
 
 def _validate_notification_options(

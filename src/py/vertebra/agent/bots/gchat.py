@@ -374,9 +374,11 @@ class GoogleChatBotAdapter:
             client = self._client if self._owns_client else None
             if client is not None:
                 self._client = None
-        if verifier is not None:
-            await verifier.aclose()
-        close_http_client(client)
+        try:
+            if verifier is not None:
+                await verifier.aclose()
+        finally:
+            close_http_client(client)
 
     def _get_verifier(self) -> JWKSVerifier:
         verifier = self._verifier

@@ -147,8 +147,12 @@ class _ActiveSessionHandle:
         rollback_fn = getattr(session, "rollback", None) if transactional else None
         self.commit_fn = commit_fn
         self.rollback_fn = rollback_fn
-        self.commit_is_async = inspect.iscoroutinefunction(commit_fn) if commit_fn is not None else False
-        self.rollback_is_async = inspect.iscoroutinefunction(rollback_fn) if rollback_fn is not None else False
+        if binding.is_async:
+            self.commit_is_async = inspect.iscoroutinefunction(commit_fn) if commit_fn is not None else False
+            self.rollback_is_async = inspect.iscoroutinefunction(rollback_fn) if rollback_fn is not None else False
+        else:
+            self.commit_is_async = False
+            self.rollback_is_async = False
 
     def close(self, scope: DIContext, exc: BaseException | None) -> None:
         """Apply the request outcome and always release the session."""

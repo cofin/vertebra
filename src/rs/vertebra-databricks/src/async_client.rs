@@ -40,10 +40,6 @@ pub struct AsyncDatabricksClient {
 }
 
 impl AsyncDatabricksClient {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "mirrors Databricks PyO3 keyword-argument surface"
-    )]
     fn fetch_wire<'py>(
         &self,
         py: Python<'py>,
@@ -353,10 +349,6 @@ impl AsyncDatabricksClient {
         query_timeout_ms=None,
         status=200
     ))]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "mirrors Databricks PyO3 keyword-argument surface"
-    )]
     fn fetch_json_bytes<'py>(
         &self,
         py: Python<'py>,
@@ -388,10 +380,6 @@ impl AsyncDatabricksClient {
         query_timeout_ms=None,
         status=200
     ))]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "mirrors Databricks PyO3 keyword-argument surface"
-    )]
     fn fetch_msgpack_bytes<'py>(
         &self,
         py: Python<'py>,
@@ -423,10 +411,6 @@ impl AsyncDatabricksClient {
         query_timeout_ms=None,
         status=200
     ))]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "mirrors Databricks PyO3 keyword-argument surface"
-    )]
     fn fetch_raw_json_value<'py>(
         &self,
         py: Python<'py>,

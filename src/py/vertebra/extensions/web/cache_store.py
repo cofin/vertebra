@@ -7,17 +7,14 @@ from collections import OrderedDict
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
 
-from vertebra.cache import AsyncCacheStore, CacheStats, SyncCacheStore
+from vertebra.cache import SyncCacheStore
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
 __all__ = (
-    "AsyncCacheStore",
-    "CacheStats",
     "LockedCacheStoreAdapter",
-    "SyncCacheStore",
     "resolve_cache_ttl",
     "ttl_to_milliseconds",
 )
@@ -62,7 +59,7 @@ def resolve_cache_ttl(
 
 
 class LockedCacheStoreAdapter:
-    """TTL cache store delegating local entries to neutral ``vertebra.cache`` with locked L1 LRU."""
+    """TTL cache store delegating driverless entries to ``vertebra.cache`` with locked L1 LRU for remote drivers."""
 
     __slots__ = (
         "_async_driver",
@@ -114,41 +111,21 @@ class LockedCacheStoreAdapter:
 
     def get_sync(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
         """Synchronously retrieve bytes for ``key`` if present and unexpired."""
-        if self._sync_cache is not None and renew_for is None:
-            return self._sync_cache.get(key)
+        if self._sync_cache is not None:
+            if renew_for is None:
+                return self._sync_cache.get(key)
+            return self._get_and_renew_sync_cache(key, renew_for)
         full_key = self._make_key(key)
-        found, expired, value = self._get_local(full_key)
-        if expired:
-            if self._sync_cache is not None:
-                self._sync_cache.delete(key)
-            return None
+        found, value = self._get_local(full_key)
         if not found:
-            if self._sync_driver is not None:
-                remote = self._sync_driver.get(full_key)
-                if remote is not None and renew_for is not None:
-                    ttl_ms = ttl_to_milliseconds(renew_for)
-                    ttl_s = None if ttl_ms is None else ttl_ms / 1000.0
-                    self._put_local(full_key, remote, None if ttl_s is None else time.monotonic() + ttl_s)
-                    if ttl_ms is not None:
-                        pexpire = getattr(self._sync_driver, "pexpire", None)
-                        if callable(pexpire):
-                            pexpire(full_key, ttl_ms)
-                        else:
-                            self._sync_driver.set(full_key, remote, px=ttl_ms)
-                return cast("bytes | None", remote)
-            return None
+            if self._sync_driver is None:
+                return None
+            remote = self._sync_driver.get(full_key)
+            if remote is not None and renew_for is not None:
+                self._renew_sync(full_key, remote, renew_for)
+            return cast("bytes | None", remote)
         if value is not None and renew_for is not None:
-            ttl_ms = ttl_to_milliseconds(renew_for)
-            ttl_s = None if ttl_ms is None else ttl_ms / 1000.0
-            self._put_local(full_key, value, None if ttl_s is None else time.monotonic() + ttl_s)
-            if self._sync_cache is not None:
-                self._sync_cache.set(key, value, ttl=ttl_s)
-            if self._sync_driver is not None and ttl_ms is not None:
-                pexpire = getattr(self._sync_driver, "pexpire", None)
-                if callable(pexpire):
-                    pexpire(full_key, ttl_ms)
-                else:
-                    self._sync_driver.set(full_key, value, px=ttl_ms)
+            self._renew_sync(full_key, value, renew_for)
         return value
 
     def set_sync(
@@ -162,61 +139,34 @@ class LockedCacheStoreAdapter:
         full_key = self._make_key(key)
         ttl_ms = ttl_to_milliseconds(expires_in)
         ttl_s = None if ttl_ms is None else ttl_ms / 1000.0
-        expires_at = None if ttl_s is None else time.monotonic() + ttl_s
-        self._put_local(full_key, raw, expires_at)
-        if self._sync_cache is not None:
-            self._sync_cache.set(key, raw, ttl=ttl_s)
+        self._store_local(key, full_key, raw, ttl_s)
         if self._sync_driver is not None:
             self._sync_driver.set(full_key, raw, px=ttl_ms)
 
     def delete_sync(self, key: str) -> None:
         """Synchronously delete ``key`` from the store."""
         full_key = self._make_key(key)
-        self._delete_local(full_key)
-        if self._sync_cache is not None:
-            self._sync_cache.delete(key)
+        self._remove_local(key, full_key)
         if self._sync_driver is not None:
             self._sync_driver.delete(full_key)
 
     async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
         """Asynchronously retrieve bytes for ``key`` if present and unexpired."""
-        if self._sync_cache is not None and renew_for is None:
-            return self._sync_cache.get(key)
+        if self._sync_cache is not None:
+            if renew_for is None:
+                return self._sync_cache.get(key)
+            return self._get_and_renew_sync_cache(key, renew_for)
         full_key = self._make_key(key)
-        found, expired, value = self._get_local(full_key)
-        if expired:
-            if self._sync_cache is not None:
-                self._sync_cache.delete(key)
-            return None
+        found, value = self._get_local(full_key)
         if not found:
-            if self._async_driver is not None:
-                remote = await self._async_driver.get(full_key)
-                if remote is not None and renew_for is not None:
-                    ttl_ms = ttl_to_milliseconds(renew_for)
-                    ttl_s = None if ttl_ms is None else ttl_ms / 1000.0
-                    self._put_local(full_key, remote, None if ttl_s is None else time.monotonic() + ttl_s)
-                    if ttl_ms is not None:
-                        pexpire: Any = getattr(self._async_driver, "pexpire", None)
-                        if callable(pexpire):
-                            pexpire_res: Any = pexpire(full_key, ttl_ms)
-                            await pexpire_res
-                        else:
-                            await self._async_driver.set(full_key, remote, px=ttl_ms)
-                return cast("bytes | None", remote)
-            return None
+            if self._async_driver is None:
+                return None
+            remote = await self._async_driver.get(full_key)
+            if remote is not None and renew_for is not None:
+                await self._renew_async(full_key, remote, renew_for)
+            return cast("bytes | None", remote)
         if value is not None and renew_for is not None:
-            ttl_ms = ttl_to_milliseconds(renew_for)
-            ttl_s = None if ttl_ms is None else ttl_ms / 1000.0
-            self._put_local(full_key, value, None if ttl_s is None else time.monotonic() + ttl_s)
-            if self._sync_cache is not None:
-                self._sync_cache.set(key, value, ttl=ttl_s)
-            if self._async_driver is not None and ttl_ms is not None:
-                pexpire_local: Any = getattr(self._async_driver, "pexpire", None)
-                if callable(pexpire_local):
-                    pexpire_local_res: Any = pexpire_local(full_key, ttl_ms)
-                    await pexpire_local_res
-                else:
-                    await self._async_driver.set(full_key, value, px=ttl_ms)
+            await self._renew_async(full_key, value, renew_for)
         return value
 
     async def set(
@@ -230,28 +180,24 @@ class LockedCacheStoreAdapter:
         full_key = self._make_key(key)
         ttl_ms = ttl_to_milliseconds(expires_in)
         ttl_s = None if ttl_ms is None else ttl_ms / 1000.0
-        expires_at = None if ttl_s is None else time.monotonic() + ttl_s
-        self._put_local(full_key, raw, expires_at)
-        if self._sync_cache is not None:
-            self._sync_cache.set(key, raw, ttl=ttl_s)
+        self._store_local(key, full_key, raw, ttl_s)
         if self._async_driver is not None:
             await self._async_driver.set(full_key, raw, px=ttl_ms)
 
     async def delete(self, key: str) -> None:
         """Asynchronously delete ``key`` from the store."""
         full_key = self._make_key(key)
-        self._delete_local(full_key)
-        if self._sync_cache is not None:
-            self._sync_cache.delete(key)
+        self._remove_local(key, full_key)
         if self._async_driver is not None:
             await self._async_driver.delete(full_key)
 
     async def delete_all(self) -> None:
         """Delete every key under this store's ``key_prefix`` with ``SCAN`` + ``UNLINK``."""
-        with self._lock:
-            self._entries.clear()
         if self._sync_cache is not None:
             self._sync_cache.clear()
+        else:
+            with self._lock:
+                self._entries.clear()
         if self._async_driver is None:
             return
         pattern = f"{self._key_prefix}:*"
@@ -285,31 +231,83 @@ class LockedCacheStoreAdapter:
         if self._sync_driver is not None:
             self._sync_driver.close()
 
-    def _get_local(self, full_key: str) -> tuple[bool, bool, bytes | None]:
-        """Look up ``full_key`` under lock, returning ``(found, expired, value)``."""
+    def _get_and_renew_sync_cache(self, key: str, renew_for: int | timedelta) -> bytes | None:
+        """Read and renew ``key`` directly from ``self._sync_cache`` without holding ``self._lock``."""
+        sync_cache = self._sync_cache
+        if sync_cache is None:
+            return None
+        value = sync_cache.get(key)
+        if value is None:
+            return None
+        ttl_ms = ttl_to_milliseconds(renew_for)
+        ttl_s = None if ttl_ms is None else ttl_ms / 1000.0
+        if not sync_cache.touch(key, ttl=ttl_s):
+            return None
+        return value
+
+    def _renew_sync(self, full_key: str, value: bytes, renew_for: int | timedelta) -> None:
+        """Refresh ``full_key`` in the local L1 cache and synchronous remote driver."""
+        ttl_ms = ttl_to_milliseconds(renew_for)
+        ttl_s = None if ttl_ms is None else ttl_ms / 1000.0
+        with self._lock:
+            self._put_local_locked(full_key, value, None if ttl_s is None else time.monotonic() + ttl_s)
+        if self._sync_driver is not None and ttl_ms is not None:
+            pexpire = getattr(self._sync_driver, "pexpire", None)
+            if callable(pexpire):
+                pexpire(full_key, ttl_ms)
+            else:
+                self._sync_driver.set(full_key, value, px=ttl_ms)
+
+    async def _renew_async(self, full_key: str, value: bytes, renew_for: int | timedelta) -> None:
+        """Refresh ``full_key`` in the local L1 cache and asynchronous remote driver."""
+        ttl_ms = ttl_to_milliseconds(renew_for)
+        ttl_s = None if ttl_ms is None else ttl_ms / 1000.0
+        with self._lock:
+            self._put_local_locked(full_key, value, None if ttl_s is None else time.monotonic() + ttl_s)
+        if self._async_driver is not None and ttl_ms is not None:
+            pexpire: Any = getattr(self._async_driver, "pexpire", None)
+            if callable(pexpire):
+                pexpire_res: Any = pexpire(full_key, ttl_ms)
+                await pexpire_res
+            else:
+                await self._async_driver.set(full_key, value, px=ttl_ms)
+
+    def _get_local(self, full_key: str) -> tuple[bool, bytes | None]:
+        """Look up ``full_key`` under lock, evicting expired entries and returning ``(found, value)``."""
         with self._lock:
             entry = self._entries.get(full_key)
             if entry is None:
-                return False, False, None
+                return False, None
             value, expires_at = entry
             if expires_at is not None and time.monotonic() >= expires_at:
                 self._entries.pop(full_key, None)
-                return False, True, None
+                return False, None
             self._entries.move_to_end(full_key)
-            return True, False, value
+            return True, value
 
-    def _put_local(self, full_key: str, value: bytes, expires_at: float | None) -> None:
-        """Insert or update ``full_key`` in the lock-guarded bounded LRU local cache."""
+    def _store_local(self, key: str, full_key: str, value: bytes, ttl_s: float | None) -> None:
+        """Insert or update ``key`` in ``self._sync_cache`` or the locked local L1 cache."""
+        if self._sync_cache is not None:
+            self._sync_cache.set(key, value, ttl=ttl_s)
+            return
         with self._lock:
-            self._entries[full_key] = (value, expires_at)
-            self._entries.move_to_end(full_key)
-            while len(self._entries) > self._max_entries:
-                self._entries.popitem(last=False)
+            expires_at = None if ttl_s is None else time.monotonic() + ttl_s
+            self._put_local_locked(full_key, value, expires_at)
 
-    def _delete_local(self, full_key: str) -> bool:
-        """Delete ``full_key`` from the local L1 cache under lock."""
+    def _put_local_locked(self, full_key: str, value: bytes, expires_at: float | None) -> None:
+        """Insert or update ``full_key`` in the bounded LRU local cache while holding ``self._lock``."""
+        self._entries[full_key] = (value, expires_at)
+        self._entries.move_to_end(full_key)
+        while len(self._entries) > self._max_entries:
+            self._entries.popitem(last=False)
+
+    def _remove_local(self, key: str, full_key: str) -> None:
+        """Delete ``key`` from ``self._sync_cache`` or the locked local L1 cache."""
+        if self._sync_cache is not None:
+            self._sync_cache.delete(key)
+            return
         with self._lock:
-            return self._entries.pop(full_key, None) is not None
+            self._entries.pop(full_key, None)
 
     def _make_key(self, key: str) -> str:
         """Return the driver key ``<key_prefix>:<key>``."""

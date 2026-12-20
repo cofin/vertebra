@@ -17,7 +17,7 @@ use vertebra_db::py_async::{
 use vertebra_db::py_bytes::copy_contiguous_buffer;
 use vertebra_db::wire_encode::{
     RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, WireQuery, encode_rows,
-    validate_json, write_json_cell,
+    encode_rows_to_msgpack, validate_json, write_json_cell,
 };
 
 use crate::SPANNER_COMPLETION_DRAINER_ATTR;
@@ -564,6 +564,198 @@ fn extract_spanner_raw_json_value(result: &SpannerQueryResult) -> Result<Option<
     Ok(Some(data))
 }
 
+struct SingleJsonCell<'a>(&'a [u8]);
+
+impl RowWireEncoder for SingleJsonCell<'_> {
+    fn column_names(&self) -> &[String] {
+        &[]
+    }
+
+    fn column_count(&self) -> usize {
+        1
+    }
+
+    fn column_name(&self, _idx: usize) -> &str {
+        ""
+    }
+
+    fn row_count(&self) -> usize {
+        1
+    }
+
+    fn encode_row(&self, _row_idx: usize, sink: &mut dyn WireCellSink) -> Result<(), String> {
+        sink.write_cell(0, WireCell::JsonText(self.0))
+    }
+}
+
+fn check_mp_len(len: usize) -> Result<(), String> {
+    if len > u32::MAX as usize {
+        return Err("MessagePack length exceeds u32::MAX".to_owned());
+    }
+    Ok(())
+}
+
+fn write_mp_container(buf: &mut Vec<u8>, len: usize, fix: u8, tag16: u8, tag32: u8) {
+    if len <= 15 {
+        buf.push(fix | len as u8);
+    } else if let Ok(n) = u16::try_from(len) {
+        buf.push(tag16);
+        buf.extend_from_slice(&n.to_be_bytes());
+    } else {
+        buf.push(tag32);
+        buf.extend_from_slice(&(len as u32).to_be_bytes());
+    }
+}
+
+fn write_mp_str(buf: &mut Vec<u8>, s: &str) -> Result<(), String> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    check_mp_len(len)?;
+    if len <= 31 {
+        buf.push(0xa0 | (len as u8));
+    } else if len <= usize::from(u8::MAX) {
+        buf.push(0xd9);
+        buf.push(len as u8);
+    } else if len <= usize::from(u16::MAX) {
+        buf.push(0xda);
+        buf.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        buf.push(0xdb);
+        buf.extend_from_slice(&(len as u32).to_be_bytes());
+    }
+    buf.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn write_mp_bin(buf: &mut Vec<u8>, bytes: &[u8]) -> Result<(), String> {
+    let len = bytes.len();
+    check_mp_len(len)?;
+    if len <= usize::from(u8::MAX) {
+        buf.push(0xc4);
+        buf.push(len as u8);
+    } else if len <= usize::from(u16::MAX) {
+        buf.push(0xc5);
+        buf.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        buf.push(0xc6);
+        buf.extend_from_slice(&(len as u32).to_be_bytes());
+    }
+    buf.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn write_mp_i64(buf: &mut Vec<u8>, v: i64) {
+    if v >= 0 {
+        let u = v as u64;
+        if u <= 0x7f {
+            buf.push(u as u8);
+        } else if u <= u64::from(u8::MAX) {
+            buf.push(0xcc);
+            buf.push(u as u8);
+        } else if u <= u64::from(u16::MAX) {
+            buf.push(0xcd);
+            buf.extend_from_slice(&(u as u16).to_be_bytes());
+        } else if u <= u64::from(u32::MAX) {
+            buf.push(0xce);
+            buf.extend_from_slice(&(u as u32).to_be_bytes());
+        } else {
+            buf.push(0xcf);
+            buf.extend_from_slice(&u.to_be_bytes());
+        }
+    } else if v >= -32 {
+        buf.push(v as i8 as u8);
+    } else if v >= i64::from(i8::MIN) {
+        buf.push(0xd0);
+        buf.push(v as i8 as u8);
+    } else if v >= i64::from(i16::MIN) {
+        buf.push(0xd1);
+        buf.extend_from_slice(&(v as i16).to_be_bytes());
+    } else if v >= i64::from(i32::MIN) {
+        buf.push(0xd2);
+        buf.extend_from_slice(&(v as i32).to_be_bytes());
+    } else {
+        buf.push(0xd3);
+        buf.extend_from_slice(&v.to_be_bytes());
+    }
+}
+
+fn write_spanner_msgpack_cell(out: &mut Vec<u8>, cell: &SpannerValue) -> Result<(), String> {
+    match cell {
+        SpannerValue::Null => out.push(0xc0),
+        SpannerValue::Bool(b) => out.push(if *b { 0xc3 } else { 0xc2 }),
+        SpannerValue::Int64(v) => write_mp_i64(out, *v),
+        SpannerValue::Float64(v) => {
+            out.push(0xcb);
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        SpannerValue::String(s)
+        | SpannerValue::Uuid(s)
+        | SpannerValue::Numeric(s)
+        | SpannerValue::Timestamp(s)
+        | SpannerValue::Date(s) => write_mp_str(out, s)?,
+        SpannerValue::Bytes(b) => write_mp_bin(out, b)?,
+        SpannerValue::Json(s) => {
+            // Reuse vertebra-db's JSON-to-MessagePack encoder to preserve integer-range checks
+            // and key ordering; a 1-row, 1-column empty-key frame starts with [0x91, 0x81, 0xa0].
+            let framed = encode_rows_to_msgpack(&SingleJsonCell(s.as_bytes()))?;
+            let encoded = framed
+                .strip_prefix(&[0x91, 0x81, 0xa0])
+                .ok_or_else(|| "Unexpected MessagePack JSON frame header".to_owned())?;
+            out.extend_from_slice(encoded);
+        }
+        SpannerValue::Array(items) => {
+            check_mp_len(items.len())?;
+            write_mp_container(out, items.len(), 0x90, 0xdc, 0xdd);
+            for item in items {
+                write_spanner_msgpack_cell(out, item)?;
+            }
+        }
+        SpannerValue::Struct(fields) => {
+            check_mp_len(fields.len())?;
+            write_mp_container(out, fields.len(), 0x80, 0xde, 0xdf);
+            for (name, value) in fields {
+                write_mp_str(out, name)?;
+                write_spanner_msgpack_cell(out, value)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn encode_spanner_rows_msgpack(result: &SpannerQueryResult) -> Result<Vec<u8>, String> {
+    let rows = result.rows.len();
+    let col_count = result.columns.len();
+    check_mp_len(rows)?;
+    check_mp_len(col_count)?;
+    let mut key_bytes = Vec::with_capacity(col_count.saturating_mul(16));
+    let mut key_ranges = Vec::with_capacity(col_count);
+    for name in &result.columns {
+        let start = key_bytes.len();
+        write_mp_str(&mut key_bytes, name)?;
+        key_ranges.push((start, key_bytes.len()));
+    }
+    let mut out = Vec::with_capacity(
+        rows.saturating_mul(key_bytes.len().saturating_add(col_count.saturating_mul(8)))
+            .saturating_add(5)
+            .min(16 * 1024 * 1024),
+    );
+    write_mp_container(&mut out, rows, 0x90, 0xdc, 0xdd);
+    for row in &result.rows {
+        if row.len() != col_count {
+            return Err(format!(
+                "Row has {} cells for {col_count} columns",
+                row.len()
+            ));
+        }
+        write_mp_container(&mut out, col_count, 0x80, 0xde, 0xdf);
+        for (cell, &(start, end)) in row.iter().zip(&key_ranges) {
+            out.extend_from_slice(&key_bytes[start..end]);
+            write_spanner_msgpack_cell(&mut out, cell)?;
+        }
+    }
+    Ok(out)
+}
+
 fn encode_spanner_wire(result: &SpannerQueryResult, query: WireQuery) -> WireResult {
     let row_count = if result.columns.is_empty() {
         result
@@ -576,6 +768,17 @@ fn encode_spanner_wire(result: &SpannerQueryResult, query: WireQuery) -> WireRes
     };
     let encoder = SpannerResultWireEncoder { result };
     let (format, payload) = match query {
+        WireQuery::Rows(WireOutputFormat::MsgPackBytes)
+            if result.rows.iter().any(|row| {
+                row.iter()
+                    .any(|cell| matches!(cell, SpannerValue::Array(_) | SpannerValue::Struct(_)))
+            }) =>
+        {
+            (
+                WireOutputFormat::MsgPackBytes,
+                encode_spanner_rows_msgpack(result).map(Some),
+            )
+        }
         WireQuery::Rows(format) => (format, encode_rows(&encoder, format).map(Some)),
         WireQuery::JsonValue => (
             WireOutputFormat::JsonBytes,
@@ -1638,5 +1841,46 @@ mod wire_encode_tests {
         );
         let mp = encode_spanner_wire(&result, WireQuery::Rows(WireOutputFormat::MsgPackBytes));
         assert!(!mp.payload.unwrap().unwrap().is_empty());
+    }
+
+    #[test]
+    fn encodes_spanner_nested_bytes_as_msgpack_bin_and_json_base64() {
+        let result = SpannerQueryResult {
+            columns: vec!["a".to_owned(), "s".to_owned()],
+            schema: vec![],
+            rows: vec![vec![
+                SpannerValue::Array(vec![SpannerValue::Bytes(vec![0x00, 0x01, 0xff])]),
+                SpannerValue::Struct(vec![
+                    ("b".to_owned(), SpannerValue::Bytes(b"hi".to_vec())),
+                    ("j".to_owned(), SpannerValue::Json(r#"{"k":1}"#.to_owned())),
+                ]),
+            ]],
+            row_count_exact: None,
+            row_count_lower_bound: None,
+        };
+        let json = encode_spanner_wire(&result, WireQuery::Rows(WireOutputFormat::JsonBytes));
+        assert_eq!(
+            String::from_utf8(json.payload.unwrap().unwrap()).unwrap(),
+            r#"[{"a":["AAH/"],"s":{"b":"aGk=","j":{"k":1}}}]"#
+        );
+
+        let mp = encode_spanner_wire(&result, WireQuery::Rows(WireOutputFormat::MsgPackBytes))
+            .payload
+            .unwrap()
+            .unwrap();
+        let expected: Vec<u8> = vec![
+            0x91, // array(1)
+            0x82, // map(2)
+            0xa1, b'a', // "a"
+            0x91, // array(1)
+            0xc4, 0x03, 0x00, 0x01, 0xff, // bin8(3)
+            0xa1, b's', // "s"
+            0x82, // map(2)
+            0xa1, b'b', // "b"
+            0xc4, 0x02, b'h', b'i', // bin8(2)
+            0xa1, b'j', // "j"
+            0x81, 0xa1, b'k', 0x01, // {"k": 1}
+        ];
+        assert_eq!(mp, expected);
     }
 }

@@ -44,9 +44,9 @@ from vertebra.db.dbapi import (
     TimeFromTicks,
     Timestamp,
     TimestampFromTicks,
-    Warning,  # noqa: A004
     apply_dialect_metadata,
 )
+from vertebra.db.dbapi import Warning as _DBAPIWarning
 
 __all__ = (
     "AsyncSQLAlchemyDBAPI",
@@ -61,9 +61,10 @@ _logger = logging.getLogger(__name__)
 class SQLAlchemyAsyncCursor(AsyncAdapt_dbapi_cursor):
     """SQLAlchemy asyncio cursor adapting native async cursors with synchronous ``setinputsizes``."""
 
-    __slots__ = ("_row_idx", "_rows_list")
+    __slots__ = ("_closed", "_row_idx", "_rows_list")
 
     _awaitable_cursor_close: bool = True
+    _closed: bool
     _rows_list: list[Any]
     _row_idx: int
 
@@ -73,6 +74,7 @@ class SQLAlchemyAsyncCursor(AsyncAdapt_dbapi_cursor):
         self._connection = adapt_connection._connection
         self._cursor = self._aenter_cursor(self._make_new_cursor(self._connection))
         self._soft_closed_memoized = EMPTY_DICT
+        self._closed = False
         self._rows_list = []
         self._row_idx = 0
 
@@ -81,29 +83,14 @@ class SQLAlchemyAsyncCursor(AsyncAdapt_dbapi_cursor):
         self._rows_list = []
         self._row_idx = 0
         raw_cursor: Any = self._cursor
-        if raw_cursor is None or bool(self._soft_closed_memoized):
+        if self._closed or raw_cursor is None or bool(self._soft_closed_memoized):
             return
-        try:
-            if not self._awaitable_cursor_close:
-                raw_cursor.close()
-            elif in_greenlet():
-                await_(raw_cursor.close())
-            else:
-                close_sync = getattr(raw_cursor, "close_sync", None)
-                if callable(close_sync):
-                    close_sync()
-                else:
-                    terminate = getattr(raw_cursor, "terminate", None)
-                    if callable(terminate):
-                        terminate()
-                    else:
-                        close_fn = getattr(raw_cursor, "close", None)
-                        if callable(close_fn) and not inspect.iscoroutinefunction(close_fn):
-                            res = close_fn()
-                            if inspect.iscoroutine(res):
-                                res.close()
-        finally:
-            cast("Any", self)._cursor = None
+        if not self._awaitable_cursor_close:
+            self._closed = True
+            raw_cursor.close()
+        elif in_greenlet():
+            self._closed = True
+            await_(raw_cursor.close())
 
     def fetchone(self) -> Any | None:
         """Return the next buffered row or ``None`` when exhausted."""
@@ -163,10 +150,6 @@ class SQLAlchemyAsyncCursor(AsyncAdapt_dbapi_cursor):
         self._rows_list = []
         self._row_idx = 0
 
-    def _aenter_cursor(self, cursor: Any) -> Any:
-        """Return the cursor unchanged; Vertebra cursors need no asynchronous entry."""
-        return cursor
-
     def setinputsizes(self, *inputsizes: Any, **kwargs: Any) -> None:
         """Forward PEP 249 input size hints synchronously without awaiting."""
         raw_cursor: Any = self._cursor
@@ -210,6 +193,10 @@ class SQLAlchemyAsyncCursor(AsyncAdapt_dbapi_cursor):
             self._adapt_connection._handle_exception(error)
         else:
             return has_next
+
+    def _aenter_cursor(self, cursor: Any) -> Any:
+        """Return the cursor unchanged; Vertebra cursors need no asynchronous entry."""
+        return cursor
 
     async def _execute_async(
         self,
@@ -327,7 +314,7 @@ class AsyncSQLAlchemyDBAPI(AsyncAdapt_dbapi_module):
         InterfaceError = InterfaceError
         OperationalError = OperationalError
         IntegrityError = IntegrityError
-    Warning = Warning
+    Warning = _DBAPIWarning
     DatabaseError = DatabaseError
     DataError = DataError
     InternalError = InternalError

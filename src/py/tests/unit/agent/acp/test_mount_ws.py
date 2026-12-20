@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+import vertebra.agent.acp.routes as acp_routes_mod
 from vertebra import Vertebra, WebSocketDisconnect
 from vertebra.agent.acp.connection import InMemoryACPTransport, create_memory_acp_pair
 from vertebra.agent.acp.models import (
@@ -1207,8 +1208,6 @@ async def test_acp_mount_evicts_expired_local_http_sessions_before_capacity_503(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Expired local HTTP sessions are evicted on capacity pressure instead of wedging with HTTP 503."""
-    import vertebra.agent.acp.routes as acp_routes_mod
-
     monkeypatch.setattr(acp_routes_mod, "_MAX_HTTP_SESSIONS", 1)
     service = ACPService(
         runtime=AgentRuntime(agent=Agent(name="ttl-acp"), model_provider=_CountingProvider()),

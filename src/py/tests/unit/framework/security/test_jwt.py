@@ -373,9 +373,12 @@ def test_jwks_verifier_o1_kid_lookup_and_multi_loop_safety() -> None:
     assert first.sub == "alice-17"
     assert second.sub == "alice-17"
     assert fetch_count == 1
-    assert len(verifier._keys_by_kid) == 20
-    assert verifier._single_key is None
-    assert verifier._lookup_key("kid-17") is verifier._keys_by_kid["kid-17"]
+    snapshot = verifier._jwks_snapshot
+    assert snapshot is not None
+    keys_by_kid, single_key, _fetched_at = snapshot
+    assert len(keys_by_kid) == 20
+    assert single_key is None
+    assert verifier._lookup_key("kid-17") is keys_by_kid["kid-17"]
     assert verifier._lookup_key(None) is None
 
     with pytest.raises(ValueError, match="Unrecognized JWKS key id"):
@@ -394,4 +397,7 @@ def test_jwks_verifier_o1_kid_lookup_and_multi_loop_safety() -> None:
     )
     single_principal = asyncio.run(single_verifier.verify_token(single_no_kid))
     assert single_principal.sub == "single-user"
-    assert single_verifier._single_key is not None
+    single_snapshot = single_verifier._jwks_snapshot
+    assert single_snapshot is not None
+    assert single_snapshot[1] is not None
+    assert single_verifier._lookup_key(None) is single_snapshot[1]

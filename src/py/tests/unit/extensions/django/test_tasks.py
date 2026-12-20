@@ -11,6 +11,7 @@ from django.core.management import call_command
 from django.core.management.base import BaseCommand
 from django.tasks import TaskResultStatus, task, task_backends
 
+import vertebra.extensions.django.tasks as tasks_mod
 from tests.unit.extensions.django._isolation import ensure_django_configured
 from vertebra.extensions.django import TaskBackend
 from vertebra.extensions.django.management.commands.vertebra_worker import Command as VertebraWorkerCommand
@@ -326,8 +327,6 @@ def test_django_task_backend_rejects_writes_after_close(operation: str) -> None:
 
 async def test_django_tasks_cached_module_load_and_shared_sync_bridge(monkeypatch: pytest.MonkeyPatch) -> None:
     """TaskBackend caches _ensure_django_tasks() once and executes run_next() via run_coro_sync inside a loop."""
-    import vertebra.extensions.django.tasks as tasks_mod
-
     monkeypatch.setattr(tasks_mod, "_DJANGO_TASKS_MODULES", None)
     real_ensure = cast("Any", tasks_mod).ensure_module
     ensure_calls: list[str] = []

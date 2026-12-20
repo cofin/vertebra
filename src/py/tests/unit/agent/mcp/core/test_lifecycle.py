@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 
+import vertebra.agent.mcp._core.lifecycle as lifecycle_mod
 from tests._support.http import post_mcp
 from vertebra.agent.core.context import (
     AgentContext,
@@ -31,6 +32,7 @@ from vertebra.agent.mcp import (
     MCPSessionStore,
 )
 from vertebra.agent.mcp.client import MCP_NAME_FIELDS
+from vertebra.agent.mcp.middleware import MCPCallNext, MCPMiddleware
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
 from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
 from vertebra.agent.mcp.sessions import CacheMCPSessionStore
@@ -473,7 +475,10 @@ async def test_jsonrpc_batch_forks_agent_context_per_item() -> None:
         if entered == 2:
             barrier.set()
         await barrier.wait()
-        await asyncio.sleep(0)
+        loop = asyncio.get_running_loop()
+        tick: asyncio.Future[None] = loop.create_future()
+        loop.call_soon(tick.set_result, None)
+        await tick
         seen_values[label] = (context.metadata.get("batch_label"), context.progress_reporter.progress_token)
         return label
 
@@ -525,9 +530,6 @@ async def test_compiled_middleware_reused_across_requests_without_recompiling(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """MCPCore compiles the middleware chain on add_middleware and reuses it across dispatches."""
-    import vertebra.agent.mcp._core.lifecycle as lifecycle_mod
-    from vertebra.agent.mcp.middleware import MCPCallNext, MCPMiddleware
-
     core = MCPCore()
     calls: list[str] = []
 
@@ -549,7 +551,7 @@ async def test_compiled_middleware_reused_across_requests_without_recompiling(
         return original_compile(middlewares)
 
     monkeypatch.setattr(lifecycle_mod, "compile_middleware_chain", _counting_compile)
-    for req_id in (1, 2, 3):
+    for req_id in range(1, 4):
         resp = await core.handle(
             MCPHttpRequest(
                 method="POST",

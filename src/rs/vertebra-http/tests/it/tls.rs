@@ -16,9 +16,9 @@ use tempfile::NamedTempFile;
 use vertebra_core::tls::TlsProfile;
 use vertebra_http::config::TlsConfig;
 use vertebra_http::tls::{
-    ClientAuthMode, ClientIdentity, IpCidr, MtlsConfig, ProxyAuthMetadata, TlsAcceptor,
-    TrustedProxyConfig, extract_client_identity_from_der, inject_verified_client_identity_headers,
-    inject_xfcc_identity_headers, normalize_trusted_proxy_headers, strip_untrusted_proxy_headers,
+    ClientAuthMode, ClientIdentity, IpCidr, MtlsConfig, TlsAcceptor, TrustedProxyConfig,
+    apply_ingress_proxy_headers, extract_client_identity_from_der,
+    inject_verified_client_identity_headers,
 };
 
 fn install_crypto_provider() {
@@ -511,49 +511,42 @@ fn untrusted_peer_strips_spoofed_mtls_subject_and_sha256_headers() {
     };
     let untrusted_peer = "203.0.113.42:54321".parse().unwrap();
 
-    for mode in ["normalize", "strip"] {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-vertebra-mtls-subject",
-            HeaderValue::from_static("CN=spoofed-admin"),
-        );
-        headers.insert(
-            "x-vertebra-mtls-sha256",
-            HeaderValue::from_static("deadbeef"),
-        );
-        headers.insert(
-            "x-client-ssl-san-uri",
-            HeaderValue::from_static("spiffe://spoof/admin"),
-        );
-        headers.insert("x-keep-me", HeaderValue::from_static("ok"));
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-vertebra-mtls-subject",
+        HeaderValue::from_static("CN=spoofed-admin"),
+    );
+    headers.insert(
+        "x-vertebra-mtls-sha256",
+        HeaderValue::from_static("deadbeef"),
+    );
+    headers.insert(
+        "x-client-ssl-san-uri",
+        HeaderValue::from_static("spiffe://spoof/admin"),
+    );
+    headers.insert("x-keep-me", HeaderValue::from_static("ok"));
 
-        match mode {
-            "normalize" => {
-                let auth =
-                    normalize_trusted_proxy_headers(&mut headers, untrusted_peer, &proxy_config);
-                assert_eq!(auth, ProxyAuthMetadata::default());
-            }
-            "strip" => strip_untrusted_proxy_headers(&mut headers, untrusted_peer, &proxy_config),
-            _ => unreachable!(),
-        }
+    let outcome =
+        apply_ingress_proxy_headers(&mut headers, untrusted_peer, false, &proxy_config, None);
+    assert_eq!(outcome.effective_peer, untrusted_peer);
+    assert!(!outcome.effective_secure);
 
-        assert!(
-            headers.get("x-vertebra-mtls-subject").is_none(),
-            "{mode}: x-vertebra-mtls-subject must be stripped"
-        );
-        assert!(
-            headers.get("x-vertebra-mtls-sha256").is_none(),
-            "{mode}: x-vertebra-mtls-sha256 must be stripped"
-        );
-        assert!(
-            headers.get("x-client-ssl-san-uri").is_none(),
-            "{mode}: x-client-ssl-san-uri must be stripped"
-        );
-        assert_eq!(
-            headers.get("x-keep-me").and_then(|v| v.to_str().ok()),
-            Some("ok")
-        );
-    }
+    assert!(
+        headers.get("x-vertebra-mtls-subject").is_none(),
+        "x-vertebra-mtls-subject must be stripped"
+    );
+    assert!(
+        headers.get("x-vertebra-mtls-sha256").is_none(),
+        "x-vertebra-mtls-sha256 must be stripped"
+    );
+    assert!(
+        headers.get("x-client-ssl-san-uri").is_none(),
+        "x-client-ssl-san-uri must be stripped"
+    );
+    assert_eq!(
+        headers.get("x-keep-me").and_then(|v| v.to_str().ok()),
+        Some("ok")
+    );
 }
 
 #[test]
@@ -660,8 +653,10 @@ fn inject_xfcc_identity_headers_writes_parsed_trusted_proxy_fields() {
         ),
     );
 
-    let auth = normalize_trusted_proxy_headers(&mut headers, trusted_peer, &proxy_config);
-    inject_xfcc_identity_headers(&mut headers, &auth);
+    let outcome =
+        apply_ingress_proxy_headers(&mut headers, trusted_peer, true, &proxy_config, None);
+    assert_eq!(outcome.effective_peer, trusted_peer);
+    assert!(outcome.effective_secure);
 
     assert_eq!(
         headers
@@ -682,16 +677,16 @@ fn inject_xfcc_identity_headers_writes_parsed_trusted_proxy_fields() {
         Some("abcdef0123456789")
     );
 
-    // Control characters and empty fields in ProxyAuthMetadata are skipped without panicking.
-    let mut ctrl_headers = HeaderMap::new();
-    let bad_auth = ProxyAuthMetadata {
-        xfcc_subject: Some("CN=bad\r\nvalue".to_string()),
-        xfcc_uri: Some(String::new()),
-        xfcc_hash: Some("dead\nbeef".to_string()),
-        ..Default::default()
-    };
-    inject_xfcc_identity_headers(&mut ctrl_headers, &bad_auth);
-    assert!(ctrl_headers.is_empty());
+    // Empty and malformed XFCC fields do not inject canonical identity headers.
+    let mut empty_xfcc = HeaderMap::new();
+    empty_xfcc.insert(
+        "x-forwarded-client-cert",
+        HeaderValue::from_static(r#"Subject="";URI=;Hash="#),
+    );
+    apply_ingress_proxy_headers(&mut empty_xfcc, trusted_peer, true, &proxy_config, None);
+    assert!(!empty_xfcc.contains_key("x-vertebra-mtls-subject"));
+    assert!(!empty_xfcc.contains_key("x-client-ssl-san-uri"));
+    assert!(!empty_xfcc.contains_key("x-vertebra-mtls-sha256"));
 }
 
 #[tokio::test]

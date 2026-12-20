@@ -1,5 +1,6 @@
 """Synchronous and asynchronous cache storage backends for ``SyncCacheStore`` and ``AsyncCacheStore``."""
 
+import hashlib
 import struct
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Protocol
@@ -38,6 +39,18 @@ __all__ = (
 
 _ENVELOPE_HEADER_BYTES = 24
 _OBJECT_INCR_MAX_RETRIES = 16
+_MSGPACK_DEADLINE_FORMATS: dict[int, tuple[str, int]] = {
+    0xCA: (">f", 4),
+    0xCB: (">d", 8),
+    0xCC: (">B", 1),
+    0xCD: (">H", 2),
+    0xCE: (">I", 4),
+    0xCF: (">Q", 8),
+    0xD0: (">b", 1),
+    0xD1: (">h", 2),
+    0xD2: (">i", 4),
+    0xD3: (">q", 8),
+}
 
 
 def ttl_milliseconds(expires_in: int | timedelta | None) -> int | None:
@@ -56,18 +69,26 @@ def ttl_seconds(expires_in: int | timedelta | None) -> float | None:
     return None if ms is None else ms / 1000
 
 
-def _decode_envelope_deadline(raw: bytes | bytearray | memoryview) -> float | None:
+def _decode_envelope_deadline(raw: bytes | bytearray | memoryview) -> tuple[bool, float | None]:
+    """Decode the deadline from a 24-byte envelope prefix, returning ``(False, None)`` when a full read is needed."""
     magic_len = len(_keys._ENVELOPE_MAGIC)
-    if len(raw) < magic_len + 2 or bytes(raw[:magic_len]) != _keys._ENVELOPE_MAGIC or raw[magic_len] != 0x92:
+    if len(raw) < magic_len or bytes(raw[:magic_len]) != _keys._ENVELOPE_MAGIC:
         raise ValueError("Invalid cache object envelope magic or version")
+    if len(raw) < magic_len + 2 or raw[magic_len] != 0x92:
+        return False, None
     tag = raw[magic_len + 1]
     if tag == 0xC0:
-        return None
-    if tag == 0xCB and len(raw) >= magic_len + 10:
-        return float(struct.unpack_from(">d", raw, magic_len + 2)[0])
-    if tag == 0xCA and len(raw) >= magic_len + 6:
-        return float(struct.unpack_from(">f", raw, magic_len + 2)[0])
-    return _keys._decode_envelope(raw)[0]
+        return True, None
+    if tag <= 0x7F:
+        return True, float(tag)
+    if tag >= 0xE0:
+        return True, float(tag - 256)
+    spec = _MSGPACK_DEADLINE_FORMATS.get(tag)
+    if spec is not None:
+        fmt, width = spec
+        if len(raw) >= magic_len + 2 + width:
+            return True, float(struct.unpack_from(fmt, raw, magic_len + 2)[0])
+    return False, None
 
 
 class _SyncCacheBackend(Protocol):
@@ -81,6 +102,7 @@ class _SyncCacheBackend(Protocol):
     def has(self, key: str) -> bool: ...
     def touch(self, key: str, effective_ttl: float | None) -> bool: ...
     def incr(self, key: str, delta: int) -> tuple[int, float | None]: ...
+    def incr_existing(self, key: str, delta: int) -> tuple[int, float | None] | None: ...
     def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]: ...
     def delete_many(self, unique_keys: "Sequence[str]") -> int: ...
     def delete_prefix(self, prefix: str) -> int: ...
@@ -107,6 +129,7 @@ class _AsyncCacheBackend(Protocol):
     async def has(self, key: str) -> bool: ...
     async def touch(self, key: str, effective_ttl: float | None) -> bool: ...
     async def incr(self, key: str, delta: int) -> tuple[int, float | None]: ...
+    async def incr_existing(self, key: str, delta: int) -> tuple[int, float | None] | None: ...
     async def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]: ...
     async def delete_many(self, unique_keys: "Sequence[str]") -> int: ...
     async def delete_prefix(self, prefix: str) -> int: ...
@@ -168,6 +191,10 @@ class _BaseMemoryBackend:
         new_val, expires_at = self._state.incr(key, delta, self._default_ttl)
         return new_val, self._remaining_ttl(expires_at)
 
+    def _incr_existing_sync(self, key: str, delta: int) -> tuple[int, float | None] | None:
+        hit = self._state.incr_existing(key, delta)
+        return None if hit is None else (hit[0], self._remaining_ttl(hit[1]))
+
     def _get_many_sync(self, keys: "Sequence[str]") -> dict[str, bytes]:
         return {key: val for key in keys if (val := self._get_sync(key)) is not None}
 
@@ -188,6 +215,7 @@ class _SyncMemoryBackend(_BaseMemoryBackend):
     get = _BaseMemoryBackend._get_sync
     get_with_ttl = _BaseMemoryBackend._get_with_ttl_sync
     incr = _BaseMemoryBackend._incr_sync
+    incr_existing = _BaseMemoryBackend._incr_existing_sync
     get_many = _BaseMemoryBackend._get_many_sync
     delete_many = _BaseMemoryBackend._delete_many_sync
 
@@ -260,6 +288,9 @@ class _AsyncMemoryBackend(_BaseMemoryBackend):
 
     async def incr(self, key: str, delta: int) -> tuple[int, float | None]:
         return self._incr_sync(key, delta)
+
+    async def incr_existing(self, key: str, delta: int) -> tuple[int, float | None] | None:
+        return self._incr_existing_sync(key, delta)
 
     async def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
         return self._get_many_sync(keys)
@@ -375,6 +406,10 @@ class _BaseSharedBackend:
     def _incr_sync(self, key: str, delta: int) -> tuple[int, float | None]:
         return _incr_shm_handle(self._shm, self._key_prefix, self._default_ttl, key, delta), self._default_ttl
 
+    def _incr_existing_sync(self, key: str, delta: int) -> tuple[int, float | None] | None:
+        new_val = self._shm.incr_existing(_keys._encode_shm_key(self._key_prefix, key), delta)
+        return None if new_val is None else (new_val, None)
+
     def _get_many_sync(self, keys: "Sequence[str]") -> dict[str, bytes]:
         return {key: val for key in keys if (val := self._get_sync(key)) is not None}
 
@@ -402,6 +437,7 @@ class _SyncSharedBackend(_BaseSharedBackend):
     has = _BaseSharedBackend._has_sync
     touch = _BaseSharedBackend._touch_sync
     incr = _BaseSharedBackend._incr_sync
+    incr_existing = _BaseSharedBackend._incr_existing_sync
     get_many = _BaseSharedBackend._get_many_sync
     delete_many = _BaseSharedBackend._delete_many_sync
     delete_prefix = _BaseSharedBackend._delete_prefix_sync
@@ -457,6 +493,9 @@ class _AsyncSharedBackend(_BaseSharedBackend):
 
     async def incr(self, key: str, delta: int) -> tuple[int, float | None]:
         return self._incr_sync(key, delta)
+
+    async def incr_existing(self, key: str, delta: int) -> tuple[int, float | None] | None:
+        return self._incr_existing_sync(key, delta)
 
     async def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
         return self._get_many_sync(keys)
@@ -531,7 +570,7 @@ class _BaseRespBackend:
         return raw
 
     def _remaining_pttl(self, pttl_ms: int) -> float | None:
-        return pttl_ms / 1000.0 if pttl_ms > 0 else None
+        return None if pttl_ms < 0 else pttl_ms / 1000.0
 
     def _decode_pipeline_get_with_ttl(self, replies: "Sequence[Any]") -> tuple[bytes, float | None] | None:
         raw_reply, pttl_reply = replies[0], replies[1]
@@ -539,13 +578,24 @@ class _BaseRespBackend:
             raise raw_reply
         if isinstance(pttl_reply, Exception):
             raise pttl_reply
-        raw = self._record_get(None if raw_reply is None else bytes(raw_reply))
-        if raw is None:
+        if raw_reply is None:
+            self._misses += 1
             return None
         pttl_ms = int(pttl_reply)
         if pttl_ms == -2:
+            self._misses += 1
             return None
-        return raw, self._remaining_pttl(pttl_ms)
+        self._hits += 1
+        return bytes(raw_reply), self._remaining_pttl(pttl_ms)
+
+    def _decode_incr_existing_reply(self, reply: Any) -> tuple[int, float | None] | None:
+        if reply is None or reply is False:
+            return None
+        new_val = int(reply[0])
+        pttl_ms = int(reply[1])
+        if pttl_ms == -2:
+            return new_val, 0.0
+        return new_val, self._remaining_pttl(pttl_ms)
 
     def _decode_pipeline_gets(self, unique_keys: "Sequence[str]", replies: "Sequence[Any]") -> dict[str, bytes]:
         result: dict[str, bytes] = {}
@@ -592,16 +642,7 @@ class _SyncRespBackend(_BaseRespBackend):
 
     def get_with_ttl(self, key: str) -> tuple[bytes, float | None] | None:
         dkey = self._driver_key(key)
-        pipeline = getattr(self._driver, "execute_pipeline", None)
-        if pipeline is not None:
-            return self._decode_pipeline_get_with_ttl(pipeline([("GET", dkey), ("PTTL", dkey)]))
-        raw = self._record_get(self._driver.get(dkey))
-        if raw is None:
-            return None
-        pttl_ms = self._driver.pttl(dkey)
-        if pttl_ms == -2:
-            return None
-        return raw, self._remaining_pttl(pttl_ms)
+        return self._decode_pipeline_get_with_ttl(self._driver.execute_pipeline([("GET", dkey), ("PTTL", dkey)]))
 
     def set(self, key: str, value: bytes, effective_ttl: float | None) -> None:
         dkey = self._driver_key(key)
@@ -655,6 +696,15 @@ class _SyncRespBackend(_BaseRespBackend):
         except Exception as exc:
             self._raise_if_int_error(key, exc)
             raise
+
+    def incr_existing(self, key: str, delta: int) -> tuple[int, float | None] | None:
+        dkey = self._driver_key(key)
+        try:
+            reply = self._driver.eval_script(_keys._INCR_EXISTING_SCRIPT, (dkey,), (str(delta),))
+        except Exception as exc:
+            self._raise_if_int_error(key, exc)
+            raise
+        return self._decode_incr_existing_reply(reply)
 
     def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
         unique_keys = list(dict.fromkeys(keys))
@@ -739,19 +789,7 @@ class _AsyncRespBackend(_BaseRespBackend):
 
     async def get_with_ttl(self, key: str) -> tuple[bytes, float | None] | None:
         dkey = self._driver_key(key)
-        pipeline = getattr(self._driver, "execute_pipeline", None)
-        if pipeline is not None:
-            return self._decode_pipeline_get_with_ttl(await pipeline([("GET", dkey), ("PTTL", dkey)]))
-        raw = self._record_get(await self._driver.get(dkey))
-        if raw is None:
-            return None
-        pttl = getattr(self._driver, "pttl", None)
-        if pttl is None:
-            return raw, None
-        remaining = await pttl(dkey)
-        if remaining == -2:
-            return None
-        return raw, self._remaining_pttl(remaining)
+        return self._decode_pipeline_get_with_ttl(await self._driver.execute_pipeline([("GET", dkey), ("PTTL", dkey)]))
 
     async def set(self, key: str, value: bytes, effective_ttl: float | None) -> None:
         dkey = self._driver_key(key)
@@ -811,20 +849,21 @@ class _AsyncRespBackend(_BaseRespBackend):
             self._raise_if_int_error(key, exc)
             raise
 
+    async def incr_existing(self, key: str, delta: int) -> tuple[int, float | None] | None:
+        dkey = self._driver_key(key)
+        try:
+            reply = await self._driver.eval_script(_keys._INCR_EXISTING_SCRIPT, (dkey,), (str(delta),))
+        except Exception as exc:
+            self._raise_if_int_error(key, exc)
+            raise
+        return self._decode_incr_existing_reply(reply)
+
     async def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
         unique_keys = list(dict.fromkeys(keys))
         if not unique_keys:
             return {}
-        pipeline = getattr(self._driver, "execute_pipeline", None)
-        if pipeline is not None:
-            replies = await pipeline([("GET", self._driver_key(key)) for key in unique_keys])
-            return self._decode_pipeline_gets(unique_keys, replies)
-        result: dict[str, bytes] = {}
-        for key in unique_keys:
-            val = await self.get(key)
-            if val is not None:
-                result[key] = val
-        return result
+        replies = await self._driver.execute_pipeline([("GET", self._driver_key(key)) for key in unique_keys])
+        return self._decode_pipeline_gets(unique_keys, replies)
 
     async def delete_many(self, unique_keys: "Sequence[str]") -> int:
         return int(await self._driver.unlink(*(self._driver_key(key) for key in unique_keys)))
@@ -973,15 +1012,34 @@ class _BaseObjectBackend:
     def _decode_capped_head_entry(self, found: tuple[float | None, bytes] | None) -> tuple[int, int] | None:
         return None if found is None else _keys._decode_capped_head(found[1])
 
-    def _prepare_incr_update(self, key: str, delta: int, raw: bytes) -> tuple[bytes | None, int, float | None]:
+    def _prepare_incr_update(
+        self, key: str, delta: int, raw: bytes, *, create: bool
+    ) -> tuple[bytes | None, int, float | None] | None:
         deadline, payload = _keys._decode_envelope(raw)
         if not self._check_deadline_live(deadline):
+            if not create:
+                return None
             if self._default_ttl is not None and self._default_ttl <= 0:
                 return None, delta, None
             new_deadline = self._deadline_for_ttl(self._default_ttl)
             return _keys._encode_envelope(str(delta).encode("utf-8"), new_deadline), delta, self._default_ttl
         new_val = _keys._parse_int_bytes(payload, key) + delta
-        return _keys._encode_envelope(str(new_val).encode("utf-8"), deadline), new_val, self._remaining_ttl(deadline)
+        remaining = self._remaining_ttl(deadline)
+        if not create and delta == 0:
+            return None, new_val, remaining
+        return _keys._encode_envelope(str(new_val).encode("utf-8"), deadline), new_val, remaining
+
+    @staticmethod
+    def _meta_snapshot(meta: Any) -> tuple[Any, ...]:
+        return (meta.etag, meta.version, meta.last_modified, meta.size, meta.sha256, meta.md5)
+
+    @staticmethod
+    def _meta_matches_payload(meta: Any, raw: bytes) -> bool:
+        if meta.size != len(raw):
+            return False
+        if meta.sha256 is not None and hashlib.sha256(raw).hexdigest() != meta.sha256:
+            return False
+        return meta.md5 is None or hashlib.md5(raw, usedforsecurity=False).hexdigest() == meta.md5
 
 
 class _SyncObjectBackend(_BaseObjectBackend):
@@ -1028,39 +1086,12 @@ class _SyncObjectBackend(_BaseObjectBackend):
         return True
 
     def incr(self, key: str, delta: int) -> tuple[int, float | None]:
-        store_key = self._object_key(key)
-        last_exc: Exception | None = None
-        for _ in range(_OBJECT_INCR_MAX_RETRIES):
-            try:
-                etag = self._store.head(store_key).etag
-                raw = self._store.get(store_key)
-            except FileNotFoundError:
-                if self._default_ttl is not None and self._default_ttl <= 0:
-                    return delta, None
-                envelope = _keys._encode_envelope(str(delta).encode("utf-8"), self._deadline_for_ttl(self._default_ttl))
-                try:
-                    self._store.put(store_key, envelope, if_not_exists=True)
-                except (FileExistsError, PreconditionError) as exc:
-                    last_exc = exc
-                    continue
-                return delta, self._default_ttl
-            envelope_opt, new_val, remaining_ttl = self._prepare_incr_update(key, delta, raw)
-            if envelope_opt is None:
-                return new_val, remaining_ttl
-            try:
-                if etag is not None:
-                    self._store.put(store_key, envelope_opt, if_match=etag)
-                else:
-                    self._store.put(store_key, envelope_opt)
-            except (PreconditionError, FileNotFoundError, FileExistsError) as exc:
-                last_exc = exc
-                continue
-            return new_val, remaining_ttl
-        if last_exc is not None:
-            raise last_exc
-        raise PreconditionError(
-            f"Failed to increment object cache key {key!r} after {_OBJECT_INCR_MAX_RETRIES} retries"
-        )
+        result = self._incr_impl(key, delta, create=True)
+        assert result is not None
+        return result
+
+    def incr_existing(self, key: str, delta: int) -> tuple[int, float | None] | None:
+        return self._incr_impl(key, delta, create=False)
 
     def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
         return {key: val for key in keys if (val := self.get(key)) is not None}
@@ -1132,13 +1163,58 @@ class _SyncObjectBackend(_BaseObjectBackend):
     def close(self) -> None:
         self._store.close()
 
+    def _incr_impl(self, key: str, delta: int, *, create: bool) -> tuple[int, float | None] | None:
+        store_key = self._object_key(key)
+        last_exc: Exception | None = None
+        for _ in range(_OBJECT_INCR_MAX_RETRIES):
+            try:
+                meta = self._store.head(store_key)
+                raw = self._store.get(store_key)
+                after = self._store.head(store_key)
+            except FileNotFoundError:
+                if not create:
+                    return None
+                if self._default_ttl is not None and self._default_ttl <= 0:
+                    return delta, None
+                envelope = _keys._encode_envelope(str(delta).encode("utf-8"), self._deadline_for_ttl(self._default_ttl))
+                try:
+                    self._store.put(store_key, envelope, if_not_exists=True)
+                except (FileExistsError, PreconditionError) as exc:
+                    last_exc = exc
+                    continue
+                return delta, self._default_ttl
+            if not self._meta_matches_payload(meta, raw) or self._meta_snapshot(after) != self._meta_snapshot(meta):
+                continue
+            prepared = self._prepare_incr_update(key, delta, raw, create=create)
+            if prepared is None:
+                return None
+            envelope_opt, new_val, remaining_ttl = prepared
+            if envelope_opt is None:
+                return new_val, remaining_ttl
+            if meta.etag is None:
+                raise PreconditionError(f"Object store did not return an ETag for cache key {key!r}")
+            try:
+                self._store.put(store_key, envelope_opt, if_match=meta.etag)
+            except FileNotFoundError as exc:
+                if not create:
+                    return None
+                last_exc = exc
+                continue
+            except (PreconditionError, FileExistsError) as exc:
+                last_exc = exc
+                continue
+            return new_val, remaining_ttl
+        if last_exc is not None:
+            raise last_exc
+        raise PreconditionError(
+            f"Failed to increment object cache key {key!r} after {_OBJECT_INCR_MAX_RETRIES} retries"
+        )
+
     def _is_live_header(self, key: str) -> bool:
         store_key = self._object_key(key)
-        get_range = getattr(self._store, "get_range", None)
         try:
-            if get_range is not None:
-                deadline = _decode_envelope_deadline(get_range(store_key, 0, _ENVELOPE_HEADER_BYTES))
-            else:
+            decoded, deadline = _decode_envelope_deadline(self._store.get_range(store_key, 0, _ENVELOPE_HEADER_BYTES))
+            if not decoded:
                 deadline, _ = _keys._decode_envelope(self._store.get(store_key))
         except FileNotFoundError:
             return False
@@ -1246,39 +1322,12 @@ class _AsyncObjectBackend(_BaseObjectBackend):
         return True
 
     async def incr(self, key: str, delta: int) -> tuple[int, float | None]:
-        store_key = self._object_key(key)
-        last_exc: Exception | None = None
-        for _ in range(_OBJECT_INCR_MAX_RETRIES):
-            try:
-                etag = (await self._store.head(store_key)).etag
-                raw = await self._store.get(store_key)
-            except FileNotFoundError:
-                if self._default_ttl is not None and self._default_ttl <= 0:
-                    return delta, None
-                envelope = _keys._encode_envelope(str(delta).encode("utf-8"), self._deadline_for_ttl(self._default_ttl))
-                try:
-                    await self._store.put(store_key, envelope, if_not_exists=True)
-                except (FileExistsError, PreconditionError) as exc:
-                    last_exc = exc
-                    continue
-                return delta, self._default_ttl
-            envelope_opt, new_val, remaining_ttl = self._prepare_incr_update(key, delta, raw)
-            if envelope_opt is None:
-                return new_val, remaining_ttl
-            try:
-                if etag is not None:
-                    await self._store.put(store_key, envelope_opt, if_match=etag)
-                else:
-                    await self._store.put(store_key, envelope_opt)
-            except (PreconditionError, FileNotFoundError, FileExistsError) as exc:
-                last_exc = exc
-                continue
-            return new_val, remaining_ttl
-        if last_exc is not None:
-            raise last_exc
-        raise PreconditionError(
-            f"Failed to increment object cache key {key!r} after {_OBJECT_INCR_MAX_RETRIES} retries"
-        )
+        result = await self._incr_impl(key, delta, create=True)
+        assert result is not None
+        return result
+
+    async def incr_existing(self, key: str, delta: int) -> tuple[int, float | None] | None:
+        return await self._incr_impl(key, delta, create=False)
 
     async def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
         result: dict[str, bytes] = {}
@@ -1363,13 +1412,60 @@ class _AsyncObjectBackend(_BaseObjectBackend):
     async def aclose(self) -> None:
         self._store.close()
 
+    async def _incr_impl(self, key: str, delta: int, *, create: bool) -> tuple[int, float | None] | None:
+        store_key = self._object_key(key)
+        last_exc: Exception | None = None
+        for _ in range(_OBJECT_INCR_MAX_RETRIES):
+            try:
+                meta = await self._store.head(store_key)
+                raw = await self._store.get(store_key)
+                after = await self._store.head(store_key)
+            except FileNotFoundError:
+                if not create:
+                    return None
+                if self._default_ttl is not None and self._default_ttl <= 0:
+                    return delta, None
+                envelope = _keys._encode_envelope(str(delta).encode("utf-8"), self._deadline_for_ttl(self._default_ttl))
+                try:
+                    await self._store.put(store_key, envelope, if_not_exists=True)
+                except (FileExistsError, PreconditionError) as exc:
+                    last_exc = exc
+                    continue
+                return delta, self._default_ttl
+            if not self._meta_matches_payload(meta, raw) or self._meta_snapshot(after) != self._meta_snapshot(meta):
+                continue
+            prepared = self._prepare_incr_update(key, delta, raw, create=create)
+            if prepared is None:
+                return None
+            envelope_opt, new_val, remaining_ttl = prepared
+            if envelope_opt is None:
+                return new_val, remaining_ttl
+            if meta.etag is None:
+                raise PreconditionError(f"Object store did not return an ETag for cache key {key!r}")
+            try:
+                await self._store.put(store_key, envelope_opt, if_match=meta.etag)
+            except FileNotFoundError as exc:
+                if not create:
+                    return None
+                last_exc = exc
+                continue
+            except (PreconditionError, FileExistsError) as exc:
+                last_exc = exc
+                continue
+            return new_val, remaining_ttl
+        if last_exc is not None:
+            raise last_exc
+        raise PreconditionError(
+            f"Failed to increment object cache key {key!r} after {_OBJECT_INCR_MAX_RETRIES} retries"
+        )
+
     async def _is_live_header(self, key: str) -> bool:
         store_key = self._object_key(key)
-        get_range = getattr(self._store, "get_range", None)
         try:
-            if get_range is not None:
-                deadline = _decode_envelope_deadline(await get_range(store_key, 0, _ENVELOPE_HEADER_BYTES))
-            else:
+            decoded, deadline = _decode_envelope_deadline(
+                await self._store.get_range(store_key, 0, _ENVELOPE_HEADER_BYTES)
+            )
+            if not decoded:
                 deadline, _ = _keys._decode_envelope(await self._store.get(store_key))
         except FileNotFoundError:
             return False

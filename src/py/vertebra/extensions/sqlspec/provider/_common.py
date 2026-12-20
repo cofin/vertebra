@@ -334,9 +334,32 @@ class _BaseSQLSpecProvider[UpstreamT]:
         if not cursor.used_shm:
             if rows is not None:
                 resolved_cols = list(columns) if columns else list(cursor.columns)
-                inline_rows = rows
-            else:
-                inline_rows, resolved_cols = self._cursor_positional_rows(cursor, columns)
+                return self._ok_response(
+                    request,
+                    in_tx=in_tx,
+                    rows=rows,
+                    columns=resolved_cols,
+                    rowcount=len(rows) if row_count is None else row_count,
+                    is_arrow_shm=False,
+                    json_positions=json_positions,
+                )
+            with cursor.buffer_view() as view:
+                ipc_bytes = bytes(view) if view else b""
+            if ipc_bytes:
+                resolved_cols = list(columns) if columns else list(cursor.columns)
+                cursor_rows = int(cursor.row_count)
+                cursor.release()
+                return self._ok_response(
+                    request,
+                    in_tx=in_tx,
+                    columns=resolved_cols,
+                    rowcount=cursor_rows if row_count is None else row_count,
+                    is_arrow_shm=False,
+                    arrow_byte_len=len(ipc_bytes),
+                    arrow_ipc=ipc_bytes,
+                    json_positions=json_positions,
+                )
+            inline_rows, resolved_cols = self._cursor_positional_rows(cursor, columns)
             return self._ok_response(
                 request,
                 in_tx=in_tx,

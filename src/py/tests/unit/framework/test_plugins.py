@@ -3,7 +3,9 @@
 import inspect
 import subprocess
 import sys
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Annotated, Any, cast
 
@@ -41,6 +43,7 @@ from vertebra.framework.plugins import (
     OpenAPISchemaPlugin,
     PluginRegistry,
     ReceiveRoutePlugin,
+    RouteLabels,
     SerializationPlugin,
 )
 from vertebra.framework.queues import QueueConfig, QueuePlugin, QueueService
@@ -1018,11 +1021,6 @@ def test_autowire_plugin_empty_domain_packages(state_key: str) -> None:
 
 def test_route_labels_thread_safe_concurrent_bind_and_label_for() -> None:
     """RouteLabels handles concurrent bind and label_for calls safely across threads."""
-    import threading
-    from concurrent.futures import ThreadPoolExecutor
-
-    from vertebra.framework.plugins import RouteLabels
-
     labels = RouteLabels()
     apps = [Vertebra() for _ in range(4)]
     for idx, app in enumerate(apps):

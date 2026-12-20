@@ -949,7 +949,7 @@ def _render_web_server_ts(config: AIStudioExportConfig, inspected: _InspectedApp
     app_name_json = format_json(config.app_name)
     mcp_path_json = format_json(inspected.mcp_path)
     acp_path_json = format_json(inspected.acp_path)
-    return f"""import {{ existsSync, readFileSync }} from "node:fs";
+    return f"""import {{ existsSync, readFileSync, realpathSync, statSync }} from "node:fs";
 import {{
   type ClientRequest,
   createServer,
@@ -960,7 +960,7 @@ import {{
 }} from "node:http";
 import {{ request as httpsRequest }} from "node:https";
 import type {{ AddressInfo, Socket }} from "node:net";
-import {{ extname, isAbsolute, join, relative, resolve }} from "node:path";
+import {{ extname, isAbsolute, join, relative, resolve, sep }} from "node:path";
 import {{ type Duplex, Readable }} from "node:stream";
 import type {{ ReadableStream as NodeReadableStream }} from "node:stream/web";
 
@@ -1285,16 +1285,54 @@ function serveStatic(reqPath: string, res: ServerResponse): void {{
     res.end("Bad Request");
     return;
   }}
+  if (decodedPath.includes("\\0")) {{
+    res.writeHead(400, {{ "Content-Type": "text/plain" }});
+    res.end("Bad Request");
+    return;
+  }}
   const safePath = decodedPath === "/" ? "/index.html" : decodedPath;
   const candidate = resolve(DIST_DIR, safePath.replace(/^\\/+/, ""));
   const rel = relative(DIST_DIR, candidate);
-  if (rel.startsWith("..") || isAbsolute(rel)) {{
+  if (rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel)) {{
     res.writeHead(403, {{ "Content-Type": "text/plain" }});
     res.end("Forbidden");
     return;
   }}
-  const target = existsSync(candidate) ? candidate : join(DIST_DIR, "index.html");
-  if (!existsSync(target)) {{
+  let realDistDir: string;
+  try {{
+    realDistDir = realpathSync(DIST_DIR);
+  }} catch {{
+    res.writeHead(404, {{ "Content-Type": "text/plain" }});
+    res.end("Build output not found. Run npm run build.");
+    return;
+  }}
+  const indexPath = join(DIST_DIR, "index.html");
+  const candidates = existsSync(candidate) ? [candidate, indexPath] : [indexPath];
+  let target: string | null = null;
+  for (const entry of candidates) {{
+    if (!existsSync(entry)) {{
+      continue;
+    }}
+    let realEntry: string;
+    let isFile: boolean;
+    try {{
+      realEntry = realpathSync(entry);
+      isFile = statSync(realEntry).isFile();
+    }} catch {{
+      continue;
+    }}
+    const realRel = relative(realDistDir, realEntry);
+    if (realRel === ".." || realRel.startsWith(".." + sep) || isAbsolute(realRel)) {{
+      res.writeHead(403, {{ "Content-Type": "text/plain" }});
+      res.end("Forbidden");
+      return;
+    }}
+    if (isFile) {{
+      target = realEntry;
+      break;
+    }}
+  }}
+  if (target === null) {{
     res.writeHead(404, {{ "Content-Type": "text/plain" }});
     res.end("Build output not found. Run npm run build.");
     return;

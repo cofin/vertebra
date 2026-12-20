@@ -367,11 +367,15 @@ def _resolve_handler_context(
 
 
 def _iter_session_teardown_checkers(app_state: Mapping[str, Any]) -> list[Callable[..., Any]]:
-    """Collect callable ``route_requires_session_teardown`` hooks registered in ``app_state``."""
+    """Collect callable ``route_requires_session_teardown`` hooks registered in ``app_state``.
+
+    Uses ``inspect.getattr_static`` when scanning arbitrary ``app_state`` values so lazy
+    proxies and mock objects with dynamic ``__getattr__`` are not triggered.
+    """
     checkers: list[Callable[..., Any]] = []
     seen: set[int] = set()
     for value in app_state.values():
-        if value is None:
+        if value is None or inspect.getattr_static(value, "route_requires_session_teardown", None) is None:
             continue
         requires = getattr(value, "route_requires_session_teardown", None)
         if callable(requires):
@@ -382,6 +386,8 @@ def _iter_session_teardown_checkers(app_state: Mapping[str, Any]) -> list[Callab
     registered = app_state.get("session_teardown_plugins")
     if isinstance(registered, Sequence) and not isinstance(registered, (str, bytes, bytearray)):
         for plugin in registered:
+            if plugin is None or inspect.getattr_static(plugin, "route_requires_session_teardown", None) is None:
+                continue
             requires = getattr(plugin, "route_requires_session_teardown", None)
             if callable(requires):
                 obj_id = id(plugin)

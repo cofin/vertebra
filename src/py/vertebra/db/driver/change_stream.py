@@ -92,8 +92,12 @@ def _compute_backoff_delay(attempt: int, initial_seconds: float, max_seconds: fl
     """Compute bounded exponential reconnect backoff delay for 1-based ``attempt``."""
     if initial_seconds <= 0.0:
         return 0.0
-    exponent = max(0, attempt - 1)
-    return float(min(max_seconds, initial_seconds * (2**exponent)))
+    exponent = min(max(0, attempt - 1), 2098)
+    try:
+        delay = math.ldexp(initial_seconds, exponent)
+    except OverflowError:
+        return float(max_seconds)
+    return float(min(max_seconds, delay))
 
 
 def _sync_feed_cursor(feed: ChangeFeed, next_event_id: int) -> None:
@@ -239,12 +243,6 @@ class _SyncMemoryCASCheckpointStore[KeyT, CheckpointT: _CASCheckpointLike](
         super().__init__()
         self._lock = threading.Lock()
 
-    def _load(self, key: KeyT) -> CheckpointT | None:
-        """Return the persisted checkpoint for ``key`` if present."""
-        with self._lock:
-            stored = self._checkpoints.get(key)
-            return self._clone(stored) if stored is not None else None
-
     def save(
         self,
         checkpoint: CheckpointT,
@@ -255,29 +253,24 @@ class _SyncMemoryCASCheckpointStore[KeyT, CheckpointT: _CASCheckpointLike](
         with self._lock:
             return self._save_unlocked(checkpoint, expected)
 
+    def _load(self, key: KeyT) -> CheckpointT | None:
+        """Return the persisted checkpoint for ``key`` if present."""
+        with self._lock:
+            stored = self._checkpoints.get(key)
+            return self._clone(stored) if stored is not None else None
+
 
 class _AsyncMemoryCASCheckpointStore[KeyT, CheckpointT: _CASCheckpointLike](
     _MemoryCASCheckpointStoreBase[KeyT, CheckpointT]
 ):
-    """Asyncio-locked in-memory optimistic CAS checkpoint store."""
+    """Thread-safe asynchronous in-memory optimistic CAS checkpoint store."""
 
     __slots__ = ("_lock",)
 
     def __init__(self) -> None:
-        """Initialize an empty asyncio-locked in-memory checkpoint table."""
+        """Initialize an empty thread-safe in-memory checkpoint table."""
         super().__init__()
-        self._lock: asyncio.Lock | None = None
-
-    def _get_lock(self) -> asyncio.Lock:
-        if self._lock is None:
-            self._lock = asyncio.Lock()
-        return self._lock
-
-    async def _load(self, key: KeyT) -> CheckpointT | None:
-        """Return the persisted checkpoint for ``key`` if present."""
-        async with self._get_lock():
-            stored = self._checkpoints.get(key)
-            return self._clone(stored) if stored is not None else None
+        self._lock = threading.Lock()
 
     async def save(
         self,
@@ -286,8 +279,14 @@ class _AsyncMemoryCASCheckpointStore[KeyT, CheckpointT: _CASCheckpointLike](
         expected: CheckpointT | None = None,
     ) -> CheckpointT:
         """Persist ``checkpoint`` using strict expected-version and monotonicity checks."""
-        async with self._get_lock():
+        with self._lock:
             return self._save_unlocked(checkpoint, expected)
+
+    async def _load(self, key: KeyT) -> CheckpointT | None:
+        """Return the persisted checkpoint for ``key`` if present."""
+        with self._lock:
+            stored = self._checkpoints.get(key)
+            return self._clone(stored) if stored is not None else None
 
 
 class _BaseChangeStreamSource[DriverT]:
@@ -390,12 +389,6 @@ class _SyncPollingChangeStreamSource[DriverT, ConfigT: _PollIntervalConfig, Chec
         self._op_lock = threading.Lock()
         self._stop_event = threading.Event()
 
-    def _poll_batch(self) -> tuple[list[ChangeEvent], CommitTokenT | None]:
-        raise NotImplementedError
-
-    def _commit_batch(self, token: CommitTokenT) -> None:
-        raise NotImplementedError
-
     def poll_once(self) -> list[ChangeEvent]:
         """Poll once synchronously, publish events, and advance the checkpoint."""
         events, commit_token = self._poll_batch()
@@ -438,6 +431,12 @@ class _SyncPollingChangeStreamSource[DriverT, ConfigT: _PollIntervalConfig, Chec
         """Close the change stream source on context exit."""
         self.close()
 
+    def _poll_batch(self) -> tuple[list[ChangeEvent], CommitTokenT | None]:
+        raise NotImplementedError
+
+    def _commit_batch(self, token: CommitTokenT) -> None:
+        raise NotImplementedError
+
 
 class _AsyncPollingChangeStreamSource[DriverT, ConfigT: _PollIntervalConfig, CheckpointT, StoreT, CommitTokenT](
     _BasePollingChangeStreamSource[DriverT, ConfigT, CheckpointT, StoreT],
@@ -461,12 +460,6 @@ class _AsyncPollingChangeStreamSource[DriverT, ConfigT: _PollIntervalConfig, Che
         super().__init__(driver, config, checkpoint_store, feed)
         self._op_lock = asyncio.Lock()
         self._stop_event: asyncio.Event | None = None
-
-    async def _poll_batch(self) -> tuple[list[ChangeEvent], CommitTokenT | None]:
-        raise NotImplementedError
-
-    def _commit_batch(self, token: CommitTokenT) -> None:
-        raise NotImplementedError
 
     async def poll_once(self) -> list[ChangeEvent]:
         """Poll once asynchronously, publish events, and advance the checkpoint."""
@@ -514,6 +507,12 @@ class _AsyncPollingChangeStreamSource[DriverT, ConfigT: _PollIntervalConfig, Che
     ) -> None:
         """Close the change stream source on asynchronous context exit."""
         await self.aclose()
+
+    async def _poll_batch(self) -> tuple[list[ChangeEvent], CommitTokenT | None]:
+        raise NotImplementedError
+
+    def _commit_batch(self, token: CommitTokenT) -> None:
+        raise NotImplementedError
 
     def _get_stop_event(self) -> asyncio.Event:
         if self._stop_event is None:

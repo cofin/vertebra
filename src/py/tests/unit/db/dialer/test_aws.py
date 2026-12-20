@@ -1,6 +1,7 @@
 """Unit tests for AWS RDS, Aurora DSQL, and cross-cloud TLS dialers."""
 
 import contextlib
+import inspect
 import shlex
 import socket
 import ssl
@@ -15,6 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 import vertebra.db.cloud as dialer_pkg
+import vertebra.db.cloud.aws as aws_mod
 from vertebra._vertebra import (
     AWSAuroraDSQLDialer,
     AWSRDSDialer,
@@ -975,9 +977,7 @@ async def test_aws_dialers_credential_process_opt_in_and_sso_endpoint_forwarding
 
 
 def test_aws_sigv4_caches_resolved_credentials_until_expiry_or_invalidate(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Repeated token mints reuse cached AWS credentials until expiry margin or invalidate()."""
-    import vertebra.db.cloud.aws as aws_mod
-
+    """Repeated token mints reuse cached AWS credentials until force_refresh, expiry margin, or invalidate()."""
     now = [1_000.0]
     resolve_calls = 0
 
@@ -1013,33 +1013,68 @@ def test_aws_sigv4_caches_resolved_credentials_until_expiry_or_invalidate(monkey
     assert parse_qs(urlsplit(f"https://{tok2}").query)["X-Amz-Security-Token"] == ["session-1"]
 
     tok3 = provider.resolve_sync(force_refresh=True)
-    assert resolve_calls == 1
-    assert parse_qs(urlsplit(f"https://{tok3}").query)["X-Amz-Security-Token"] == ["session-1"]
+    assert resolve_calls == 2
+    assert parse_qs(urlsplit(f"https://{tok3}").query)["X-Amz-Security-Token"] == ["session-2"]
 
     provider.invalidate()
     tok4 = provider.resolve_sync()
-    assert resolve_calls == 2
-    assert parse_qs(urlsplit(f"https://{tok4}").query)["X-Amz-Security-Token"] == ["session-2"]
+    assert resolve_calls == 3
+    assert parse_qs(urlsplit(f"https://{tok4}").query)["X-Amz-Security-Token"] == ["session-3"]
 
     now[0] = 5_400.0
     tok5 = provider.resolve_sync()
-    assert resolve_calls == 3
-    assert parse_qs(urlsplit(f"https://{tok5}").query)["X-Amz-Security-Token"] == ["session-3"]
+    assert resolve_calls == 4
+    assert parse_qs(urlsplit(f"https://{tok5}").query)["X-Amz-Security-Token"] == ["session-4"]
+
+
+def test_aws_sigv4_does_not_cache_credentials_without_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ambient AWS credentials with ``expires_at=None`` are re-resolved on every new token mint."""
+    now = [1_000.0]
+    resolve_calls = 0
+
+    def _fake_resolve(*_args: Any, **_kwargs: Any) -> aws_mod._ResolvedAWSCredentials:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return aws_mod._ResolvedAWSCredentials(
+            access_key_id=f"AKIAAMBIENT{resolve_calls:05d}",
+            secret_access_key="test-secret-placeholder",
+            session_token=f"ambient-{resolve_calls}",
+            expires_at=None,
+        )
+
+    monkeypatch.setattr(aws_mod, "_resolve_aws_credentials", _fake_resolve)
+
+    provider = AWSRDSIAMTokenProvider(
+        endpoint_host="orders.c9akciq32.us-east-1.rds.amazonaws.com",
+        region="us-east-1",
+        username="app_user",
+        token_ttl_seconds=900,
+        refresh_margin_seconds=60.0,
+        clock=lambda: now[0],
+    )
+
+    tok1 = provider.resolve_sync()
+    assert resolve_calls == 1
+    assert parse_qs(urlsplit(f"https://{tok1}").query)["X-Amz-Security-Token"] == ["ambient-1"]
+
+    now[0] = 1_850.0
+    tok2 = provider.resolve_sync()
+    assert tok2 != tok1
+    assert resolve_calls == 2
+    assert parse_qs(urlsplit(f"https://{tok2}").query)["X-Amz-Security-Token"] == ["ambient-2"]
 
 
 def test_aws_custom_signer_caches_inspect_signature_plan(monkeypatch: pytest.MonkeyPatch) -> None:
     """Custom AWS signer signature is inspected once at provider initialization, not per token mint."""
-    import inspect as inspect_mod
-
     sig_calls = 0
-    real_signature = inspect_mod.signature
+    real_signature = inspect.signature
 
     def _counting_signature(obj: Any, *args: Any, **kwargs: Any) -> Any:
         nonlocal sig_calls
         sig_calls += 1
         return real_signature(obj, *args, **kwargs)
 
-    monkeypatch.setattr(inspect_mod, "signature", _counting_signature)
+    monkeypatch.setattr(inspect, "signature", _counting_signature)
 
     mint_count = 0
 

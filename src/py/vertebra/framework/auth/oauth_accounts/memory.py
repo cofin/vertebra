@@ -64,7 +64,7 @@ class MemoryOAuthAccountStore:
         self._method_counts: dict[str, int] = counts
         self._account_ids: set[str] = set(counts)
         self._identity_index: dict[tuple[str, str, str], str] = {}
-        self._by_account_provider_subject: dict[tuple[str, str, str], str] = {}
+        self._by_account_provider_subject: dict[tuple[str, str, str], dict[str, str]] = {}
         self._by_account: dict[str, dict[str, None]] = {}
         self._links: dict[str, LinkedProviderAccount] = {}
         self._vault: dict[str, StoredProviderTokens] = {}
@@ -224,7 +224,12 @@ class MemoryOAuthAccountStore:
             self._vault.pop(linked.provider_account_id, None)
             del self._links[linked.provider_account_id]
             del self._identity_index[(linked.provider, linked.issuer, linked.subject)]
-            self._by_account_provider_subject.pop((linked.account_id, linked.provider, linked.subject), None)
+            aps_key = (linked.account_id, linked.provider, linked.subject)
+            by_issuer = self._by_account_provider_subject.get(aps_key)
+            if by_issuer is not None:
+                by_issuer.pop(linked.issuer, None)
+                if not by_issuer:
+                    del self._by_account_provider_subject[aps_key]
             account_links = self._by_account.get(account_id)
             if account_links is not None:
                 account_links.pop(linked.provider_account_id, None)
@@ -382,8 +387,10 @@ class MemoryOAuthAccountStore:
         provider: str,
         provider_subject: str,
     ) -> LinkedProviderAccount | None:
-        provider_account_id = self._by_account_provider_subject.get((account_id, provider, provider_subject))
-        return self._links.get(provider_account_id) if provider_account_id is not None else None
+        by_issuer = self._by_account_provider_subject.get((account_id, provider, provider_subject))
+        if not by_issuer:
+            return None
+        return self._links.get(next(iter(by_issuer.values())))
 
     def _create_link_locked(
         self,
@@ -410,7 +417,9 @@ class MemoryOAuthAccountStore:
             display_name=identity.display_name,
         )
         self._identity_index[(provider, identity.issuer, identity.subject)] = provider_account_id
-        self._by_account_provider_subject[(account_id, provider, identity.subject)] = provider_account_id
+        self._by_account_provider_subject.setdefault((account_id, provider, identity.subject), {})[identity.issuer] = (
+            provider_account_id
+        )
         self._by_account.setdefault(account_id, {})[provider_account_id] = None
         self._account_ids.add(account_id)
         self._links[provider_account_id] = linked

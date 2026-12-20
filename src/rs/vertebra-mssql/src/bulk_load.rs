@@ -450,9 +450,8 @@ mod tests {
     use std::sync::Arc;
 
     use arrow_array::{Int64Array, StringArray};
+    use arrow_ipc::writer::StreamWriter;
     use arrow_schema::{Field, Schema};
-
-    use crate::arrow_export::encode_batch_to_ipc_stream;
 
     use super::*;
 
@@ -470,7 +469,12 @@ mod tests {
             ],
         )
         .unwrap();
-        let ipc = encode_batch_to_ipc_stream(&batch).unwrap();
+        let mut ipc = Vec::with_capacity(4096);
+        {
+            let mut writer = StreamWriter::try_new(&mut ipc, batch.schema_ref()).unwrap();
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+        }
         let decoded = decode_arrow_ipc_batches(&ipc).unwrap();
         assert_eq!(decoded.len(), 1);
         let token_rows = record_batch_to_token_rows(&decoded[0]).unwrap();

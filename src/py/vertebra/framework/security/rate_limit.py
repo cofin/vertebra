@@ -675,12 +675,6 @@ class SQLSpecRateLimitStore:
             await _commit_driver_async(driver)
         return _extract_row_count(result)
 
-    def _upsert_sql(self) -> str:
-        return self._upsert_sql_cached
-
-    def _purge_sql(self) -> str:
-        return self._purge_sql_cached
-
     async def _hit_async(self, bucket_key: str, cost: int, expires_at: float, now: float) -> int:
         async with self._config.provide_session() as driver:
             count = await driver.select_value(self._upsert_sql_cached, bucket_key, cost, expires_at, now, now)

@@ -36,14 +36,18 @@ pub use vertebra_core::ipc::{
 use vertebra_core::ipc::{MAX_PUBSUB_MESSAGE_BYTES, PUBSUB_STREAM_ID, decode_pubsub_message};
 
 const DRAIN_SLAB_DEFAULT_CAPACITY: usize = 64 * 1024;
+const EMPTY_SLEEP_RETRY_YIELD_THRESHOLD: u32 = 4;
 
 #[inline]
 fn copy_into_slab(slab: &mut BytesMut, src: &[u8]) -> Bytes {
     if src.is_empty() {
         return Bytes::new();
     }
+    if src.len() >= DRAIN_SLAB_DEFAULT_CAPACITY {
+        return Bytes::copy_from_slice(src);
+    }
     if slab.capacity() < src.len() {
-        slab.reserve(src.len().max(DRAIN_SLAB_DEFAULT_CAPACITY));
+        slab.reserve(DRAIN_SLAB_DEFAULT_CAPACITY);
     }
     slab.extend_from_slice(src);
     slab.split().freeze()
@@ -55,6 +59,13 @@ pub(super) struct DrainScratch {
     stream_frames: Vec<ResponseStreamFrame>,
     messages: Vec<Bytes>,
     slab: BytesMut,
+}
+
+#[cfg(test)]
+impl DrainScratch {
+    pub(super) fn completions_capacity(&self) -> usize {
+        self.completions.capacity()
+    }
 }
 
 impl Default for DrainScratch {
@@ -77,7 +88,7 @@ pub(super) struct PubSubAssembler {
 
 impl PubSubAssembler {
     /// Append one chunk and return the whole message when `flags` carries `FLAG_FINAL`.
-    fn push(&mut self, flags: u16, chunk: &[u8], slab: &mut BytesMut) -> Option<Bytes> {
+    fn push(&mut self, flags: u16, chunk: &[u8]) -> Option<Bytes> {
         let is_final = flags & FLAG_FINAL != 0;
         if self.skipping {
             self.skipping = !is_final;
@@ -95,7 +106,9 @@ impl PubSubAssembler {
             return None;
         }
         if is_final && self.buffer.is_empty() {
-            return Some(copy_into_slab(slab, chunk));
+            // Allocate an exact-sized buffer so long-lived SSE/pubsub replay entries
+            // do not pin the 64 KiB unary drain slab.
+            return Some(Bytes::copy_from_slice(chunk));
         }
         self.buffer.extend_from_slice(chunk);
         is_final.then(|| Bytes::from(std::mem::take(&mut self.buffer)))
@@ -743,6 +756,7 @@ async fn run_worker_reader_async(
     let mut streams = StreamPumpTable::default();
     let mut publications = PubSubAssembler::default();
     let mut scratch = DrainScratch::default();
+    let mut empty_sleep_retries = 0u32;
 
     loop {
         let mut drained_any = false;
@@ -760,6 +774,10 @@ async fn run_worker_reader_async(
         }
 
         if drained_any {
+            empty_sleep_retries = 0;
+            if shutdown.is_cancelled() {
+                break;
+            }
             tokio::task::yield_now().await;
             if drain_worker(
                 &worker,
@@ -771,13 +789,26 @@ async fn run_worker_reader_async(
             )
             .await
             {
+                if shutdown.is_cancelled() {
+                    break;
+                }
                 continue;
             }
         }
 
         if !worker.prepare_response_sleep() {
+            if shutdown.is_cancelled() {
+                break;
+            }
+            if !drained_any {
+                empty_sleep_retries = empty_sleep_retries.saturating_add(1);
+                if empty_sleep_retries >= EMPTY_SLEEP_RETRY_YIELD_THRESHOLD {
+                    tokio::task::yield_now().await;
+                }
+            }
             continue;
         }
+        empty_sleep_retries = 0;
 
         if let Some(signal) = ready.take() {
             signal.notify_one();
@@ -858,6 +889,7 @@ async fn run_worker_reader_windows(
     let mut streams = StreamPumpTable::default();
     let mut publications = PubSubAssembler::default();
     let mut scratch = DrainScratch::default();
+    let mut empty_sleep_retries = 0u32;
 
     loop {
         let mut drained_any = false;
@@ -875,6 +907,10 @@ async fn run_worker_reader_windows(
         }
 
         if drained_any {
+            empty_sleep_retries = 0;
+            if shutdown.is_cancelled() {
+                break;
+            }
             tokio::task::yield_now().await;
             if drain_worker(
                 &worker,
@@ -886,13 +922,26 @@ async fn run_worker_reader_windows(
             )
             .await
             {
+                if shutdown.is_cancelled() {
+                    break;
+                }
                 continue;
             }
         }
 
         if !worker.prepare_response_sleep() {
+            if shutdown.is_cancelled() {
+                break;
+            }
+            if !drained_any {
+                empty_sleep_retries = empty_sleep_retries.saturating_add(1);
+                if empty_sleep_retries >= EMPTY_SLEEP_RETRY_YIELD_THRESHOLD {
+                    tokio::task::yield_now().await;
+                }
+            }
             continue;
         }
+        empty_sleep_retries = 0;
 
         if let Some(signal) = ready.take() {
             signal.notify_one();
@@ -1007,22 +1056,23 @@ pub(super) async fn drain_worker(
     match worker.drain_frames_with(1024, |frame| {
         if frame.flags & FLAG_STREAMING != 0 && frame.correlation_id == PUBSUB_STREAM_ID {
             publication_chunks = true;
-            if let Some(message) = publications.push(frame.flags, frame.body, &mut scratch.slab) {
+            if let Some(message) = publications.push(frame.flags, frame.body) {
                 scratch.messages.push(message);
             }
             return;
         }
-        let headers = copy_into_slab(&mut scratch.slab, frame.headers_raw);
-        let body = copy_into_slab(&mut scratch.slab, frame.body);
         if frame.flags & FLAG_STREAMING != 0 {
+            // Copy streaming frames independently so a slow consumer cannot pin the unary slab.
             scratch.stream_frames.push(ResponseStreamFrame {
                 request_id: frame.correlation_id,
                 status: frame.status,
                 flags: frame.flags,
-                headers_raw: headers,
-                body,
+                headers_raw: Bytes::copy_from_slice(frame.headers_raw),
+                body: Bytes::copy_from_slice(frame.body),
             });
         } else {
+            let headers = copy_into_slab(&mut scratch.slab, frame.headers_raw);
+            let body = copy_into_slab(&mut scratch.slab, frame.body);
             scratch.completions.push((
                 frame.correlation_id,
                 PendingResponse::unary(frame.status, headers, body),
@@ -1039,10 +1089,11 @@ pub(super) async fn drain_worker(
     let had_stream_frames = !scratch.stream_frames.is_empty();
     let any_received = had_completions || publication_chunks || had_stream_frames;
     if scratch.completions.len() == 1 {
-        let (id, response) = scratch.completions.pop().unwrap();
-        dispatcher.complete(id, response);
+        if let Some((id, response)) = scratch.completions.pop() {
+            dispatcher.complete(id, response);
+        }
     } else if had_completions {
-        dispatcher.complete_many(std::mem::take(&mut scratch.completions));
+        dispatcher.complete_many(&mut scratch.completions);
     }
     if shutdown.is_cancelled() {
         scratch.stream_frames.clear();
@@ -1055,4 +1106,28 @@ pub(super) async fn drain_worker(
         }
     }
     any_received
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_into_slab_bypasses_large_payloads_without_growing_slab() {
+        let mut slab = BytesMut::with_capacity(DRAIN_SLAB_DEFAULT_CAPACITY);
+        let small = copy_into_slab(&mut slab, b"ok");
+        assert_eq!(small.as_ref(), b"ok");
+        let remaining = slab.capacity();
+        assert_eq!(remaining, DRAIN_SLAB_DEFAULT_CAPACITY - 2);
+
+        let large_src = vec![b'z'; DRAIN_SLAB_DEFAULT_CAPACITY];
+        let large = copy_into_slab(&mut slab, &large_src);
+        assert_eq!(large.len(), DRAIN_SLAB_DEFAULT_CAPACITY);
+        assert_eq!(slab.capacity(), remaining);
+        assert!(large.try_into_mut().is_ok());
+
+        let mut assembler = PubSubAssembler::default();
+        let msg = assembler.push(FLAG_FINAL, b"tiny").expect("final message");
+        assert_eq!(msg.try_into_mut().unwrap().capacity(), 4);
+    }
 }

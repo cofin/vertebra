@@ -50,10 +50,44 @@ struct MssqlBrokerPool {
     active_cancels: StdMutex<HashMap<u64, ActiveCancel>>,
 }
 
+struct PinnedMssqlCancel {
+    handle: StdMutex<Option<MssqlCancelHandle>>,
+}
+
+impl PinnedMssqlCancel {
+    fn new(handle: MssqlCancelHandle) -> Self {
+        Self {
+            handle: StdMutex::new(Some(handle)),
+        }
+    }
+
+    fn trigger(&self) {
+        let guard = self
+            .handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ref handle) = *guard {
+            handle.trigger_now();
+        }
+    }
+
+    fn invalidate_and_disarm(&self) {
+        let taken = self
+            .handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(handle) = taken {
+            handle.disarm();
+        }
+    }
+}
+
 struct PooledMssqlGuard {
     pool: Arc<MssqlBrokerPool>,
     session: Option<MssqlSession>,
     permit: Option<OwnedSemaphorePermit>,
+    pinned_cancel: Arc<PinnedMssqlCancel>,
 }
 
 impl PooledMssqlGuard {
@@ -68,10 +102,21 @@ impl PooledMssqlGuard {
     }
 
     async fn release(mut self) {
+        self.pinned_cancel.invalidate_and_disarm();
         let sess = self.session.take();
         let permit = self.permit.take();
         if let Some(sess) = sess {
             self.pool.release_session(sess).await;
+        }
+        drop(permit);
+    }
+
+    async fn discard(mut self) {
+        self.pinned_cancel.invalidate_and_disarm();
+        let sess = self.session.take();
+        let permit = self.permit.take();
+        if let Some(sess) = sess {
+            let _ = sess.close().await;
         }
         drop(permit);
     }
@@ -138,14 +183,18 @@ impl MssqlBrokerPool {
                 }
             },
         };
+        let cancel_handle = sess.mssql_cancel_handle();
+        cancel_handle.disarm();
         Ok(PooledMssqlGuard {
             pool: Arc::clone(self),
             session: Some(sess),
             permit: Some(permit),
+            pinned_cancel: Arc::new(PinnedMssqlCancel::new(cancel_handle)),
         })
     }
 
     async fn release_session(&self, sess: MssqlSession) {
+        sess.mssql_cancel_handle().disarm();
         if !sess.is_broken() && !sess.in_transaction() && !self.closed.load(Ordering::Acquire) {
             let mut idle = self.idle.lock().await;
             if !self.closed.load(Ordering::Acquire) {
@@ -189,9 +238,20 @@ impl MssqlBrokerPool {
         }
     }
 
-    async fn close(&self) {
+    fn begin_close(&self) {
         self.closed.store(true, Ordering::Release);
         self.permits.close();
+        let active = self
+            .active_cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for cancel in active.values() {
+            cancel.handle.trigger_now();
+        }
+    }
+
+    async fn close(&self) {
+        self.begin_close();
         self.active_cancels
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -326,7 +386,7 @@ impl MssqlBrokerDialect {
 impl BrokerDialect for MssqlBrokerDialect {
     type Pool = MssqlBrokerPool;
     type Conn = PooledMssqlGuard;
-    type CancelToken = MssqlCancelHandle;
+    type CancelToken = Arc<PinnedMssqlCancel>;
     type Error = MssqlError;
 
     fn dialect_tag(&self) -> u16 {
@@ -353,6 +413,10 @@ impl BrokerDialect for MssqlBrokerDialect {
         cfg.pool_size = max_size;
         cfg.validate().map_err(|e| e.to_string())?;
         Ok(Arc::new(MssqlBrokerPool::new(cfg)))
+    }
+
+    fn begin_close_pool(&self, pool: &Arc<Self::Pool>) {
+        pool.begin_close();
     }
 
     fn close_pool(&self, pool: Arc<Self::Pool>) {
@@ -517,15 +581,22 @@ impl BrokerDialect for MssqlBrokerDialect {
     }
 
     fn discard_connection(&self, _pool: &Arc<Self::Pool>, conn: Self::Conn) {
-        block_on_db(conn.release());
+        block_on_db(conn.discard());
     }
 
     fn cancel_handle(&self, conn: &Self::Conn) -> Option<Self::CancelToken> {
-        conn.session.as_ref().map(MssqlSession::mssql_cancel_handle)
+        conn.session
+            .is_some()
+            .then(|| Arc::clone(&conn.pinned_cancel))
     }
 
-    fn trigger_cancel(&self, token: &Self::CancelToken) {
-        token.trigger_now();
+    fn trigger_cancel(&self, token: &Self::CancelToken) -> Result<(), Self::Error> {
+        token.trigger();
+        Ok(())
+    }
+
+    fn clear_cancel(&self, conn: &mut Self::Conn) {
+        conn.pinned_cancel.invalidate_and_disarm();
     }
 
     fn cancel_request(
@@ -769,5 +840,16 @@ mod tests {
         assert!(!mssql_sql_returns_rows(
             "UPDATE t SET t.output = 1 WHERE t.output = 2"
         ));
+    }
+
+    #[test]
+    fn pinned_mssql_cancel_invalidate_disarms_and_blocks_late_trigger() {
+        let state = Arc::new(crate::transport::MssqlCancelState::new());
+        let pinned = PinnedMssqlCancel::new(MssqlCancelHandle::new(Arc::clone(&state)));
+        pinned.trigger();
+        pinned.invalidate_and_disarm();
+        assert!(!state.take_armed());
+        pinned.trigger();
+        assert!(!state.take_armed());
     }
 }

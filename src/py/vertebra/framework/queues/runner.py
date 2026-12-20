@@ -712,11 +712,7 @@ class WorkerRunner:
         if self._scheduler is None:
             return 0
         now = time.monotonic()
-        interval = self._scheduler_tick_interval_seconds
-        next_interval_fn = getattr(self._scheduler, "next_tick_interval", None)
-        if callable(next_interval_fn):
-            next_interval: Any = next_interval_fn(interval)
-            interval = float(next_interval)
+        interval = self._scheduler.next_tick_interval(self._scheduler_tick_interval_seconds)
         if self._last_scheduler_tick_at > 0.0 and (now - self._last_scheduler_tick_at) < interval:
             return 0
         self._last_scheduler_tick_at = now
@@ -745,7 +741,11 @@ class WorkerRunner:
 
     def _ensure_heartbeat_loop(self) -> None:
         """Ensure the single runner-level batched heartbeat task is active."""
-        if self._heartbeat_task is not None and not self._heartbeat_task.done():
+        if (
+            self._heartbeat_task is not None
+            and not self._heartbeat_task.done()
+            and self._heartbeat_task.cancelling() == 0
+        ):
             if self._heartbeat_stop is not None and self._heartbeat_stop.is_set():
                 self._heartbeat_stop.clear()
             return
@@ -774,17 +774,17 @@ class WorkerRunner:
     async def _batched_heartbeat_loop(self, stop_evt: asyncio.Event) -> None:
         """Periodically renew leases for all active envelopes in a single batched call."""
         try:
-            while self._active_heartbeats:
-                with contextlib.suppress(TimeoutError):
+            while self._active_heartbeats and not self._stopping:
+                try:
                     await asyncio.wait_for(stop_evt.wait(), timeout=self._heartbeat_interval_seconds)
-                if stop_evt.is_set():
+                except TimeoutError:
+                    if not self._active_heartbeats or self._stopping:
+                        break
+                    await self._send_batched_heartbeats()
+                else:
                     if not self._active_heartbeats or self._stopping:
                         break
                     stop_evt.clear()
-                    continue
-                if not self._active_heartbeats:
-                    break
-                await self._send_batched_heartbeats()
         finally:
             if self._heartbeat_task is asyncio.current_task():
                 self._heartbeat_task = None
@@ -814,6 +814,9 @@ class WorkerRunner:
                 return
             partial = type(res) is int and 0 < res < len(task_ids)
             for task_id, (_env, exec_task) in snapshot:
+                active = self._active_heartbeats.get(task_id)
+                if exec_task.done() or active is None or active[1] is not exec_task:
+                    continue
                 outcome = res
                 if partial:
                     try:
@@ -827,7 +830,10 @@ class WorkerRunner:
             return
         assert backend_hb is not None
         for task_id, (env, exec_task) in snapshot:
-            with contextlib.suppress(Exception):
+            active = self._active_heartbeats.get(task_id)
+            if exec_task.done() or active is None or active[1] is not exec_task:
+                continue
+            try:
                 res = _invoke_backend_heartbeat(
                     backend_hb,
                     env,
@@ -836,7 +842,10 @@ class WorkerRunner:
                 )
                 if inspect.isawaitable(res):
                     res = await res
-                self._apply_heartbeat_result(res, task_id, exec_task)
+            except Exception:
+                log.exception("Individual claim renewal failed")
+                continue
+            self._apply_heartbeat_result(res, task_id, exec_task)
 
     def _apply_heartbeat_result(
         self,
@@ -845,13 +854,15 @@ class WorkerRunner:
         exec_task: asyncio.Task[Any],
     ) -> None:
         """Cancel a specific active task when its claim is lost or cancellation is requested."""
-        if not self._cancel_on_claim_loss or self._queue_service is None:
+        if not self._cancel_on_claim_loss or self._queue_service is None or exec_task.done():
+            return
+        active = self._active_heartbeats.get(task_id)
+        if active is None or active[1] is not exec_task:
             return
         lost_claim, cancel_reason = _detect_heartbeat_claim_loss(result, task_id)
         if lost_claim:
             self._queue_service.mark_task_cancelled(task_id, reason=cancel_reason)
-            if not exec_task.done():
-                exec_task.cancel()
+            exec_task.cancel()
 
     async def _maybe_reap_stale(self, *, force: bool = False) -> int:
         """Run store.reap_stale() at most once per reap_interval_seconds maintenance window."""

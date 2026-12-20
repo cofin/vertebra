@@ -1,11 +1,13 @@
 """Unit tests for security crypto, events, revocation, rate-limit operations, and step-up primitives."""
 
+import asyncio
 import logging
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
 import pytest
 from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from litestar_security.accounts import operations as litestar_operations
 from sqlspec.adapters.aiosqlite import AiosqliteConfig
 
@@ -909,8 +911,6 @@ async def test_uniform_control_char_rejection_across_security_primitives(bad_cha
 
 def test_aes_gcm_secret_protector_caches_ciphers_per_key_version(monkeypatch: pytest.MonkeyPatch) -> None:
     """AESGCMSecretProtector constructs AESGCM once per key version at __init__ across 100 protect/unprotect calls."""
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
     constructed_keys: list[bytes] = []
 
     class _SpyAESGCM:
@@ -944,7 +944,6 @@ def test_aes_gcm_secret_protector_caches_ciphers_per_key_version(monkeypatch: py
 
 async def test_fixed_window_operation_limiter_runs_disjoint_buckets_concurrently() -> None:
     """FixedWindowOperationRateLimiter overlaps disjoint buckets, serializes identical ones, and supports multiple loops."""
-    import asyncio
 
     class _BarrierStore:
         def __init__(self) -> None:

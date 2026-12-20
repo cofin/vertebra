@@ -15,10 +15,6 @@ use crate::pubsub::{AsyncRedisListener, SyncRedisListener};
 
 pub const REDIS_COMPLETION_DRAINER_ATTR: &str = "_vertebra_redis_completion_drainer";
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Matches existing Redis client constructor parameters"
-)]
 fn build_engine_from_args(
     py: Python<'_>,
     url: &str,

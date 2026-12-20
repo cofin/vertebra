@@ -492,6 +492,9 @@ def _prepare_django_kwargs(
             elif isinstance(request_or_environ, dict):
                 wsgi_inp = request_or_environ.get("wsgi.input")
                 if isinstance(wsgi_inp, WsgiInput):
+                    if compiled.accepts_request:
+                        with wsgi_inp.body_view as view:
+                            raw_body = view.tobytes()
                     if compiled.body_is_pydantic and compiled.body_type is not None:
                         kwargs[compiled.body_param_name] = wsgi_inp.decode_pydantic_json(compiled.body_type)
                     else:

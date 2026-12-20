@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import gc
 import gzip
+import hashlib
 import io
 import sys
 import threading
@@ -40,6 +41,7 @@ from vertebra.storage.arrow import (
     write_batches_sync,
 )
 from vertebra.typing import (
+    IntegrityError,
     MissingDependencyError,
     reset_dependency_cache,
 )
@@ -1548,8 +1550,6 @@ async def test_sqlspec_write_arrow_async_overwrite_false_concurrent_writers(
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_writable_file_linear_large_chunked_write(asynchronous: bool) -> None:
     """Verify SyncWritableFile and AsyncWritableFile handle 64 MiB of 4 KiB chunks in linear time."""
-    import hashlib
-
     total_size = 64 * 1024 * 1024
     chunk_size = 4096
     part_size = 5 * 1024 * 1024
@@ -1582,10 +1582,6 @@ async def test_writable_file_linear_large_chunked_write(asynchronous: bool) -> N
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_readable_file_linear_read_verified_and_seek_reset(asynchronous: bool) -> None:
     """Verify _read_verified streams 16 MiB in 1 KiB reads in linear time, supports seek(0), and catches mismatches."""
-    import hashlib
-
-    from vertebra.typing import IntegrityError
-
     total_size = 16 * 1024 * 1024
     unit = bytes(range(256)) * 4
     payload = unit * (total_size // len(unit))

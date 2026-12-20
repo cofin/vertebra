@@ -172,17 +172,6 @@ class SybaseAsyncDataDictionary(_SybaseDataDictionaryMixin, AsyncDataDictionaryB
         result.extend(row for row in rows if row.get("table_type", "TABLE").upper() == "VIEW")
         return result
 
-    async def _select_scoped(
-        self, driver: "AsyncDriverAdapterBase", domain: str, table: str | None, schema: str | None
-    ) -> list[dict[str, Any]]:
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation=domain)
-            return await driver.select(self.get_query(domain, "by_schema"), schema_name=schema_name, table_name=None)
-        table_name = self.resolve_identifier(table)
-        self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation=domain)
-        return await driver.select(self.get_query(domain, "by_table"), schema_name=schema_name, table_name=table_name)
-
     async def get_columns(
         self, driver: "AsyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> list[ColumnMetadata]:
@@ -200,6 +189,17 @@ class SybaseAsyncDataDictionary(_SybaseDataDictionaryMixin, AsyncDataDictionaryB
     ) -> list[ForeignKeyMetadata]:
         """Return SAP ASE foreign-key metadata for ``table`` or all tables in ``schema``."""
         return build_foreign_key_metadata(await self._select_scoped(driver, "foreign_keys", table, schema))
+
+    async def _select_scoped(
+        self, driver: "AsyncDriverAdapterBase", domain: str, table: str | None, schema: str | None
+    ) -> list[dict[str, Any]]:
+        schema_name = self.resolve_schema(schema)
+        if table is None:
+            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation=domain)
+            return await driver.select(self.get_query(domain, "by_schema"), schema_name=schema_name, table_name=None)
+        table_name = self.resolve_identifier(table)
+        self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation=domain)
+        return await driver.select(self.get_query(domain, "by_table"), schema_name=schema_name, table_name=table_name)
 
 
 def _normalize_sybase_query(query: SQL) -> SQL:

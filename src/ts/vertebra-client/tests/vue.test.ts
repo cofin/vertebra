@@ -244,6 +244,53 @@ describe("Vue adapter", () => {
     expect(mutation.error.value).toBeNull();
   });
 
+  it("suppresses useMutation callbacks for calls settled after reset while keeping overlapping callbacks", async () => {
+    const mockFetch = vi.mocked(fetch);
+    const scope = effectScope();
+    const pendingOk = createDeferred<Response>();
+    const pendingErr = createDeferred<Response>();
+    const pendingFirst = createDeferred<Response>();
+    const pendingSecond = createDeferred<Response>();
+    mockFetch
+      .mockImplementationOnce(() => pendingOk.promise)
+      .mockImplementationOnce(() => pendingErr.promise)
+      .mockImplementationOnce(() => pendingFirst.promise)
+      .mockImplementationOnce(() => pendingSecond.promise);
+
+    const onSuccess = vi.fn();
+    const onError = vi.fn();
+    const mutation = scope.run(() => {
+      vueAdapter.provideClient({ baseURL: "http://api.test", retry: { maxAttempts: 0 } });
+      return vueAdapter.useMutation<{ n: number }, { n: number }>("POST", "/items", { onSuccess, onError });
+    });
+    if (!mutation) throw new Error("expected mutation");
+
+    const staleOk = mutation.mutate({ n: 1 });
+    const staleErr = mutation.mutate({ n: 2 });
+    mutation.reset();
+
+    pendingOk.resolve(jsonResponse({ n: 1 }));
+    pendingErr.resolve(jsonResponse({ message: "Conflict" }, 409));
+    await Promise.allSettled([staleOk, staleErr]);
+    expect(mutation.data.value).toBeNull();
+    expect(mutation.error.value).toBeNull();
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+
+    const first = mutation.mutate({ n: 3 });
+    const second = mutation.mutate({ n: 4 });
+    pendingSecond.resolve(jsonResponse({ n: 4 }));
+    await second;
+    pendingFirst.resolve(jsonResponse({ n: 3 }));
+    await first;
+    expect(mutation.data.value).toEqual({ n: 4 });
+    expect(onSuccess).toHaveBeenCalledTimes(2);
+    expect(onSuccess).toHaveBeenNthCalledWith(1, { n: 4 });
+    expect(onSuccess).toHaveBeenNthCalledWith(2, { n: 3 });
+
+    scope.stop();
+  });
+
   it("closes internally-created HttpClient on scope dispose without closing caller-supplied instances", () => {
     const ownedScope = effectScope();
     const ownedClient = ownedScope.run(() => vueAdapter.provideClient({ baseURL: "http://api.test" }));

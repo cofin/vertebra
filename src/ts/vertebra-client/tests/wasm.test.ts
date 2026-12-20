@@ -235,7 +235,11 @@ describe("WASMClient", () => {
     const borrowed = new WASMClient();
     const borrowedRes = borrowed.callMsgpack(instance, "echoMsgpack", new Uint8Array([10, 11]));
     expect(Array.from(borrowedRes)).toEqual([10, 11]);
-    expect(freed).toHaveLength(1);
+    expect(freed).toHaveLength(0);
+    expect(borrowed.callJson(instance, "echoMsgpack", { ok: true })).toEqual({ ok: true });
+    expect(freed).toHaveLength(0);
+    expect(() => borrowed.callMsgpack(instance, "trapFn", new Uint8Array([12]))).toThrow(WebAssembly.RuntimeError);
+    expect(freed).toHaveLength(0);
 
     const missingExports = { exports: { memory, alloc, echoMsgpack } } as unknown as WebAssembly.Instance;
     expect(() => owned.callMsgpack(missingExports, "echoMsgpack", new Uint8Array([1]))).toThrow(TypeError);
@@ -381,4 +385,51 @@ describe("WASMClient", () => {
     expect(empty).toEqual(new Uint8Array(0));
     expect(freed).toEqual([]);
   });
+
+  it.each(["borrowed", "owned-v1"] as const)(
+    "normalizes signed 32-bit alloc pointers to unsigned offsets and rejects invalid returns (%s)",
+    (memoryAbi) => {
+      const memory = new WebAssembly.Memory({ initial: 1 });
+      new Uint8Array(memory.buffer, 0, 2).set([0xaa, 0xaa]);
+      let nextAlloc: unknown = 0;
+      const free = vi.fn();
+      const echo = vi.fn((inPtr: number, inLen: number) => packPtrLen(inPtr, inLen));
+      const instance = {
+        exports: {
+          memory,
+          alloc: () => nextAlloc,
+          free,
+          echo,
+        },
+      } as unknown as WebAssembly.Instance;
+      const client = new WASMClient({ memoryAbi, maxMemoryPages: 1 });
+
+      nextAlloc = -0x8000_0000;
+      expect(() => client.callMsgpack(instance, "echo", new Uint8Array([1, 2]))).toThrow(
+        new RangeError("Invalid WebAssembly input memory range (2147483648, 2)"),
+      );
+
+      nextAlloc = -1;
+      expect(() => client.callMsgpack(instance, "echo", new Uint8Array([1, 2]))).toThrow(
+        new RangeError("Invalid WebAssembly input memory range (4294967295, 2)"),
+      );
+
+      for (const invalid of [Number.NaN, undefined, null, 1.5, Number.POSITIVE_INFINITY, 0x1_0000_0000, -0x8000_0001]) {
+        nextAlloc = invalid;
+        expect(() => client.callMsgpack(instance, "echo", new Uint8Array([1, 2]))).toThrow(RangeError);
+      }
+      expect(echo).not.toHaveBeenCalled();
+      expect(free).not.toHaveBeenCalled();
+      expect(Array.from(new Uint8Array(memory.buffer, 0, 2))).toEqual([0xaa, 0xaa]);
+
+      nextAlloc = 64n;
+      expect(Array.from(client.callMsgpack(instance, "echo", new Uint8Array([3, 4])))).toEqual([3, 4]);
+      expect(echo).toHaveBeenCalledWith(64, 2);
+      if (memoryAbi === "owned-v1") {
+        expect(free).toHaveBeenCalledExactlyOnceWith(64, 2);
+      } else {
+        expect(free).not.toHaveBeenCalled();
+      }
+    },
+  );
 });

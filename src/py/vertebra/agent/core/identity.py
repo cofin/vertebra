@@ -466,7 +466,7 @@ class IapIdentitySource:
                     try:
                         indexed[kid] = jwt_mod.PyJWK.from_dict(dict(entry)).key
                     except Exception:
-                        logger.debug("Skipping invalid JWK entry for kid=%r", kid, exc_info=True)
+                        logger.warning("Skipping invalid JWK entry for kid=%r", kid, exc_info=True)
         return indexed
 
 

@@ -331,12 +331,13 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
     ) -> int:
         """Execute a statement across multiple parameter sets and return total affected rows."""
         client = self._ensure_open()
-        if not parameter_sets:
+        params = parameter_sets if isinstance(parameter_sets, (list, tuple)) else list(parameter_sets)
+        if not params:
             return 0
         if self.config.token_provider is None:
-            cur = client.cursor().executemany(sql, parameter_sets)
+            cur = client.cursor().executemany(sql, params)
         else:
-            cur = self._run_with_client(lambda c: c.cursor().executemany(sql, parameter_sets))
+            cur = self._run_with_client(lambda c: c.cursor().executemany(sql, params))
         return max(int(cur.rowcount), 0)
 
     def execute_tuples(
@@ -757,12 +758,13 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
     ) -> int:
         """Execute a statement across multiple parameter sets asynchronously."""
         client = self._ensure_open()
-        if not parameter_sets:
+        params = parameter_sets if isinstance(parameter_sets, (list, tuple)) else list(parameter_sets)
+        if not params:
             return 0
         if self.config.token_provider is None:
-            cur = await client.cursor().executemany(sql, parameter_sets)
+            cur = await client.cursor().executemany(sql, params)
         else:
-            cur = await self._run_with_client(lambda c: c.cursor().executemany(sql, parameter_sets))
+            cur = await self._run_with_client(lambda c: c.cursor().executemany(sql, params))
         return max(int(cur.rowcount), 0)
 
     async def execute_tuples(
@@ -907,10 +909,6 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
             raw_batches = await self._run_with_client(
                 lambda client: client.stream_arrow_batches(sql, parameters, chunk)
             )
-        if hasattr(raw_batches, "__aiter__"):
-            async for item in raw_batches:
-                yield item if isinstance(item, ArrowCursor) else ArrowCursor(item)
-            return
         for item in raw_batches:
             yield item if isinstance(item, ArrowCursor) else ArrowCursor(item)
 

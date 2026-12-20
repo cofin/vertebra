@@ -16,6 +16,9 @@ generated:
 x-last_reviewed_commit: cd553e2a
 verified:
   - by: agent:executor
+    at: "2026-12-20T20:55:00Z"
+    commit: "712f80c60"
+  - by: agent:executor
     at: "2026-12-19T18:45:00Z"
     commit: "48cc1425"
   - by: agent:bb-executor
@@ -224,6 +227,8 @@ SQLSpec 0.76.1 allocates its stream registry on first use. Open streams with `se
 - `select_raw_json_value` requires one row and one column. SQL `NULL` becomes JSON `null`. An empty result raises `NotFoundError`. Multiple rows raise `ValueError` in the native encoders and `MultipleResultsFoundError` in the SQLSpec fallback [^src-sqlspec-driver]. Native struct hydration assumes the caller controls column types. Adapters without type metadata recognize valid JSON arrays and objects in text on explicit raw reads.
 - **SQLite & DuckDB Reconnect Caveat**: `SQLite*Driver` and `DuckDB*Driver` bind the native client's `_fetch_rows` and `_run_dml` callables once at construction when no dynamic DuckDB secrets are configured. Reconnecting the native driver under an existing adapter leaves cached statements bound to the closed client until a new session adapter is constructed. With dynamic DuckDB secrets, cache hits route through `execute_with_description` / `execute_dml` so secret refresh still runs.
 - **Insert IDs & Cancellation**: Both executor and cursor cache-hit paths preserve `last_inserted_id` on `INSERT` when rows change, normalize empty-string `lastrowid` to `None`, and reject `bool` sentinels (`BigQuery*`, `Spanner*`, and `Proxy*` override `resolve_last_inserted_id()` to return `None`). In `BaseAsyncDriver._run_cached_statement`, `asyncio.CancelledError` propagates unmapped.
+- **Fused `provide_session` scope**: Nine of the 12 SQLSpec adapters (DataFusion, SQLite, DuckDB, Sybase, PostgreSQL, MySQL, MSSQL, Db2, and Databricks) plus bare `_Adapter*ConnectionContext` take the fused `provide_session` path on warm acquire. Cold first-acquire and cleanup hooks delegate to the adapter connection context. Oracle and BigQuery stay unfused, and Spanner defines its own session context. All 12 adapters still use cached `config._resolve_pool_dispatch_mode(pool)`.
+- **In-memory `share_pool` default**: SQLite and DuckDB SQLSpec configs default `share_pool` to `False` for `:memory:` and `mode=memory` URIs, including top-level `database=` and `url=` keyword arguments.
 
 ### Schema Normalization & Data Dictionaries
 

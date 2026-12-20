@@ -95,9 +95,9 @@ async def test_litestar_adapter_store_branches(mode: Literal["sync", "async"], m
 
     rec_drv = _FakeDriver(is_async=is_async, indexes=[])
     if is_async:
-        await store._run_companion_reconcile_async(rec_drv)
+        await store.reconcile_companion_objects_async(rec_drv)
     else:
-        store._run_companion_reconcile_sync(rec_drv)
+        store.reconcile_companion_objects_sync(rec_drv)
     assert len(rec_drv.scripts) == 1
 
 

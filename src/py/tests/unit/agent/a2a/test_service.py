@@ -3,6 +3,7 @@
 import asyncio
 import threading
 from collections.abc import AsyncGenerator, AsyncIterable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 
 import pytest
@@ -41,6 +42,7 @@ from vertebra.agent.a2a.service import (
     execution,
     streaming,
 )
+from vertebra.agent.a2a.service.streaming import decode_update, publish_event
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCException
 from vertebra.agent.core.sse import SseStreamBroker
@@ -1293,11 +1295,6 @@ async def test_respond_direct_sanitizes_egress_file_uri_policy(
 
 async def test_a2a_recent_events_publish_and_decode_thread_safe() -> None:
     """Concurrent threads publishing and decoding A2A events mutate _recent_events safely under lock."""
-    from concurrent.futures import ThreadPoolExecutor
-
-    from vertebra.agent.a2a.models import TaskStatusUpdateEvent
-    from vertebra.agent.a2a.service.streaming import decode_update, publish_event
-
     service = A2AService()
     barrier = threading.Barrier(4)
 

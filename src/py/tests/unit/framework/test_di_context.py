@@ -1840,10 +1840,14 @@ async def test_single_request_scopes_use_plain_dict_without_provider_cells() -> 
     def make_req_sync() -> str:
         return "req-sync"
 
+    async_started = asyncio.Event()
+    async_release = asyncio.Event()
+
     async def make_req_async() -> object:
         nonlocal async_calls
         async_calls += 1
-        await asyncio.sleep(0.01)
+        async_started.set()
+        await async_release.wait()
         return object()
 
     async def make_hdl_async() -> str:
@@ -1882,11 +1886,14 @@ async def test_single_request_scopes_use_plain_dict_without_provider_cells() -> 
         assert req_ctx.has_solved("req_sync") is True
         assert req_ctx.get("req_sync") == "req-sync"
 
-        first, second, third = await asyncio.gather(
-            req_ctx.solve("req_async"),
-            req_ctx.solve("req_async"),
-            req_ctx.solve("req_async"),
-        )
+        pending = [
+            asyncio.create_task(req_ctx.solve("req_async")),
+            asyncio.create_task(req_ctx.solve("req_async")),
+            asyncio.create_task(req_ctx.solve("req_async")),
+        ]
+        await asyncio.wait_for(async_started.wait(), timeout=2.0)
+        async_release.set()
+        first, second, third = await asyncio.gather(*pending)
         assert first is second is third
         assert async_calls == 1
         assert _raw_attr(req_ctx, "_cells") is None
@@ -1905,3 +1912,94 @@ async def test_single_request_scopes_use_plain_dict_without_provider_cells() -> 
 
     assert _raw_attr(req_ctx, "_values") is None
     assert _raw_attr(hdl_ctx, "_values") is None
+
+
+def test_single_request_di_concurrent_values_init_and_setdefault_contention() -> None:
+    """Concurrent sync/async solves share one _values dict and honor setdefault winners on contention."""
+
+    def _make_sync_provider(idx: int) -> Provider:
+        def _provide() -> str:
+            return f"sync-{idx}"
+
+        return Provider(_provide, key=f"s{idx}", scope="request")
+
+    def _make_shared_obj() -> object:
+        return object()
+
+    providers: list[Provider] = [
+        *(_make_sync_provider(idx) for idx in range(4)),
+        Provider(_make_shared_obj, key="shared_sync", scope="request"),
+    ]
+
+    def _make_async_provider(idx: int) -> Provider:
+        async def _provide() -> str:
+            return f"async-{idx}"
+
+        return Provider(_provide, key=f"a{idx}", scope="request")
+
+    providers.extend(_make_async_provider(idx) for idx in range(4))
+    raced_calls = 0
+
+    async def _make_raced() -> object:
+        nonlocal raced_calls
+        raced_calls += 1
+        return object()
+
+    providers.append(Provider(_make_raced, key="raced", scope="request"))
+    registry = DIRegistry(providers).freeze()
+
+    for _ in range(10):
+        req_ctx = DIContext(registry, "request")
+        barrier = threading.Barrier(8, timeout=5.0)
+
+        def _solve_distinct(idx: int, ctx: DIContext = req_ctx, gate: threading.Barrier = barrier) -> Any:
+            gate.wait(timeout=5.0)
+            if idx < 4:
+                return ctx.solve_sync(f"s{idx}")
+            return asyncio.run(ctx.solve(f"a{idx - 4}"))
+
+        try:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                results = list(pool.map(_solve_distinct, range(8), timeout=5.0))
+            assert results == [*(f"sync-{i}" for i in range(4)), *(f"async-{i}" for i in range(4))]
+            values = _raw_attr(req_ctx, "_values")
+            assert isinstance(values, dict)
+            assert set(values.keys()) == {*(f"s{i}" for i in range(4)), *(f"a{i}" for i in range(4))}
+        finally:
+            req_ctx.close()
+
+    shared_ctx = DIContext(registry, "request")
+    shared_barrier = threading.Barrier(8, timeout=5.0)
+
+    def _solve_shared(_idx: int) -> object:
+        shared_barrier.wait(timeout=5.0)
+        return shared_ctx.solve_sync("shared_sync")
+
+    try:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            shared_results = list(pool.map(_solve_shared, range(8), timeout=5.0))
+        assert all(item is shared_results[0] for item in shared_results)
+    finally:
+        shared_ctx.close()
+
+    winner = object()
+
+    class _ContendedValues(dict[DependencyKey, Any]):
+        def __init__(self) -> None:
+            super().__init__()
+            self._injected = False
+
+        def setdefault(self, key: DependencyKey, default: Any = None) -> Any:
+            if key == "raced" and not self._injected:
+                self._injected = True
+                super().__setitem__(key, winner)
+                return winner
+            return super().setdefault(key, default)
+
+    async def _run_raced() -> None:
+        async with DIContext(registry, "request") as ctx:
+            object.__setattr__(ctx, "_values", _ContendedValues())
+            assert await ctx.solve("raced") is winner
+            assert raced_calls == 0
+
+    asyncio.run(_run_raced())

@@ -11,7 +11,7 @@ use vertebra_db::py_async::block_on_db;
 
 use crate::client::py_helpers::{
     decode_hgetall_py, decode_pipeline_py, extract_bytes_arg, extract_bytes_list,
-    extract_command_arg, py_seq_to_redis_args,
+    extract_command_arg, extract_command_arg_list, py_seq_to_redis_args,
 };
 use crate::client::{
     PipelineDecoder, QueuedCommand, RespEngine, build_hset_cmd, build_scan_cmd, build_set_cmd,
@@ -384,31 +384,19 @@ pub async fn exec_set(
 }
 
 /// Execute `DEL` across one or more keys.
-pub async fn exec_del(
-    engine: Arc<RespEngine>,
-    keys: Vec<Vec<u8>>,
-    invalidate_cache: bool,
-) -> Result<i64, RespError> {
+pub async fn exec_del(engine: Arc<RespEngine>, keys: Vec<Vec<u8>>) -> Result<i64, RespError> {
     if keys.is_empty() {
         return Ok(0);
     }
-    engine
-        .multi_key_int_cmd("DEL", keys, invalidate_cache)
-        .await
+    engine.multi_key_int_cmd("DEL", keys, true).await
 }
 
 /// Execute `UNLINK` across one or more keys.
-pub async fn exec_unlink(
-    engine: Arc<RespEngine>,
-    keys: Vec<Vec<u8>>,
-    invalidate_cache: bool,
-) -> Result<i64, RespError> {
+pub async fn exec_unlink(engine: Arc<RespEngine>, keys: Vec<Vec<u8>>) -> Result<i64, RespError> {
     if keys.is_empty() {
         return Ok(0);
     }
-    engine
-        .multi_key_int_cmd("UNLINK", keys, invalidate_cache)
-        .await
+    engine.multi_key_int_cmd("UNLINK", keys, true).await
 }
 
 /// Execute `PTTL <key>` and return the raw RESP reply.
@@ -679,8 +667,9 @@ async fn exec_single_key_i64(
     op: &str,
 ) -> Result<i64, RespError> {
     let key_refs = [key];
-    let resp = engine.execute_command_routed(cmd, &key_refs, false).await?;
-    resp.as_i64()
+    let res = engine.execute_command_routed(cmd, &key_refs, false).await;
+    engine.evict_local_cache_key(key);
+    res?.as_i64()
         .ok_or_else(|| RespError::data(format!("Expected integer from {op}")))
 }
 
@@ -1014,6 +1003,14 @@ pub fn extract_optional_bytes_list(obj: Option<&Bound<'_, PyAny>>) -> PyResult<V
     }
 }
 
+/// Extract an optional Python sequence of command arguments (`bytes`, `str`, `int`, `float`).
+pub fn extract_optional_command_arg_list(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Vec<u8>>> {
+    match obj {
+        Some(v) if !v.is_none() => extract_command_arg_list(v),
+        _ => Ok(Vec::new()),
+    }
+}
+
 /// Extract an optional Python byte-like argument into `Option<Vec<u8>>`.
 pub fn extract_optional_bytes_arg(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Vec<u8>>> {
     match obj {
@@ -1247,7 +1244,6 @@ macro_rules! __define_redis_client_impl {
                 tls_profile = "compatible", sentinel_username = None, sentinel_password = None,
                 shared_pubsub_socket = false, read_from_replicas = false, enable_capa_redirect = false
             ))]
-            #[allow(clippy::too_many_arguments, reason = "Python constructor matches existing Redis client signature")]
             pub fn new(
                 py: ::pyo3::Python<'_>, url: &str, username: Option<String>, password: Option<String>,
                 client_name: String, protocol: u8, topology: &str, sentinel_master_name: Option<String>,
@@ -1285,7 +1281,6 @@ macro_rules! __define_redis_client_impl {
                 $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_get(k), map_ok_py(reply_opt_bytes_option), reply_opt_bytes)
             }
             #[pyo3(signature = (key, value, ex = None, px = None, nx = false, xx = false))]
-            #[allow(clippy::too_many_arguments, reason = "Python SET signature matches Redis API")]
             pub fn set(&self, py: ::pyo3::Python<'_>, key: ::pyo3::Bound<'_, ::pyo3::PyAny>, value: ::pyo3::Bound<'_, ::pyo3::PyAny>, ex: Option<i64>, px: Option<i64>, nx: bool, xx: bool) -> $rb {
                 $crate::py_commands::validate_set_options(ex, px, nx, xx)?;
                 let (k, v) = ($crate::client::py_helpers::py_to_redis_arg(&key)?, $crate::client::py_helpers::py_to_redis_arg(&value)?);
@@ -1293,11 +1288,11 @@ macro_rules! __define_redis_client_impl {
             }
             pub fn delete(&self, py: ::pyo3::Python<'_>, keys: ::pyo3::Bound<'_, ::pyo3::PyAny>) -> $ri {
                 let ks = $crate::client::py_helpers::py_seq_to_redis_args(&keys)?;
-                $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_del(ks, false), direct, reply_int)
+                $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_del(ks), direct, reply_int)
             }
             pub fn unlink(&self, py: ::pyo3::Python<'_>, keys: ::pyo3::Bound<'_, ::pyo3::PyAny>) -> $ri {
                 let ks = $crate::client::py_helpers::py_seq_to_redis_args(&keys)?;
-                $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_unlink(ks, false), direct, reply_int)
+                $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_unlink(ks), direct, reply_int)
             }
             pub fn pttl(&self, py: ::pyo3::Python<'_>, key: ::pyo3::Bound<'_, ::pyo3::PyAny>) -> $ri {
                 let k = $crate::client::py_helpers::py_to_redis_arg(&key)?;
@@ -1342,14 +1337,12 @@ macro_rules! __define_redis_client_impl {
                 $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_xgroup_create(stream.as_bytes().to_vec(), group.to_string(), id.to_string(), mkstream, true), direct, reply_bool)
             }
             #[pyo3(signature = (stream, fields, id = "*", maxlen = None, approximate = true))]
-            #[allow(clippy::too_many_arguments, reason = "Python XADD signature matches Redis API")]
             pub fn xadd(&self, py: ::pyo3::Python<'_>, stream: &str, fields: ::pyo3::Bound<'_, ::pyo3::PyAny>, id: &str, maxlen: Option<u64>, approximate: bool) -> $rp {
                 let fs = $crate::client::py_helpers::parse_redis_fields(&fields)?;
                 let opts = $crate::py_commands::XAddOptions { id: id.to_string(), maxlen, approximate, nomkstream: false };
                 $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_xadd(stream.as_bytes().to_vec(), fs, opts), map_py(reply_bytes), reply_bytes)
             }
             #[pyo3(signature = (group, consumer, streams_obj, count = None, block_ms = None))]
-            #[allow(clippy::too_many_arguments, reason = "Python XREADGROUP signature matches Redis API")]
             pub fn xreadgroup(&self, py: ::pyo3::Python<'_>, group: &str, consumer: &str, streams_obj: ::pyo3::Bound<'_, ::pyo3::PyAny>, count: Option<u64>, block_ms: Option<u64>) -> $rp {
                 let st = $crate::client::py_helpers::parse_redis_streams_arg(&streams_obj)?;
                 let opts = $crate::py_commands::XReadGroupOptions { count, block_ms, noack: false };
@@ -1360,7 +1353,6 @@ macro_rules! __define_redis_client_impl {
                 $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_xack(stream.as_bytes().to_vec(), group.to_string(), id_list, true), direct, reply_int)
             }
             #[pyo3(signature = (stream, group, consumer, min_idle_ms, start_id = "0-0", count = None))]
-            #[allow(clippy::too_many_arguments, reason = "Python XAUTOCLAIM signature matches Redis API")]
             pub fn xautoclaim(&self, py: ::pyo3::Python<'_>, stream: &str, group: &str, consumer: &str, min_idle_ms: u64, start_id: &str, count: Option<u64>) -> $rp {
                 let opts = $crate::py_commands::XAutoClaimOptions { min_idle_ms, start_id: start_id.to_string(), count, justid: false };
                 $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_xautoclaim(stream.as_bytes().to_vec(), group.to_string(), consumer.to_string(), opts), map_py(reply_resp), reply_resp)
@@ -1379,7 +1371,6 @@ macro_rules! __define_redis_client_impl {
                 $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_zadd(key.as_bytes().to_vec(), parsed, opts), direct, reply_int)
             }
             #[pyo3(signature = (key, min, max, withscores = false, offset = None, count = None))]
-            #[allow(clippy::too_many_arguments, reason = "Python ZRANGEBYSCORE signature matches Redis API")]
             pub fn zrangebyscore(&self, py: ::pyo3::Python<'_>, key: &str, min: &str, max: &str, withscores: bool, offset: Option<u64>, count: Option<u64>) -> $rp {
                 let opts = $crate::py_commands::ZRangeByScoreOptions { withscores, offset, count };
                 $crate::__resp_redis_dispatch!($mode, $r, py, &self.engine, exec_zrangebyscore(key.as_bytes().to_vec(), min.to_string(), max.to_string(), opts), map_py(reply_resp), reply_resp)
@@ -1549,7 +1540,6 @@ macro_rules! __define_valkey_client_impl {
                 $crate::__resp_valkey_dispatch!($mode, self, py, exec_mget(ks), map_py(reply_opt_bytes_list), reply_opt_bytes_list)
             }
             #[pyo3(signature = (key, value, *, px = None, ex = None, nx = false, xx = false))]
-            #[allow(clippy::too_many_arguments, reason = "Python SET signature matches Valkey API")]
             pub fn set<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, value: &::pyo3::Bound<'_, ::pyo3::PyAny>, px: Option<i64>, ex: Option<i64>, nx: bool, xx: bool) -> $rb {
                 let (k, v) = ($crate::client::py_helpers::extract_bytes_arg(key)?, $crate::client::py_helpers::extract_bytes_arg(value)?);
                 $crate::__resp_valkey_dispatch!($mode, self, py, exec_set(k, v, $crate::py_commands::SetOptions { px, ex, nx, xx }), direct, reply_bool)
@@ -1557,12 +1547,12 @@ macro_rules! __define_valkey_client_impl {
             #[pyo3(signature = (*keys))]
             pub fn delete<'py>(&self, py: ::pyo3::Python<'py>, keys: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> $ri {
                 let ks = $crate::client::py_helpers::extract_varargs_bytes(keys)?;
-                $crate::__resp_valkey_dispatch!($mode, self, py, exec_del(ks, true), direct, reply_int)
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_del(ks), direct, reply_int)
             }
             #[pyo3(signature = (*keys))]
             pub fn unlink<'py>(&self, py: ::pyo3::Python<'py>, keys: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> $ri {
                 let ks = $crate::client::py_helpers::extract_varargs_bytes(keys)?;
-                $crate::__resp_valkey_dispatch!($mode, self, py, exec_unlink(ks, true), direct, reply_int)
+                $crate::__resp_valkey_dispatch!($mode, self, py, exec_unlink(ks), direct, reply_int)
             }
             #[pyo3(signature = (*keys))]
             pub fn exists<'py>(&self, py: ::pyo3::Python<'py>, keys: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> $ri {
@@ -1664,12 +1654,12 @@ macro_rules! __define_valkey_client_impl {
             }
             #[pyo3(signature = (script, keys = None, args = None))]
             pub fn eval<'py>(&self, py: ::pyo3::Python<'py>, script: &::pyo3::Bound<'_, ::pyo3::PyAny>, keys: Option<&::pyo3::Bound<'_, ::pyo3::PyAny>>, args: Option<&::pyo3::Bound<'_, ::pyo3::PyAny>>) -> $rp {
-                let (s, ks, av) = ($crate::client::py_helpers::extract_bytes_arg(script)?, $crate::py_commands::extract_optional_bytes_list(keys)?, $crate::py_commands::extract_optional_bytes_list(args)?);
+                let (s, ks, av) = ($crate::client::py_helpers::extract_bytes_arg(script)?, $crate::py_commands::extract_optional_bytes_list(keys)?, $crate::py_commands::extract_optional_command_arg_list(args)?);
                 $crate::__resp_valkey_dispatch!($mode, self, py, exec_eval(s, ks, av), map_py(reply_resp), reply_resp)
             }
             #[pyo3(signature = (sha1, keys = None, args = None, *, script = None))]
             pub fn evalsha<'py>(&self, py: ::pyo3::Python<'py>, sha1: String, keys: Option<&::pyo3::Bound<'_, ::pyo3::PyAny>>, args: Option<&::pyo3::Bound<'_, ::pyo3::PyAny>>, script: Option<&::pyo3::Bound<'_, ::pyo3::PyAny>>) -> $rp {
-                let (ks, av, sc) = ($crate::py_commands::extract_optional_bytes_list(keys)?, $crate::py_commands::extract_optional_bytes_list(args)?, $crate::py_commands::extract_optional_bytes_arg(script)?);
+                let (ks, av, sc) = ($crate::py_commands::extract_optional_bytes_list(keys)?, $crate::py_commands::extract_optional_command_arg_list(args)?, $crate::py_commands::extract_optional_bytes_arg(script)?);
                 $crate::__resp_valkey_dispatch!($mode, self, py, exec_evalsha(sha1, ks, av, sc), map_py(reply_resp), reply_resp)
             }
             #[pyo3(signature = (*args))]
@@ -1683,14 +1673,12 @@ macro_rules! __define_valkey_client_impl {
                 $crate::__resp_valkey_dispatch!($mode, self, py, exec_xgroup_create(k, group, id.to_string(), mkstream, false), direct, reply_bool)
             }
             #[pyo3(signature = (key, fields, *, id = "*", maxlen = None, approximate = true, nomkstream = false))]
-            #[allow(clippy::too_many_arguments, reason = "Python XADD signature matches Valkey API")]
             pub fn xadd<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, fields: &::pyo3::Bound<'_, ::pyo3::PyAny>, id: &str, maxlen: Option<u64>, approximate: bool, nomkstream: bool) -> $rs {
                 let (k, fs) = ($crate::client::py_helpers::extract_bytes_arg(key)?, $crate::client::py_helpers::extract_pairs_bytes(py, fields)?);
                 let opts = $crate::py_commands::XAddOptions { id: id.to_string(), maxlen, approximate, nomkstream };
                 $crate::__resp_valkey_dispatch!($mode, self, py, exec_xadd(k, fs, opts), bytes_to_str, reply_bytes_as_str)
             }
             #[pyo3(signature = (group, consumer, streams, *, count = None, block_ms = None, noack = false))]
-            #[allow(clippy::too_many_arguments, reason = "Python XREADGROUP signature matches Valkey API")]
             pub fn xreadgroup<'py>(&self, py: ::pyo3::Python<'py>, group: String, consumer: String, streams: &::pyo3::Bound<'_, ::pyo3::PyAny>, count: Option<u64>, block_ms: Option<u64>, noack: bool) -> $rp {
                 let st = $crate::client::py_helpers::extract_streams_arg(streams)?;
                 let opts = $crate::py_commands::XReadGroupOptions { count, block_ms, noack };
@@ -1702,7 +1690,6 @@ macro_rules! __define_valkey_client_impl {
                 $crate::__resp_valkey_dispatch!($mode, self, py, exec_xack(k, group, id_list, false), direct, reply_int)
             }
             #[pyo3(signature = (key, group, consumer, min_idle_ms, start_id = "0-0", *, count = None, justid = false))]
-            #[allow(clippy::too_many_arguments, reason = "Python XAUTOCLAIM signature matches Valkey API")]
             pub fn xautoclaim<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, group: String, consumer: String, min_idle_ms: u64, start_id: &str, count: Option<u64>, justid: bool) -> $rp {
                 let k = $crate::client::py_helpers::extract_bytes_arg(key)?;
                 let opts = $crate::py_commands::XAutoClaimOptions { min_idle_ms, start_id: start_id.to_string(), count, justid };
@@ -1719,7 +1706,6 @@ macro_rules! __define_valkey_client_impl {
                 $crate::__resp_valkey_dispatch!($mode, self, py, exec_xdel(k, id_list, false), direct, reply_int)
             }
             #[pyo3(signature = (key, members, *, nx = false, xx = false, gt = false, lt = false, ch = false))]
-            #[allow(clippy::too_many_arguments, reason = "Python ZADD signature matches Valkey API")]
             pub fn zadd<'py>(&self, py: ::pyo3::Python<'py>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, members: &::pyo3::Bound<'_, ::pyo3::PyAny>, nx: bool, xx: bool, gt: bool, lt: bool, ch: bool) -> $ri {
                 let (k, ms) = ($crate::client::py_helpers::extract_bytes_arg(key)?, $crate::client::py_helpers::extract_zadd_members(py, members)?);
                 let opts = $crate::py_commands::ZAddOptions { nx, xx, gt, lt, ch, allow_empty: false };
@@ -1788,7 +1774,6 @@ macro_rules! define_valkey_pipeline {
             pub fn clear(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>) -> ::pyo3::Py<Self> { slf.borrow(py).inner.clear(); slf }
             pub fn get(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> ::pyo3::PyResult<::pyo3::Py<Self>> { slf.borrow(py).inner.queue_get(key)?; Ok(slf) }
             #[pyo3(signature = (key, value, *, px = None, ex = None, nx = false, xx = false))]
-            #[allow(clippy::too_many_arguments, reason = "Python SET signature matches Valkey pipeline API")]
             pub fn set(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, value: &::pyo3::Bound<'_, ::pyo3::PyAny>, px: Option<i64>, ex: Option<i64>, nx: bool, xx: bool) -> ::pyo3::PyResult<::pyo3::Py<Self>> {
                 slf.borrow(py).inner.queue_set(py, key, value, px, ex, nx, xx)?; Ok(slf)
             }
@@ -1838,7 +1823,6 @@ macro_rules! define_valkey_pipeline {
             pub fn hpersist(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, fields: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> ::pyo3::PyResult<::pyo3::Py<Self>> { slf.borrow(py).inner.queue_hash_query(py, "HPERSIST", key, fields, false)?; Ok(slf) }
             pub fn publish(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, channel: String, message: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> ::pyo3::PyResult<::pyo3::Py<Self>> { slf.borrow(py).inner.queue_publish(channel, message)?; Ok(slf) }
             #[pyo3(signature = (key, fields, *, id = "*", maxlen = None, approximate = true, nomkstream = false))]
-            #[allow(clippy::too_many_arguments, reason = "Python XADD signature matches Valkey pipeline API")]
             pub fn xadd(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, fields: &::pyo3::Bound<'_, ::pyo3::PyAny>, id: &str, maxlen: Option<u64>, approximate: bool, nomkstream: bool) -> ::pyo3::PyResult<::pyo3::Py<Self>> {
                 slf.borrow(py).inner.queue_xadd(py, key, fields, id, maxlen, approximate, nomkstream)?; Ok(slf)
             }
@@ -1847,7 +1831,6 @@ macro_rules! define_valkey_pipeline {
             #[pyo3(signature = (key, *ids))]
             pub fn xdel(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, ids: &::pyo3::Bound<'_, ::pyo3::PyAny>) -> ::pyo3::PyResult<::pyo3::Py<Self>> { slf.borrow(py).inner.queue_xdel(py, key, ids)?; Ok(slf) }
             #[pyo3(signature = (key, members, *, nx = false, xx = false, gt = false, lt = false, ch = false))]
-            #[allow(clippy::too_many_arguments, reason = "Python ZADD signature matches Valkey pipeline API")]
             pub fn zadd(slf: ::pyo3::Py<Self>, py: ::pyo3::Python<'_>, key: &::pyo3::Bound<'_, ::pyo3::PyAny>, members: &::pyo3::Bound<'_, ::pyo3::PyAny>, nx: bool, xx: bool, gt: bool, lt: bool, ch: bool) -> ::pyo3::PyResult<::pyo3::Py<Self>> {
                 slf.borrow(py).inner.queue_zadd(py, key, members, nx, xx, gt, lt, ch)?; Ok(slf)
             }
@@ -2145,5 +2128,58 @@ mod tests {
                 b"f1".to_vec(),
             ]
         );
+    }
+
+    #[test]
+    fn test_extract_optional_command_arg_list_accepts_scalars() {
+        Python::attach(|py| {
+            assert!(extract_optional_command_arg_list(None).unwrap().is_empty());
+            let none = py.None().into_bound(py);
+            assert!(
+                extract_optional_command_arg_list(Some(&none))
+                    .unwrap()
+                    .is_empty()
+            );
+
+            let items = PyList::new(
+                py,
+                [
+                    PyBytes::new(py, b"raw").into_any(),
+                    "txt".into_pyobject(py).unwrap().into_any(),
+                    42i64.into_pyobject(py).unwrap().into_any(),
+                    (-7i64).into_pyobject(py).unwrap().into_any(),
+                    3.5f64.into_pyobject(py).unwrap().into_any(),
+                ],
+            )
+            .unwrap();
+            assert_eq!(
+                extract_optional_command_arg_list(Some(items.as_any())).unwrap(),
+                vec![
+                    b"raw".to_vec(),
+                    b"txt".to_vec(),
+                    b"42".to_vec(),
+                    b"-7".to_vec(),
+                    b"3.5".to_vec(),
+                ]
+            );
+
+            let with_bool = PyList::new(py, [PyBool::new(py, true).to_owned().into_any()]).unwrap();
+            assert!(extract_optional_command_arg_list(Some(with_bool.as_any())).is_err());
+
+            let bare_str = "abc".into_pyobject(py).unwrap();
+            assert!(extract_optional_command_arg_list(Some(bare_str.as_any())).is_err());
+
+            let bare_bytes = PyBytes::new(py, b"abc");
+            assert!(extract_optional_command_arg_list(Some(bare_bytes.as_any())).is_err());
+
+            let bare_bytearray = pyo3::types::PyByteArray::new(py, b"abc");
+            let err = extract_optional_command_arg_list(Some(bare_bytearray.as_any())).unwrap_err();
+            assert!(err.is_instance_of::<pyo3::exceptions::PyTypeError>(py));
+
+            let bare_memoryview = pyo3::types::PyMemoryView::from(&bare_bytes).unwrap();
+            let err =
+                extract_optional_command_arg_list(Some(bare_memoryview.as_any())).unwrap_err();
+            assert!(err.is_instance_of::<pyo3::exceptions::PyTypeError>(py));
+        });
     }
 }

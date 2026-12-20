@@ -298,13 +298,13 @@ fn drive_asgi_targets_inline(
         if let Some(ref ls) = shared_lifespan {
             scope.set_lifespan_state(ls.clone_ref(py));
         }
-        let scope_py = Py::new(py, scope)?;
+        let scope_py = crate::request::new_gc_tracked(py, scope)?.unbind();
         let proto = AsgiProtocol::from_batch(
             Arc::clone(snap),
             idx,
             loop_py_opt.as_ref().map(|l| l.clone_ref(py)),
         );
-        let proto_py = Py::new(py, proto)?;
+        let proto_py = crate::request::new_gc_tracked(py, proto)?.unbind();
         let proto_bound = proto_py.bind(py);
         let receive_fn = proto_bound.getattr(pyo3::intern!(py, "receive"))?;
 

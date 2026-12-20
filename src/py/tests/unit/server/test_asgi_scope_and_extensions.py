@@ -1,5 +1,7 @@
 """Unit tests for the Rust-backed AsgiScope and ASGI 3.0 wire extensions."""
 
+import gc
+import weakref
 from pathlib import Path
 from typing import Any, cast
 
@@ -13,6 +15,7 @@ from vertebra._vertebra import (
     AsgiScope,
     Request,
     Response,
+    WsgiEnviron,
     drive_asgi_batch,
     init_transport,
 )
@@ -561,14 +564,15 @@ def test_responses_submit_delegates_forward_to_submit_batch_raw(
 
 
 async def test_asgi_scope_wsgi_environ_and_protocol_cyclic_gc_over_freelist() -> None:
-    """Verify cyclic GC reclaims AsgiScope, WsgiEnviron, and AsgiProtocol across > 128 instances."""
-    import gc
-    import weakref
-
-    from vertebra._vertebra import WsgiEnviron
+    """Verify cyclic GC reclaims AsgiScope, WsgiEnviron, and AsgiProtocol across > 128 freelist-reused instances."""
 
     class _CycleNode:
         owner: Any
+
+    warm_scopes = [AsgiScope.from_parts(method="GET", path=f"/warm/{idx}") for idx in range(128)]
+    warm_environs = [WsgiEnviron.from_parts(method="GET", path=f"/warm/{idx}") for idx in range(128)]
+    warm_protos = [AsgiProtocol(b"", request_id=8000 + idx) for idx in range(128)]
+    del warm_scopes, warm_environs, warm_protos
 
     scope_refs: list[weakref.ReferenceType[_CycleNode]] = []
     environ_refs: list[weakref.ReferenceType[_CycleNode]] = []

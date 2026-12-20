@@ -117,10 +117,6 @@ fn validate_limit(limit: usize) -> PyResult<usize> {
     Ok(limit)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "maps PyO3 keyword arguments directly into PutConditionalOptions"
-)]
 fn build_put_opts(
     content_type: Option<String>,
     attributes: Option<HashMap<String, String>>,
@@ -178,19 +174,17 @@ impl IntoAsyncPy for () {
     }
 }
 
-macro_rules! impl_into_async_py_direct {
-    ($($ty:ty),+ $(,)?) => {
-        $(
-            impl IntoAsyncPy for $ty {
-                fn into_async_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-                    self.into_py_any(py)
-                }
-            }
-        )+
-    };
+impl IntoAsyncPy for bool {
+    fn into_async_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.into_py_any(py)
+    }
 }
 
-impl_into_async_py_direct!(bool, usize);
+impl IntoAsyncPy for usize {
+    fn into_async_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.into_py_any(py)
+    }
+}
 
 impl IntoAsyncPy for Bytes {
     fn into_async_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {

@@ -480,7 +480,7 @@ class MCPHttpHandler:
     ) -> tuple[MCPHttpResponse | None, Any | None]:
         if not self._has_configured_tool_scopes(policy):
             return None, None
-        if b"tools/call" not in body:
+        if b"\\" not in body and b"tools/call" not in body:
             return None, None
         try:
             decoded = decode_json(body)

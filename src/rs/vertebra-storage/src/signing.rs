@@ -3,6 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, LazyLock, RwLock};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -128,37 +129,88 @@ pub(crate) fn percent_decode_utf8(input: &str) -> Result<String, SigningError> {
 }
 
 const RSA_KEY_CACHE_CAPACITY: usize = 64;
+const RSA_KEY_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const IAM_SIGN_BLOB_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct CachedKey<T> {
+    value: Arc<T>,
+    inserted_at: Instant,
+}
 
 struct BoundedKeyCache<T> {
-    entries: HashMap<[u8; 32], Arc<T>>,
+    entries: HashMap<[u8; 32], CachedKey<T>>,
     order: VecDeque<[u8; 32]>,
+    capacity: usize,
+    ttl: Duration,
 }
 
 impl<T> BoundedKeyCache<T> {
     fn new() -> Self {
+        Self::with_limits(RSA_KEY_CACHE_CAPACITY, RSA_KEY_CACHE_TTL)
+    }
+
+    fn with_limits(capacity: usize, ttl: Duration) -> Self {
         Self {
             entries: HashMap::new(),
             order: VecDeque::new(),
+            capacity,
+            ttl,
         }
     }
 
     fn get(&self, digest: &[u8; 32]) -> Option<Arc<T>> {
-        self.entries.get(digest).map(Arc::clone)
+        self.get_at(digest, Instant::now())
+    }
+
+    fn get_at(&self, digest: &[u8; 32], now: Instant) -> Option<Arc<T>> {
+        let entry = self.entries.get(digest)?;
+        if now.saturating_duration_since(entry.inserted_at) < self.ttl {
+            Some(Arc::clone(&entry.value))
+        } else {
+            None
+        }
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        let ttl = self.ttl;
+        self.entries
+            .retain(|_, entry| now.saturating_duration_since(entry.inserted_at) < ttl);
+        self.order
+            .retain(|digest| self.entries.contains_key(digest));
     }
 
     fn insert(&mut self, digest: [u8; 32], value: Arc<T>) -> Arc<T> {
-        if let Some(existing) = self.entries.get(&digest) {
-            return Arc::clone(existing);
+        self.insert_at(digest, value, Instant::now())
+    }
+
+    fn insert_at(&mut self, digest: [u8; 32], value: Arc<T>, now: Instant) -> Arc<T> {
+        if self.capacity == 0 || self.ttl.is_zero() {
+            return value;
         }
-        while self.entries.len() >= RSA_KEY_CACHE_CAPACITY {
+        self.prune_expired(now);
+        if let Some(existing) = self.entries.get(&digest) {
+            return Arc::clone(&existing.value);
+        }
+        while self.entries.len() >= self.capacity {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
             self.entries.remove(&oldest);
         }
-        self.entries.insert(digest, Arc::clone(&value));
+        self.entries.insert(
+            digest,
+            CachedKey {
+                value: Arc::clone(&value),
+                inserted_at: now,
+            },
+        );
         self.order.push_back(digest);
         value
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
     }
 }
 
@@ -167,6 +219,18 @@ static RSA_SIGNING_KEY_CACHE: LazyLock<RwLock<BoundedKeyCache<SigningKey<Sha256>
 
 static RSA_VERIFYING_KEY_CACHE: LazyLock<RwLock<BoundedKeyCache<VerifyingKey<Sha256>>>> =
     LazyLock::new(|| RwLock::new(BoundedKeyCache::new()));
+
+/// Evict all cached parsed RSA signing and verifying keys immediately.
+pub fn clear_rsa_key_cache() {
+    RSA_SIGNING_KEY_CACHE
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    RSA_VERIFYING_KEY_CACHE
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
 
 fn pem_sha256_digest(trimmed: &str) -> [u8; 32] {
     Sha256::digest(trimmed.as_bytes()).into()
@@ -1142,6 +1206,29 @@ fn select_iam_http_client(iam_base_url: &str) -> reqwest::Client {
     .unwrap_or_default()
 }
 
+fn build_sign_blob_request(
+    client: &reqwest::Client,
+    url_endpoint: &str,
+    payload_b64: &str,
+    token: Option<&str>,
+    quota_project: Option<&str>,
+) -> reqwest::RequestBuilder {
+    // Keep the shared default-timeout client pool while capping each IAM signBlob call at 30 s.
+    let mut req = client
+        .post(url_endpoint)
+        .timeout(IAM_SIGN_BLOB_TIMEOUT)
+        .json(&IamSignBlobRequest {
+            payload: payload_b64.to_string(),
+        });
+    if let Some(tok) = token {
+        req = req.bearer_auth(tok);
+    }
+    if let Some(qp) = quota_project.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("x-goog-user-project", qp);
+    }
+    req
+}
+
 static SIGNING_TOKEN_CACHES: LazyLock<RwLock<HashMap<String, Arc<GcpTokenCache>>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
@@ -1293,16 +1380,7 @@ pub async fn sign_gcs_v4_iam_url(
     };
 
     let send_sign_blob = |token: Option<&str>, quota_project: Option<&str>| {
-        let mut req = client.post(&url_endpoint).json(&IamSignBlobRequest {
-            payload: payload_b64.clone(),
-        });
-        if let Some(tok) = token {
-            req = req.bearer_auth(tok);
-        }
-        if let Some(qp) = quota_project.map(str::trim).filter(|s| !s.is_empty()) {
-            req = req.header("x-goog-user-project", qp);
-        }
-        req.send()
+        build_sign_blob_request(&client, &url_endpoint, &payload_b64, token, quota_project).send()
     };
 
     let resp = if let Some(ref cache) = resolved_cache {
@@ -1687,5 +1765,112 @@ mod tests {
         assert!(auth.ends_with(
             "Signature=b942fe705c72ba2256d03ed11e5e30b4a40778bd9c187ec872e41c940c5c45ac"
         ));
+    }
+
+    #[test]
+    fn test_bounded_key_cache_ttl_eviction_and_clear() {
+        let ttl = Duration::from_secs(60);
+        let mut cache = BoundedKeyCache::with_limits(2, ttl);
+        let t0 = Instant::now();
+        let k1 = [1u8; 32];
+        let k2 = [2u8; 32];
+        let k3 = [3u8; 32];
+
+        let v1 = Arc::new(10u32);
+        let v2 = Arc::new(20u32);
+        let v1_refreshed = Arc::new(11u32);
+        let v3 = Arc::new(30u32);
+
+        cache.insert_at(k1, Arc::clone(&v1), t0);
+        assert!(Arc::ptr_eq(
+            &cache.get_at(&k1, t0 + Duration::from_secs(59)).unwrap(),
+            &v1
+        ));
+        assert!(cache.get_at(&k1, t0 + ttl).is_none());
+
+        // Insert k2 at t0 + 30s; at t0 + 60s k1 is expired while k2 is still fresh.
+        cache.insert_at(k2, Arc::clone(&v2), t0 + Duration::from_secs(30));
+        cache.insert_at(k3, Arc::clone(&v3), t0 + ttl);
+        assert!(!cache.entries.contains_key(&k1));
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.order.len(), 2);
+        assert!(Arc::ptr_eq(&cache.get_at(&k2, t0 + ttl).unwrap(), &v2));
+        assert!(Arc::ptr_eq(&cache.get_at(&k3, t0 + ttl).unwrap(), &v3));
+
+        // FIFO eviction removes the oldest fresh entry (k2) once at capacity.
+        cache.insert_at(k1, Arc::clone(&v1_refreshed), t0 + Duration::from_secs(70));
+        assert!(cache.get_at(&k2, t0 + Duration::from_secs(70)).is_none());
+        assert!(Arc::ptr_eq(
+            &cache.get_at(&k1, t0 + Duration::from_secs(70)).unwrap(),
+            &v1_refreshed
+        ));
+
+        // Re-inserting an expired key replaces the old Arc rather than returning it.
+        let v1_new = Arc::new(12u32);
+        let stored = cache.insert_at(k1, Arc::clone(&v1_new), t0 + Duration::from_secs(200));
+        assert!(Arc::ptr_eq(&stored, &v1_new));
+        assert_eq!(cache.entries.len(), 1);
+
+        cache.clear();
+        assert!(cache.entries.is_empty());
+        assert!(cache.order.is_empty());
+
+        let priv_key = RsaPrivateKey::from_components(
+            rsa::BigUint::from(3233u32),
+            rsa::BigUint::from(17u32),
+            rsa::BigUint::from(2753u32),
+            vec![rsa::BigUint::from(61u32), rsa::BigUint::from(53u32)],
+        )
+        .expect("construct small RSA key");
+        let pub_key = RsaPublicKey::from(&priv_key);
+        RSA_SIGNING_KEY_CACHE
+            .write()
+            .unwrap()
+            .insert(k1, Arc::new(SigningKey::<Sha256>::new(priv_key)));
+        RSA_VERIFYING_KEY_CACHE
+            .write()
+            .unwrap()
+            .insert(k1, Arc::new(VerifyingKey::<Sha256>::new(pub_key)));
+        assert!(
+            RSA_SIGNING_KEY_CACHE
+                .read()
+                .unwrap()
+                .entries
+                .contains_key(&k1)
+        );
+        assert!(
+            RSA_VERIFYING_KEY_CACHE
+                .read()
+                .unwrap()
+                .entries
+                .contains_key(&k1)
+        );
+
+        clear_rsa_key_cache();
+        assert!(RSA_SIGNING_KEY_CACHE.read().unwrap().entries.is_empty());
+        assert!(RSA_VERIFYING_KEY_CACHE.read().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn test_build_sign_blob_request_sets_30s_timeout() {
+        let client = select_iam_http_client("http://127.0.0.1:9");
+        let req = build_sign_blob_request(
+            &client,
+            "http://127.0.0.1:9/v1/projects/-/serviceAccounts/sa@example.com:signBlob",
+            "cGF5bG9hZA==",
+            Some("tok-123"),
+            Some("  quota-proj  "),
+        )
+        .build()
+        .expect("build signBlob request");
+        assert_eq!(req.timeout(), Some(&Duration::from_secs(30)));
+        assert_eq!(
+            req.headers().get("authorization").unwrap(),
+            "Bearer tok-123"
+        );
+        assert_eq!(
+            req.headers().get("x-goog-user-project").unwrap(),
+            "quota-proj"
+        );
     }
 }

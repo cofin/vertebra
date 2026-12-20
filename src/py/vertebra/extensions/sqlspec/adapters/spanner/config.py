@@ -394,7 +394,6 @@ class _SpannerConfigMixin[DriverT: (SpannerSyncDriver, SpannerAsyncDriver)](_Ada
         )
         if self._user_connection_hook is not None:
             self.driver_features["on_connection_create"] = self._user_connection_hook
-            self._init_cached_feature_flags()
 
     def _seed_derived_connection_config(self) -> dict[str, Any]:
         """Snapshot base `SpannerConfig` struct fields and connection metadata for `derive_pool`."""

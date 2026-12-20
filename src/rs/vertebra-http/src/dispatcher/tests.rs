@@ -314,7 +314,7 @@ async fn shm_dispatcher_warm_worker_affinity_whole_batch_and_dekker_wake() {
         );
     }
 
-    let completions: Vec<(u64, PendingResponse)> = (0..snap.len())
+    let mut completions: Vec<(u64, PendingResponse)> = (0..snap.len())
         .map(|idx| {
             (
                 snap.node(idx).correlation_id,
@@ -327,7 +327,7 @@ async fn shm_dispatcher_warm_worker_affinity_whole_batch_and_dekker_wake() {
             )
         })
         .collect();
-    dispatcher.complete_many(completions);
+    dispatcher.complete_many(&mut completions);
     for mut rx in rxs {
         assert_eq!(rx.try_recv().unwrap().status, 200);
     }
@@ -454,7 +454,7 @@ async fn shm_dispatcher_shard_sticky_affinity_and_least_loaded_spillover() {
     for pair in &pairs {
         while let Ok(view) = pair.request_ring.try_recv_view() {
             let snap = BatchSnapshot::from_mpmc_slot(view).unwrap();
-            let completions: Vec<(u64, PendingResponse)> = (0..snap.len())
+            let mut completions: Vec<(u64, PendingResponse)> = (0..snap.len())
                 .map(|i| {
                     (
                         snap.node(i).correlation_id,
@@ -467,7 +467,7 @@ async fn shm_dispatcher_shard_sticky_affinity_and_least_loaded_spillover() {
                     )
                 })
                 .collect();
-            dispatcher.complete_many(completions);
+            dispatcher.complete_many(&mut completions);
         }
     }
 
@@ -1722,6 +1722,10 @@ async fn shm_reader_pooled_drain_scratch_reuses_buffers_across_sequential_drains
     );
 
     let r0 = rxs[0].try_recv().unwrap();
+    assert!(
+        scratch.completions_capacity() >= 4,
+        "DrainScratch.completions capacity must be preserved across batched drains"
+    );
     assert_eq!(r0.status, 204);
     assert!(r0.headers_mp.is_empty());
     assert!(r0.body.is_empty());
@@ -1790,13 +1794,23 @@ async fn shm_reader_pooled_drain_scratch_reuses_buffers_across_sequential_drains
     let mut rx = pending_stream.stream_rx.unwrap().into_inner();
     let chunk = rx.recv().await.unwrap().unwrap().into_data().unwrap();
     assert_eq!(chunk, Bytes::from_static(b"stream-chunk"));
+    // Streaming and pubsub frames must not share the 64 KiB unary drain slab.
+    let chunk_mut = chunk
+        .try_into_mut()
+        .expect("streaming chunk must own its buffer independently of DrainScratch slab");
+    assert_eq!(chunk_mut.capacity(), b"stream-chunk".len());
     assert!(rx.recv().await.is_none());
 
-    let pubs = received_pubsub.lock().unwrap().clone();
+    let mut pubs = std::mem::take(&mut *received_pubsub.lock().unwrap());
     assert_eq!(
         pubs,
         vec![("events".to_owned(), Bytes::from_static(b"hello-pubsub"))]
     );
+    let (_, pub_payload) = pubs.pop().unwrap();
+    let pub_mut = pub_payload
+        .try_into_mut()
+        .expect("pubsub payload must own its buffer independently of DrainScratch slab");
+    assert!(pub_mut.capacity() <= pub_msg.len());
 
     // Drain 3: empty drain returns false without leaking stale scratch state
     assert!(

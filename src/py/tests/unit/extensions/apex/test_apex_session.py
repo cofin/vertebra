@@ -1,6 +1,9 @@
-"""Unit tests for APEX handoff claim scoping and pooled Oracle session cleanup (t18-t19)."""
+"""Unit tests for APEX handoff claim scoping and pooled Oracle session cleanup."""
 
 import asyncio
+import base64
+import hashlib
+import hmac
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -104,8 +107,11 @@ class _PooledFakeOracleConn:
         self.close_count += 1
 
 
-class _CloseOnlyFakeOracleConn(_PooledFakeOracleConn):
-    evict_connection = None  # type: ignore[assignment]
+_CloseOnlyFakeOracleConn: type[_PooledFakeOracleConn] = type(
+    "_CloseOnlyFakeOracleConn",
+    (_PooledFakeOracleConn,),
+    {"evict_connection": None},
+)
 
 
 class _ReusablePool:
@@ -321,10 +327,6 @@ async def test_partial_attach_body_error_and_cancellation_cleanup() -> None:
 
 def test_handoff_token_direct_struct_codec_roundtrip_and_malformed_rejection() -> None:
     """Direct msgspec struct encode/decode preserves exact roundtrip and malformed token rejection."""
-    import base64
-    import hashlib
-    import hmac
-
     auth = ApexSessionAuth(secret="direct-codec-secret", issuer="apex", audience="vertebra")
     claims = ApexHandoffClaims(
         app_id=101,

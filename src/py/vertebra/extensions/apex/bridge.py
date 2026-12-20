@@ -220,15 +220,18 @@ class ApexOfflineSyncEngine:
             accepted_items: list[tuple[str, str | None]] = []
             delta_watermarks: dict[str, int] = {}
             delta_etags: dict[str, str] = {}
+            observed_etags: dict[str, str | None] = {}
             staged_live_updates: dict[str, str] = {}
 
             for mutation in ordered:
                 with self._state_lock:
                     self._clock.receive(mutation.hlc_timestamp)
                     resource_key = f"{mutation.region_id}:{mutation.item_name or mutation.mutation_id}"
-                    expected_etag = (
-                        delta_etags[resource_key] if resource_key in delta_etags else self._etags.get(resource_key)
-                    )
+                    if resource_key in delta_etags:
+                        expected_etag: str | None = delta_etags[resource_key]
+                    else:
+                        expected_etag = self._etags.get(resource_key)
+                        observed_etags[resource_key] = expected_etag
                 supplied_etag = mutation.etag
                 if supplied_etag is not None and not supplied_etag.strip():
                     conflicts.append(mutation.mutation_id)
@@ -293,7 +296,8 @@ class ApexOfflineSyncEngine:
                     if existing is None or ts > existing:
                         self._record_bounded(self._item_watermarks, item_name, ts)
                 for res_key, etag_val in delta_etags.items():
-                    self._record_bounded(self._etags, res_key, etag_val)
+                    if self._etags.get(res_key) == observed_etags.get(res_key):
+                        self._record_bounded(self._etags, res_key, etag_val)
                 server_hlc = self._clock.tick()
 
             if live_state is not None:

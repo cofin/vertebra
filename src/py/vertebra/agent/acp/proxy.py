@@ -217,7 +217,7 @@ class ACPProxyMount:
     def _rewrite_client_frame(self, raw_frame: bytes, context: AgentContext) -> bytes:
         if not self.config.injected_mcp_servers and self.config.mcp_server_injector is None:
             return raw_frame
-        if b"session/new" not in raw_frame and b"session/load" not in raw_frame:
+        if b"\\" not in raw_frame and b"session/new" not in raw_frame and b"session/load" not in raw_frame:
             return raw_frame
         try:
             decoded = decode_json(raw_frame)
@@ -253,7 +253,7 @@ class ACPProxyMount:
         context: AgentContext,
     ) -> bool:
         assert self.config.permission_policy is not None
-        if b"session/request_permission" not in raw_frame:
+        if b"\\" not in raw_frame and b"session/request_permission" not in raw_frame:
             return False
         try:
             decoded = decode_json(raw_frame)

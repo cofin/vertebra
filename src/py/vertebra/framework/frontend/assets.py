@@ -1,14 +1,13 @@
 """Cycle-safe Vite/Rolldown asset manifest resolution, client subpath loading, SRI/CSP tags, and 103 Early Hints."""
 
-import collections
 import html
 import re
-import threading
 from pathlib import Path
 from typing import Any, Literal
 
 import msgspec
 
+from vertebra.utils._weak_cache import CopyOnWriteBoundedCache
 from vertebra.utils.serializers import decode_json
 
 __all__ = (
@@ -271,22 +270,18 @@ class AssetManifest(msgspec.Struct, frozen=True):
         if root is None:
             raise KeyError(f"Asset manifest entry not found: {entry_name!r}")
 
-        cache_key = (id(self.entries), entry_name, asset_url, preload_dynamic)
-        with _RESOLVE_CACHE_LOCK:
-            hit = _RESOLVE_CACHE.get(cache_key)
-            if hit is not None and hit[0] is self.entries:
-                _RESOLVE_CACHE.move_to_end(cache_key)
-                cached = hit[1]
-            else:
-                cached = None
+        entries = self.entries
+        cache_key = (id(entries), entry_name, asset_url, preload_dynamic)
+        hit = _RESOLVE_CACHE.get(cache_key)
+        cached: _CachedEntryResolution | None = None
+        if hit is not None:
+            deps, candidate = hit
+            if all(entries.get(dep_key) is expected for dep_key, expected in deps):
+                cached = candidate
 
         if cached is None:
-            cached = self._build_entry_resolution(entry_name, root, asset_url, preload_dynamic)
-            with _RESOLVE_CACHE_LOCK:
-                _RESOLVE_CACHE[cache_key] = (self.entries, cached)
-                _RESOLVE_CACHE.move_to_end(cache_key)
-                if len(_RESOLVE_CACHE) > _RESOLVE_CACHE_MAX:
-                    _RESOLVE_CACHE.popitem(last=False)
+            deps, cached = self._build_entry_resolution(entry_name, root, asset_url, preload_dynamic)
+            _RESOLVE_CACHE.set(cache_key, (deps, cached))
 
         if not csp_nonce:
             return cached.no_nonce_result
@@ -307,10 +302,11 @@ class AssetManifest(msgspec.Struct, frozen=True):
         root: ManifestEntry,
         asset_url: str,
         preload_dynamic: bool,
-    ) -> "_CachedEntryResolution":
+    ) -> "tuple[tuple[tuple[str, ManifestEntry | None], ...], _CachedEntryResolution]":
         prefix = asset_url.rstrip("/")
         visited_imports: set[str] = {entry_name}
         visited_dynamic: set[str] = set()
+        observed: dict[str, ManifestEntry | None] = {entry_name: root}
         css_seen: dict[str, None] = dict.fromkeys(root.css)
         preload_seen: dict[str, str | None] = {}
         dynamic_seen: dict[str, str | None] = {}
@@ -321,6 +317,7 @@ class AssetManifest(msgspec.Struct, frozen=True):
                 return
             visited_imports.add(chunk_key)
             chunk = self.entries.get(chunk_key)
+            observed[chunk_key] = chunk
             if chunk is None:
                 return
             preload_seen.setdefault(chunk.file, chunk.integrity)
@@ -337,6 +334,7 @@ class AssetManifest(msgspec.Struct, frozen=True):
                 return
             visited_dynamic.add(chunk_key)
             chunk = self.entries.get(chunk_key)
+            observed[chunk_key] = chunk
             if chunk is None:
                 return
             dynamic_seen.setdefault(chunk.file, chunk.integrity)
@@ -389,7 +387,7 @@ class AssetManifest(msgspec.Struct, frozen=True):
             early_hints=early_hints,
             asset_files=asset_files,
         )
-        return _CachedEntryResolution(
+        return tuple(observed.items()), _CachedEntryResolution(
             entry_file=entry_href,
             css_files=css_files,
             preload_files=preload_files,
@@ -414,12 +412,11 @@ class _CachedEntryResolution(msgspec.Struct, frozen=True, gc=False):
     no_nonce_result: ResolvedAssetTags
 
 
-_RESOLVE_CACHE_LOCK = threading.Lock()
 _RESOLVE_CACHE_MAX = 256
-_RESOLVE_CACHE: collections.OrderedDict[
+_RESOLVE_CACHE: CopyOnWriteBoundedCache[
     tuple[int, str, str, bool],
-    tuple[dict[str, ManifestEntry], _CachedEntryResolution],
-] = collections.OrderedDict()
+    tuple[tuple[tuple[str, ManifestEntry | None], ...], _CachedEntryResolution],
+] = CopyOnWriteBoundedCache(maxsize=_RESOLVE_CACHE_MAX)
 
 
 def _format_sri_attr(sri: str | None) -> str:

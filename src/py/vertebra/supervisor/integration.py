@@ -184,8 +184,10 @@ def _ensure_litestar_integration(app: Any, *, native: bool) -> None:
 
 
 def _ensure_asgi_plugin_integration(app: Any, module_name: str, *, native: bool) -> None:
+    if not native:
+        return
     plugin_mod = import_optional(module_name)
-    if plugin_mod is None or not native:
+    if plugin_mod is None:
         return
     plugin_cls = plugin_mod.VertebraPlugin
     plugin = _get_state_attr(getattr(app, "state", None), "vertebra_plugin")

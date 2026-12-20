@@ -35,7 +35,7 @@ _SYBASE_MAX_FK_KEYS: Final[int] = 16
 _SYBASE_INDEX_COL_EXPRS: Final[str] = ", ".join(
     f"index_col(o.name, i.indid, {pos}, u.uid)" for pos in range(1, _SYBASE_MAX_INDEX_KEYS + 1)
 )
-_SYBASE_INDEXES_SQL: Final[str] = (
+_SYBASE_INDEXES_STMT: Final = text(
     "SELECT i.name, i.indid, i.status, i.keycnt, i.status2, "
     f"{_SYBASE_INDEX_COL_EXPRS} "
     "FROM sysindexes AS i "
@@ -429,8 +429,9 @@ class SybaseReflectionMixin(_BaseReflectionMixin):
         schema_name: str,
         table_name: str,
     ) -> list[Any]:
-        stmt = text(_SYBASE_INDEXES_SQL)
-        return list(connection.execute(stmt, {"schema_name": schema_name, "table_name": table_name}).fetchall())
+        return list(
+            connection.execute(_SYBASE_INDEXES_STMT, {"schema_name": schema_name, "table_name": table_name}).fetchall()
+        )
 
 
 def _extract_batched_index_columns(row: Any) -> list[str]:

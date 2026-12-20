@@ -631,11 +631,6 @@ class KVSessionStore:
         """Underlying key-value store backing session persistence."""
         return self._store
 
-    @property
-    def _account_locks(self) -> dict[tuple[int, str], Any]:
-        """Active per-loop account lock entries currently held or awaited."""
-        return self._locks.active_entries()
-
     async def create(self, session: AuthSession) -> AuthSession:
         """Persist ``session`` and index it under its owning ``account_id``."""
         if self._remaining_ttl(session.expires_at) <= 0:

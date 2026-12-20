@@ -1,8 +1,10 @@
 """Signed and isolated wire contracts for the stable MCP HTTP auth extensions."""
 
 import asyncio
+import threading
 from collections import Counter
 from collections.abc import Buffer, Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Self
 from urllib.parse import parse_qs
 
@@ -746,10 +748,6 @@ async def test_oauth_requests_refuse_a_redirect_following_client() -> None:
 
 def test_mcp_auth_policy_and_token_provider_multithreaded_contention() -> None:
     """Verify MCPAuthPolicy._verifications and MCPTokenProvider locks/generation are safe under thread contention."""
-    import asyncio
-    import threading
-    from concurrent.futures import ThreadPoolExecutor
-
     clock = Clock()
     metadata = server_metadata()
 

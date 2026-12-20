@@ -189,9 +189,10 @@ class StdioIPCTransport:
         deadline = loop.time() + effective_timeout
 
         write_started = False
+        aborted_tasks: tuple[asyncio.Task[None], ...] = ()
 
         async def _write_frame() -> None:
-            nonlocal write_started
+            nonlocal aborted_tasks, write_started
             write_lock = self._get_write_lock()
             async with write_lock:
                 if process.stdin is None or process.stdin.is_closing():
@@ -211,7 +212,7 @@ class StdioIPCTransport:
                         stderr_tail=tuple(self._stderr_lines),
                     ) from exc
                 except BaseException:
-                    self._abort_desynced_process(process)
+                    aborted_tasks = self._abort_desynced_process(process)
                     raise
 
         try:
@@ -219,8 +220,10 @@ class StdioIPCTransport:
                 await asyncio.wait_for(_write_frame(), timeout=max(0.0, deadline - loop.time()))
             except TimeoutError as exc:
                 if write_started:
+                    if not aborted_tasks:
+                        aborted_tasks = self._abort_desynced_process(process)
                     await self._terminate_process_if_alive(process)
-                    await self._cancel_reader_tasks()
+                    await self._cancel_reader_tasks(aborted_tasks)
                 msg = f"SSR IPC request {req_id} timed out after {effective_timeout:.3f}s"
                 raise IPCTimeoutError(msg) from exc
             remaining = deadline - loop.time()
@@ -271,19 +274,24 @@ class StdioIPCTransport:
             self._write_lock = asyncio.Lock()
         return self._write_lock
 
-    def _abort_desynced_process(self, process: asyncio.subprocess.Process) -> None:
+    def _abort_desynced_process(self, process: asyncio.subprocess.Process) -> tuple[asyncio.Task[None], ...]:
         """Immediately detach and terminate a subprocess whose stdin framing was interrupted mid-write."""
+        detached_tasks: tuple[asyncio.Task[None], ...] = ()
         if self._process is process:
             self._process = None
+            detached_tasks = tuple(task for task in (self._stdout_task, self._stderr_task) if task is not None)
+            self._stdout_task = None
+            self._stderr_task = None
         if process.stdin is not None and not process.stdin.is_closing():
             with contextlib.suppress(OSError, ProcessLookupError, RuntimeError):
                 process.stdin.close()
         if process.returncode is None:
             with contextlib.suppress(ProcessLookupError, OSError):
                 process.terminate()
-        for task in (self._stdout_task, self._stderr_task):
-            if task is not None and not task.done():
+        for task in detached_tasks:
+            if not task.done():
                 task.cancel()
+        return detached_tasks
 
     def _is_process_healthy(self) -> bool:
         return (
@@ -456,14 +464,17 @@ class StdioIPCTransport:
         except Exception:
             logger.debug("SSR stdio stderr drain stopped", exc_info=True)
 
-    async def _cancel_reader_tasks(self) -> None:
-        tasks = [task for task in (self._stdout_task, self._stderr_task) if task is not None]
-        self._stdout_task = None
-        self._stderr_task = None
-        for task in tasks:
+    async def _cancel_reader_tasks(self, tasks: "Sequence[asyncio.Task[None]] | None" = None) -> None:
+        if tasks is None:
+            target_tasks = tuple(task for task in (self._stdout_task, self._stderr_task) if task is not None)
+            self._stdout_task = None
+            self._stderr_task = None
+        else:
+            target_tasks = tuple(tasks)
+        for task in target_tasks:
             if not task.done():
                 task.cancel()
-        for task in tasks:
+        for task in target_tasks:
             with contextlib.suppress(OSError, ProcessLookupError, asyncio.CancelledError, RuntimeError):
                 await task
 

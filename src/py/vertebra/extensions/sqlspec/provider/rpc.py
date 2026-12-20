@@ -55,3 +55,4 @@ class BrokerRPCResponse(msgspec.Struct, frozen=True):
     stream_id: str = ""
     has_more: bool = False
     json_positions: list[int] | None = None
+    arrow_ipc: bytes | None = None

@@ -126,10 +126,6 @@ class DataFusionSyncDriver(_DataFusionDriverMixin, BaseSyncDriver):
 
     _data_dictionary_cls = DataFusionSyncDataDictionary
 
-    def _cache_hit_owner(self) -> type[BaseSyncDriver]:
-        """Return `DataFusionSyncDriver` because it overrides `with_cursor` and `resolve_last_inserted_id`."""
-        return DataFusionSyncDriver
-
     def with_cursor(self, connection: Any) -> AbstractContextManager[Any]:
         """Delegate to `connection.cursor()` when present, otherwise yield `_DataFusionSyncCursor`."""
         if callable(getattr(connection, "cursor", None)):
@@ -207,6 +203,10 @@ class DataFusionSyncDriver(_DataFusionDriverMixin, BaseSyncDriver):
         _ = name
         self._raise_unsupported_tx(savepoints=True)
 
+    def _cache_hit_owner(self) -> type[BaseSyncDriver]:
+        """Return `DataFusionSyncDriver` because it overrides `with_cursor` and `resolve_last_inserted_id`."""
+        return DataFusionSyncDriver
+
 
 class DataFusionAsyncDriver(_DataFusionDriverMixin, BaseAsyncDriver):
     """Asynchronous Apache DataFusion SQLSpec driver over `DataFusionEngine`."""
@@ -214,10 +214,6 @@ class DataFusionAsyncDriver(_DataFusionDriverMixin, BaseAsyncDriver):
     __slots__ = ()
 
     _data_dictionary_cls = DataFusionAsyncDataDictionary
-
-    def _cache_hit_owner(self) -> type[BaseAsyncDriver]:
-        """Return `DataFusionAsyncDriver` because it overrides `with_cursor` and `resolve_last_inserted_id`."""
-        return DataFusionAsyncDriver
 
     def with_cursor(self, connection: Any) -> AbstractAsyncContextManager[Any]:
         """Delegate to `connection.cursor()` when present, otherwise yield `_DataFusionAsyncCursor`."""
@@ -295,6 +291,10 @@ class DataFusionAsyncDriver(_DataFusionDriverMixin, BaseAsyncDriver):
         """Raise `DialectNotSupportedError` because DataFusion has no transaction savepoints."""
         _ = name
         self._raise_unsupported_tx(savepoints=True)
+
+    def _cache_hit_owner(self) -> type[BaseAsyncDriver]:
+        """Return `DataFusionAsyncDriver` because it overrides `with_cursor` and `resolve_last_inserted_id`."""
+        return DataFusionAsyncDriver
 
 
 class _DataFusionSyncCursor:

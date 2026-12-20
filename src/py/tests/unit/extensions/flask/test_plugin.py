@@ -3,16 +3,20 @@
 import asyncio
 import base64
 import collections
+import concurrent.futures
 import fnmatch
 import hashlib
 import hmac
+import io
 import json
 import os
 import queue
 import subprocess
 import sys
 import threading
+import time
 import types
+from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -37,7 +41,9 @@ from flask_caching.backends.base import BaseCache
 from sqlalchemy import create_engine
 from sqlalchemy.pool import NullPool
 
-from vertebra._vertebra import AsgiProtocol, AsgiScope, Request, WsgiEnviron, run_wsgi_callable
+import vertebra.extensions.flask.cache as flask_cache_mod
+import vertebra.extensions.flask.fastpath as flask_fastpath_mod
+from vertebra._vertebra import AsgiProtocol, AsgiScope, Request, WsgiEnviron, WsgiInput, run_wsgi_callable
 from vertebra.agent.mcp.client import mcp_request_headers
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
 from vertebra.agent.mcp.models import MCPConfig as CanonicalMCPConfig
@@ -1379,7 +1385,7 @@ def test_flask_router_converter_args_specificity_and_blueprint_static_skip(tmp_p
     assert client.get("/portal/code/USA").status_code == 404
 
 
-def test_flask_mail_cache_storage_and_channels_hardening(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_flask_mail_cache_storage_and_channels_behavior(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify Mail outbox/bcc, CacheBackend remote memory/batch/serializer, Storage filename sanitization, and Channels fan-out."""
     sent_records: list[tuple[Any, Any]] = []
 
@@ -1832,8 +1838,6 @@ def test_vertebra_env_restores_sys_modules_on_exec_module_failure(
 
 def test_flask_fastpath_accepts_request_with_plain_wsgi_dict() -> None:
     """Flask ``@vertebra_route`` accepting ``request: Request`` dispatches cleanly from a plain WSGI dict."""
-    import io
-
     app = Flask("plain_wsgi_req_app")
 
     @app.route("/inspect/<int:item_id>", methods=["POST"])
@@ -1874,9 +1878,6 @@ def test_flask_fastpath_accepts_request_with_plain_wsgi_dict() -> None:
 
 def test_flask_channels_listen_wakes_immediately_on_close_even_when_full() -> None:
     """``ChannelsBackend.close()`` wakes a blocked ``listen()`` iterator immediately even if its queue is full."""
-    import threading
-    import time
-
     backend = ChannelsBackend(maxsize=1)
     iterator = backend.listen(["alerts"])
     backend.publish("alerts", b"first-fills-queue")
@@ -1901,8 +1902,6 @@ def test_flask_channels_listen_wakes_immediately_on_close_even_when_full() -> No
 
 def test_flask_caching_backend_atomic_add_and_single_rtt_none_caching() -> None:
     """``FlaskCachingBackend.add()`` is atomic under concurrency and ``cached()`` preserves ``None`` in one RTT."""
-    import concurrent.futures
-
     fc = FlaskCachingBackend(key_prefix="toctou:")
 
     def _try_add(worker_id: int) -> bool:
@@ -1925,3 +1924,129 @@ def test_flask_caching_backend_atomic_add_and_single_rtt_none_caching() -> None:
     assert _returns_none("x") is None
     assert _returns_none("x") is None
     assert calls == 1
+
+
+def test_flask_fastpath_wsgi_input_and_preserves_stream_on_from_parts_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flask fastpath decodes WsgiInput alongside request.body/headers and preserves wsgi.input on fallback."""
+
+    class _Item(msgspec.Struct, frozen=True):
+        name: str
+
+    app = Flask("flask_wsgi_input_app")
+
+    @app.route("/items", methods=["POST"])
+    @vertebra_route
+    def _create(request: Request, payload: _Item) -> dict[str, Any]:
+        return {
+            "raw": bytes(request.body or b"").decode("utf-8"),
+            "name": payload.name,
+            "content_type": request.headers.get("content-type"),
+            "x_id": request.headers.get("x-id"),
+        }
+
+    dispatcher = DirectRouteDispatcher.from_app(app)
+    raw = b'{"name":"gadget"}'
+    statuses: list[str] = []
+
+    def _start_response(status: str, _headers: list[tuple[str, str]]) -> None:
+        statuses.append(status)
+
+    chunks = dispatcher.dispatch_wsgi(
+        {
+            "REQUEST_METHOD": "POST",
+            "PATH_INFO": "/items",
+            "CONTENT_TYPE": "application/json",
+            "CONTENT_LENGTH": str(len(raw)),
+            "HTTP_X_ID": "9",
+            "wsgi.url_scheme": "http",
+            "wsgi.input": WsgiInput(raw),
+        },
+        _start_response,
+    )
+    assert chunks is not None
+    assert statuses == ["200 OK"]
+    assert decode_json(b"".join(chunks)) == {
+        "raw": raw.decode("utf-8"),
+        "name": "gadget",
+        "content_type": "application/json",
+        "x_id": "9",
+    }
+
+    class _FailingRequest:
+        @staticmethod
+        def from_parts(**_kwargs: Any) -> Any:
+            raise ValueError("invalid request")
+
+    monkeypatch.setattr(flask_fastpath_mod, "Request", _FailingRequest)
+
+    bytes_env: dict[str, Any] = {
+        "REQUEST_METHOD": "POST",
+        "PATH_INFO": "/items",
+        "CONTENT_LENGTH": str(len(raw)),
+        "wsgi.input": io.BytesIO(raw),
+    }
+    assert dispatcher.dispatch_wsgi(bytes_env, _start_response) is None
+    assert bytes_env["wsgi.input"].read() == raw
+
+    native_input = WsgiInput(raw)
+    native_env: dict[str, Any] = {
+        "REQUEST_METHOD": "POST",
+        "PATH_INFO": "/items",
+        "CONTENT_LENGTH": str(len(raw)),
+        "wsgi.input": native_input,
+    }
+    assert dispatcher.dispatch_wsgi(native_env, _start_response) is None
+    assert native_env["wsgi.input"] is native_input
+    assert native_input.read() == raw
+
+
+def test_flask_offload_middlewares_resolves_compression_algorithm_and_timedelta_max_age() -> None:
+    """offload_middlewares resolves comma-separated compression algorithms and timedelta CORS max-age."""
+    app = Flask("flask_offload_cfg")
+    app.config.update(
+        COMPRESS_REGISTER=True,
+        COMPRESS_ALGORITHM="br, gzip",
+        CORS_ORIGINS="https://app.example.com",
+        CORS_MAX_AGE=timedelta(minutes=5),
+    )
+    plan = offload_middlewares(app)
+    assert plan.compression is not None
+    assert plan.compression.backend == "brotli"
+    assert plan.cors is not None
+    assert plan.cors.allow_origins == ("https://app.example.com",)
+    assert plan.cors.max_age == 300
+
+
+async def test_flask_cache_backend_atomic_delete_readonly_remote_and_sync_clear(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CacheBackend deletes atomically, returns False without remote .set, and clears without sync_bridge."""
+    backend = CacheBackend(key_prefix="atomic:")
+    assert backend.set("once", {"v": 1}) is True
+
+    barrier = threading.Barrier(8, timeout=5.0)
+
+    def _delete_once(_idx: int) -> bool:
+        barrier.wait(timeout=5.0)
+        return backend.delete("once")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_delete_once, range(8), timeout=5.0))
+    assert results.count(True) == 1
+    assert results.count(False) == 7
+
+    readonly_backend = CacheBackend(remote_client=object())
+    assert readonly_backend.set("k", "v") is False
+    assert await readonly_backend.aset("k", "v") is False
+    assert readonly_backend.set_many({"k": "v"}) is False
+    assert readonly_backend.delete("k") is False
+
+    def _forbid_bridge(_coro: Any) -> Any:
+        raise AssertionError("sync_bridge must not be invoked for local clear()")
+
+    monkeypatch.setattr(flask_cache_mod, "run_coro_sync", _forbid_bridge)
+    assert backend.set("keep", "gone") is True
+    assert backend.clear() is True
+    assert backend.get("keep") is None

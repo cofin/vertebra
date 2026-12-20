@@ -547,9 +547,12 @@ def _bundle_batch(
         if any(not (worker_stage / path).is_file() for path in asset_files):
             raise RuntimeError(f"Bun did not emit all declared assets for worker {worker_cfg.src}")
         if use_hash:
-            digest = hashlib.sha256((worker_stage / entry_file).read_bytes()).hexdigest()[:8]
-            hashed_name = f"{base_rel.stem}-{digest}{base_rel.suffix}"
-            rel_path = (base_rel.parent / hashed_name).as_posix()
+            raw_rel = worker_meta.get("relPath")
+            if not isinstance(raw_rel, str) or not raw_rel:
+                raise RuntimeError(f"Bun did not return a hashed output path for worker {worker_cfg.src}")
+            rel_path = _relative_artifact(raw_rel)
+            if PurePosixPath(rel_path).parent != base_rel.parent:
+                raise ValueError(f"Worker output path escaped its configured directory: {rel_path}")
         else:
             rel_path = base_rel.as_posix()
         if rel_path in _RESERVED or rel_path == _HMR_FILE:

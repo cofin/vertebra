@@ -249,8 +249,10 @@ class StoreQueueBackend(BaseQueueBackend):
         if not requests:
             return []
         now = _utc_now()
-        pairs = [
-            _build_record_and_entry(
+        records: list[QueuedTaskRecord] = []
+        entries: list[QueueEntry] = []
+        for req in requests:
+            record, entry = _build_record_and_entry(
                 req.task_name,
                 args=req.args,
                 kwargs=req.kwargs,
@@ -265,10 +267,9 @@ class StoreQueueBackend(BaseQueueBackend):
                 metadata=req.metadata,
                 now=now,
             )
-            for req in requests
-        ]
-        records = [record for record, _ in pairs]
-        await self._store.enqueue_many([entry for _, entry in pairs])
+            records.append(record)
+            entries.append(entry)
+        await self._store.enqueue_many(entries)
         if self._notification_source is not None:
             for queue_name in dict.fromkeys(r.queue for r in records):
                 await self._notification_source.publish("vertebra_queue_wakeup", queue_name)

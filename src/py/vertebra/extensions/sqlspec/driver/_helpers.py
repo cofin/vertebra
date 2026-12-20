@@ -2,10 +2,10 @@
 
 import functools
 import inspect
+import types
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
 
 from vertebra._vertebra import (
     BigQueryError,
@@ -26,11 +26,9 @@ from vertebra._vertebra import DataError as NativeDataError
 from vertebra._vertebra import IntegrityError as NativeIntegrityError
 from vertebra._vertebra import NotFoundError as NativeNotFoundError
 from vertebra._vertebra import OperationalError as NativeOperationalError
-from vertebra.extensions.sqlspec.statement import build_cached_statement_config
 from vertebra.typing import MissingDependencyError
 
 try:
-    from sqlspec.core import DriverParameterProfile, StatementConfig
     from sqlspec.exceptions import (
         CheckViolationError,
         ConnectionTimeoutError,
@@ -55,14 +53,12 @@ except ImportError as exc:
 
 __all__ = (
     "URL_ALIAS_KEYS",
-    "build_adapter_statement_config",
     "callable_accepts_param",
     "ensure_utc",
     "escape_sql_literal",
     "extract_url_alias",
     "is_google_api_exception",
     "map_native_database_exception",
-    "parse_url_query_params",
     "parse_utc_timestamp",
     "positive_int_or_none",
 )
@@ -189,7 +185,20 @@ def callable_accepts_param(
     Returns:
         ``True`` if ``fn`` accepts ``param_name`` under the configured rules.
     """
-    key = getattr(fn, "__func__", fn)
+    key: Any = getattr(fn, "__func__", None)
+    if key is None:
+        if isinstance(fn, (types.BuiltinMethodType, types.MethodWrapperType)):
+            owner = fn.__self__
+            if owner is not None and not isinstance(owner, types.ModuleType):
+                owner_cls = owner if isinstance(owner, type) else type(owner)
+                descriptor = getattr(owner_cls, fn.__name__, None)
+                if descriptor is None:
+                    return _inspect_accepts_param(fn, param_name, allow_var_keyword, on_error)
+                key = descriptor
+            else:
+                key = fn
+        else:
+            key = fn
     try:
         return _fn_accepts_param_cached(key, param_name, allow_var_keyword, on_error)
     except TypeError:
@@ -232,28 +241,6 @@ def positive_int_or_none(value: Any, name: str) -> int | None:
     return value
 
 
-def build_adapter_statement_config(
-    dialect: str,
-    profile_factory: Callable[[], DriverParameterProfile],
-    *,
-    json_serializer: Callable[[Any], str] | None = None,
-    json_deserializer: Callable[[str], Any] | None = None,
-    custom_type_coercions: Mapping[type, Callable[[Any], Any]] | None = None,
-    output_transformer: Callable[[str, Any], tuple[str, Any]] | None = None,
-    enable_validation: bool = True,
-) -> StatementConfig:
-    """Build a cached adapter ``StatementConfig`` delegating to ``build_cached_statement_config``."""
-    return build_cached_statement_config(
-        dialect,
-        profile_factory,
-        json_serializer=json_serializer,
-        json_deserializer=json_deserializer,
-        custom_type_coercions=custom_type_coercions,
-        output_transformer=output_transformer,
-        enable_validation=enable_validation,
-    )
-
-
 def extract_url_alias(
     mapping: Mapping[str, Any] | None,
     aliases: tuple[str, ...] = URL_ALIAS_KEYS,
@@ -268,14 +255,6 @@ def extract_url_alias(
     return None
 
 
-def parse_url_query_params(url: Any) -> dict[str, str]:
-    """Parse query parameters from a URL string into a flat single-value mapping."""
-    if not isinstance(url, str) or "?" not in url:
-        return {}
-    parsed = urlsplit(url)
-    return {key: values[-1] for key, values in parse_qs(parsed.query, keep_blank_values=True).items() if values}
-
-
 def _inspect_accepts_param(
     fn: Any,
     param_name: str,
@@ -286,10 +265,14 @@ def _inspect_accepts_param(
         params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return on_error
-    if param_name in params:
+    param = params.get(param_name)
+    if param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
         return True
     if allow_var_keyword:
-        return any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+        return any(item.kind is inspect.Parameter.VAR_KEYWORD for item in params.values())
     return False
 
 

@@ -13,7 +13,15 @@ import msgspec
 import pytest
 from starlette.applications import Starlette
 
-from vertebra._vertebra import DISCOVERY_HANDLER_ID, Request, Response, Router, discovery_publish, discovery_withdraw
+from vertebra._vertebra import (
+    DISCOVERY_HANDLER_ID,
+    Request,
+    Response,
+    Router,
+    _reset_transport_mode,
+    discovery_publish,
+    discovery_withdraw,
+)
 from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.framework import Vertebra
 from vertebra.framework.app import FlattenedMountRoute, HandlerInfo, MountAncestor
@@ -51,8 +59,6 @@ def test_discovery_publish_without_server_returns_false(monkeypatch: pytest.Monk
 
 
 def test_discovery_publish_shared_memory_without_lease_table_returns_false(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vertebra._vertebra import _reset_transport_mode
-
     _reset_transport_mode()
     monkeypatch.setenv("VERTEBRA_TRANSPORT_MODE", "shm")
     monkeypatch.delenv("VERTEBRA_BROKER_SHM_FD", raising=False)
@@ -336,6 +342,10 @@ class _FakeRequestBatch(list[Request]):
 
     def _bind_app(self, app: Any) -> None:
         """Accept the root app the worker binds to every native batch."""
+
+    def has_reserved(self) -> bool:
+        """Return whether any entry targets a reserved handler ID without invoking subclass iteration."""
+        return any(req.handler_id in runner._RESERVED_HANDLER_IDS for req in list.__iter__(self))
 
 
 class _NoWalkSingleRequestBatch(_FakeRequestBatch):

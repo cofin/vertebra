@@ -232,6 +232,7 @@ class MCPCore(
         self._extensions: dict[str, dict[str, Any]] = {}
         self._parameter_headers: dict[str, tuple[ToolSpec, MCPParameterHeaders]] = {}
         self._listen_registrations: dict[str, ListenRegistration] = {}
+        self._listen_registrations_lock = threading.Lock()
         self._event_subscriptions: dict[str, EventPushRegistration] = {}
         self._event_stream_index: dict[str, str] = {}
         self._event_subscriptions_lock = threading.Lock()
@@ -271,6 +272,7 @@ class MCPCore(
         if self._skills_binding is not None and self.config.resources_enabled:
             self.register_binding(self._skills_binding.binding())
         self.registry.add_listener(self._on_registry_changed)
+        self.task_store.add_status_listener(self._on_task_status_changed)
         if self.skill_catalog is not None:
             self.skill_catalog.add_listener(self._on_skills_changed)
 
@@ -378,7 +380,11 @@ class MCPCore(
             run.cancel()
             self._task_runs.pop(task_id, None)
         self._task_contexts.clear()
-        for registration in tuple(self._listen_registrations.values()):
+        self.task_store.remove_status_listener(self._on_task_status_changed)
+        with self._listen_registrations_lock:
+            listen_registrations = tuple(self._listen_registrations.values())
+            self._listen_registrations.clear()
+        for registration in listen_registrations:
             subscription_id = registration.subscription_id
             result = {
                 "resultType": "complete",
@@ -393,7 +399,6 @@ class MCPCore(
             )
             self.stream_broker.publish(registration.stream_id, frame)
             self.stream_broker.close_session(registration.stream_id)
-        self._listen_registrations.clear()
         await self._close_all_event_subscriptions()
         self._session_skill_subscribers.clear()
         if self._owned_session_store is not None:
@@ -564,7 +569,9 @@ class MCPCore(
             frame = self._make_sse_frame(payload)
             delivered += self.stream_broker.broadcast(frame, list(session_ids))
 
-        for reg in list(self._listen_registrations.values()):
+        with self._listen_registrations_lock:
+            listen_registrations = tuple(self._listen_registrations.values())
+        for reg in listen_registrations:
             if uri in reg.resource_uris:
                 if uri.startswith("skill://") and (
                     binding is None or not await binding.can_read_resource(uri, reg.context)

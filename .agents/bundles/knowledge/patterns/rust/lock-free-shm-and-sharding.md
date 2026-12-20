@@ -95,10 +95,10 @@ A side that may sleep arms its waiter word (`recv_waiters`/`send_waiters` for fu
 
         // Advance read head to release the slot
         let next = self.slot_index.wrapping_add(1) & self.ring.mask;
-        self.ring.read_head().store(next, Ordering::Release);
-        self.ring.wait_read_ptr().fetch_add(1, Ordering::SeqCst);
+        self.ring.read_head().store(next, Ordering::SeqCst);
         if self.ring.send_waiters().load(Ordering::SeqCst) > 0 {
-            let _ = crate::sync::wake_one(self.ring.wait_read_ptr());
+            self.ring.wait_read_ptr().fetch_add(1, Ordering::SeqCst);
+            let _ = self.ring.wake_senders(false);
         }
 
         // Clear the borrowed flag to allow new borrows
@@ -106,7 +106,7 @@ A side that may sleep arms its waiter word (`recv_waiters`/`send_waiters` for fu
     }
 ```
 
-`SpscRing` caches remote `read_head` and `write_head` snapshots locally (`cached_read_head`, `cached_write_head`, invalidated when `ShmHeader.generation` advances on `reset()`), checks fast-empty (`read_head == write_head`) before attempting `slot_borrowed.compare_exchange` in `try_recv_view`, and drains bursts with `drain_with` using a single `Release` `read_head` commit per batch. In [`Transport::poll_batch`](../../../../../src/rs/vertebra-core/src/transport/mod.rs)[^src-vertebra-core-src-transport-mod-rs], always drop the `RequestSleepGuard` (`cancel_request_sleep()`, setting `consumer_sleeping = 0`) *before* calling `request_notifier.clear()` so a concurrent producer calling `notify_request_if_sleeping()` between wakeup and `clear()` is never swallowed.
+`SpscRing` caches remote `read_head` and `write_head` snapshots locally (`cached_read_head`, `cached_write_head`, invalidated when `ShmHeader.generation` advances on `reset()`), checks fast-empty (`read_head == write_head`) before attempting `slot_borrowed.compare_exchange` in `try_recv_view`, and drains bursts with `drain_with` using a single `SeqCst` `read_head` commit per batch. In [`Transport::poll_batch`](../../../../../src/rs/vertebra-core/src/transport/mod.rs)[^src-vertebra-core-src-transport-mod-rs], always drop the `RequestSleepGuard` (`cancel_request_sleep()`, setting `consumer_sleeping = 0`) *before* calling `request_notifier.clear()` so a concurrent producer calling `notify_request_if_sleeping()` between wakeup and `clear()` is never swallowed.
 
 ## Validate SHM-Supplied Lengths & Zero-Copy In-Process Views
 

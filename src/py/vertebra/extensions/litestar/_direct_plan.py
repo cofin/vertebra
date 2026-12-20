@@ -5,8 +5,9 @@ import contextvars
 import enum
 import functools
 import inspect
+import types
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Annotated, Any, cast, get_args, get_origin, get_type_hints
+from typing import TYPE_CHECKING, Annotated, Any, Union, cast, get_args, get_origin, get_type_hints
 from urllib.parse import parse_qsl
 
 import msgspec
@@ -202,6 +203,7 @@ def compile_direct_signature_plan(
     media_bytes = media_type.encode("latin-1")
     body_decoder = _build_body_decoder(body_type) if body_param is not None else None
     response_encoder = _build_response_encoder(ret_hint)
+    plain_struct_return_type = _resolve_plain_struct_return_type(ret_hint)
     return _LitestarCompiledHandlerPlan(
         fn=fn,
         is_async=is_coroutine_callable(fn),
@@ -227,6 +229,7 @@ def compile_direct_signature_plan(
         body_decoder=body_decoder,
         sync_to_thread=compiled.sync_to_thread,
         response_encoder=response_encoder,
+        plain_struct_return_type=plain_struct_return_type,
     )
 
 
@@ -333,9 +336,19 @@ async def execute_direct_signature_plan(
 
     if out is None or plan.status_code == 204:
         return (plan.status_code, (), b"")
-    if type(out) in _PLAIN_JSON_TYPES or isinstance(out, msgspec.Struct):
+    out_type = type(out)
+    if isinstance(plan, _LitestarCompiledHandlerPlan):
+        response_encoder = plan.response_encoder
+        plain_struct_type = plan.plain_struct_return_type
+    else:
+        response_encoder = None
+        plain_struct_type = None
+    if (
+        out_type in _PLAIN_JSON_TYPES
+        or out_type is plain_struct_type
+        or (isinstance(out, msgspec.Struct) and not hasattr(out_type, "to_fastpath_tuple"))
+    ):
         out_headers: Sequence[tuple[bytes, bytes]] = plan.json_headers
-        response_encoder = plan.response_encoder if isinstance(plan, _LitestarCompiledHandlerPlan) else None
         out_body: bytes | memoryview = response_encoder(out) if response_encoder is not None else encode_json_bytes(out)
         if method == "HEAD":
             return (plan.status_code, ensure_content_length_header(list(out_headers), len(out_body)), b"")
@@ -365,7 +378,6 @@ async def execute_direct_signature_plan(
         out_body = out.encode("utf-8")
     else:
         out_headers = plan.json_headers
-        response_encoder = plan.response_encoder if isinstance(plan, _LitestarCompiledHandlerPlan) else None
         out_body = response_encoder(out) if response_encoder is not None else encode_json_bytes(out)
     if method == "HEAD":
         return (plan.status_code, ensure_content_length_header(list(out_headers), len(out_body)), b"")
@@ -376,6 +388,32 @@ class _LitestarCompiledHandlerPlan(CompiledHandlerPlan, frozen=True):
     """Litestar-specific direct handler execution plan with optional precompiled response encoder."""
 
     response_encoder: Callable[[Any], bytes] | None = None
+    plain_struct_return_type: type[msgspec.Struct] | None = None
+
+
+def _resolve_plain_struct_return_type(ret_hint: Any) -> type[msgspec.Struct] | None:
+    """Return ``ret_hint`` when it is a concrete ``msgspec.Struct`` without ``to_fastpath_tuple``."""
+    target = ret_hint
+    while True:
+        origin = get_origin(target)
+        if origin is Annotated:
+            args = get_args(target)
+            if not args:
+                return None
+            target = args[0]
+            continue
+        if origin in (Union, types.UnionType):
+            non_none = [arg for arg in get_args(target) if arg is not type(None)]
+            if len(non_none) != 1:
+                return None
+            target = non_none[0]
+            continue
+        if origin is not None:
+            return None
+        break
+    if isinstance(target, type) and issubclass(target, msgspec.Struct) and not hasattr(target, "to_fastpath_tuple"):
+        return target
+    return None
 
 
 def _extract_json_body_annotation(ann: Any) -> tuple[bool, Any]:

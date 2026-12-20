@@ -387,7 +387,10 @@ def describe_skill_file(path: str, content: bytes, *, real_path: str | None = No
 
 
 class FilesystemSkillSource:
-    """Discovers skills from directories on the local filesystem."""
+    """Discovers skills from directories on the local filesystem.
+
+    Dot-prefixed subdirectories and files are skipped during directory scans.
+    """
 
     def __init__(
         self,
@@ -433,8 +436,21 @@ class FilesystemSkillSource:
         if file.content_bytes is not None:
             return file.content_bytes
         if file.real_path is not None:
-            return await run_sync(_read_local_file, file.real_path, file.size_bytes)
+            return await run_sync(self._read_rooted_file, file.real_path, file.size_bytes)
         raise FileNotFoundError(f"No storage found for file '{file.path}'")
+
+    def _read_rooted_file(self, real_path: str, size_bytes: int) -> bytes:
+        candidate = Path(real_path)
+        abs_candidate = candidate if candidate.is_absolute() else candidate.absolute()
+        if ".." in abs_candidate.parts:
+            raise SkillAccessError("Skill file path escapes configured root")
+        for source in self.base_paths:
+            if source.is_symlink():
+                continue
+            root = source.resolve()
+            if abs_candidate.is_relative_to(root) and abs_candidate != root:
+                return _read_local_file(abs_candidate, size_bytes, root=root)
+        raise SkillAccessError("Skill file path escapes configured root")
 
     def _load_directory(self, skill_dir: Path, root: Path) -> Skill | None:
         if _has_symlink_ancestor(skill_dir, root):
@@ -462,6 +478,8 @@ class FilesystemSkillSource:
                     continue
                 directories.append(current_dir.relative_to(skill_dir).as_posix())
             for filename in sorted(filenames):
+                if filename.startswith("."):
+                    continue
                 path = current_dir / filename
                 if path == skill_md or _has_symlink_ancestor(path, root):
                     continue
@@ -565,10 +583,14 @@ class SkillCatalog:
         self._manual_wire_skills: dict[str, Skill] = {s.resource_path or s.name: s for s in skills}
         self._wire_source_skills: dict[str, Skill] = {}
         self._per_source_static: dict[int, list[Skill]] = {}
+        self._skill_sources: dict[int, FilesystemSkillSource] = {}
+        self._file_sources: dict[int, FilesystemSkillSource] = {}
         if self._sources:
-            source_skills, wire_skills, per_source = self._load_from_sources(tuple(self._sources))
+            source_tuple = tuple(self._sources)
+            source_skills, wire_skills, per_source = self._load_from_sources(source_tuple)
             self._wire_source_skills = wire_skills
             self._per_source_static = per_source
+            self._skill_sources, self._file_sources = self._index_filesystem_sources(source_tuple, per_source)
         else:
             source_skills = {}
         self._skills: dict[str, Skill] = {**source_skills, **self._manual_skills}
@@ -682,6 +704,7 @@ class SkillCatalog:
         if not sources:
             return False
         loaded, wire, per_source = self._load_from_sources(sources)
+        skill_sources, file_sources = self._index_filesystem_sources(sources, per_source)
         listeners: list[tuple[Callable[..., Any], CallableShape]] = []
         with self._lock:
             next_skills = {**loaded, **self._manual_skills}
@@ -689,9 +712,11 @@ class SkillCatalog:
             changed = next_skills != self._skills or wire_changed
             self._per_source_static = per_source
             self._wire_source_skills = wire
+            self._skill_sources = skill_sources
+            self._file_sources = file_sources
+            self._skills = next_skills
             if not changed:
                 return False
-            self._skills = next_skills
             self._generation += 1
             listeners = list(self._listeners)
         if listeners:
@@ -815,6 +840,7 @@ class SkillCatalog:
         skill_name, subpath = self._parse_read_uri(uri)
         with self._lock:
             skill = self._skills.get(skill_name)
+            source = self._skill_sources.get(id(skill)) if skill is not None else None
         if skill is None:
             raise KeyError(f"Skill '{skill_name}' not found")
 
@@ -825,6 +851,8 @@ class SkillCatalog:
                     return skill.body.encode("utf-8")
             raise KeyError(f"File '{subpath}' not found in skill '{skill_name}'")
 
+        if source is not None:
+            return await self.aread_descriptor(None, uri, skill, skill_file, source=source)
         return await self.read_descriptor(uri, skill_file)
 
     async def aread_file(self, context: AgentContext | None, uri: str) -> bytes:
@@ -849,7 +877,12 @@ class SkillCatalog:
         if descriptor.content_bytes is not None:
             content = descriptor.content_bytes
         elif descriptor.real_path is not None:
-            content = await run_sync(_read_local_file, descriptor.real_path, descriptor.size_bytes)
+            with self._lock:
+                fs_source = self._file_sources.get(id(descriptor))
+            if fs_source is not None:
+                content = await run_sync(fs_source._read_rooted_file, descriptor.real_path, descriptor.size_bytes)
+            else:
+                content = await run_sync(_read_local_file, descriptor.real_path, descriptor.size_bytes)
         else:
             raise FileNotFoundError(f"No storage found for file '{descriptor.path}'")
         return self._verify_and_record(uri, descriptor, content)
@@ -864,10 +897,14 @@ class SkillCatalog:
         source: AsyncSkillSource | None = None,
     ) -> bytes:
         """Read bytes for ``descriptor`` via inline content, ``source.read_file``, or local path with digest verification."""
+        resolved_source = source
+        if resolved_source is None and descriptor.content_bytes is None and descriptor.real_path is not None:
+            with self._lock:
+                resolved_source = self._skill_sources.get(id(skill)) or self._file_sources.get(id(descriptor))
         if descriptor.content_bytes is not None:
             content = descriptor.content_bytes
-        elif source is not None:
-            content = await source.read_file(context, skill, descriptor)
+        elif resolved_source is not None:
+            content = await resolved_source.read_file(context, skill, descriptor)
         elif descriptor.real_path is not None:
             content = await run_sync(_read_local_file, descriptor.real_path, descriptor.size_bytes)
         else:
@@ -972,6 +1009,7 @@ class SkillCatalog:
                     by_name[skill.name] = (skill, async_src)
                     wire.setdefault(skill.resource_path or skill.name, (skill, async_src))
             else:
+                static_source: AsyncSkillSource | None = src if isinstance(src, FilesystemSkillSource) else None
                 static_skills = per_source_static.get(id(src), ())
                 for skill in static_skills:
                     wire_key = skill.resource_path or skill.name
@@ -984,20 +1022,25 @@ class SkillCatalog:
                                 src,
                             )
                     else:
-                        by_name[skill.name] = (skill, None)
-                    wire.setdefault(wire_key, (skill, None))
+                        by_name[skill.name] = (skill, static_source)
+                    wire.setdefault(wire_key, (skill, static_source))
         for name, skill in manual_skills.items():
             by_name[name] = (skill, None)
         for wire_key, skill in manual_wire_skills.items():
             wire[wire_key] = (skill, None)
         return by_name, wire
 
+    def _list_wire_skills_with_sources(self) -> list[tuple[Skill, AsyncSkillSource | None]]:
+        with self._lock:
+            merged = {**self._wire_source_skills, **self._manual_wire_skills}
+            return [(skill, self._skill_sources.get(id(skill))) for skill in merged.values()]
+
     async def _acollect_wire_skills_with_sources(
         self,
         context: AgentContext | None,
     ) -> list[tuple[Skill, AsyncSkillSource | None]]:
         if not self.has_dynamic_sources:
-            return [(skill, None) for skill in self.list_wire_skills()]
+            return self._list_wire_skills_with_sources()
         _, wire = await self._acollect_skills(context)
         return list(wire.values())
 
@@ -1024,8 +1067,24 @@ class SkillCatalog:
                 return skill, async_src
             for skill in per_source_static.get(id(src), ()):
                 if skill.name == skill_name:
-                    return skill, None
+                    return skill, src if isinstance(src, FilesystemSkillSource) else None
         return None
+
+    @staticmethod
+    def _index_filesystem_sources(
+        sources: Sequence[SyncSkillSource | AsyncSkillSource],
+        per_source: Mapping[int, Sequence[Skill]],
+    ) -> tuple[dict[int, FilesystemSkillSource], dict[int, FilesystemSkillSource]]:
+        skill_sources: dict[int, FilesystemSkillSource] = {}
+        file_sources: dict[int, FilesystemSkillSource] = {}
+        for src in sources:
+            if not isinstance(src, FilesystemSkillSource):
+                continue
+            for skill in per_source.get(id(src), ()):
+                skill_sources[id(skill)] = src
+                for skill_file in skill.files.values():
+                    file_sources[id(skill_file)] = src
+        return skill_sources, file_sources
 
     @staticmethod
     def _load_from_sources(
@@ -1268,6 +1327,11 @@ def _is_json_value(value: Any, budget: list[int], depth: int = 0) -> bool:
 def _read_local_file(raw_path: Path | str, limit: int, *, root: Path | None = None) -> bytes:
     """Open a regular file below its lexical path without following symlinks."""
     path = raw_path if isinstance(raw_path, Path) and raw_path.is_absolute() else Path(raw_path).absolute()
+    root_path: Path | None = None
+    if root is not None:
+        root_path = root if root.is_absolute() else root.absolute()
+        if ".." in path.parts or not path.is_relative_to(root_path) or path == root_path:
+            raise SkillAccessError("Skill file path escapes configured root")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
         if path.is_symlink() or not stat.S_ISREG(os.lstat(path).st_mode):
@@ -1276,26 +1340,19 @@ def _read_local_file(raw_path: Path | str, limit: int, *, root: Path | None = No
             raise SkillAccessError("Skill file path has changed")
         with path.open("rb") as stream:
             return stream.read(limit + 1)
-    directory_flags = flags | os.O_DIRECTORY
-    if root is not None and path.is_relative_to(root):
-        start_dir: Path | str = root
-        walk_parts = path.relative_to(root).parts[:-1]
+    search_flag = getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0)
+    directory_flags = (search_flag | os.O_DIRECTORY | os.O_NOFOLLOW) if search_flag else (flags | os.O_DIRECTORY)
+    if root_path is not None:
+        start_dir: Path | str = root_path
+        walk_parts = path.relative_to(root_path).parts[:-1]
     else:
         start_dir = path.anchor
         walk_parts = path.parts[1:-1]
     with ExitStack() as stack:
-        try:
-            directory_fd = os.open(start_dir, directory_flags)
-            stack.callback(os.close, directory_fd)
-            for part in walk_parts:
-                directory_fd = os.open(part, directory_flags, dir_fd=directory_fd)
-                stack.callback(os.close, directory_fd)
-        except PermissionError:
-            if root is not None:
-                raise
-            if path.is_symlink() or path.resolve(strict=True) != path:
-                raise SkillAccessError("Skill file path has changed") from None
-            directory_fd = os.open(path.parent, directory_flags)
+        directory_fd = os.open(start_dir, directory_flags)
+        stack.callback(os.close, directory_fd)
+        for part in walk_parts:
+            directory_fd = os.open(part, directory_flags, dir_fd=directory_fd)
             stack.callback(os.close, directory_fd)
         file_fd = os.open(path.name, flags, dir_fd=directory_fd)
         with os.fdopen(file_fd, "rb") as stream:

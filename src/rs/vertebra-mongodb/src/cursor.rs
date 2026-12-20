@@ -31,17 +31,9 @@ where
         return fut.await;
     };
     let mut fut = std::pin::pin!(fut);
-    let mut polled_once = false;
-    if let Some(result) = std::future::poll_fn(|cx| {
-        if !polled_once {
-            polled_once = true;
-            match fut.as_mut().poll(cx) {
-                Poll::Ready(val) => Poll::Ready(Some(val)),
-                Poll::Pending => Poll::Ready(None),
-            }
-        } else {
-            Poll::Ready(None)
-        }
+    if let Some(result) = std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+        Poll::Ready(val) => Poll::Ready(Some(val)),
+        Poll::Pending => Poll::Ready(None),
     })
     .await
     {
@@ -438,21 +430,45 @@ mod tests {
         assert_eq!(ok_unbounded, 7);
     }
 
-    #[tokio::test]
-    async fn test_buffered_ready_futures_bypass_timer_registration() {
-        for i in 0..2_048usize {
-            let val = run_with_socket_timeout(Some(0), std::future::ready(Ok(i)))
-                .await
-                .expect("immediately-ready buffered doc must bypass timeout timer");
-            assert_eq!(val, i);
-        }
+    #[test]
+    fn test_buffered_ready_futures_bypass_timer_registration() {
+        // A runtime without `enable_time()` panics immediately if `tokio::time::timeout` is called,
+        // proving immediately-ready futures never touch the Tokio timer driver.
+        let rt_no_time = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("build runtime without time driver");
+        rt_no_time.block_on(async {
+            for i in 0..2_048usize {
+                let val = run_with_socket_timeout(Some(0), std::future::ready(Ok(i)))
+                    .await
+                    .expect("immediately-ready buffered doc must bypass timeout timer");
+                assert_eq!(val, i);
+            }
+        });
 
-        let err = run_with_socket_timeout(Some(10), async {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            Ok::<usize, MongoError>(0)
-        })
-        .await
-        .expect_err("pending RPC batch fetch must time out under socket_timeout_ms");
+        let pending_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rt_no_time.block_on(run_with_socket_timeout(
+                Some(10),
+                std::future::pending::<Result<usize, MongoError>>(),
+            ))
+        }))
+        .is_err();
+        assert!(
+            pending_panicked,
+            "pending future must reach tokio::time::timeout and require the time driver"
+        );
+
+        let rt_timed = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("build paused runtime");
+        let err = rt_timed
+            .block_on(run_with_socket_timeout(Some(10), async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok::<usize, MongoError>(0)
+            }))
+            .expect_err("pending RPC batch fetch must time out under socket_timeout_ms");
         assert!(matches!(
             err,
             MongoError::Operational {

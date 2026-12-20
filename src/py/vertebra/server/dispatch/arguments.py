@@ -41,7 +41,6 @@ __all__ = (
     "_bind_request_seed_builder",
     "_build_default_route_registry",
     "_build_no_di_flat_invoker",
-    "_build_request_seeds",
     "_build_sync_arg_resolver",
     "_can_solve_subgraph_sync_fast",
     "_compile_handler_param_plans",
@@ -241,23 +240,6 @@ def _bind_request_seed_builder(
 
         return _seed_route_only
     return _empty_request_seeds
-
-
-def _build_request_seeds(
-    request: Request,
-    *,
-    seed_request: bool,
-    bound_route: Route | None,
-    seed_route: bool,
-) -> dict[DependencyKey, Any]:
-    """Build the per-request DI seed mapping for Request and Route seeds."""
-    if seed_request and seed_route and bound_route is not None:
-        return {Request: request, Route: bound_route}
-    if seed_request:
-        return {Request: request}
-    if seed_route and bound_route is not None:
-        return {Route: bound_route}
-    return _EMPTY_SEED_MAP
 
 
 def _unwrap_optional_type(annotation: Any) -> tuple[Any, bool]:

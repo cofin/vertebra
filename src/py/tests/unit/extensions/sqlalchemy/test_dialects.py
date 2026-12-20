@@ -34,6 +34,7 @@ from sqlalchemy import (
 from sqlalchemy import exc as sa_exc
 from sqlalchemy.dialects import registry
 from sqlalchemy.dialects.postgresql.base import PGExecutionContext as _BasePGExecutionContext
+from sqlalchemy.engine.default import DefaultDialect
 from sqlalchemy.engine.url import URL, make_url
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -100,6 +101,11 @@ from vertebra.extensions.sqlalchemy.dialects import (
     NullPool,
     SyncDuckDBDialect,
     SyncMSSQLDialect,
+)
+from vertebra.extensions.sqlalchemy.dialects._base import (
+    _DeclarativeTypeCompiler,
+    _extract_vendor_code,
+    _NamedBindSQLCompiler,
 )
 from vertebra.extensions.sqlalchemy.dialects.duckdb import (
     DuckDBExecutionContext,
@@ -2353,3 +2359,48 @@ def test_duckdb_sequences_temp_tables_and_quoted_schema_reflection() -> None:
             assert tmp_pk["constrained_columns"] == ["id"]
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("raw_code", "expected"),
+    [
+        ("+-1", None),
+        ("--5", None),
+        ("++5", None),
+        ("²", None),
+        ("-42", -42),
+        ("+7", 7),
+        (" 1062 ", 1062),
+    ],
+)
+def test_extract_vendor_code_strict_ascii_signed_integers(raw_code: str, expected: int | None) -> None:
+    """_extract_vendor_code rejects malformed signs and non-ASCII Unicode digits."""
+    exc = RuntimeError("vendor failure")
+    cast("Any", exc).vendor_code = raw_code
+    assert _extract_vendor_code(exc) == expected
+
+
+def test_declarative_type_compiler_two_level_subclass_preserves_override() -> None:
+    """A grandchild of _DeclarativeTypeCompiler does not overwrite a parent's explicit visit_* override."""
+
+    class _BaseTypes(_DeclarativeTypeCompiler):
+        _STATIC_TYPES = {"WIDGET": "BASE_WIDGET", "GADGET": "BASE_GADGET"}
+
+    class _ChildTypes(_BaseTypes):
+        def visit_WIDGET(self, _type: Any, **_kw: Any) -> str:
+            return "CHILD_WIDGET"
+
+    class _GrandchildTypes(_ChildTypes):
+        pass
+
+    compiled = cast("Any", _GrandchildTypes(DefaultDialect()))
+    assert compiled.visit_WIDGET(None) == "CHILD_WIDGET"
+    assert compiled.visit_GADGET(None) == "BASE_GADGET"
+
+
+def test_named_bind_sql_compiler_normalizes_invalid_name_preserving_escaped_from() -> None:
+    """_NamedBindSQLCompiler normalizes invalid bind names while keeping an explicit escaped_from key."""
+    compiled = _NamedBindSQLCompiler(DefaultDialect(paramstyle="named"), None)
+    rendered = compiled.bindparam_string("1bad-name", escaped_from="orig_col")
+    assert rendered == "@_1bad_name"
+    assert dict(compiled.escaped_bind_names) == {"orig_col": "_1bad_name"}

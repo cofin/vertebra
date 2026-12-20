@@ -23,7 +23,7 @@ from vertebra.utils.concurrency import run_sync
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.schema import can_vectorcall_hydrate_schema, to_schema
 from vertebra.utils.text import quote_dialect_identifier, validate_identifier
-from vertebra.utils.type_guards import is_coroutine_callable
+from vertebra.utils.type_guards import is_coroutine_callable, is_msgspec_struct_type
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -51,8 +51,8 @@ __all__ = (
     "DriverBroker",
     "build_dialer_driver",
     "cached_pid",
+    "can_fetch_structs_schema",
     "hydrate_query_rows",
-    "is_msgspec_struct_type",
     "leading_verb",
     "normalize_tls_profile",
     "prepare_tabular_insert",
@@ -345,14 +345,14 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
             _release_lease(broker, lease)
 
     @staticmethod
-    def _annotate_sql(sql: str, *, propagate_trace: bool = False) -> str:
-        """Append an OpenTelemetry `traceparent` SQL comment only when trace propagation is explicitly enabled."""
+    def _annotate_sql(sql: str, *, propagate_trace: bool = True) -> str:
+        """Append an OpenTelemetry `traceparent` SQL comment when trace propagation is enabled and active."""
         if not propagate_trace:
             return sql
         ctx = TraceContext.current()
-        if ctx is not None:
-            return f"{sql} /*traceparent='{ctx.format()}'*/"
-        return sql
+        if ctx is None:
+            return sql
+        return f"{sql} /*traceparent='{ctx.format()}'*/"
 
     @staticmethod
     def _classify_driver_broker(broker: object) -> int:
@@ -434,9 +434,13 @@ def normalize_tls_profile(value: object, *, strict_unsupported_by: str | None = 
     return normalized
 
 
-def is_msgspec_struct_type(schema_type: object) -> TypeGuard[type[msgspec.Struct]]:
-    """Return `True` when `schema_type` is a concrete `msgspec.Struct` subclass."""
-    return isinstance(schema_type, type) and issubclass(schema_type, msgspec.Struct)
+def can_fetch_structs_schema(schema_type: object) -> TypeGuard[type[msgspec.Struct]]:
+    """Return `True` when `schema_type` is a `msgspec.Struct` eligible for direct native `fetch_structs`."""
+    return (
+        is_msgspec_struct_type(schema_type)
+        and not schema_type.__struct_config__.forbid_unknown_fields
+        and can_vectorcall_hydrate_schema(schema_type)
+    )
 
 
 def prepare_tabular_insert(

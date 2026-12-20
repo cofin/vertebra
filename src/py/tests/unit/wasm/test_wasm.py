@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, TypedDict
 
 import msgspec
 import pytest
@@ -16,7 +16,7 @@ from vertebra import wasm as wasm_mod
 from vertebra._vertebra import Request
 from vertebra.extensions.litestar import VertebraConfig, VertebraPlugin
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
-from vertebra.utils.serializers import TypeCodecRegistry, encode_msgpack_bytes
+from vertebra.utils.serializers import TypeCodecRegistry, decode_json, encode_json_bytes, encode_msgpack_bytes
 from vertebra.wasm import (
     WASM_COMPONENT_MAGIC_HEADER,
     WASM_MAGIC_HEADER,
@@ -1380,8 +1380,8 @@ def test_wasm_policy_freezes_env_vars_and_encodes_with_msgspec() -> None:
     with pytest.raises(TypeError, match="FrozenDict"):
         policy.env_vars["X"] = "1"
 
-    encoded = msgspec.json.encode(policy)
-    decoded = msgspec.json.decode(encoded, type=WASMSandboxPolicy)
+    encoded = encode_json_bytes(policy)
+    decoded = decode_json(encoded, type=WASMSandboxPolicy)
     assert decoded == policy
     with pytest.raises(TypeError, match="FrozenDict"):
         decoded.env_vars["Y"] = "2"
@@ -1588,7 +1588,293 @@ def test_wasm_core_owned_v1_frees_input_and_output_buffers_on_error(monkeypatch:
 
     host = WASMPluginHost()
     host.register_module(WASMModuleConfig(name="err_owned", wasm_source=WASM_MAGIC_HEADER))
-    with pytest.raises(WASMExecutionError, match="output free failed"):
+    with pytest.raises(WASMExecutionError, match="read failed"):
         host.call_json("err_owned", "echo", {"k": "v"})
 
     assert freed == [(512, 16), (64, len(b'{"k":"v"}'))]
+
+
+def test_wasm_epoch_ticker_drains_active_calls_on_close_and_rejects_new_acquire() -> None:
+    """_EpochTicker bumps epoch on close, stays alive until active calls release, and rejects acquire()."""
+    ticks = 0
+    after_close: int | None = None
+    tick_lock = threading.Lock()
+    ticked_after_close = threading.Event()
+
+    class _FakeEngine:
+        def increment_epoch(self) -> None:
+            nonlocal ticks
+            with tick_lock:
+                ticks += 1
+                if after_close is not None and ticks > after_close:
+                    ticked_after_close.set()
+
+    ticker = wasm_mod._EpochTicker(_FakeEngine(), "test-epoch-drain")
+    ticker.acquire()
+    thread = ticker._thread
+    assert thread is not None
+    try:
+        with tick_lock:
+            before_close = ticks
+        ticker.close(timeout=0.0)
+        with tick_lock:
+            assert ticks > before_close
+            after_close = ticks
+        with pytest.raises(WASMExecutionError, match="closed"):
+            ticker.acquire()
+        assert ticked_after_close.wait(timeout=5.0)
+        assert thread.is_alive()
+    finally:
+        ticker.release()
+        ticker.close(timeout=5.0)
+    assert not thread.is_alive()
+
+
+def test_wasm_register_module_coordinates_with_unregister_and_close(monkeypatch: pytest.MonkeyPatch) -> None:
+    """In-flight register_module keeps its shared ticker during unregister and fails cleanly on close()."""
+    compile_started = threading.Event()
+    release_compile = threading.Event()
+    gate_module = False
+
+    class _FakeStore:
+        def __init__(self, _engine: Any) -> None:
+            pass
+
+        def set_fuel(self, _fuel: int) -> None:
+            pass
+
+        def set_limits(self, *, memory_size: int, table_elements: int = -1) -> None:
+            _ = (memory_size, table_elements)
+
+        def set_epoch_deadline(self, _ticks: int) -> None:
+            pass
+
+    class _FakeEngine:
+        def __init__(self, cfg: Any) -> None:
+            self.cfg = cfg
+
+        def increment_epoch(self) -> None:
+            pass
+
+    def _make_module(engine: Any, raw: bytes) -> Any:
+        if gate_module:
+            compile_started.set()
+            assert release_compile.wait(timeout=5.0)
+        return SimpleNamespace(engine=engine, raw=raw, imports=())
+
+    fake_wt = SimpleNamespace(
+        Config=lambda: SimpleNamespace(consume_fuel=False, epoch_interruption=False),
+        Engine=_FakeEngine,
+        Module=_make_module,
+        Store=_FakeStore,
+        Instance=lambda _store, _mod, _imports: SimpleNamespace(exports=lambda _s: {}),
+    )
+    monkeypatch.setattr(wasm_mod, "_wasmtime", fake_wt)
+
+    host = WASMPluginHost()
+    threads: list[threading.Thread] = []
+    try:
+        host.register_module(WASMModuleConfig(name="first", wasm_source=WASM_MAGIC_HEADER))
+        shared_ticker = host._compiled_modules["first"].ticker
+        assert shared_ticker is not None
+
+        gate_module = True
+        errors: list[BaseException] = []
+
+        def _register(name: str) -> None:
+            try:
+                host.register_module(WASMModuleConfig(name=name, wasm_source=WASM_MAGIC_HEADER))
+            except (WASMExecutionError, RuntimeError, AssertionError, ValueError) as exc:
+                errors.append(exc)
+
+        t_unreg = threading.Thread(target=_register, args=("second",))
+        threads.append(t_unreg)
+        t_unreg.start()
+        assert compile_started.wait(timeout=5.0)
+        host.unregister_module("first")
+        assert shared_ticker._closed is False
+        release_compile.set()
+        t_unreg.join(timeout=5.0)
+        assert not t_unreg.is_alive()
+        assert errors == []
+        assert host._compiled_modules["second"].ticker is shared_ticker
+        assert shared_ticker._closed is False
+
+        compile_started.clear()
+        release_compile.clear()
+        t_close = threading.Thread(target=_register, args=("third",))
+        threads.append(t_close)
+        t_close.start()
+        assert compile_started.wait(timeout=5.0)
+        host.close()
+        release_compile.set()
+        t_close.join(timeout=5.0)
+        assert not t_close.is_alive()
+        assert len(errors) == 1
+        assert isinstance(errors[0], WASMExecutionError)
+        assert "closed while compiling" in str(errors[0])
+        assert "third" not in host.registered_modules
+        assert bool(shared_ticker._closed) is True
+    finally:
+        release_compile.set()
+        for thread in threads:
+            if thread.is_alive():
+                thread.join(timeout=5.0)
+        host.close()
+    for thread in threads:
+        assert not thread.is_alive()
+
+
+def test_wasm_close_during_engine_creation_closes_new_ticker_and_clears_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """host.close() during Engine() in _acquire_engine_for_compile raises, closes the ticker, and clears maps."""
+    engine_started = threading.Event()
+    release_engine = threading.Event()
+    created_tickers: list[Any] = []
+    orig_ticker_cls = wasm_mod._EpochTicker
+
+    def _recording_ticker(engine: Any, name: str) -> Any:
+        ticker = orig_ticker_cls(engine, name)
+        created_tickers.append(ticker)
+        return ticker
+
+    class _FakeStore:
+        def set_epoch_deadline(self, _ticks: int) -> None:
+            pass
+
+    class _FakeEngine:
+        def __init__(self, cfg: Any) -> None:
+            self.cfg = cfg
+            engine_started.set()
+            assert release_engine.wait(timeout=5.0)
+
+        def increment_epoch(self) -> None:
+            pass
+
+    fake_wt = SimpleNamespace(
+        Config=lambda: SimpleNamespace(consume_fuel=False, epoch_interruption=False),
+        Engine=_FakeEngine,
+        Store=_FakeStore,
+    )
+    monkeypatch.setattr(wasm_mod, "_wasmtime", fake_wt)
+    monkeypatch.setattr(wasm_mod, "_EpochTicker", _recording_ticker)
+
+    host = WASMPluginHost()
+    errors: list[BaseException] = []
+
+    def _acquire() -> None:
+        try:
+            host._acquire_engine_for_compile(consume_fuel=True, epoch_interruption=True, module_name="raced")
+        except (WASMExecutionError, AssertionError, RuntimeError) as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=_acquire)
+    worker.start()
+    try:
+        assert engine_started.wait(timeout=5.0)
+        host.close()
+        release_engine.set()
+        worker.join(timeout=5.0)
+        assert not worker.is_alive()
+        assert len(errors) == 1
+        assert isinstance(errors[0], WASMExecutionError)
+        assert "closed while compiling" in str(errors[0])
+        assert len(created_tickers) == 1
+        assert created_tickers[0]._closed is True
+        assert host._engines == {}
+        assert host._tickers == {}
+        assert host._compiling == {}
+    finally:
+        release_engine.set()
+        if worker.is_alive():
+            worker.join(timeout=5.0)
+        host.close()
+    assert not worker.is_alive()
+
+
+def test_wasm_coerce_return_value_handles_generics_and_typed_dict() -> None:
+    """_coerce_return_value converts list[int] and TypedDict without calling isinstance on them."""
+
+    class _ItemDict(TypedDict):
+        name: str
+        count: int
+
+    assert wasm_mod._coerce_return_value([1, 2, 3], list[int]) == [1, 2, 3]
+    with pytest.raises(msgspec.ValidationError):
+        wasm_mod._coerce_return_value(["bad"], list[int])
+
+    assert wasm_mod._coerce_return_value({"name": "a", "count": 2}, _ItemDict) == {"name": "a", "count": 2}
+    with pytest.raises(msgspec.ValidationError):
+        wasm_mod._coerce_return_value({"name": "a", "count": "bad"}, _ItemDict)
+
+    with pytest.raises(msgspec.ValidationError):
+        wasm_mod._coerce_return_value(True, int)
+
+
+def test_wasm_coerce_return_value_handles_typing_extensions_typed_dict() -> None:
+    """_coerce_return_value converts typing_extensions.TypedDict without raising TypeError."""
+    typing_ext = pytest.importorskip("typing_extensions")
+    ext_item = typing_ext.TypedDict("_ExtItemDict", {"name": str, "count": int})
+    assert wasm_mod._coerce_return_value({"name": "b", "count": 3}, ext_item) == {"name": "b", "count": 3}
+
+
+def test_wasm_owned_v1_masks_signed_i32_input_pointer_and_fails_closed_without_table_elements(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """owned-v1 masks negative i32 alloc pointers >= 2 GiB and rejects runtimes lacking table_elements."""
+    high_ptr = 0x8000_0010
+    signed_ptr = high_ptr - (1 << 32)
+    writes: list[tuple[int, bytes]] = []
+    freed: list[tuple[int, int]] = []
+    seen_in_ptrs: list[int] = []
+    out_bytes = b'{"ok":true}'
+
+    class _HighMemory:
+        def data_len(self, _store: Any) -> int:
+            return 0x8001_0000
+
+        def write(self, _store: Any, data: bytes, offset: int) -> None:
+            writes.append((offset, bytes(data)))
+
+        def read(self, _store: Any, start: int, stop: int) -> bytes:
+            assert (start, stop) == (128, 128 + len(out_bytes))
+            return out_bytes
+
+    def _export(_store: Any, in_ptr: int, _in_len: int) -> int:
+        seen_in_ptrs.append(in_ptr)
+        return (128 << 32) | len(out_bytes)
+
+    fake_wt = build_fake_wasmtime_module(
+        exports={
+            "memory": _HighMemory(),
+            "alloc": lambda _store, _size: signed_ptr,
+            "free": lambda _store, ptr, size: freed.append((ptr, size)),
+            "echo": _export,
+        }
+    )
+    monkeypatch.setattr(wasm_mod, "_wasmtime", fake_wt)
+
+    host = WASMPluginHost(policy=WASMSandboxPolicy(max_memory_bytes=0x9000_0000))
+    try:
+        host.register_module(WASMModuleConfig(name="high_ptr", wasm_source=WASM_MAGIC_HEADER))
+        assert host.call_json("high_ptr", "echo", {"x": 1}) == {"ok": True}
+        assert seen_in_ptrs == [high_ptr]
+        assert writes == [(high_ptr, b'{"x":1}')]
+        assert freed == [(128, len(out_bytes)), (high_ptr, len(b'{"x":1}'))]
+    finally:
+        host.close()
+
+    class _LegacyStore:
+        def set_limits(self, *, memory_size: int) -> None:
+            _ = memory_size
+
+    legacy_wt = SimpleNamespace(
+        Config=lambda: SimpleNamespace(consume_fuel=False),
+        Engine=lambda cfg: SimpleNamespace(config=cfg),
+        Module=lambda engine, raw: SimpleNamespace(engine=engine, raw=raw, imports=()),
+        Store=_LegacyStore,
+    )
+    monkeypatch.setattr(wasm_mod, "_wasmtime", legacy_wt)
+    with pytest.raises(ImproperConfigurationError, match="max_table_elements"):
+        WASMPluginHost().register_module(WASMModuleConfig(name="no_table_limit", wasm_source=WASM_MAGIC_HEADER))

@@ -696,29 +696,40 @@ mod tests {
                 let mut cursor = 0u64;
                 let mut observed = 0usize;
                 let mut prev_cursor = 0u64;
+                let mut seen_tags = HashSet::new();
+                let mut last_per_writer = [None::<u64>; WRITERS];
+                let mut verify_frame = |raw: &[u8]| {
+                    assert_eq!(raw.len(), 64, "torn frame length");
+                    let tag = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+                    let inv = u64::from_le_bytes(raw[56..64].try_into().unwrap());
+                    assert_eq!(inv, !tag, "torn frame header/trailer mismatch");
+                    let expected_fill = (tag.wrapping_mul(31) & 0xff) as u8;
+                    assert!(
+                        raw[8..56].iter().all(|&b| b == expected_fill),
+                        "torn frame payload body"
+                    );
+                    assert!(seen_tags.insert(tag), "duplicate frame tag {tag:#x}");
+                    let writer = (tag >> 32) as usize;
+                    let writer_seq = tag & 0xffff_ffff;
+                    if let Some(prev) = last_per_writer[writer] {
+                        assert!(
+                            writer_seq > prev,
+                            "out-of-order frame for writer {writer}: {writer_seq} <= {prev}"
+                        );
+                    }
+                    last_per_writer[writer] = Some(writer_seq);
+                    observed += 1;
+                };
                 while !done.load(Ordering::Acquire) {
                     let frames = ring.read_since(&mut cursor);
                     assert!(cursor >= prev_cursor);
                     prev_cursor = cursor;
                     for raw in frames {
-                        assert_eq!(raw.len(), 64, "torn frame length");
-                        let tag = u64::from_le_bytes(raw[0..8].try_into().unwrap());
-                        let inv = u64::from_le_bytes(raw[56..64].try_into().unwrap());
-                        assert_eq!(inv, !tag, "torn frame header/trailer mismatch");
-                        let expected_fill = (tag.wrapping_mul(31) & 0xff) as u8;
-                        assert!(
-                            raw[8..56].iter().all(|&b| b == expected_fill),
-                            "torn frame payload body"
-                        );
-                        observed += 1;
+                        verify_frame(&raw);
                     }
                 }
                 for raw in ring.read_since(&mut cursor) {
-                    assert_eq!(raw.len(), 64);
-                    let tag = u64::from_le_bytes(raw[0..8].try_into().unwrap());
-                    let inv = u64::from_le_bytes(raw[56..64].try_into().unwrap());
-                    assert_eq!(inv, !tag);
-                    observed += 1;
+                    verify_frame(&raw);
                 }
                 observed
             }));
@@ -730,6 +741,51 @@ mod tests {
         done.store(true, Ordering::Release);
         let total_observed: usize = reader_handles.into_iter().map(|h| h.join().unwrap()).sum();
         assert!(total_observed > 0);
+
+        let total_writes = (WRITERS as u64) * WRITES_PER_WRITER;
+        let ring_len = ring.slots.len() as u64;
+        for (idx, slot) in ring.slots.iter().enumerate() {
+            let guard = slot.data.lock().unwrap();
+            let slot_seq = slot.seq.load(Ordering::Acquire);
+            assert_eq!(
+                slot_seq, guard.0,
+                "slot {idx} seq diverged from payload seq"
+            );
+            assert!(
+                guard.0 > total_writes - ring_len,
+                "slot {idx} retained stale seq {} (total {total_writes})",
+                guard.0
+            );
+        }
+    }
+
+    #[test]
+    fn shm_broadcast_ring_rejects_stale_writer_and_mismatched_slot_seq() {
+        let ring = ShmBroadcastRing::new(4, 256);
+
+        // Simulate a newer writer (seq 5, slot 1) finishing before a delayed writer (seq 1).
+        {
+            let mut guard = ring.slots[1].data.lock().unwrap();
+            *guard = (5, b"newer".to_vec());
+            ring.slots[1].seq.store(5, Ordering::Release);
+        }
+        assert!(ring.write_frame(b"stale"));
+        {
+            let guard = ring.slots[1].data.lock().unwrap();
+            assert_eq!(guard.0, 5);
+            assert_eq!(guard.1, b"newer");
+            assert_eq!(ring.slots[1].seq.load(Ordering::Acquire), 5);
+        }
+
+        // Simulate a reader observing `slot.seq == 1` while `guard.0` has already wrapped to 5.
+        ring.slots[1].seq.store(1, Ordering::Release);
+        let mut cursor = 0u64;
+        let frames = ring.read_since(&mut cursor);
+        assert!(
+            frames.is_empty(),
+            "reader must skip mismatched slot payload"
+        );
+        assert_eq!(cursor, 1);
     }
 
     #[test]

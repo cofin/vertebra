@@ -383,9 +383,8 @@ fn broker_err_to_py(err: BrokerError) -> PyErr {
     match err {
         BrokerError::InvalidCapacity
         | BrokerError::InvalidName { .. }
-        | BrokerError::InvalidPartition(_) => {
-            pyo3::exceptions::PyValueError::new_err(err.to_string())
-        }
+        | BrokerError::InvalidPartition(_)
+        | BrokerError::InvalidValue(_) => pyo3::exceptions::PyValueError::new_err(err.to_string()),
         BrokerError::RegionTooSmall { .. } | BrokerError::MisalignedRegion { .. } => {
             pyo3::exceptions::PyValueError::new_err(err.to_string())
         }

@@ -290,6 +290,8 @@ class GrpcServiceRegistry:
         deadline_at = (
             asyncio.get_running_loop().time() + ctx.timeout_seconds if ctx.timeout_seconds is not None else None
         )
+        outer_task = asyncio.current_task()
+        outer_cancelling_before = outer_task.cancelling() if outer_task is not None else 0
         try:
             unary_payload: bytes | None = None
             if not is_input_stream:
@@ -301,10 +303,16 @@ class GrpcServiceRegistry:
                 if responder.disconnected or unary_payload is None:
                     return
 
+            unary_task: asyncio.Task[Any] | None = None
             if spec.kind is GrpcMethodKind.UNARY:
+                unary_task = asyncio.current_task()
+                if unary_task is None:
+                    unary_task = await _promote_unary_task(deadline_at)
+
+            if spec.kind is GrpcMethodKind.UNARY and unary_task is not None:
                 assert unary_payload is not None
                 await self._execute_unary_direct(
-                    spec, unary_payload, codec, ctx, responder, compress_response, receive, deadline_at
+                    spec, unary_payload, codec, ctx, responder, compress_response, receive, deadline_at, unary_task
                 )
             else:
                 await self._execute_streaming_lifecycle(
@@ -330,7 +338,8 @@ class GrpcServiceRegistry:
             if not responder.disconnected:
                 await responder.finish(GrpcStatus.INVALID_ARGUMENT, str(exc))
         except asyncio.CancelledError:
-            if responder.disconnected:
+            task = asyncio.current_task()
+            if responder.disconnected and (task is None or task.cancelling() <= outer_cancelling_before):
                 return
             raise
         except Exception:
@@ -351,8 +360,9 @@ class GrpcServiceRegistry:
         compress_response: bool,
         receive: "Callable[[], Awaitable[dict[str, Any]]]",
         deadline_at: float | None,
+        current_task: asyncio.Task[Any],
     ) -> None:
-        """Execute a unary RPC in the current task, spawning a disconnect watcher only on suspension."""
+        """Execute a unary RPC in ``current_task``, spawning a disconnect watcher only on suspension."""
         if deadline_at is not None and asyncio.get_running_loop().time() >= deadline_at:
             raise _DeadlineExceededSignal
 
@@ -368,9 +378,9 @@ class GrpcServiceRegistry:
             )
 
         receive_task: asyncio.Task[None] | None = None
-        current_task = asyncio.current_task()
-        cancelling_before = current_task.cancelling() if current_task is not None else 0
+        cancelling_before = current_task.cancelling()
         disconnect_cancelled = False
+        disconnect_uncancelled = False
         work_done = False
 
         try:
@@ -380,38 +390,43 @@ class GrpcServiceRegistry:
                 work_done = True
                 return
 
-            if current_task is not None:
+            def _is_work_done() -> bool:
+                return work_done
 
-                async def _watch_disconnect() -> None:
-                    nonlocal disconnect_cancelled
-                    if work_done:
-                        return
-                    try:
-                        message = await receive()
-                    except Exception:
-                        _logger.exception("gRPC ASGI receive failed while watching disconnect")
-                        disconnected = True
-                    else:
-                        disconnected = message.get("type") == "http.disconnect"
-                    if disconnected and not work_done:
-                        responder.disconnected = True
-                        disconnect_cancelled = True
-                        current_task.cancel()
+            async def _watch_disconnect() -> None:
+                nonlocal disconnect_cancelled
+                if _is_work_done():
+                    return
+                try:
+                    message = await receive()
+                except Exception:
+                    _logger.exception("gRPC ASGI receive failed while watching disconnect")
+                    disconnected = True
+                else:
+                    disconnected = message.get("type") == "http.disconnect"
+                if disconnected and not _is_work_done() and not current_task.done():
+                    responder.disconnected = True
+                    disconnect_cancelled = True
+                    current_task.cancel()
 
-                receive_task = asyncio.create_task(_watch_disconnect())
+            receive_task = asyncio.create_task(_watch_disconnect())
 
             await _run_with_deadline(_ResumedCoroutine(coro, first_yield), deadline_at)
             work_done = True
         except asyncio.CancelledError:
             work_done = True
-            if disconnect_cancelled and current_task is not None:
-                current_task.uncancel()
+            if disconnect_cancelled:
+                if current_task.cancelling() > cancelling_before:
+                    current_task.uncancel()
+                    disconnect_uncancelled = True
                 if current_task.cancelling() > cancelling_before:
                     raise
                 return
             raise
         finally:
             work_done = True
+            if disconnect_cancelled and not disconnect_uncancelled and current_task.cancelling() > cancelling_before:
+                current_task.uncancel()
             coro.close()
             if receive_task is not None:
                 await _cancel_and_await(receive_task)
@@ -669,20 +684,24 @@ class GrpcServiceRegistry:
                 return decoder(payload)
             except Exception as exc:
                 raise GrpcError(GrpcStatus.INVALID_ARGUMENT, str(exc)) from exc
-        if codec == "json" and not is_struct_type(msg_cls) and not _is_google_protobuf_type(msg_cls):
+        if codec == "json":
+            if is_struct_type(msg_cls):
+                try:
+                    return decode_json(payload, type=msg_cls)
+                except (msgspec.DecodeError, msgspec.ValidationError, ValueError) as exc:
+                    raise GrpcError(GrpcStatus.INVALID_ARGUMENT, str(exc)) from exc
+            if _is_google_protobuf_type(msg_cls):
+                json_format = _require_protobuf_json_format()
+                try:
+                    instance = msg_cls()
+                    json_format.Parse(payload.decode("utf-8"), instance)
+                except Exception as exc:
+                    raise GrpcError(GrpcStatus.INVALID_ARGUMENT, str(exc)) from exc
+                return instance
             raise GrpcError(GrpcStatus.UNIMPLEMENTED, f"type {msg_cls.__name__} does not support JSON codec")
         try:
-            if codec == "json":
-                if is_struct_type(msg_cls):
-                    return decode_json(payload, type=msg_cls)
-                json_format = _require_protobuf_json_format()
-                instance = msg_cls()
-                json_format.Parse(payload.decode("utf-8"), instance)
-                return instance
             return decode_msgpack(payload, type=msg_cls)
-        except GrpcError:
-            raise
-        except Exception as exc:
+        except (msgspec.DecodeError, msgspec.ValidationError, ValueError) as exc:
             raise GrpcError(GrpcStatus.INVALID_ARGUMENT, str(exc)) from exc
 
     def _encode_message(self, obj: Any, msg_cls: type[Any], codec: str) -> bytes:
@@ -900,11 +919,42 @@ class _CallResponder:
             return not self.disconnected
 
 
+async def _promote_unary_task(deadline_at: float | None) -> asyncio.Task[Any] | None:
+    """Yield once so a direct-drive runner can promote the caller into an ``asyncio.Task``."""
+    if deadline_at is not None and asyncio.get_running_loop().time() >= deadline_at:
+        raise _DeadlineExceededSignal
+    await asyncio.sleep(0)
+    return asyncio.current_task()
+
+
 async def _run_with_deadline[T](awaitable: "Awaitable[T]", deadline_at: float | None) -> T:
     if deadline_at is None:
         return await awaitable
-    if asyncio.current_task() is None:
-        await asyncio.sleep(0)
+    delegated_task: asyncio.Task[T] | None = None
+    try:
+        if asyncio.current_task() is None:
+            await asyncio.sleep(0)
+            if asyncio.current_task() is None:
+                delegated_task = asyncio.create_task(_await_with_deadline_scope(awaitable, deadline_at))
+                try:
+                    return await delegated_task
+                except GeneratorExit:
+                    if not delegated_task.done():
+                        delegated_task.cancel()
+                    raise
+                except BaseException:
+                    if not delegated_task.done():
+                        await _cancel_and_await(delegated_task)
+                    raise
+        return await _await_with_deadline_scope(awaitable, deadline_at)
+    finally:
+        if delegated_task is None or delegated_task.done():
+            _close_awaitable(awaitable)
+        else:
+            delegated_task.add_done_callback(lambda _done: _close_awaitable(awaitable))
+
+
+async def _await_with_deadline_scope[T](awaitable: "Awaitable[T]", deadline_at: float) -> T:
     scope = asyncio.timeout_at(deadline_at)
     try:
         async with scope:
@@ -913,6 +963,11 @@ async def _run_with_deadline[T](awaitable: "Awaitable[T]", deadline_at: float | 
         if not scope.expired():
             raise
         raise _DeadlineExceededSignal from None
+
+
+def _close_awaitable(awaitable: object) -> None:
+    if inspect.iscoroutine(awaitable) or isinstance(awaitable, _ResumedCoroutine):
+        awaitable.close()
 
 
 async def _finish_immediate_error(

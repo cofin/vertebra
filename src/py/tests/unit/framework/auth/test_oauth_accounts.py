@@ -983,3 +983,34 @@ def test_oauth_account_service_refresh_lock_across_sequential_event_loops() -> N
     assert first.access_token == "rotated-access-token"
     assert second.access_token == "rotated-access-token"
     assert len(stub.refresh_calls) == 2
+
+
+async def test_memory_oauth_account_store_multi_issuer_link_and_unlink() -> None:
+    """MemoryOAuthAccountStore retains sibling issuers sharing (account_id, provider, subject) across unlink."""
+    store = MemoryOAuthAccountStore(login_method_counts={"acct-multi": 1})
+    link_a = await store.link(
+        "acct-multi",
+        "oidc",
+        OAuthIdentity(issuer="https://issuer-a.example", subject="shared-sub"),
+        now=_NOW,
+    )
+    link_b = await store.link(
+        "acct-multi",
+        "oidc",
+        OAuthIdentity(issuer="https://issuer-b.example", subject="shared-sub"),
+        now=_NOW,
+    )
+    assert link_a.provider_account_id != link_b.provider_account_id
+    assert {item.issuer for item in await store.list_for_account("acct-multi")} == {
+        "https://issuer-a.example",
+        "https://issuer-b.example",
+    }
+
+    first_unlink = await store.unlink("acct-multi", "oidc", "shared-sub", require_remaining=True, now=_NOW)
+    assert first_unlink.status is UnlinkStatus.UNLINKED
+    remaining = await store.list_for_account("acct-multi")
+    assert [item.issuer for item in remaining] == ["https://issuer-b.example"]
+
+    second_unlink = await store.unlink("acct-multi", "oidc", "shared-sub", require_remaining=True, now=_NOW)
+    assert second_unlink.status is UnlinkStatus.UNLINKED
+    assert await store.list_for_account("acct-multi") == ()

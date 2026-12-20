@@ -65,6 +65,7 @@ _AZURE_SCHEME_ALIASES: Final[dict[str, str]] = {"wasb": "abfs", "wasbs": "abfss"
 _GLOB_WILDCARD_RE: Final[re.Pattern[str]] = re.compile(r"[*?\[]")
 _LOWERCASE_HEX_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]+$")
 _SHM_STAGING_DIR: Final[Path] = Path("/dev/shm")
+_FILE_ATTRIBUTE_REPARSE_POINT: Final[int] = stat.FILE_ATTRIBUTE_REPARSE_POINT
 _SIGNING_BACKFILL_RULES: Final[tuple[tuple[frozenset[str], str, tuple[tuple[str, str], ...], bool], ...]] = (
     (
         frozenset({"s3", "s3a", "r2", "b2"}),
@@ -181,59 +182,6 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
             self._local_root_resolved = root
             self._local_root_prefix = root if root.endswith(os.sep) else root + os.sep
         self._native: NativeStoreT | None = None
-
-    def _init_native_store(
-        self,
-        target: str | StorageConfig,
-        *,
-        options: dict[str, str] | None,
-        signing: "SigningConfig | None",
-        token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None,
-        native_instance: NativeStoreT | None,
-        asynchronous: bool,
-    ) -> None:
-        resolved_cache = self._coerce_token_cache(token_cache, asynchronous=asynchronous)
-        _BaseObjectStore.__init__(self, target, options=options, signing=signing, token_cache=resolved_cache)
-        native_mod = self._ensure_native_module()
-        if native_instance is not None:
-            self._native = native_instance
-            return
-        cache_cls: type[SyncGcpTokenCache | AsyncGcpTokenCache] = (
-            AsyncGcpTokenCache if asynchronous else SyncGcpTokenCache
-        )
-        if self._gcp_token_cache is None and (cache_opts := self._auto_build_gcs_token_cache_options()) is not None:
-            explicit = self._has_explicit_gcs_credentials()
-            if explicit:
-                self._validate_explicit_gcs_credentials()
-            try:
-                self._gcp_token_cache = cache_cls(
-                    cache_opts, list(GCS_DEFAULT_SCOPES), allow_ambient_adc=self._allow_ambient_adc()
-                )
-            except (ValueError, GoogleCloudAuthError, OSError) as exc:
-                if explicit:
-                    raise ImproperConfigurationError(str(exc)) from exc
-        capsule = self._gcp_token_cache._capsule() if self._gcp_token_cache is not None else None
-        native_cls = native_mod.AsyncObjectStore if asynchronous else native_mod.SyncObjectStore
-        try:
-            self._native = native_cls(self._url, self._options or None, capsule)
-        except ValueError as exc:
-            raise ImproperConfigurationError(str(exc)) from exc
-
-    @staticmethod
-    def _coerce_token_cache(
-        token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None,
-        *,
-        asynchronous: bool,
-    ) -> SyncGcpTokenCache | AsyncGcpTokenCache | None:
-        raw_cache: Any = token_cache
-        if raw_cache is None:
-            return None
-        if not isinstance(raw_cache, (SyncGcpTokenCache, AsyncGcpTokenCache)):
-            msg = f"token_cache must be a SyncGcpTokenCache or AsyncGcpTokenCache, got {type(raw_cache).__name__}"
-            raise ImproperConfigurationError(msg)
-        if asynchronous:
-            return raw_cache if isinstance(raw_cache, AsyncGcpTokenCache) else raw_cache.to_async()
-        return raw_cache if isinstance(raw_cache, SyncGcpTokenCache) else raw_cache.to_sync()
 
     @property
     def url(self) -> str:
@@ -481,6 +429,59 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         """Construct an in-memory ObjectStore."""
         return cls.from_config(MemoryConfig(namespace=namespace))
 
+    def _init_native_store(
+        self,
+        target: str | StorageConfig,
+        *,
+        options: dict[str, str] | None,
+        signing: "SigningConfig | None",
+        token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None,
+        native_instance: NativeStoreT | None,
+        asynchronous: bool,
+    ) -> None:
+        resolved_cache = self._coerce_token_cache(token_cache, asynchronous=asynchronous)
+        _BaseObjectStore.__init__(self, target, options=options, signing=signing, token_cache=resolved_cache)
+        native_mod = self._ensure_native_module()
+        if native_instance is not None:
+            self._native = native_instance
+            return
+        cache_cls: type[SyncGcpTokenCache | AsyncGcpTokenCache] = (
+            AsyncGcpTokenCache if asynchronous else SyncGcpTokenCache
+        )
+        if self._gcp_token_cache is None and (cache_opts := self._auto_build_gcs_token_cache_options()) is not None:
+            explicit = self._has_explicit_gcs_credentials()
+            if explicit:
+                self._validate_explicit_gcs_credentials()
+            try:
+                self._gcp_token_cache = cache_cls(
+                    cache_opts, list(GCS_DEFAULT_SCOPES), allow_ambient_adc=self._allow_ambient_adc()
+                )
+            except (ValueError, GoogleCloudAuthError, OSError) as exc:
+                if explicit:
+                    raise ImproperConfigurationError(str(exc)) from exc
+        capsule = self._gcp_token_cache._capsule() if self._gcp_token_cache is not None else None
+        native_cls = native_mod.AsyncObjectStore if asynchronous else native_mod.SyncObjectStore
+        try:
+            self._native = native_cls(self._url, self._options or None, capsule)
+        except ValueError as exc:
+            raise ImproperConfigurationError(str(exc)) from exc
+
+    @staticmethod
+    def _coerce_token_cache(
+        token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None,
+        *,
+        asynchronous: bool,
+    ) -> SyncGcpTokenCache | AsyncGcpTokenCache | None:
+        raw_cache: Any = token_cache
+        if raw_cache is None:
+            return None
+        if not isinstance(raw_cache, (SyncGcpTokenCache, AsyncGcpTokenCache)):
+            msg = f"token_cache must be a SyncGcpTokenCache or AsyncGcpTokenCache, got {type(raw_cache).__name__}"
+            raise ImproperConfigurationError(msg)
+        if asynchronous:
+            return raw_cache if isinstance(raw_cache, AsyncGcpTokenCache) else raw_cache.to_async()
+        return raw_cache if isinstance(raw_cache, SyncGcpTokenCache) else raw_cache.to_sync()
+
     @staticmethod
     def _validate_url(url: str) -> tuple[str, str, Any]:
         """Validate a storage target URL and return `(cleaned_url, scheme, parsed)`."""
@@ -657,35 +658,83 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         return opts
 
     def _resolve_local(self, key: str) -> str:
-        """Verify confinement of a normalized key under the local root without unconditional realpath calls."""
+        """Verify confinement of a normalized key under the local root without unconditional realpath calls.
+
+        Rejects backslash separators and drive/stream colons on Windows (and backslash-delimited
+        parent traversal on all platforms), and resolves symlinks as well as NTFS reparse points
+        and junctions before checking containment against the storage root.
+        """
         root, prefix = self._local_root_resolved, self._local_root_prefix
         assert root is not None
         assert prefix is not None
         if not key:
             return root
+        is_windows = os.name == "nt"
+        if ("\\" in key and (is_windows or ".." in key.replace("\\", "/").split("/"))) or (is_windows and ":" in key):
+            msg = f"Path traversal outside storage root rejected: {key}"
+            raise ValueError(msg)
         trimmed = key.rstrip("/")
         if not trimmed:
             return root
         rel = key if os.sep == "/" else key.replace("/", os.sep)
         candidate = f"{prefix}{rel}"
+        segments = trimmed.split("/")
+        needs_realpath = any(
+            segment in {".", ".."} or (is_windows and segment.endswith((".", " "))) for segment in segments
+        )
         current = root[:-1] if root.endswith(os.sep) else root
-        for segment in trimmed.split("/"):
+        for segment in segments:
+            if segment == ".":
+                continue
+            if segment == ".." or (is_windows and segment.endswith((".", " "))):
+                needs_realpath = True
+                break
             current = f"{current}{os.sep}{segment}"
             try:
                 st = os.lstat(current)
             except (FileNotFoundError, NotADirectoryError):
+                if needs_realpath:
+                    break
                 return candidate
             except OSError:
+                needs_realpath = True
                 break
             if stat.S_ISLNK(st.st_mode):
+                needs_realpath = True
                 break
-        else:
+            file_attrs = getattr(st, "st_file_attributes", None)
+            is_reparse = (
+                bool(file_attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+                if file_attrs is not None
+                else os.path.isjunction(current)
+            ) or bool(getattr(st, "st_reparse_tag", 0))
+            if is_reparse:
+                try:
+                    reparse_target = os.path.realpath(current, strict=True)
+                except OSError as exc:
+                    msg = f"Path traversal outside storage root rejected: {key}"
+                    raise ValueError(msg) from exc
+                if (
+                    os.path.normcase(reparse_target) == os.path.normcase(current) and os.path.isjunction(current)
+                ) or not self._is_within_local_root(reparse_target, root, prefix, is_windows=is_windows):
+                    msg = f"Path traversal outside storage root rejected: {key}"
+                    raise ValueError(msg)
+                current = reparse_target[:-1] if reparse_target.endswith(os.sep) else reparse_target
+                needs_realpath = True
+        if not needs_realpath:
             return candidate
         resolved = os.path.realpath(candidate)
-        if resolved != root and not resolved.startswith(prefix):
+        if not self._is_within_local_root(resolved, root, prefix, is_windows=is_windows):
             msg = f"Path traversal outside storage root rejected: {key}"
             raise ValueError(msg)
         return resolved
+
+    @staticmethod
+    def _is_within_local_root(path: str, root: str, prefix: str, *, is_windows: bool) -> bool:
+        if is_windows:
+            norm_path = os.path.normcase(path)
+            return norm_path == os.path.normcase(root) or norm_path.startswith(os.path.normcase(prefix))
+        return path == root or path.startswith(prefix)
 
     @classmethod
     def _ensure_native_module(cls) -> Any:

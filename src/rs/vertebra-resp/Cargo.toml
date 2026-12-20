@@ -20,7 +20,7 @@ test-support = []
 bytes = { workspace = true }
 itoa = "1"
 lru = "0.16"
-memchr = "2"
+memchr = { workspace = true }
 parking_lot = "0.12"
 pyo3 = { workspace = true, optional = true }
 rustls = { workspace = true }

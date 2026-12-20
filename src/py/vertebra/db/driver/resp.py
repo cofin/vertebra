@@ -4,11 +4,11 @@ import asyncio
 import collections
 import contextlib
 import logging
-import sys
 import threading
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol, Self, cast
 from urllib.parse import urlparse
+from weakref import WeakKeyDictionary
 
 import msgspec
 
@@ -327,7 +327,7 @@ class BaseRESPConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
             track_parts = ["CLIENT", "TRACKING", "ON"]
             for prefix in self.client_tracking_prefixes:
                 track_parts.extend(["PREFIX", prefix])
-            track_parts.append("BCAST")
+            track_parts.extend(["BCAST", "NOLOOP"])
             cmds.append(_encode_resp_array(track_parts))
         return cmds
 
@@ -435,23 +435,10 @@ _RESP_NATIVE_MODULES: Final[tuple[_RespNativeModuleName, ...]] = (
     "vertebra.db.adapters.valkey._native",
     "vertebra.db.adapters.redis._native",
 )
-_RESP_NATIVE_CACHE: dict[str | None, tuple[_RespNativeModuleName, Any]] = {}
-_DEFAULT_IMPORT_OPTIONAL: Final[Callable[[str], Any]] = import_optional
 
 
 def _resolve_resp_native(native_module: str | None) -> tuple[_RespNativeModuleName, Any]:
     """Return `(module_name, module)` for the requested or installed RESP companion extension."""
-    use_cache = import_optional is _DEFAULT_IMPORT_OPTIONAL
-    if use_cache:
-        cached = _RESP_NATIVE_CACHE.get(native_module)
-        if cached is not None:
-            cached_name, cached_mod = cached
-            if sys.modules.get(cached_name) is cached_mod and (
-                native_module is not None
-                or cached_name == _RESP_NATIVE_MODULES[0]
-                or sys.modules.get(_RESP_NATIVE_MODULES[0]) is None
-            ):
-                return cached
     if native_module is not None:
         resolved_module: _RespNativeModuleName
         if native_module == "vertebra.db.adapters.redis._native":
@@ -470,15 +457,11 @@ def _resolve_resp_native(native_module: str | None) -> tuple[_RespNativeModuleNa
                 install_package=f"vertebra-core[{extra}]",
                 extra=extra,
             )
-        if use_cache and sys.modules.get(resolved_module) is native:
-            _RESP_NATIVE_CACHE[native_module] = (resolved_module, native)
         return resolved_module, native
 
     for candidate in _RESP_NATIVE_MODULES:
         native = import_optional(candidate)
         if native is not None:
-            if use_cache and sys.modules.get(candidate) is native:
-                _RESP_NATIVE_CACHE[None] = (candidate, native)
             return candidate, native
     raise MissingDependencyError(
         "vertebra-core[valkey]",
@@ -952,9 +935,9 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
             self._active_listener = None
         self._client.close()
 
-    def _apply_token_locked(self, token: str) -> None:
+    def _apply_token_locked(self, token: str, *, force: bool = False) -> None:
         """Apply a refreshed bearer token while holding `_token_lock`."""
-        if token == self._client_token:
+        if not force and token == self._client_token:
             return
         reconnect_fn = getattr(self._client, "reconnect", None)
         if self._client_token is not None and callable(reconnect_fn):
@@ -976,10 +959,13 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
         if provider is None:
             return
         if not force_refresh:
+            observed = self._client_token
             token = str(provider.resolve_sync(force_refresh=False))
             if token == self._client_token:
                 return
             with self._token_lock:
+                if self._client_token != observed:
+                    token = str(provider.resolve_sync(force_refresh=False))
                 self._apply_token_locked(token)
             return
         with self._token_lock:
@@ -989,7 +975,7 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
             if callable(invalidate_fn):
                 invalidate_fn()
             token = str(provider.resolve_sync(force_refresh=True))
-            self._apply_token_locked(token)
+            self._apply_token_locked(token, force=True)
 
     def _call_with_retry(self, method_name: str, /, *args: Any, **kwargs: Any) -> Any:
         """Invoke a synchronous client method by name with single-retry token refresh on auth rejection."""
@@ -1035,10 +1021,10 @@ class _AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientSha
 ):
     """Shared asynchronous RESP driver operations for Redis and Valkey."""
 
-    __slots__ = ("_token_lock", "_token_lock_loop")
+    __slots__ = ("_token_locks", "_token_locks_guard")
 
-    _token_lock: asyncio.Lock | None
-    _token_lock_loop: asyncio.AbstractEventLoop | None
+    _token_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]
+    _token_locks_guard: threading.Lock
 
     def __init__(
         self,
@@ -1048,8 +1034,8 @@ class _AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientSha
     ) -> None:
         """Initialize asynchronous RESP driver and construct its native client."""
         super().__init__(config, broker=broker)
-        self._token_lock = None
-        self._token_lock_loop = None
+        self._token_locks = WeakKeyDictionary()
+        self._token_locks_guard = threading.Lock()
         self._client = self._create_client(self.config)
 
     async def discover_sentinel_master(self) -> tuple[str, int]:
@@ -1165,14 +1151,16 @@ class _AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientSha
     def _get_token_lock(self) -> asyncio.Lock:
         """Return the per-loop `asyncio.Lock` guarding token application, creating it lazily."""
         loop = asyncio.get_running_loop()
-        if self._token_lock is None or self._token_lock_loop is not loop:
-            self._token_lock = asyncio.Lock()
-            self._token_lock_loop = loop
-        return self._token_lock
+        with self._token_locks_guard:
+            lock = self._token_locks.get(loop)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._token_locks[loop] = lock
+            return lock
 
-    async def _apply_token_locked(self, token: str) -> None:
+    async def _apply_token_locked(self, token: str, *, force: bool = False) -> None:
         """Apply a refreshed bearer token while holding the per-loop token lock."""
-        if token == self._client_token:
+        if not force and token == self._client_token:
             return
         reconnect_fn: Callable[..., Awaitable[None]] | None = getattr(self._client, "reconnect", None)
         if self._client_token is not None and callable(reconnect_fn):
@@ -1194,10 +1182,13 @@ class _AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientSha
         if provider is None:
             return
         if not force_refresh:
+            observed = self._client_token
             token = str(await provider.resolve_async(force_refresh=False))
             if token == self._client_token:
                 return
             async with self._get_token_lock():
+                if self._client_token != observed:
+                    token = str(await provider.resolve_async(force_refresh=False))
                 await self._apply_token_locked(token)
             return
         async with self._get_token_lock():
@@ -1207,7 +1198,7 @@ class _AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientSha
             if callable(invalidate_fn):
                 invalidate_fn()
             token = str(await provider.resolve_async(force_refresh=True))
-            await self._apply_token_locked(token)
+            await self._apply_token_locked(token, force=True)
 
     async def _call_with_retry(self, method_name: str, /, *args: Any, **kwargs: Any) -> Any:
         """Invoke an asynchronous client method by name with single-retry token refresh on auth rejection."""

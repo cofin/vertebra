@@ -731,7 +731,10 @@ def test_spanner_introspection_googlesql_and_spangres(dialect: Literal["googlesq
     assert constraints["idx_ledger_composite"]["index"] is True
     assert constraints["idx_ledger_composite"]["unique"] is False
 
-    index_query_sql = cursor.executed[-1][0]
+    index_query_sql, index_query_params = cursor.executed[-1]
+    expected_schema = "" if dialect == "googlesql" else "public"
+    assert "idx.table_schema = %s" in index_query_sql
+    assert index_query_params == [expected_schema, "ledger_entries"]
     assert "idx.index_type != 'PRIMARY_KEY'" in index_query_sql
     if dialect == "googlesql":
         assert "COALESCE(idx.spanner_is_managed, FALSE) = FALSE" in index_query_sql

@@ -27,6 +27,9 @@ use pyo3::types::{
 };
 use vertebra_db::civil::{MICROS_PER_DAY, civil_from_days};
 
+use super::arrow_wire::parse_fixed_offset_secs;
+use crate::msgspec_bridge::RowVectorcallHydrator;
+
 const MIN_PY_EPOCH_DAYS: i64 = -719_162;
 const MAX_PY_EPOCH_DAYS: i64 = 2_932_896;
 
@@ -54,13 +57,15 @@ impl<'py> PyArrowDecodeHelpers<'py> {
     }
 
     fn decimal_cls(&mut self, py: Python<'py>) -> PyResult<&Bound<'py, PyAny>> {
-        if self.decimal_cls.is_none() {
-            let cls = py
-                .import(pyo3::intern!(py, "decimal"))?
-                .getattr(pyo3::intern!(py, "Decimal"))?;
-            self.decimal_cls = Some(cls);
+        match self.decimal_cls {
+            Some(ref cls) => Ok(cls),
+            None => {
+                let cls = py
+                    .import(pyo3::intern!(py, "decimal"))?
+                    .getattr(pyo3::intern!(py, "Decimal"))?;
+                Ok(self.decimal_cls.insert(cls))
+            }
         }
-        Ok(self.decimal_cls.as_ref().expect("initialized"))
     }
 
     fn utc_tz(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyTzInfo>> {
@@ -117,38 +122,24 @@ impl<'py> PyArrowDecodeHelpers<'py> {
         if let Some(cached) = self.tz_cache.get(tz) {
             return Ok(cached.clone());
         }
-        if let Some(rest) = tz.strip_prefix('+').or_else(|| tz.strip_prefix('-')) {
-            let sign: i32 = if tz.starts_with('-') { -1 } else { 1 };
-            let (hh_s, mm_s) = match rest.split_once(':') {
-                Some((h, m)) => (h, m),
-                None if rest.len() == 4 => (&rest[..2], &rest[2..]),
-                None if rest.len() == 2 => (rest, "00"),
-                _ => ("", ""),
-            };
-            if let (Ok(hh), Ok(mm)) = (hh_s.parse::<i32>(), mm_s.parse::<i32>()) {
-                let total_secs = sign
-                    .checked_mul(
-                        hh.saturating_mul(3_600)
-                            .saturating_add(mm.saturating_mul(60)),
-                    )
-                    .ok_or_else(|| PyValueError::new_err("Arrow timezone offset overflow"))?;
-                let delta = PyDelta::new(py, 0, total_secs, 0, true)?;
-                let tz_obj = PyTzInfo::fixed_offset(py, delta)?.into_any();
-                self.tz_cache.insert(tz.to_owned(), tz_obj.clone());
-                return Ok(tz_obj);
+        if tz.starts_with(['+', '-']) {
+            let total_secs = parse_fixed_offset_secs(tz)
+                .ok_or_else(|| PyValueError::new_err(format!("Invalid Arrow timezone {tz}")))?;
+            let delta = PyDelta::new(py, 0, total_secs, 0, true)?;
+            let tz_obj = PyTzInfo::fixed_offset(py, delta)?.into_any();
+            self.tz_cache.insert(tz.to_owned(), tz_obj.clone());
+            return Ok(tz_obj);
+        }
+        let zoneinfo_cls = match self.zoneinfo_cls {
+            Some(ref cls) => cls,
+            None => {
+                let cls = py
+                    .import(pyo3::intern!(py, "zoneinfo"))?
+                    .getattr(pyo3::intern!(py, "ZoneInfo"))?;
+                self.zoneinfo_cls.insert(cls)
             }
-        }
-        if self.zoneinfo_cls.is_none() {
-            let cls = py
-                .import(pyo3::intern!(py, "zoneinfo"))?
-                .getattr(pyo3::intern!(py, "ZoneInfo"))?;
-            self.zoneinfo_cls = Some(cls);
-        }
-        let tz_obj = self
-            .zoneinfo_cls
-            .as_ref()
-            .expect("initialized")
-            .call1((tz,))?;
+        };
+        let tz_obj = zoneinfo_cls.call1((tz,))?;
         self.tz_cache.insert(tz.to_owned(), tz_obj.clone());
         Ok(tz_obj)
     }
@@ -179,7 +170,7 @@ impl<'py> PyArrowDecodeHelpers<'py> {
         tz: &TimestampTz<'py>,
     ) -> PyResult<Bound<'py, PyAny>> {
         if !(MIN_PY_EPOCH_DAYS..=MAX_PY_EPOCH_DAYS).contains(&days) {
-            return Err(PyValueError::new_err(format!(
+            return Err(PyOverflowError::new_err(format!(
                 "Arrow timestamp days {days} out of Python datetime range"
             )));
         }
@@ -692,7 +683,10 @@ impl<'a, 'py> ColumnReader<'a, 'py> {
                 let start = a.value_offset_at(row);
                 let width = usize::try_from(a.value_length())
                     .map_err(|_| PyValueError::new_err("negative Arrow fixed-size list width"))?;
-                read_list_range(py, child, start, start + width, helpers)
+                let end = start.checked_add(width).ok_or_else(|| {
+                    PyValueError::new_err("Arrow fixed-size list offset overflow")
+                })?;
+                read_list_range(py, child, start, end, helpers)
             }
             Self::Struct { array, fields } => {
                 guard_null!(array);
@@ -709,19 +703,15 @@ impl<'a, 'py> ColumnReader<'a, 'py> {
                     .map_err(|_| PyValueError::new_err("negative Arrow map offset"))?;
                 let end = usize::try_from(offsets[row + 1])
                     .map_err(|_| PyValueError::new_err("negative Arrow map offset"))?;
-                let out = new_uninit_pylist(py, end.saturating_sub(start))?;
-                for (dst, idx) in (start..end).enumerate() {
+                let mut items = Vec::with_capacity(end.saturating_sub(start));
+                for idx in start..end {
                     let pair = PyTuple::new(
                         py,
                         [keys.read(py, idx, helpers)?, vals.read(py, idx, helpers)?],
                     )?;
-                    // SAFETY: `out` has `end - start` slots, `dst < end - start`, and `into_ptr()`
-                    // transfers ownership to `PyList_SET_ITEM`.
-                    unsafe {
-                        ffi::PyList_SET_ITEM(out.as_ptr(), dst as isize, pair.into_ptr());
-                    }
+                    items.push(pair);
                 }
-                Ok(out.into_any())
+                Ok(pylist_from_vec(py, items)?.into_any())
             }
             Self::Dictionary {
                 keys,
@@ -767,8 +757,14 @@ where
     arr.value(row).into_bound_py_any(py)
 }
 
+/// Allocate a `PyList` of `len` NULL-initialized slots.
+///
+/// # Safety
+/// The caller must initialize every slot in `0..len` via `PyList_SET_ITEM` without running
+/// arbitrary Python code before exposing or reading the list; dropping early is safe because
+/// CPython's `list_dealloc` skips NULL slots.
 #[inline]
-fn new_uninit_pylist(py: Python<'_>, len: usize) -> PyResult<Bound<'_, PyList>> {
+unsafe fn new_uninit_pylist(py: Python<'_>, len: usize) -> PyResult<Bound<'_, PyList>> {
     let list_len =
         isize::try_from(len).map_err(|_| PyValueError::new_err("Python list length overflow"))?;
     // SAFETY: `py` witnesses the attached thread state and `list_len >= 0`.
@@ -788,16 +784,11 @@ fn read_list_range<'py>(
     end: usize,
     helpers: &mut PyArrowDecodeHelpers<'py>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let out = new_uninit_pylist(py, end.saturating_sub(start))?;
-    for (dst, idx) in (start..end).enumerate() {
-        let val = child.read(py, idx, helpers)?;
-        // SAFETY: `out` has `end - start` slots, `dst < end - start`, and `into_ptr()`
-        // transfers ownership to `PyList_SET_ITEM`.
-        unsafe {
-            ffi::PyList_SET_ITEM(out.as_ptr(), dst as isize, val.into_ptr());
-        }
+    let mut items = Vec::with_capacity(end.saturating_sub(start));
+    for idx in start..end {
+        items.push(child.read(py, idx, helpers)?);
     }
-    Ok(out.into_any())
+    Ok(pylist_from_vec(py, items)?.into_any())
 }
 
 fn build_column_readers<'a, 'py>(
@@ -816,35 +807,14 @@ pub(super) fn pylist_from_vec<'py, T>(
     py: Python<'py>,
     items: Vec<Bound<'py, T>>,
 ) -> PyResult<Bound<'py, PyList>> {
-    let out = new_uninit_pylist(py, items.len())?;
+    // SAFETY: Every slot `0..items.len()` is immediately initialized below with no intervening
+    // Python calls before `out` is returned.
+    let out = unsafe { new_uninit_pylist(py, items.len())? };
     for (idx, item) in items.into_iter().enumerate() {
         // SAFETY: `out` has `items.len()` slots, `idx < items.len()`, and `into_ptr()`
         // transfers ownership to `PyList_SET_ITEM`.
         unsafe {
             ffi::PyList_SET_ITEM(out.as_ptr(), idx as isize, item.into_ptr());
-        }
-    }
-    Ok(out)
-}
-
-pub(super) fn concat_pylists<'py>(
-    py: Python<'py>,
-    lists: Vec<Bound<'py, PyList>>,
-) -> PyResult<Bound<'py, PyList>> {
-    let total = lists.iter().try_fold(0usize, |acc, list| {
-        acc.checked_add(list.len())
-            .ok_or_else(|| PyValueError::new_err("Python list length overflow"))
-    })?;
-    let out = new_uninit_pylist(py, total)?;
-    let mut dst = 0isize;
-    for list in lists {
-        for item in list.iter() {
-            // SAFETY: `out` has `total` slots, `dst < total`, and `into_ptr()` transfers
-            // one owned reference to `PyList_SET_ITEM`.
-            unsafe {
-                ffi::PyList_SET_ITEM(out.as_ptr(), dst, item.into_ptr());
-            }
-            dst += 1;
         }
     }
     Ok(out)
@@ -884,47 +854,32 @@ pub(super) fn append_record_batch_to_pylist<'py>(
     Ok(())
 }
 
-pub(super) fn build_record_batch_tuples<'py>(
+pub(super) fn append_record_batch_to_structs<'py>(
     py: Python<'py>,
     batch: &RecordBatch,
+    hydrator: &mut RowVectorcallHydrator<'py>,
     helpers: &mut PyArrowDecodeHelpers<'py>,
-) -> PyResult<Bound<'py, PyList>> {
+    out: &mut Vec<Bound<'py, PyAny>>,
+    processed_rows: &mut usize,
+) -> PyResult<()> {
     let num_rows = batch.num_rows();
     if num_rows == 0 {
-        return Ok(PyList::empty(py));
+        return Ok(());
     }
     let readers = build_column_readers(py, batch, helpers)?;
-    let tuple_len = isize::try_from(readers.len())
-        .map_err(|_| PyValueError::new_err("Python tuple length overflow"))?;
-    let out = new_uninit_pylist(py, num_rows)?;
+    let col_count = readers.len();
+    out.reserve(num_rows);
     for row in 0..num_rows {
-        if (row & (PYLIST_SIGNAL_CHECK_INTERVAL - 1)) == 0 {
+        if (*processed_rows & (PYLIST_SIGNAL_CHECK_INTERVAL - 1)) == 0 {
             py.check_signals()?;
         }
-        // SAFETY: `py` witnesses the attached thread state and `tuple_len >= 0`.
-        let tuple_ptr = unsafe { ffi::PyTuple_New(tuple_len) };
-        if tuple_ptr.is_null() {
-            return Err(PyErr::fetch(py));
-        }
-        // SAFETY: `tuple_ptr` is a non-null owned `PyTuple` with NULL-initialized slots;
-        // CPython's `tupledealloc` safely skips NULL entries if dropped early on error.
-        let tuple =
-            unsafe { Bound::from_owned_ptr(py, tuple_ptr).cast_into_unchecked::<PyTuple>() };
-        for (col_idx, reader) in readers.iter().enumerate() {
-            let val = reader.read(py, row, helpers)?;
-            // SAFETY: `tuple` has `tuple_len` slots, `col_idx < readers.len()`, and `into_ptr()`
-            // transfers ownership to `PyTuple_SET_ITEM`.
-            unsafe {
-                ffi::PyTuple_SET_ITEM(tuple.as_ptr(), col_idx as isize, val.into_ptr());
-            }
-        }
-        // SAFETY: `out` has `num_rows` slots, `row < num_rows`, and `into_ptr()`
-        // transfers ownership to `PyList_SET_ITEM`.
-        unsafe {
-            ffi::PyList_SET_ITEM(out.as_ptr(), row as isize, tuple.into_ptr());
-        }
+        let record = hydrator.hydrate_row(py, col_count, |col_idx| {
+            readers[col_idx].read(py, row, helpers)
+        })?;
+        out.push(record);
+        *processed_rows += 1;
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -946,12 +901,13 @@ mod tests {
         TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
         TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
     };
+    use pyo3::exceptions::{PyOverflowError, PyValueError};
     use pyo3::prelude::*;
-    use pyo3::types::{PyDate, PyDateTime, PyDelta, PyDict, PyString, PyTime};
+    use pyo3::types::{PyDict, PyString, PyTuple};
 
     use super::{
-        PyArrowDecodeHelpers, append_record_batch_to_pylist, build_record_batch_tuples,
-        concat_pylists, pylist_from_vec,
+        PyArrowDecodeHelpers, RowVectorcallHydrator, TimestampTz, append_record_batch_to_pylist,
+        append_record_batch_to_structs, pylist_from_vec,
     };
 
     #[test]
@@ -1111,10 +1067,10 @@ mod tests {
                     ) as ArrayRef,
                 ),
                 (
-                    "ts_iana",
+                    "ts_fixed_neg",
                     Arc::new(
-                        TimestampNanosecondArray::from(vec![Some(0), Some(17_000_000_000_000_000)])
-                            .with_timezone("America/New_York"),
+                        TimestampNanosecondArray::from(vec![Some(0), Some(1_000_000_000)])
+                            .with_timezone("-0500"),
                     ) as ArrayRef,
                 ),
                 (
@@ -1169,83 +1125,157 @@ mod tests {
             .unwrap();
             assert_eq!(processed, 2);
             assert!(helpers.tz_cache.contains_key("+05:30"));
-            assert!(helpers.tz_cache.contains_key("America/New_York"));
+            assert!(helpers.tz_cache.contains_key("-0500"));
             assert_eq!(helpers.tz_cache.len(), 2);
 
             let pylist = pylist_from_vec(py, rows).unwrap();
-            let r0 = pylist.get_item(0).unwrap().cast_into::<PyDict>().unwrap();
-            let r1 = pylist.get_item(1).unwrap().cast_into::<PyDict>().unwrap();
-            let iso = |d: &Bound<'_, PyDict>, key: &str| -> String {
-                d.get_item(key)
-                    .unwrap()
-                    .unwrap()
-                    .call_method0("isoformat")
-                    .unwrap()
-                    .extract()
-                    .unwrap()
+            let locals = PyDict::new(py);
+            locals.set_item("rows", &pylist).unwrap();
+            py.run(
+                c"
+import datetime as dt
+from decimal import Decimal
+
+r0, r1 = rows
+assert len(r0) == 38 and len(r1) == 38
+assert r0['null_c'] is None
+assert r0['bool_c'] is True
+assert (r0['i8_c'], r0['i16_c'], r0['i32_c'], r0['i64_c']) == (-8, -16, -32, -64)
+assert (r0['u8_c'], r0['u16_c'], r0['u32_c'], r0['u64_c']) == (8, 16, 32, 64)
+assert (r0['f32_c'], r0['f64_c']) == (1.5, 2.25)
+assert (r0['str_c'], r0['lstr_c'], r0['vstr_c']) == ('hi', 'large', 'view-long-string-here')
+assert (r0['bin_c'], r0['fsb_c']) == (b'xy', b'ab')
+assert r0['dec_c'] == Decimal('12.34') and type(r0['dec_c']) is Decimal
+assert r0['date32_c'] == dt.date(1969, 12, 31) and type(r0['date32_c']) is dt.date
+assert r0['date64_c'] == dt.date(1969, 12, 31)
+assert r0['time32s_c'] == dt.time(1, 1, 1)
+assert r0['time32ms_c'] == dt.time(0, 0, 1, 500_000)
+assert r0['time64us_c'] == dt.time(0, 0, 1, 42)
+assert r0['time64ns_c'] == dt.time(0, 0, 2, 5)
+assert r0['ts_naive'] == dt.datetime(1969, 12, 31, 23, 59, 59) and r0['ts_naive'].tzinfo is None
+assert r0['ts_utc'] == dt.datetime(1970, 1, 1, 0, 0, 1, 500_000, tzinfo=dt.timezone.utc)
+assert r0['ts_fixed'].isoformat() == '1970-01-01T05:30:00+05:30'
+assert r0['ts_fixed_neg'].isoformat() == '1969-12-31T19:00:00-05:00'
+assert r0['dur_us'] == dt.timedelta(microseconds=-1_500_000)
+assert r0['int_dt'] == dt.timedelta(days=1, milliseconds=500)
+assert r0['int_ym'] == (14, 0, 0)
+assert r0['int_mdn'] == dt.timedelta(days=2, microseconds=3)
+assert r0['list_c'] == [10, None]
+assert r0['llist_c'] == [20]
+assert r0['fsl_c'] == [1, 2]
+assert r0['struct_c'] == {'x': 7}
+assert r0['map_c'] == [('k', 9)]
+assert r0['dict_c'] == 'alpha'
+
+assert r1['date32_c'] == dt.date(2024, 2, 29)
+assert r1['ts_fixed_neg'].isoformat() == '1969-12-31T19:00:01-05:00'
+assert r1['int_mdn'] == (1, 2, 3)
+assert r1['struct_c'] == {'x': None}
+non_null_r1 = {'date32_c', 'ts_fixed_neg', 'int_mdn', 'struct_c'}
+for key, val in r1.items():
+    if key not in non_null_r1:
+        assert val is None, f'expected None for r1[{key!r}], got {val!r}'
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .unwrap();
+
+            let has_ny_tz = if cfg!(windows) {
+                py.import("zoneinfo")
+                    .and_then(|m| m.getattr("ZoneInfo"))
+                    .and_then(|cls| cls.call1(("America/New_York",)))
+                    .is_ok()
+            } else {
+                true
             };
+            if has_ny_tz {
+                let tz = helpers
+                    .resolve_timestamp_tz(py, Some("America/New_York"))
+                    .unwrap();
+                let dt = helpers.timestamp_from_days_us_tz(py, 0, 0, &tz).unwrap();
+                let iso: String = dt.call_method0("isoformat").unwrap().extract().unwrap();
+                assert_eq!(iso, "1969-12-31T19:00:00-05:00");
+            }
 
-            assert!(r0.get_item("null_c").unwrap().unwrap().is_none());
+            let names = PyTuple::new(py, batch.schema().fields().iter().map(|f| f.name())).unwrap();
+            let dict_ty = py.get_type::<PyDict>();
+            let mut hydrator = RowVectorcallHydrator::new(py, dict_ty.as_any(), &names).unwrap();
+            let mut hydrated = Vec::new();
+            let mut struct_rows = 0usize;
+            append_record_batch_to_structs(
+                py,
+                &batch,
+                &mut hydrator,
+                &mut helpers,
+                &mut hydrated,
+                &mut struct_rows,
+            )
+            .unwrap();
+            append_record_batch_to_structs(
+                py,
+                &batch,
+                &mut hydrator,
+                &mut helpers,
+                &mut hydrated,
+                &mut struct_rows,
+            )
+            .unwrap();
+            assert_eq!(struct_rows, 4);
+            let hydrated_list = pylist_from_vec(py, hydrated).unwrap();
+            assert_eq!(hydrated_list.len(), 4);
             assert!(
-                r0.get_item("date32_c")
+                hydrated_list
+                    .get_item(0)
                     .unwrap()
+                    .eq(pylist.get_item(0).unwrap())
                     .unwrap()
-                    .is_instance_of::<PyDate>()
-            );
-            assert_eq!(iso(&r0, "date32_c"), "1969-12-31");
-            assert_eq!(iso(&r1, "date32_c"), "2024-02-29");
-            assert!(
-                r0.get_item("time32s_c")
-                    .unwrap()
-                    .unwrap()
-                    .is_instance_of::<PyTime>()
-            );
-            assert_eq!(iso(&r0, "time32s_c"), "01:01:01");
-            assert!(
-                r0.get_item("ts_naive")
-                    .unwrap()
-                    .unwrap()
-                    .is_instance_of::<PyDateTime>()
-            );
-            assert_eq!(iso(&r0, "ts_naive"), "1969-12-31T23:59:59");
-            assert_eq!(iso(&r0, "ts_utc"), "1970-01-01T00:00:01.500000+00:00");
-            assert_eq!(iso(&r0, "ts_fixed"), "1970-01-01T05:30:00+05:30");
-            assert_eq!(iso(&r0, "ts_iana"), "1969-12-31T19:00:00-05:00");
-            assert!(
-                r0.get_item("dur_us")
-                    .unwrap()
-                    .unwrap()
-                    .is_instance_of::<PyDelta>()
-            );
-            assert_eq!(
-                r0.get_item("dict_c")
-                    .unwrap()
-                    .unwrap()
-                    .extract::<String>()
-                    .unwrap(),
-                "alpha"
-            );
-            assert!(r1.get_item("dict_c").unwrap().unwrap().is_none());
-
-            let tuples_a = build_record_batch_tuples(py, &batch, &mut helpers).unwrap();
-            let tuples_b = build_record_batch_tuples(py, &batch, &mut helpers).unwrap();
-            assert_eq!(
-                concat_pylists(py, vec![tuples_a, tuples_b]).unwrap().len(),
-                4
             );
         });
     }
 
     #[test]
-    fn arrow_py_rejects_out_of_range_dates_and_times() {
+    fn arrow_py_rejects_out_of_range_temporals_and_malformed_timezones() {
         Python::initialize();
         Python::attach(|py| {
-            assert!(PyArrowDecodeHelpers::date_from_days(py, -719_163).is_err());
-            assert!(PyArrowDecodeHelpers::date_from_days(py, 2_932_897).is_err());
+            assert!(
+                PyArrowDecodeHelpers::date_from_days(py, -719_163)
+                    .unwrap_err()
+                    .is_instance_of::<PyValueError>(py)
+            );
+            assert!(
+                PyArrowDecodeHelpers::date_from_days(py, 2_932_897)
+                    .unwrap_err()
+                    .is_instance_of::<PyValueError>(py)
+            );
             assert!(PyArrowDecodeHelpers::date_from_days(py, -719_162).is_ok());
             assert!(PyArrowDecodeHelpers::date_from_days(py, 2_932_896).is_ok());
             assert!(PyArrowDecodeHelpers::time_from_us(py, -1).is_err());
             assert!(PyArrowDecodeHelpers::time_from_us(py, 86_400_000_000).is_err());
+
+            let mut helpers = PyArrowDecodeHelpers::new();
+            assert!(
+                helpers
+                    .timestamp_from_days_us_tz(py, -719_163, 0, &TimestampTz::Naive)
+                    .unwrap_err()
+                    .is_instance_of::<PyOverflowError>(py)
+            );
+            assert!(
+                helpers
+                    .timestamp_from_days_us_tz(py, 2_932_897, 0, &TimestampTz::Utc)
+                    .unwrap_err()
+                    .is_instance_of::<PyOverflowError>(py)
+            );
+            assert!(helpers.resolve_tzinfo(py, "+02").is_ok());
+            for bad in [
+                "+-5:-5", "++5:+5", "+-5-5", "+aéa", "+😀", "+24:00", "+05:60",
+            ] {
+                let err = helpers.resolve_tzinfo(py, bad).unwrap_err();
+                assert!(
+                    err.is_instance_of::<PyValueError>(py),
+                    "expected ValueError for {bad:?}, got {err}"
+                );
+            }
         });
     }
 }

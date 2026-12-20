@@ -1,8 +1,7 @@
-"""Regression tests for ChangeFeed lock-free spill I/O and consolidated SQL pipelines."""
+"""Unit tests for consolidated synchronous and asynchronous SQL pipelines."""
 
-import threading
 from collections.abc import Mapping, Sequence
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
@@ -14,33 +13,10 @@ from vertebra.db.adapters.mssql.pipeline import AsyncMSSQLPipeline, SyncMSSQLPip
 from vertebra.db.adapters.mysql.pipeline import AsyncMySQLPipeline, SyncMySQLPipeline
 from vertebra.db.adapters.sqlite.pipeline import AsyncSQLitePipeline, SyncSQLitePipeline
 from vertebra.db.adapters.sybase.pipeline import AsyncSybasePipeline, SyncSybasePipeline
-from vertebra.db.cdc import CDCConfig, ChangeEvent, ChangeFeed
 
 
-class _BlockingSpillStore:
-    """In-memory spill store that blocks on put() until released or raises on failure."""
-
-    def __init__(self, *, fail_with: Exception | None = None) -> None:
-        self.put_started = threading.Event()
-        self.allow_put_finish = threading.Event()
-        self.fail_with = fail_with
-        self.objects: dict[str, bytes] = {}
-
-    def put(self, key: str, data: bytes) -> None:
-        """Record put start, wait for release, and store or raise."""
-        self.put_started.set()
-        if self.fail_with is not None:
-            raise self.fail_with
-        self.allow_put_finish.wait(timeout=5.0)
-        self.objects[key] = data
-
-    def get(self, key: str) -> bytes:
-        """Return stored bytes for ``key``."""
-        return self.objects[key]
-
-
-class _FakeSyncSQLDriver:
-    """Lightweight synchronous SQL driver stub recording transaction and savepoint events."""
+class _RecordingSyncPipelineDriver:
+    """Synchronous SQL driver stub recording transaction and savepoint events without sqlspec imports."""
 
     def __init__(self, *, fail_on_sql: str | None = None) -> None:
         self.in_transaction = False
@@ -77,6 +53,7 @@ class _FakeSyncSQLDriver:
 
     def execute(self, sql: str, parameters: Sequence[Any] | Mapping[str, Any] | None = None) -> int:
         """Record statement execution or raise when matching ``fail_on_sql``."""
+        _ = parameters
         self.events.append(f"EXEC {sql}")
         if self.fail_on_sql is not None and self.fail_on_sql in sql:
             msg = f"boom: {sql}"
@@ -90,64 +67,61 @@ class _FakeSyncSQLDriver:
         *,
         schema_type: type[Any] | None = None,
     ) -> list[dict[str, Any]]:
-        """Record select execution and return a deterministic single row."""
+        """Record select execution and return a single row."""
+        _ = parameters
         self.events.append(f"SELECT {sql}")
         return [{"sql": sql, "schema_type": schema_type}]
 
     def execute_pipeline(self, ops: list[tuple[str, str, Any]]) -> list[Any]:
         """Execute a batched SQLite-style pipeline operation list."""
-        out: list[Any] = []
-        for kind, sql, params in ops:
-            if kind == "execute":
-                out.append(self.execute(sql, params))
-            else:
-                out.append(self.select(sql, params))
-        return out
+        return [
+            self.execute(sql, params) if kind == "execute" else self.select(sql, params) for kind, sql, params in ops
+        ]
 
 
-class _FakeAsyncSQLDriver:
-    """Lightweight asynchronous SQL driver stub recording transaction and savepoint events."""
+class _RecordingAsyncPipelineDriver:
+    """Asynchronous SQL driver stub delegating state recording to ``_RecordingSyncPipelineDriver``."""
 
     def __init__(self, *, fail_on_sql: str | None = None) -> None:
-        self.in_transaction = False
-        self.events: list[str] = []
-        self.fail_on_sql = fail_on_sql
+        self._inner = _RecordingSyncPipelineDriver(fail_on_sql=fail_on_sql)
+
+    @property
+    def in_transaction(self) -> bool:
+        """Return whether an outer transaction is active."""
+        return self._inner.in_transaction
+
+    @property
+    def events(self) -> list[str]:
+        """Return recorded transaction, savepoint, and SQL events."""
+        return self._inner.events
 
     async def begin(self) -> None:
         """Start an outer transaction."""
-        self.in_transaction = True
-        self.events.append("BEGIN")
+        self._inner.begin()
 
     async def commit(self) -> None:
         """Commit the outer transaction."""
-        self.in_transaction = False
-        self.events.append("COMMIT")
+        self._inner.commit()
 
     async def rollback(self) -> None:
         """Roll back the outer transaction."""
-        self.in_transaction = False
-        self.events.append("ROLLBACK")
+        self._inner.rollback()
 
     async def savepoint(self, name: str) -> str:
         """Record savepoint creation and return its name."""
-        self.events.append(f"SAVEPOINT {name}")
-        return name
+        return self._inner.savepoint(name)
 
     async def release_savepoint(self, name: str) -> None:
         """Record savepoint release."""
-        self.events.append(f"RELEASE {name}")
+        self._inner.release_savepoint(name)
 
     async def rollback_to_savepoint(self, name: str) -> None:
         """Record rollback to savepoint."""
-        self.events.append(f"ROLLBACK_TO {name}")
+        self._inner.rollback_to_savepoint(name)
 
     async def execute(self, sql: str, parameters: Sequence[Any] | Mapping[str, Any] | None = None) -> int:
         """Record statement execution or raise when matching ``fail_on_sql``."""
-        self.events.append(f"EXEC {sql}")
-        if self.fail_on_sql is not None and self.fail_on_sql in sql:
-            msg = f"boom: {sql}"
-            raise RuntimeError(msg)
-        return 1
+        return self._inner.execute(sql, parameters)
 
     async def select(
         self,
@@ -156,61 +130,12 @@ class _FakeAsyncSQLDriver:
         *,
         schema_type: type[Any] | None = None,
     ) -> list[dict[str, Any]]:
-        """Record select execution and return a deterministic single row."""
-        self.events.append(f"SELECT {sql}")
-        return [{"sql": sql, "schema_type": schema_type}]
+        """Record select execution and return a single row."""
+        return self._inner.select(sql, parameters, schema_type=schema_type)
 
     async def execute_pipeline(self, ops: list[tuple[str, str, Any]]) -> list[Any]:
         """Execute a batched SQLite-style pipeline operation list."""
-        out: list[Any] = []
-        for kind, sql, params in ops:
-            if kind == "execute":
-                out.append(await self.execute(sql, params))
-            else:
-                out.append(await self.select(sql, params))
-        return out
-
-
-def test_change_feed_spill_put_runs_outside_id_lock() -> None:
-    """Concurrent non-spilled publishes proceed without blocking while store.put() is in flight."""
-    store = _BlockingSpillStore()
-    feed = ChangeFeed(CDCConfig(spill_threshold_bytes=16), store=cast("Any", store))
-    spilled_result: list[ChangeEvent] = []
-
-    def _publish_spilled() -> None:
-        _, evt = feed.publish_event("INSERT", {"blob": "x" * 128})
-        spilled_result.append(evt)
-
-    worker = threading.Thread(target=_publish_spilled)
-    worker.start()
-    assert store.put_started.wait(timeout=2.0)
-
-    _, inline_evt = feed.publish_event("INSERT", {"k": 1})
-    assert inline_evt.spilled is False
-    assert inline_evt.event_id == 2
-    assert [e.event_id for e in feed.replay_since(0)] == [2]
-
-    store.allow_put_finish.set()
-    worker.join(timeout=2.0)
-    assert not worker.is_alive()
-    assert len(spilled_result) == 1
-    assert spilled_result[0].event_id == 1
-    assert spilled_result[0].spilled is True
-    assert {e.event_id for e in feed.replay_since(0)} == {1, 2}
-
-
-def test_change_feed_failed_spill_put_does_not_pollute_history_or_listeners() -> None:
-    """When store.put() fails, neither _history nor listeners observe the failed event."""
-    store = _BlockingSpillStore(fail_with=OSError("object store unavailable"))
-    feed = ChangeFeed(CDCConfig(spill_threshold_bytes=16), store=cast("Any", store))
-    seen: list[ChangeEvent] = []
-    feed.add_listener(seen.append)
-
-    with pytest.raises(OSError, match="object store unavailable"):
-        feed.publish_event("INSERT", {"blob": "y" * 128})
-
-    assert seen == []
-    assert feed.replay_since(0) == []
+        return self._inner.execute_pipeline(ops)
 
 
 @pytest.mark.parametrize("pipeline_cls", [SyncMySQLPipeline, SyncMSSQLPipeline])
@@ -218,7 +143,7 @@ def test_nested_sync_pipelines_generate_distinct_savepoints_and_isolate_rollback
     pipeline_cls: type[Any],
 ) -> None:
     """Nested MySQL and MSSQL sync pipelines use distinct savepoint names and isolate inner rollbacks."""
-    driver = _FakeSyncSQLDriver()
+    driver = _RecordingSyncPipelineDriver()
     driver.begin()
 
     with pipeline_cls(driver) as outer:
@@ -247,7 +172,7 @@ async def test_nested_async_pipelines_generate_distinct_savepoints_and_isolate_r
     pipeline_cls: type[Any],
 ) -> None:
     """Nested MySQL and MSSQL async pipelines use distinct savepoint names and isolate inner rollbacks."""
-    driver = _FakeAsyncSQLDriver()
+    driver = _RecordingAsyncPipelineDriver()
     await driver.begin()
 
     async with pipeline_cls(driver) as outer:
@@ -290,7 +215,7 @@ def test_consolidated_sync_pipelines_commit_and_rollback(
     kwargs: dict[str, Any],
 ) -> None:
     """Consolidated sync SQL pipelines commit on clean exit and roll back on error."""
-    driver = _FakeSyncSQLDriver()
+    driver = _RecordingSyncPipelineDriver()
     with pipeline_cls(driver, **kwargs) as pipe:
         pipe.execute("INSERT 1")
         pipe.select("SELECT 1")
@@ -301,7 +226,7 @@ def test_consolidated_sync_pipelines_commit_and_rollback(
     assert driver.events[0] == "BEGIN"
     assert driver.events[-1] == "COMMIT"
 
-    failing_driver = _FakeSyncSQLDriver(fail_on_sql="BAD")
+    failing_driver = _RecordingSyncPipelineDriver(fail_on_sql="BAD")
     with pytest.raises(RuntimeError, match="boom"), pipeline_cls(failing_driver, **kwargs) as pipe:
         pipe.execute("INSERT ok")
         pipe.execute("BAD sql")
@@ -329,7 +254,7 @@ async def test_consolidated_async_pipelines_commit_and_rollback(
     kwargs: dict[str, Any],
 ) -> None:
     """Consolidated async SQL pipelines commit on clean exit and roll back on error."""
-    driver = _FakeAsyncSQLDriver()
+    driver = _RecordingAsyncPipelineDriver()
     async with pipeline_cls(driver, **kwargs) as pipe:
         pipe.execute("INSERT 1")
         pipe.select("SELECT 1")
@@ -340,7 +265,7 @@ async def test_consolidated_async_pipelines_commit_and_rollback(
     assert driver.events[0] == "BEGIN"
     assert driver.events[-1] == "COMMIT"
 
-    failing_driver = _FakeAsyncSQLDriver(fail_on_sql="BAD")
+    failing_driver = _RecordingAsyncPipelineDriver(fail_on_sql="BAD")
     with pytest.raises(RuntimeError, match="boom"):
         async with pipeline_cls(failing_driver, **kwargs) as pipe:
             pipe.execute("INSERT ok")

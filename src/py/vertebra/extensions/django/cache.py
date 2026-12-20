@@ -1,7 +1,5 @@
 """Django CacheBackend supporting full synchronous and *a-prefixed asynchronous cache operations."""
 
-import math
-import threading
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
@@ -9,11 +7,13 @@ from typing import TYPE_CHECKING, Any
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.cache.keys import resolve_relative_key_prefix
 from vertebra.extensions.web.cache_codec import (
+    DJANGO_CACHE_PREFIXES,
     CacheSerializer,
     decode_framed_value,
     encode_framed_value,
     validate_serializer,
 )
+from vertebra.extensions.web.cache_store import resolve_cache_ttl
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module, import_optional
 
@@ -56,7 +56,6 @@ class CacheBackend(_BaseCache):
         resolved_url = "memory://" if not raw_location or raw_location.startswith("vertebra://") else raw_location
         prefix = str(options.get("KEY_PREFIX") or cfg.get("KEY_PREFIX") or "django").strip(":") or "django"
 
-        self._incr_lock = threading.Lock()
         self._sync_store = SyncCacheStore(
             resolved_url,
             l1_url=options.get("L1_LOCATION"),
@@ -76,7 +75,13 @@ class CacheBackend(_BaseCache):
         should_store, ttl_sec = self._resolve_relative_ttl(timeout)
         if not should_store:
             return not bool(self._sync_store.has(full_key))
-        return bool(self._sync_store.add(full_key, encode_framed_value(value, self._serializer), ttl=ttl_sec))
+        return bool(
+            self._sync_store.add(
+                full_key,
+                encode_framed_value(value, self._serializer, prefixes=DJANGO_CACHE_PREFIXES),
+                ttl=ttl_sec,
+            )
+        )
 
     async def aadd(self, key: str, value: Any, timeout: Any = DEFAULT_TIMEOUT, version: int | None = None) -> bool:
         """Asynchronously and atomically store ``value`` only if ``key`` is not already present."""
@@ -84,17 +89,23 @@ class CacheBackend(_BaseCache):
         should_store, ttl_sec = self._resolve_relative_ttl(timeout)
         if not should_store:
             return not bool(await self._async_store.has(full_key))
-        return bool(await self._async_store.add(full_key, encode_framed_value(value, self._serializer), ttl=ttl_sec))
+        return bool(
+            await self._async_store.add(
+                full_key,
+                encode_framed_value(value, self._serializer, prefixes=DJANGO_CACHE_PREFIXES),
+                ttl=ttl_sec,
+            )
+        )
 
     def get(self, key: str, default: Any = None, version: int | None = None) -> Any:
         """Synchronously fetch key from the cache."""
         raw = self._sync_store.get(self._store_key(key, version=version))
-        return default if raw is None else decode_framed_value(raw, self._serializer)
+        return default if raw is None else decode_framed_value(raw, self._serializer, prefixes=DJANGO_CACHE_PREFIXES)
 
     async def aget(self, key: str, default: Any = None, version: int | None = None) -> Any:
         """Asynchronously fetch key from the cache."""
         raw = await self._async_store.get(self._store_key(key, version=version))
-        return default if raw is None else decode_framed_value(raw, self._serializer)
+        return default if raw is None else decode_framed_value(raw, self._serializer, prefixes=DJANGO_CACHE_PREFIXES)
 
     def set(self, key: str, value: Any, timeout: Any = DEFAULT_TIMEOUT, version: int | None = None) -> None:
         """Synchronously store value under key."""
@@ -103,7 +114,11 @@ class CacheBackend(_BaseCache):
         if not should_store:
             self._sync_store.delete(full_key)
             return
-        self._sync_store.set(full_key, encode_framed_value(value, self._serializer), ttl=ttl_sec)
+        self._sync_store.set(
+            full_key,
+            encode_framed_value(value, self._serializer, prefixes=DJANGO_CACHE_PREFIXES),
+            ttl=ttl_sec,
+        )
 
     async def aset(self, key: str, value: Any, timeout: Any = DEFAULT_TIMEOUT, version: int | None = None) -> None:
         """Asynchronously store value under key."""
@@ -112,7 +127,11 @@ class CacheBackend(_BaseCache):
         if not should_store:
             await self._async_store.delete(full_key)
             return
-        await self._async_store.set(full_key, encode_framed_value(value, self._serializer), ttl=ttl_sec)
+        await self._async_store.set(
+            full_key,
+            encode_framed_value(value, self._serializer, prefixes=DJANGO_CACHE_PREFIXES),
+            ttl=ttl_sec,
+        )
 
     def touch(self, key: str, timeout: Any = DEFAULT_TIMEOUT, version: int | None = None) -> bool:
         """Update expiration timestamp for key without modifying value."""
@@ -145,7 +164,7 @@ class CacheBackend(_BaseCache):
             return {}
         fetched = self._sync_store.get_many([store_k for _, store_k in key_pairs])
         return {
-            orig_k: decode_framed_value(fetched[store_k], self._serializer)
+            orig_k: decode_framed_value(fetched[store_k], self._serializer, prefixes=DJANGO_CACHE_PREFIXES)
             for orig_k, store_k in key_pairs
             if store_k in fetched
         }
@@ -157,7 +176,7 @@ class CacheBackend(_BaseCache):
             return {}
         fetched = await self._async_store.get_many([store_k for _, store_k in key_pairs])
         return {
-            orig_k: decode_framed_value(fetched[store_k], self._serializer)
+            orig_k: decode_framed_value(fetched[store_k], self._serializer, prefixes=DJANGO_CACHE_PREFIXES)
             for orig_k, store_k in key_pairs
             if store_k in fetched
         }
@@ -173,7 +192,10 @@ class CacheBackend(_BaseCache):
             self._sync_store.delete_many([self._store_key(k, version=version) for k in data])
             return []
         entries = {
-            self._store_key(k, version=version): encode_framed_value(v, self._serializer) for k, v in data.items()
+            self._store_key(k, version=version): encode_framed_value(
+                v, self._serializer, prefixes=DJANGO_CACHE_PREFIXES
+            )
+            for k, v in data.items()
         }
         self._sync_store.set_many(entries, ttl=ttl_sec)
         return []
@@ -192,7 +214,10 @@ class CacheBackend(_BaseCache):
             await self._async_store.delete_many([self._store_key(k, version=version) for k in data])
             return []
         entries = {
-            self._store_key(k, version=version): encode_framed_value(v, self._serializer) for k, v in data.items()
+            self._store_key(k, version=version): encode_framed_value(
+                v, self._serializer, prefixes=DJANGO_CACHE_PREFIXES
+            )
+            for k, v in data.items()
         }
         await self._async_store.set_many(entries, ttl=ttl_sec)
         return []
@@ -220,40 +245,17 @@ class CacheBackend(_BaseCache):
     def incr(self, key: str, delta: int = 1, version: int | None = None) -> int:
         """Atomically increment an existing integer value for ``key``, raising ``ValueError`` when absent."""
         full_key = self._store_key(key, version=version)
-        memory_result = self._incr_memory_existing(self._sync_store, full_key, key, delta)
-        if memory_result is not None:
-            return memory_result
-        with self._incr_lock:
-            raw = self._sync_store.get(full_key)
-            if raw is None:
-                msg = f"Key '{key}' not found"
-                raise ValueError(msg)
-            prev = int(raw.decode("ascii"))
-            if delta == 0:
-                return prev
-            new_val = self._sync_store.incr(full_key, delta)
-            if prev != 0 and new_val == delta:
-                self._sync_store.delete(full_key)
-                msg = f"Key '{key}' not found"
-                raise ValueError(msg)
-            return new_val
+        new_val = self._sync_store.incr_existing(full_key, delta)
+        if new_val is None:
+            msg = f"Key '{key}' not found"
+            raise ValueError(msg)
+        return new_val
 
     async def aincr(self, key: str, delta: int = 1, version: int | None = None) -> int:
         """Asynchronously and atomically increment an existing integer value for ``key``."""
         full_key = self._store_key(key, version=version)
-        memory_result = self._incr_memory_existing(self._async_store, full_key, key, delta)
-        if memory_result is not None:
-            return memory_result
-        raw = await self._async_store.get(full_key)
-        if raw is None:
-            msg = f"Key '{key}' not found"
-            raise ValueError(msg)
-        prev = int(raw.decode("ascii"))
-        if delta == 0:
-            return prev
-        new_val = await self._async_store.incr(full_key, delta)
-        if prev != 0 and new_val == delta:
-            await self._async_store.delete(full_key)
+        new_val = await self._async_store.incr_existing(full_key, delta)
+        if new_val is None:
             msg = f"Key '{key}' not found"
             raise ValueError(msg)
         return new_val
@@ -284,43 +286,6 @@ class CacheBackend(_BaseCache):
         _ = kwargs
         await self._async_store.aclose()
 
-    def _incr_memory_existing(self, store: Any, full_key: str, key: str, delta: int) -> int | None:
-        """Atomically increment an existing unexpired key in a memory-backed store under its state lock."""
-        if not isinstance(store, (SyncCacheStore, AsyncCacheStore)):
-            return None
-        state = getattr(store, "_state", None)
-        if state is None or getattr(store, "_scheme", None) != "memory":
-            return None
-        with state.lock:
-            entry = state.entries.get(full_key)
-            now: float | None = None
-            if entry is not None and entry.expires_at is not None:
-                now = state.clock()
-                if now >= entry.expires_at:
-                    del state.entries[full_key]
-                    state.expirations += 1
-                    entry = None
-            if entry is None:
-                msg = f"Key '{key}' not found"
-                raise ValueError(msg)
-            cur = int(entry.value.decode("ascii"))
-            new_val = cur + delta
-            encoded = str(new_val).encode("utf-8")
-            entry.value = encoded
-            state.entries.move_to_end(full_key)
-            remaining_ttl = (
-                (entry.expires_at - (state.clock() if now is None else now)) if entry.expires_at is not None else None
-            )
-        l1 = getattr(self._sync_store, "_l1", None)
-        if l1 is not None:
-            if (remaining_ttl is not None and remaining_ttl <= 0) or (
-                l1._scheme == "shm" and len(encoded) > l1._shm_max_value_bytes
-            ):
-                l1.delete(full_key)
-            else:
-                l1.set(full_key, encoded, ttl=remaining_ttl)
-        return new_val
-
     def _store_key(self, key: str, version: int | None = None) -> str:
         """Build a validated Django cache key without duplicating the backing store's prefix."""
         full_key = self.make_and_validate_key(key, version=version)
@@ -329,18 +294,7 @@ class CacheBackend(_BaseCache):
     def _resolve_relative_ttl(self, timeout: Any) -> tuple[bool, float | None]:
         """Resolve a Django timeout argument into ``(should_store, relative_seconds)``."""
         effective = self.default_timeout if timeout == DEFAULT_TIMEOUT else timeout
-        if effective is None:
-            return True, None
-        if isinstance(effective, bool):
-            msg = "timeout value must be a number or None, not bool."
-            raise TypeError(msg)
-        raw_seconds = effective.total_seconds() if isinstance(effective, timedelta) else float(effective)
-        if math.isnan(raw_seconds) or math.isinf(raw_seconds):
-            msg = "timeout value must be a finite number or None."
-            raise ValueError(msg)
-        if raw_seconds <= 0:
-            return False, 0.0
-        return True, raw_seconds
+        return resolve_cache_ttl(effective, default_timeout=None, zero_means_forever=False)
 
 
 def __getattr__(name: str) -> Any:

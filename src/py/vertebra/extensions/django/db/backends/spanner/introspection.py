@@ -175,10 +175,10 @@ class SpannerIntrospection(BaseDatabaseIntrospection):
             "FROM INFORMATION_SCHEMA.INDEXES idx "
             "JOIN INFORMATION_SCHEMA.INDEX_COLUMNS ic "
             "ON ic.table_schema = idx.table_schema AND ic.table_name = idx.table_name AND ic.index_name = idx.index_name "
-            f"WHERE idx.table_schema = '{schema_name}' AND idx.table_name = %s "
+            "WHERE idx.table_schema = %s AND idx.table_name = %s "
             f"AND idx.index_type != 'PRIMARY_KEY' {managed_filter}"
             "ORDER BY idx.index_name, ic.ordinal_position",
-            [table_name],
+            [schema_name, table_name],
         )
         existing_constraints = set(constraints)
         for index_name, raw_unique, col_name, ordering in cursor.fetchall():

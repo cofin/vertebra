@@ -1125,11 +1125,13 @@ impl ObjectStoreEngine {
             Err(err) => return Err(err.into()),
         };
 
-        self.update_local_metadata(
-            location.as_ref(),
-            opts.content_type.clone(),
-            opts.attributes.clone(),
-        );
+        if self.local_metadata.is_some() {
+            self.update_local_metadata(
+                location.as_ref(),
+                opts.content_type.clone(),
+                opts.attributes.clone(),
+            );
+        }
 
         Ok(StoredObjectMeta {
             path: location.to_string(),
@@ -1359,19 +1361,18 @@ impl ObjectStoreEngine {
         let store_attributes =
             build_store_attributes(opts.content_type.as_deref(), &opts.attributes);
 
-        let upload: Box<dyn MultipartUpload> = match condition.as_ref() {
-            Some(MultipartCondition::CreateOnly) if self.local_fs.is_some() => {
+        let upload: Box<dyn MultipartUpload> = match (condition.as_ref(), self.local_fs.as_ref()) {
+            (Some(MultipartCondition::CreateOnly), Some(local_fs)) => {
                 if self.exists(path).await? {
                     return Err(StorageError::AlreadyExists {
                         path: location.to_string(),
                         message: "object already exists".to_string(),
                     });
                 }
-                let local_fs = self.local_fs.as_ref().expect("checked Some above");
                 let dest = local_fs.path_to_filesystem(&location)?;
                 Box::new(LocalCreateOnlyUpload::open(location.clone(), dest).await?)
             }
-            Some(MultipartCondition::CreateOnly) if self.scheme == "memory" => {
+            (Some(MultipartCondition::CreateOnly), None) if self.scheme == "memory" => {
                 if self.exists(path).await? {
                     return Err(StorageError::AlreadyExists {
                         path: location.to_string(),
@@ -1385,7 +1386,7 @@ impl ObjectStoreEngine {
                     PutMode::Create,
                 ))
             }
-            Some(MultipartCondition::IfMatch(expected_etag)) if self.scheme == "memory" => {
+            (Some(MultipartCondition::IfMatch(expected_etag)), _) if self.scheme == "memory" => {
                 let _ = self.verify_existing_etag(&location, expected_etag).await?;
                 Box::new(MemoryConditionalUpload::new(
                     Arc::clone(&self.inner),
@@ -1397,7 +1398,7 @@ impl ObjectStoreEngine {
                     }),
                 ))
             }
-            Some(cond) if self.scheme == "oci" => {
+            (Some(cond), _) if self.scheme == "oci" => {
                 let mut mp_opts = PutMultipartOptions {
                     attributes: store_attributes,
                     ..Default::default()
@@ -1405,13 +1406,13 @@ impl ObjectStoreEngine {
                 mp_opts.extensions.insert(cond.clone());
                 self.inner.put_multipart_opts(&location, mp_opts).await?
             }
-            Some(_) => {
+            (Some(_), _) => {
                 return Err(StorageError::NotSupported(format!(
                     "atomic conditional multipart upload is not supported for '{}' backend",
                     self.scheme
                 )));
             }
-            None => {
+            (None, _) => {
                 let mut mp_opts = PutMultipartOptions {
                     attributes: store_attributes,
                     ..Default::default()

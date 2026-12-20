@@ -353,7 +353,7 @@ class HubStreamBroker(SseStreamBroker):
             kick_handle.cancel()
             self._kick_handle = None
         writer = self._writer
-        if writer is None and self._outbox and self.shared_store is not None:
+        if self._outbox and self.shared_store is not None:
             self._start_writer()
             writer = self._writer
         if writer is None:
@@ -449,14 +449,34 @@ class HubStreamBroker(SseStreamBroker):
         return subscription
 
     def _enqueue(self, topic: str, entry: "_LogEntry") -> bool:
-        """Queue one log entry in call order and wake the writer on its owning loop."""
+        """Queue one log entry in call order and wake the writer on its owning loop.
+
+        When the outbox is full, the oldest non-close entry is evicted first so
+        pending topic closes remain queued. If every queued entry is a close, a
+        new non-close entry is dropped, and a new close evicts the oldest close
+        after applying it to the local hub.
+        """
+        evicted_close: tuple[str, _LogEntry] | None = None
         with self._lock:
             if len(self._outbox) >= self.max_outbox_size:
-                self._outbox.popleft()
+                if not (self._outbox[0][1].flags & _FLAG_CLOSE):
+                    self._outbox.popleft()
+                else:
+                    drop_idx = next(
+                        (idx for idx, (_, queued) in enumerate(self._outbox) if not (queued.flags & _FLAG_CLOSE)),
+                        None,
+                    )
+                    if drop_idx is not None:
+                        del self._outbox[drop_idx]
+                    elif entry.flags & _FLAG_CLOSE:
+                        evicted_close = self._outbox.popleft()
+                    else:
+                        self.dropped += 1
+                        return False
                 self.dropped += 1
             self._outbox.append((topic, entry))
-        if self._drained is not None:
-            self._drained.clear()
+        if evicted_close is not None:
+            _apply_entry(evicted_close[0], evicted_close[1], 0)
         self._kick()
         return True
 
@@ -483,6 +503,8 @@ class HubStreamBroker(SseStreamBroker):
         if loop is None:
             return
         if loop is running:
+            if self._drained is not None and self._outbox:
+                self._drained.clear()
             if self._kick_handle is None:
                 self._kick_handle = loop.call_soon(self._start_writer)
         elif not loop.is_closed():
@@ -504,6 +526,8 @@ class HubStreamBroker(SseStreamBroker):
             if not self._outbox:
                 self._drained.set()
             self._writer = loop.create_task(self._write())
+        elif self._drained is not None and self._outbox:
+            self._drained.clear()
         _RELAY.ensure(store, self.key_prefix)
         wake = self._wake
         assert wake is not None
@@ -533,83 +557,27 @@ class HubStreamBroker(SseStreamBroker):
     async def _write_chain(self, store: AsyncCacheStore, topic: str, chain: list["_LogEntry"]) -> None:
         log_key = self._log_key(topic)
         channel = self._channel(topic)
-        batch_append: Callable[..., Any] | None = getattr(store, "append_capped_batch", None)
-        idx = 0
-        total = len(chain)
-        while idx < total:
-            end = idx
-            while end < total and not (chain[end].flags & _FLAG_CLOSE):
-                end += 1
-            has_close = end < total
-            segment_end = end + 1 if has_close else end
-            segment = chain[idx:segment_end]
-            idx = segment_end
-
-            if len(segment) == 1:
-                entry = segment[0]
-                try:
-                    seq = await store.append_capped(
+        for entry in chain:
+            try:
+                seq = int(
+                    await store.append_capped(
                         log_key,
                         _encode_entry(entry),
                         maxlen=self.replay_capacity,
                         ttl=self.ttl_seconds,
                         channel=channel,
                     )
-                    if entry.flags & _FLAG_CLOSE:
-                        await store.delete_capped(log_key)
-                except Exception:
-                    logger.warning(
-                        "SSE shared log append failed for %r; publishing on this process only", topic, exc_info=True
-                    )
-                    seq = 0
-                _apply_entry(topic, entry, seq)
-                continue
-
-            if callable(batch_append):
-                encoded = [_encode_entry(entry) for entry in segment]
-                try:
-                    raw_seqs = await batch_append(
-                        log_key,
-                        encoded,
-                        maxlen=self.replay_capacity,
-                        ttl=self.ttl_seconds,
-                        channel=channel,
-                    )
-                    seqs = [int(seq) for seq in raw_seqs]
-                    if has_close:
-                        await store.delete_capped(log_key)
-                except Exception:
-                    logger.warning(
-                        "SSE shared log batch append failed for %r; publishing on this process only",
-                        topic,
-                        exc_info=True,
-                    )
-                    seqs = [0] * len(segment)
-                for entry, seq in zip(segment, seqs, strict=True):
-                    _apply_entry(topic, entry, seq)
-                continue
-
-            for entry in segment:
-                try:
-                    seq = int(
-                        await store.append_capped(
-                            log_key,
-                            _encode_entry(entry),
-                            maxlen=self.replay_capacity,
-                            ttl=self.ttl_seconds,
-                            channel=channel,
-                        )
-                    )
-                    if entry.flags & _FLAG_CLOSE:
-                        await store.delete_capped(log_key)
-                except Exception:
-                    logger.warning(
-                        "SSE shared log append failed for %r; publishing on this process only",
-                        topic,
-                        exc_info=True,
-                    )
-                    seq = 0
-                _apply_entry(topic, entry, seq)
+                )
+                if entry.flags & _FLAG_CLOSE:
+                    await store.delete_capped(log_key)
+            except Exception:
+                logger.warning(
+                    "SSE shared log append failed for %r; publishing on this process only",
+                    topic,
+                    exc_info=True,
+                )
+                seq = 0
+            _apply_entry(topic, entry, seq)
 
     def _detached(self, stream_id: str) -> None:
         with self._lock:

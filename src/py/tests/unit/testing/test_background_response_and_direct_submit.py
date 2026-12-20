@@ -39,6 +39,12 @@ from vertebra.server.responses import (
     _submit_coerced,
     _submit_with_before_send,
 )
+from vertebra.server.responses.background import (
+    _invoke_on_complete,
+    _invoke_on_complete_async,
+    _notify_direct_submit_from_box,
+    _set_status_box,
+)
 from vertebra.server.worker import Worker, _resolve_app_middlewares
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.utils.serializers import decode_json
@@ -67,8 +73,9 @@ class _AuditEntry(_DirectSubmitBase):
 class _AsyncDirectSubmitHook:
     """``before_send`` hook implementing an async ``on_direct_submit`` completion callback."""
 
-    def __init__(self, events: list[tuple[str, int, int]]) -> None:
+    def __init__(self, events: list[tuple[str, int, int]], done: threading.Event | None = None) -> None:
         self._events = events
+        self._done = done
 
     def __call__(self, response: Response, request: Request) -> Response:
         self._events.append(("before_send", request.request_id, response.status))
@@ -77,6 +84,8 @@ class _AsyncDirectSubmitHook:
     async def on_direct_submit(self, request: Request, status_code: int) -> None:
         await asyncio.sleep(0)
         self._events.append(("on_direct_submit", request.request_id, status_code))
+        if self._done is not None:
+            self._done.set()
 
 
 def _build_background_defer_app(
@@ -941,17 +950,6 @@ def test_sync_test_client_special_return_forwards_updated_status_box_to_before_s
 
 async def test_invoke_on_complete_async_and_sync_recognize_notify_direct_submit_from_box() -> None:
     """_invoke_on_complete and _invoke_on_complete_async recognize _notify_direct_submit_from_box partials."""
-    import functools
-
-    from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
-    from vertebra.server.loops import EventLoopPool
-    from vertebra.server.responses.background import (
-        _invoke_on_complete,
-        _invoke_on_complete_async,
-        _notify_direct_submit_from_box,
-        _set_status_box,
-    )
-
     async_events: list[tuple[str, int, int]] = []
     ctx_async = ExceptionDispatchContext(before_send=(_AsyncDirectSubmitHook(async_events),))
     req_async = Request.from_parts("GET", "/box-async", request_id=911)
@@ -962,7 +960,8 @@ async def test_invoke_on_complete_async_and_sync_recognize_notify_direct_submit_
     assert async_events == [("on_direct_submit", 911, 206)]
 
     sync_events: list[tuple[str, int, int]] = []
-    ctx_sync = ExceptionDispatchContext(before_send=(_AsyncDirectSubmitHook(sync_events),))
+    sync_done = threading.Event()
+    ctx_sync = ExceptionDispatchContext(before_send=(_AsyncDirectSubmitHook(sync_events, done=sync_done),))
     req_sync = Request.from_parts("GET", "/box-sync", request_id=912)
     sync_box = [200]
     sync_complete = functools.partial(_notify_direct_submit_from_box, ctx_sync, req_sync, sync_box)
@@ -970,7 +969,7 @@ async def test_invoke_on_complete_async_and_sync_recognize_notify_direct_submit_
     pool = EventLoopPool(size=1, inline_single_loop=False)
     try:
         _invoke_on_complete(sync_complete, scheduler=pool)
-        pool.schedule(asyncio.sleep(0.05)).result(timeout=5.0)
+        assert sync_done.wait(timeout=5.0)
     finally:
         pool.stop()
     assert sync_events == [("on_direct_submit", 912, 502)]

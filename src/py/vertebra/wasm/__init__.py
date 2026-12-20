@@ -1,12 +1,14 @@
 """WebAssembly (WASI 0.2 Component Model) sandbox policy, module configuration, and plugin host."""
 
 import inspect
+import logging
 import math
+import sys
 import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_origin, is_typeddict
 
 import msgspec
 
@@ -41,6 +43,7 @@ _WASI_IMPORT_MODULE: str = "wasi_snapshot_preview1"
 _WASI_COMPONENT_IMPORT_PREFIX: str = "wasi:"
 _WASI_HTTP_IMPORT_PREFIX: str = "wasi:http/"
 _WASI_SOCKETS_IMPORT_PREFIX: str = "wasi:sockets/"
+_logger = logging.getLogger(__name__)
 _wasmtime = import_optional("wasmtime")
 if _wasmtime is not None:
     import_optional("wasmtime.component")
@@ -185,7 +188,9 @@ class WASMPluginHost:
 
     __slots__ = (
         "_ceiling",
+        "_close_generation",
         "_compiled_modules",
+        "_compiling",
         "_default_policy",
         "_engines",
         "_host_exports",
@@ -221,6 +226,8 @@ class WASMPluginHost:
         self._compiled_modules: dict[str, _CompiledArtifact] = {}
         self._engines: dict[tuple[bool, bool], Any] = {}
         self._tickers: dict[tuple[bool, bool], _EpochTicker] = {}
+        self._compiling: dict[tuple[bool, bool], int] = {}
+        self._close_generation = 0
 
     @property
     def registered_modules(self) -> tuple[str, ...]:
@@ -231,9 +238,11 @@ class WASMPluginHost:
     def close(self) -> None:
         """Shut down all epoch ticker threads and clear host registries."""
         with self._lock:
+            self._close_generation += 1
             tickers = list(self._tickers.values())
             self._tickers.clear()
             self._engines.clear()
+            self._compiling.clear()
             self._compiled_modules.clear()
             self._host_exports.clear()
             self._modules.clear()
@@ -243,7 +252,6 @@ class WASMPluginHost:
 
     def unregister_module(self, name: str) -> None:
         """Remove a registered module and close any epoch ticker no longer referenced."""
-        unused_tickers: list[_EpochTicker] = []
         with self._lock:
             if name not in self._modules:
                 msg = f"Wasm module {name!r} is not registered"
@@ -251,52 +259,9 @@ class WASMPluginHost:
             del self._modules[name]
             self._policies.pop(name, None)
             self._clear_module_bindings(name)
-            active_tickers = {
-                compiled.ticker for compiled in self._compiled_modules.values() if compiled.ticker is not None
-            }
-            for key, ticker in list(self._tickers.items()):
-                if ticker not in active_tickers:
-                    unused_tickers.append(self._tickers.pop(key))
-                    self._engines.pop(key, None)
+            unused_tickers = self._collect_unused_tickers_locked()
         for ticker in unused_tickers:
             ticker.close()
-
-    def _get_or_create_engine(
-        self,
-        *,
-        consume_fuel: bool,
-        epoch_interruption: bool,
-        module_name: str,
-    ) -> "tuple[Any, _EpochTicker | None]":
-        """Return a shared Wasmtime engine and optional epoch ticker for one feature-set key."""
-        if _wasmtime is None:
-            raise MissingDependencyError("wasmtime")
-        engine_key = (consume_fuel, epoch_interruption)
-        with self._lock:
-            existing_engine = self._engines.get(engine_key)
-            if existing_engine is not None:
-                return existing_engine, self._tickers.get(engine_key)
-
-        wt_cfg = _wasmtime.Config()
-        wt_cfg.consume_fuel = consume_fuel
-        if epoch_interruption:
-            wt_cfg.epoch_interruption = True
-        new_engine = _wasmtime.Engine(wt_cfg)
-        new_ticker = (
-            _EpochTicker(new_engine, f"vertebra-wasm-epoch-{module_name}")
-            if epoch_interruption
-            and hasattr(new_engine, "increment_epoch")
-            and _has_runtime_attr(_wasmtime.Store, "set_epoch_deadline")
-            else None
-        )
-        with self._lock:
-            existing_engine = self._engines.get(engine_key)
-            if existing_engine is not None:
-                return existing_engine, self._tickers.get(engine_key)
-            self._engines[engine_key] = new_engine
-            if new_ticker is not None:
-                self._tickers[engine_key] = new_ticker
-            return new_engine, new_ticker
 
     def register_module(
         self,
@@ -330,6 +295,9 @@ class WASMPluginHost:
                 self._clear_module_bindings(config.name)
                 for export_name, fn in copied_exports.items():
                     self._host_exports[(config.name, export_name)] = fn
+                unused_tickers = self._collect_unused_tickers_locked()
+            for unused in unused_tickers:
+                unused.close()
             return
 
         if _wasmtime is None:
@@ -338,11 +306,242 @@ class WASMPluginHost:
         is_component = WASMModuleConfig.is_component(raw)
         _validate_policy_support(policy, exports_mode=False, is_component=is_component)
         epoch_interruption = _has_runtime_attr(_wasmtime.Config, "epoch_interruption", instantiate_if_missing=True)
-        engine, ticker = self._get_or_create_engine(
+        engine_key, engine, ticker, generation = self._acquire_engine_for_compile(
             consume_fuel=True,
             epoch_interruption=epoch_interruption,
             module_name=config.name,
         )
+        try:
+            compiled_artifact = self._compile_artifact(
+                config=config,
+                policy=policy,
+                raw=raw,
+                is_component=is_component,
+                engine=engine,
+                ticker=ticker,
+            )
+        except BaseException:
+            with self._lock:
+                unused_tickers = self._release_compile_locked(engine_key, generation)
+            for unused in unused_tickers:
+                unused.close()
+            raise
+        closed_during_compile = False
+        with self._lock:
+            self._decrement_compile_locked(engine_key, generation)
+            if self._close_generation != generation or self._engines.get(engine_key) is not engine:
+                closed_during_compile = True
+            else:
+                self._store_module(config, policy)
+                self._clear_module_bindings(config.name)
+                self._compiled_modules[config.name] = compiled_artifact
+            unused_tickers = self._collect_unused_tickers_locked()
+        for unused in unused_tickers:
+            unused.close()
+        if closed_during_compile:
+            msg = f"WASMPluginHost was closed while compiling module {config.name!r}"
+            raise WASMExecutionError(msg)
+
+    def get_module(self, name: str) -> WASMModuleConfig:
+        """Retrieve a registered module configuration by name.
+
+        Args:
+            name: Registered module name.
+
+        Returns:
+            The configuration with ``policy`` set to the policy the module runs under.
+
+        Raises:
+            KeyError: If no module named ``name`` is registered.
+        """
+        with self._lock:
+            if name not in self._modules:
+                msg = f"Wasm module {name!r} is not registered"
+                raise KeyError(msg)
+            return self._modules[name]
+
+    def call_export(
+        self,
+        module_name: str,
+        export_name: str,
+        *args: Any,
+        fuel_cost: int = 100,
+    ) -> Any:
+        """Invoke an exported function under the module's configured fuel and memory budget."""
+        policy, fn, compiled = self._lookup_call_target(module_name, export_name)
+        if fn is not None:
+            return self._invoke_host_export(policy, module_name, export_name, fn, *args, fuel_cost=fuel_cost)
+
+        def _invoke(store: Any, instance: Any) -> Any:
+            if compiled is not None and compiled.is_component:
+                export_fn = self._resolve_component_export(instance, store, module_name, export_name)
+                result = export_fn(store, *args)
+                if hasattr(export_fn, "post_return"):
+                    export_fn.post_return(store)
+                return result
+            exports_map = instance.exports(store)
+            export_fn = self._resolve_export(exports_map, module_name, export_name)
+            return export_fn(store, *args)
+
+        return self._run_compiled_call(compiled, policy, module_name, export_name, _invoke)
+
+    def call_json(
+        self,
+        module_name: str,
+        export_name: str,
+        payload: Any,
+        *,
+        return_type: Any = Any,
+        fuel_cost: int = 100,
+    ) -> Any:
+        """Encode payload into the thread-local JSON arena and decode the guest response."""
+        return self._call_encoded(
+            module_name,
+            export_name,
+            payload,
+            codec="json",
+            return_type=return_type,
+            fuel_cost=fuel_cost,
+        )
+
+    def call_msgpack(
+        self,
+        module_name: str,
+        export_name: str,
+        payload: Any,
+        *,
+        return_type: Any = Any,
+        fuel_cost: int = 100,
+    ) -> Any:
+        """Encode payload into the thread-local MessagePack arena and decode the guest response."""
+        return self._call_encoded(
+            module_name,
+            export_name,
+            payload,
+            codec="msgpack",
+            return_type=return_type,
+            fuel_cost=fuel_cost,
+        )
+
+    def dispatch_http(
+        self,
+        module_name: str,
+        request: Any,
+        *,
+        export_name: str = "handle_http",
+        fuel_cost: int = 100,
+    ) -> WASMHttpResponse:
+        """Dispatch an HTTP Request to a Wasm guest handler using a compact array_like MsgPack envelope."""
+        method = str(getattr(request, "method", "GET"))
+        path = str(getattr(request, "path", "/"))
+        headers_obj = getattr(request, "headers", None)
+        hdrs: list[tuple[str, str]] = (
+            list(headers_obj.items()) if headers_obj is not None and hasattr(headers_obj, "items") else []
+        )
+        bv = getattr(request, "body_view", None)
+        body_bytes = bytes(bv) if bv is not None else (getattr(request, "body", b"") or b"")
+        envelope = WASMHttpEnvelope(method=method, path=path, headers=hdrs, body=body_bytes)
+        res: WASMHttpResponse = self.call_msgpack(
+            module_name,
+            export_name,
+            envelope,
+            return_type=WASMHttpResponse,
+            fuel_cost=fuel_cost,
+        )
+        return res
+
+    def _acquire_engine_for_compile(
+        self,
+        *,
+        consume_fuel: bool,
+        epoch_interruption: bool,
+        module_name: str,
+    ) -> "tuple[tuple[bool, bool], Any, _EpochTicker | None, int]":
+        """Return a shared Wasmtime engine and ticker while pinning an in-flight compile refcount."""
+        if _wasmtime is None:
+            raise MissingDependencyError("wasmtime")
+        engine_key = (consume_fuel, epoch_interruption)
+        with self._lock:
+            start_generation = self._close_generation
+            existing_engine = self._engines.get(engine_key)
+            if existing_engine is not None:
+                self._compiling[engine_key] = self._compiling.get(engine_key, 0) + 1
+                return engine_key, existing_engine, self._tickers.get(engine_key), start_generation
+
+        wt_cfg = _wasmtime.Config()
+        wt_cfg.consume_fuel = consume_fuel
+        if epoch_interruption:
+            wt_cfg.epoch_interruption = True
+        new_engine = _wasmtime.Engine(wt_cfg)
+        new_ticker = (
+            _EpochTicker(new_engine, f"vertebra-wasm-epoch-{module_name}")
+            if epoch_interruption
+            and hasattr(new_engine, "increment_epoch")
+            and _has_runtime_attr(_wasmtime.Store, "set_epoch_deadline")
+            else None
+        )
+        reused: tuple[tuple[bool, bool], Any, _EpochTicker | None, int] | None = None
+        with self._lock:
+            if self._close_generation == start_generation:
+                existing_engine = self._engines.get(engine_key)
+                if existing_engine is not None:
+                    self._compiling[engine_key] = self._compiling.get(engine_key, 0) + 1
+                    reused = (engine_key, existing_engine, self._tickers.get(engine_key), self._close_generation)
+                else:
+                    self._engines[engine_key] = new_engine
+                    if new_ticker is not None:
+                        self._tickers[engine_key] = new_ticker
+                    self._compiling[engine_key] = self._compiling.get(engine_key, 0) + 1
+                    return engine_key, new_engine, new_ticker, self._close_generation
+        if new_ticker is not None:
+            new_ticker.close()
+        if reused is not None:
+            return reused
+        msg = f"WASMPluginHost was closed while compiling module {module_name!r}"
+        raise WASMExecutionError(msg)
+
+    def _decrement_compile_locked(self, engine_key: tuple[bool, bool], generation: int) -> None:
+        if self._close_generation != generation:
+            return
+        remaining = self._compiling.get(engine_key, 0) - 1
+        if remaining > 0:
+            self._compiling[engine_key] = remaining
+        else:
+            self._compiling.pop(engine_key, None)
+
+    def _release_compile_locked(self, engine_key: tuple[bool, bool], generation: int) -> "list[_EpochTicker]":
+        self._decrement_compile_locked(engine_key, generation)
+        return self._collect_unused_tickers_locked()
+
+    def _collect_unused_tickers_locked(self) -> "list[_EpochTicker]":
+        active_engine_ids = {id(compiled.engine) for compiled in self._compiled_modules.values()}
+        active_tickers = {
+            compiled.ticker for compiled in self._compiled_modules.values() if compiled.ticker is not None
+        }
+        unused: list[_EpochTicker] = []
+        for key in list(self._engines):
+            if self._compiling.get(key, 0) > 0:
+                continue
+            ticker = self._tickers.get(key)
+            if ticker is not None:
+                if ticker not in active_tickers:
+                    unused.append(self._tickers.pop(key))
+                    self._engines.pop(key, None)
+            elif id(self._engines[key]) not in active_engine_ids:
+                self._engines.pop(key, None)
+        return unused
+
+    @staticmethod
+    def _compile_artifact(
+        *,
+        config: WASMModuleConfig,
+        policy: WASMSandboxPolicy,
+        raw: bytes,
+        is_component: bool,
+        engine: Any,
+        ticker: "_EpochTicker | None",
+    ) -> "_CompiledArtifact":
+        assert _wasmtime is not None
         instance_pre: Any = None
         component_linker: Any = None
         if is_component:
@@ -408,7 +607,7 @@ class WASMPluginHost:
                     msg = f"Failed to pre-instantiate Wasm module {config.name!r}: {exc}"
                     raise WASMExecutionError(msg) from exc
             artifact = module
-        compiled_artifact = _CompiledArtifact(
+        return _CompiledArtifact(
             engine=engine,
             artifact=artifact,
             ticker=ticker,
@@ -418,30 +617,7 @@ class WASMPluginHost:
             link_http=link_http,
             instance_pre=instance_pre,
             component_linker=component_linker,
-            supports_table_limits=_supports_kwarg(getattr(_wasmtime, "Store", None), "set_limits", "table_elements"),
         )
-        with self._lock:
-            self._store_module(config, policy)
-            self._clear_module_bindings(config.name)
-            self._compiled_modules[config.name] = compiled_artifact
-
-    def get_module(self, name: str) -> WASMModuleConfig:
-        """Retrieve a registered module configuration by name.
-
-        Args:
-            name: Registered module name.
-
-        Returns:
-            The configuration with ``policy`` set to the policy the module runs under.
-
-        Raises:
-            KeyError: If no module named ``name`` is registered.
-        """
-        with self._lock:
-            if name not in self._modules:
-                msg = f"Wasm module {name!r} is not registered"
-                raise KeyError(msg)
-            return self._modules[name]
 
     def _lookup_call_target(
         self,
@@ -475,13 +651,10 @@ class WASMPluginHost:
         try:
             store = _wasmtime.Store(compiled.engine)
             store.set_fuel(policy.max_fuel)
-            if compiled.supports_table_limits:
-                store.set_limits(
-                    memory_size=policy.max_memory_bytes,
-                    table_elements=policy.max_table_elements,
-                )
-            else:
-                store.set_limits(memory_size=policy.max_memory_bytes)
+            store.set_limits(
+                memory_size=policy.max_memory_bytes,
+                table_elements=policy.max_table_elements,
+            )
 
             if compiled.link_wasi:
                 wasi_cfg = self._build_wasi_config(module_name, policy)
@@ -494,14 +667,7 @@ class WASMPluginHost:
                 compiled.ticker.acquire()
             try:
                 if compiled.is_component:
-                    comp_linker = compiled.component_linker
-                    if comp_linker is None:
-                        comp_linker = _wasmtime.component.Linker(compiled.engine)
-                        if compiled.link_wasi:
-                            comp_linker.add_wasip2()
-                        if compiled.link_http:
-                            comp_linker.add_wasi_http()
-                    instance = comp_linker.instantiate(store, compiled.artifact)
+                    instance = compiled.component_linker.instantiate(store, compiled.artifact)
                 elif compiled.instance_pre is not None:
                     instance = compiled.instance_pre.instantiate(store)
                 elif compiled.link_wasi:
@@ -519,31 +685,6 @@ class WASMPluginHost:
         except Exception as exc:
             msg = f"Wasm execution failed in {module_name!r}.{export_name!r}: {exc}"
             raise WASMExecutionError(msg) from exc
-
-    def call_export(
-        self,
-        module_name: str,
-        export_name: str,
-        *args: Any,
-        fuel_cost: int = 100,
-    ) -> Any:
-        """Invoke an exported function under the module's configured fuel and memory budget."""
-        policy, fn, compiled = self._lookup_call_target(module_name, export_name)
-        if fn is not None:
-            return self._invoke_host_export(policy, module_name, export_name, fn, *args, fuel_cost=fuel_cost)
-
-        def _invoke(store: Any, instance: Any) -> Any:
-            if compiled is not None and compiled.is_component:
-                export_fn = self._resolve_component_export(instance, store, module_name, export_name)
-                result = export_fn(store, *args)
-                if hasattr(export_fn, "post_return"):
-                    export_fn.post_return(store)
-                return result
-            exports_map = instance.exports(store)
-            export_fn = self._resolve_export(exports_map, module_name, export_name)
-            return export_fn(store, *args)
-
-        return self._run_compiled_call(compiled, policy, module_name, export_name, _invoke)
 
     def _call_compiled_bytes(
         self,
@@ -625,71 +766,6 @@ class WASMPluginHost:
             if raw_out_view is not None:
                 raw_out_view.release()
             mv.release()
-
-    def call_json(
-        self,
-        module_name: str,
-        export_name: str,
-        payload: Any,
-        *,
-        return_type: Any = Any,
-        fuel_cost: int = 100,
-    ) -> Any:
-        """Encode payload into the thread-local JSON arena and decode the guest response."""
-        return self._call_encoded(
-            module_name,
-            export_name,
-            payload,
-            codec="json",
-            return_type=return_type,
-            fuel_cost=fuel_cost,
-        )
-
-    def call_msgpack(
-        self,
-        module_name: str,
-        export_name: str,
-        payload: Any,
-        *,
-        return_type: Any = Any,
-        fuel_cost: int = 100,
-    ) -> Any:
-        """Encode payload into the thread-local MessagePack arena and decode the guest response."""
-        return self._call_encoded(
-            module_name,
-            export_name,
-            payload,
-            codec="msgpack",
-            return_type=return_type,
-            fuel_cost=fuel_cost,
-        )
-
-    def dispatch_http(
-        self,
-        module_name: str,
-        request: Any,
-        *,
-        export_name: str = "handle_http",
-        fuel_cost: int = 100,
-    ) -> WASMHttpResponse:
-        """Dispatch an HTTP Request to a Wasm guest handler using a compact array_like MsgPack envelope."""
-        method = str(getattr(request, "method", "GET"))
-        path = str(getattr(request, "path", "/"))
-        headers_obj = getattr(request, "headers", None)
-        hdrs: list[tuple[str, str]] = (
-            list(headers_obj.items()) if headers_obj is not None and hasattr(headers_obj, "items") else []
-        )
-        bv = getattr(request, "body_view", None)
-        body_bytes = bytes(bv) if bv is not None else (getattr(request, "body", b"") or b"")
-        envelope = WASMHttpEnvelope(method=method, path=path, headers=hdrs, body=body_bytes)
-        res: WASMHttpResponse = self.call_msgpack(
-            module_name,
-            export_name,
-            envelope,
-            return_type=WASMHttpResponse,
-            fuel_cost=fuel_cost,
-        )
-        return res
 
     def _effective_policy(self, config: WASMModuleConfig) -> WASMSandboxPolicy:
         """Resolve the policy a module runs under and reject one that widens the host policy.
@@ -914,7 +990,9 @@ class _EpochTicker:
     def acquire(self) -> None:
         """Register an in-flight call and start or wake the ticker thread."""
         with self._cond:
-            self._closed = False
+            if self._closed:
+                msg = "Wasm epoch ticker is closed"
+                raise WASMExecutionError(msg)
             if self._thread is None or not self._thread.is_alive():
                 thread = threading.Thread(target=self._run, name=self._name, daemon=True)
                 thread.start()
@@ -933,11 +1011,14 @@ class _EpochTicker:
                     self._cond.notify_all()
 
     def close(self, timeout: float = 1.0) -> None:
-        """Wake and terminate the ticker thread immediately."""
+        """Mark the ticker closed, bump the epoch for active calls, and stop once drained."""
         with self._cond:
             self._closed = True
+            has_active = self._active > 0
             self._cond.notify_all()
             thread = self._thread
+        if has_active:
+            self._engine.increment_epoch()
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=timeout)
 
@@ -949,7 +1030,7 @@ class _EpochTicker:
         try:
             while True:
                 with self._cond:
-                    if self._closed:
+                    if self._closed and self._active == 0:
                         if self._thread is threading.current_thread():
                             self._thread = None
                         return
@@ -996,7 +1077,6 @@ class _CompiledArtifact(msgspec.Struct, frozen=True, kw_only=True):
     deadline_ticks: int = 0
     instance_pre: Any = None
     component_linker: Any = None
-    supports_table_limits: bool = True
 
 
 def _supports_kwarg(target: Any, method_name: str, kwarg_name: str) -> bool:
@@ -1008,9 +1088,10 @@ def _supports_kwarg(target: Any, method_name: str, kwarg_name: str) -> bool:
         params = inspect.signature(method).parameters
     except (TypeError, ValueError):
         return True
-    if kwarg_name in params:
+    param = params.get(kwarg_name)
+    if param is not None and param.kind is not inspect.Parameter.POSITIONAL_ONLY:
         return True
-    return any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
+    return any(candidate.kind == inspect.Parameter.VAR_KEYWORD for candidate in params.values())
 
 
 def _epoch_deadline_ticks(epoch_timeout_ms: int) -> int:
@@ -1019,9 +1100,19 @@ def _epoch_deadline_ticks(epoch_timeout_ms: int) -> int:
 
 
 def _coerce_return_value(raw_out: Any, return_type: Any) -> Any:
-    """Convert ``raw_out`` to ``return_type`` without invoking ``isinstance`` on subscripted generics."""
-    if return_type is Any or (isinstance(return_type, type) and isinstance(raw_out, return_type)):
+    """Convert ``raw_out`` to ``return_type`` without invoking ``isinstance`` on generics or TypedDict."""
+    if return_type is Any:
         return raw_out
+    if (
+        isinstance(return_type, type)
+        and get_origin(return_type) is None
+        and not (return_type is int and isinstance(raw_out, bool))
+        and not is_typeddict(return_type)
+    ):
+        typing_ext = sys.modules.get("typing_extensions")
+        ext_is_typeddict = getattr(typing_ext, "is_typeddict", None) if typing_ext is not None else None
+        if not (callable(ext_is_typeddict) and ext_is_typeddict(return_type)) and isinstance(raw_out, return_type):
+            return raw_out
     return msgspec.convert(raw_out, type=return_type)
 
 
@@ -1071,10 +1162,11 @@ def _call_linear_memory_owned(
     out_ptr = 0
     out_len = 0
     should_free_out = False
+    succeeded = False
 
     try:
         if in_len > 0:
-            in_ptr = int(alloc_fn(store, in_len))
+            in_ptr = int(alloc_fn(store, in_len)) & 0xFFFF_FFFF
             _assert_memory_range(memory, store, policy, in_ptr, in_len, "input")
             input_allocated = True
             memory.write(store, payload_bytes, in_ptr)
@@ -1100,14 +1192,37 @@ def _call_linear_memory_owned(
         if out_len > 0 and not aliases_input:
             should_free_out = True
 
-        return b"" if out_len == 0 else bytes(memory.read(store, out_ptr, out_ptr + out_len))
+        output = b"" if out_len == 0 else bytes(memory.read(store, out_ptr, out_ptr + out_len))
+        succeeded = True
+        return output
     finally:
-        try:
-            if should_free_out:
+        free_error: Exception | None = None
+        if should_free_out:
+            try:
                 free_fn(store, out_ptr, out_len)
-        finally:
-            if input_allocated:
+            except Exception as exc:
+                if not succeeded:
+                    _logger.warning(
+                        "Wasm free() failed for output buffer while unwinding %r",
+                        export_name,
+                        exc_info=True,
+                    )
+                else:
+                    free_error = exc
+        if input_allocated:
+            try:
                 free_fn(store, in_ptr, in_len)
+            except Exception as exc:
+                if not succeeded or free_error is not None:
+                    _logger.warning(
+                        "Wasm free() failed for input buffer while unwinding %r",
+                        export_name,
+                        exc_info=True,
+                    )
+                else:
+                    free_error = exc
+        if free_error is not None:
+            raise free_error
 
 
 def _preopen_wasi_dir(wasi_cfg: Any, host_path: str, guest_path: str, *, writable: bool) -> None:
@@ -1365,6 +1480,9 @@ def _validate_policy_support(
         )
 
     store_cls = None if _wasmtime is None else getattr(_wasmtime, "Store", None)
+    if not _supports_kwarg(store_cls, "set_limits", "table_elements"):
+        msg = "Active WASM runtime cannot enforce WASMSandboxPolicy.max_table_elements"
+        raise ImproperConfigurationError(msg)
     config_cls = None if _wasmtime is None else getattr(_wasmtime, "Config", None)
     engine_cls = None if _wasmtime is None else getattr(_wasmtime, "Engine", None)
     if policy.epoch_timeout_ms != 500 and (

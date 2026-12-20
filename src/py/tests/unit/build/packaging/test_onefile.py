@@ -1,9 +1,11 @@
 """Unit tests for vertebra.build.packaging.onefile compression, determinism, and streaming."""
 
 import hashlib
+import io
 import os
 import subprocess
 import sys
+import tempfile
 import tracemalloc
 import types
 import zlib
@@ -15,6 +17,7 @@ from click.testing import CliRunner
 
 import vertebra.build.packaging.onefile as onefile_mod
 from vertebra.build.packaging import BuildTarget, OnefileBuilder
+from vertebra.build.packaging._onefile_extract import TRAILER_MAGIC, TRAILER_STRUCT, extract_payload_archive
 from vertebra.cli.build import build as build_command
 from vertebra.typing import MissingDependencyError
 
@@ -320,3 +323,124 @@ def test_onefile_zstd_single_tar_pass_and_atomic_replace(
         builder.build(out)
     assert out.read_bytes() == previous_bytes
     assert not list(tmp_path.glob(".atomic-bin-*.tmp"))
+
+
+def test_extract_payload_archive_opens_once_and_verifies_length_and_digest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify extract_payload_archive opens the binary once and rejects truncated or tampered payloads."""
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    (dist_dir / "hello.txt").write_text("verified", encoding="utf-8")
+    target = BuildTarget.resolve("linux-x86_64", python_version="3.12")
+    binary = tmp_path / "app.bin"
+    OnefileBuilder(dist_dir, target).build(binary)
+
+    open_count = 0
+    orig_open = Path.open
+
+    def _counting_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        nonlocal open_count
+        if self == binary:
+            open_count += 1
+        return orig_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", _counting_open)
+    extracted = extract_payload_archive(binary, tmp_path / "out")
+    assert open_count == 1
+    assert (extracted / "hello.txt").read_text(encoding="utf-8") == "verified"
+
+    raw = bytearray(binary.read_bytes())
+    raw[-TRAILER_STRUCT.size - 1] ^= 0x01
+    tampered = tmp_path / "tampered.bin"
+    tampered.write_bytes(bytes(raw))
+    with pytest.raises(ValueError, match="SHA-256 payload digest mismatch"):
+        extract_payload_archive(tampered, tmp_path / "out-tampered")
+
+    corrupt_len = tmp_path / "corrupt-len.bin"
+    corrupt_len.write_bytes(b"stub" + TRAILER_STRUCT.pack(TRAILER_MAGIC, 9999, b"\x00" * 32))
+    with pytest.raises(ValueError, match="Corrupt onefile payload length"):
+        extract_payload_archive(corrupt_len, tmp_path / "out-len")
+
+    class _ShortReadStream:
+        def __init__(self, data: bytes) -> None:
+            self._inner = io.BytesIO(data)
+            self._reads = 0
+
+        def __enter__(self) -> "_ShortReadStream":
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            self._inner.close()
+
+        def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+            return self._inner.seek(offset, whence)
+
+        def tell(self) -> int:
+            return self._inner.tell()
+
+        def read(self, size: int = -1) -> bytes:
+            self._reads += 1
+            chunk = self._inner.read(size)
+            return chunk[:-1] if self._reads == 2 and chunk else chunk
+
+    valid_bytes = binary.read_bytes()
+
+    def _short_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == binary:
+            return _ShortReadStream(valid_bytes)
+        return orig_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", _short_open)
+    with pytest.raises(ValueError, match="Corrupt onefile payload length"):
+        extract_payload_archive(binary, tmp_path / "out-short")
+
+
+def test_onefile_builder_zstd_stages_tar_in_output_parent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify zstd OnefileBuilder places its temporary tar archive inside the requested staging directory."""
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    (dist_dir / "app.py").write_text("x = 1\n", encoding="utf-8")
+    out_dir = tmp_path / "release"
+    out_dir.mkdir()
+    target = BuildTarget.resolve("linux-x86_64", python_version="3.12")
+
+    class _FakeStreamWriter:
+        def __init__(self, sink: Any) -> None:
+            self._sink = sink
+
+        def __enter__(self) -> "_FakeStreamWriter":
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def write(self, data: bytes) -> int:
+            return int(self._sink.write(data))
+
+    class _FakeCompressor:
+        def __init__(self, *, level: int, threads: int) -> None:
+            _ = (level, threads)
+
+        def stream_writer(self, sink: Any, *, size: int, closefd: bool) -> _FakeStreamWriter:
+            _ = (size, closefd)
+            return _FakeStreamWriter(sink)
+
+    fake_zstd = types.SimpleNamespace(ZstdCompressor=_FakeCompressor)
+    monkeypatch.setattr(onefile_mod, "ensure_module", lambda *_a, **_kw: fake_zstd)
+
+    tar_dirs: list[Any] = []
+    orig_ntf = tempfile.NamedTemporaryFile
+
+    def _recording_ntf(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("suffix") == ".tar":
+            tar_dirs.append(kwargs.get("dir"))
+        return orig_ntf(*args, **kwargs)
+
+    monkeypatch.setattr(onefile_mod, "NamedTemporaryFile", _recording_ntf)
+    OnefileBuilder(dist_dir, target, compression="zstd").build(out_dir / "bundle.bin")
+    assert tar_dirs == [out_dir.resolve()]

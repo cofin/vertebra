@@ -85,7 +85,9 @@ function suspenseConsumer(
   };
   consumers.set(signal, consumer);
   // Suspense can prevent effects from ever committing. Register outside
-  // render and detach even if the component never mounts.
+  // render and detach even if the component never mounts. Without a caller
+  // signal, an abandoned render stays pending until settlement, timeout,
+  // eviction, or invalidation because a grace timer could cancel slow renders.
   if (signal) queueMicrotask(attach);
   void promise.then(release, release);
   return consumer;
@@ -175,6 +177,12 @@ export function useQueryCache(): QueryCache {
  *
  * Uses Suspense-ready `use()` for data fetching. Cached results avoid
  * redundant fetches for the same key. In-flight requests are deduplicated.
+ *
+ * When React discards a suspended render before effects commit, a request
+ * without `options.signal` is not aborted and remains pending in the
+ * `QueryCache` until it settles, times out, is evicted, or is invalidated.
+ * Pass `options.signal` or configure `options.timeout` (or the `HttpClient`
+ * timeout) on Suspense routes to bound abandoned requests.
  */
 export function useQuery<TInput = unknown, TOutput = unknown>(
   method: string,
@@ -358,14 +366,21 @@ export function useInvalidateQueries() {
   );
 }
 
+function useLatestHandler<T>(handler: T) {
+  const handlerRef = useRef(handler);
+  useEffect(() => {
+    handlerRef.current = handler;
+  });
+  return handlerRef;
+}
+
 export function useSubscription<T = unknown>(
   client: WebSocketClient,
   topic: string,
   handler: (data: T, frame: PubSubWireFrame<T>) => void,
   signal?: AbortSignal,
 ): RealtimeDisposer {
-  const handlerRef = useRef(handler);
-  handlerRef.current = handler;
+  const handlerRef = useLatestHandler(handler);
   const disposeRef = useRef<RealtimeDisposer | null>(null);
 
   useEffect(() => {
@@ -390,8 +405,7 @@ export function useSse<T = unknown>(
   handler: SseEventHandler<T>,
   signal?: AbortSignal,
 ): RealtimeDisposer {
-  const handlerRef = useRef(handler);
-  handlerRef.current = handler;
+  const handlerRef = useLatestHandler(handler);
   const disposeRef = useRef<RealtimeDisposer | null>(null);
 
   useEffect(() => {
@@ -415,8 +429,7 @@ export function useLiveState<S extends Record<string, unknown>>(
   handler: (state: Readonly<S>) => void,
   signal?: AbortSignal,
 ): RealtimeDisposer {
-  const handlerRef = useRef(handler);
-  handlerRef.current = handler;
+  const handlerRef = useLatestHandler(handler);
   const disposeRef = useRef<RealtimeDisposer | null>(null);
 
   useEffect(() => {
@@ -436,8 +449,7 @@ export function useLiveState<S extends Record<string, unknown>>(
 }
 
 export function useACP(client: ACPClient, handler: ACPUpdateHandler, signal?: AbortSignal): RealtimeDisposer {
-  const handlerRef = useRef(handler);
-  handlerRef.current = handler;
+  const handlerRef = useLatestHandler(handler);
   const disposeRef = useRef<RealtimeDisposer | null>(null);
 
   useEffect(() => {

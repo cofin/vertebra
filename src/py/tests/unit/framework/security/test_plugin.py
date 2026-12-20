@@ -64,12 +64,14 @@ from vertebra.framework.security import (
     required,
     requires_role,
 )
+from vertebra.framework.security.headers import ContentSecurityPolicy, SecurityHeadersConfig
 from vertebra.framework.security.plugin import mechanisms
+from vertebra.framework.security.policy import RUNTIME_PLAN_OPT_KEY, SecurityRuntimePlan
 from vertebra.framework.security.sessions import SET_COOKIES_STATE_KEY
 from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.serializers import encode_json_bytes
+from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
 
 
 @pytest.mark.parametrize(
@@ -1591,9 +1593,6 @@ def test_token_cookies_standalone_flushes_set_cookies_state_key() -> None:
 
 def test_cached_route_and_plan_lookup_runs_once_per_request(monkeypatch: pytest.MonkeyPatch) -> None:
     """Auth, CSRF, CSP nonce guards, and before_send share one cached (route, plan) lookup per request."""
-    from vertebra.framework.security.headers import ContentSecurityPolicy, SecurityHeadersConfig
-    from vertebra.framework.security.policy import RUNTIME_PLAN_OPT_KEY, SecurityRuntimePlan
-
     plugin = SecurityPlugin(
         SecurityConfig(
             require_default=True,
@@ -1677,10 +1676,6 @@ def test_precomputed_security_cookies_exempt_header_auth_and_reject_prefix_cooki
 
 def test_lazy_header_probes_and_materialized_context_headers_parity() -> None:
     """read_request_context avoids copying headers upfront while SecurityContext.headers preserves full dicts and duplicates."""
-    import json
-
-    import msgspec
-
     ec_priv, ec_jwk = _ec_pair("lazy-iap-1")
     now = int(time.time())
     iap_tok = pyjwt.encode(
@@ -1708,8 +1703,8 @@ def test_lazy_header_probes_and_materialized_context_headers_parity() -> None:
     assert isinstance(ctx.headers, dict)
     assert isinstance(ctx.headers, LoweredHeaders)
     assert ctx.headers["x-trace-id"] == "trace-42"
-    assert json.loads(json.dumps(ctx.headers))["x-trace-id"] == "trace-42"
-    encoded = msgspec.json.decode(msgspec.json.encode(ctx))
+    assert decode_json(encode_json(ctx.headers))["x-trace-id"] == "trace-42"
+    encoded = decode_json(encode_json_bytes(ctx))
     assert encoded["headers"]["x-trace-id"] == "trace-42"
 
     dup_req = Request.from_parts(

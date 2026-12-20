@@ -42,6 +42,7 @@ from vertebra.framework.queues.service.enqueue import build_backend, enqueue_syn
 from vertebra.typing import (
     UnsupportedBackendError,
 )
+from vertebra.utils.serializers import encode_json_bytes
 
 
 def test_shm_wakeup_overflow_and_drain() -> None:
@@ -979,7 +980,7 @@ async def test_shared_queue_backend_single_pass_dequeue_promotes_and_reclaims() 
                 scheduled_at=now - 5.0,
             )
             payload = backend._envelope_to_dict(sched_env, status="scheduled", seq=idx + 1)
-            ring.put_record(f"task:{sched_env.task_id}", msgspec.json.encode(payload))
+            ring.put_record(f"task:{sched_env.task_id}", encode_json_bytes(payload))
         for idx in range(2):
             exp_env = TaskEnvelope(
                 task_id=f"exp-{idx}",
@@ -994,7 +995,7 @@ async def test_shared_queue_backend_single_pass_dequeue_promotes_and_reclaims() 
                 seq=idx + 1,
                 locked_until=now - 10.0,
             )
-            ring.put_record(f"task:{exp_env.task_id}", msgspec.json.encode(payload))
+            ring.put_record(f"task:{exp_env.task_id}", encode_json_bytes(payload))
 
         list_calls: list[str] = []
 
@@ -1037,7 +1038,7 @@ async def test_shared_queue_backend_get_task_hits_result_without_dlq_scan_and_pr
                 "error_message": f"err-{idx}",
                 "failed_at": time.time(),
             }
-            ring.put_record(f"dlq:dlq-{idx}", msgspec.json.encode(dlq_payload))
+            ring.put_record(f"dlq:dlq-{idx}", encode_json_bytes(dlq_payload))
 
         backend.store_result(
             TaskResultRecord(
@@ -1055,7 +1056,7 @@ async def test_shared_queue_backend_get_task_hits_result_without_dlq_scan_and_pr
         )
         ring.put_record(
             "dlq:dlq-target",
-            msgspec.json.encode(
+            encode_json_bytes(
                 {
                     "dlq_id": "dlq-target",
                     "envelope": backend._envelope_to_dict(dead_env, status="dlq", seq=0),

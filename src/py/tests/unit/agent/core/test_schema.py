@@ -1,6 +1,7 @@
 """Unit tests for agent core schema builder, digest cache, and tool descriptors."""
 
 import dataclasses
+import inspect
 from typing import Annotated, Any, Literal, TypedDict
 
 import msgspec
@@ -400,7 +401,6 @@ async def test_execute_tool_calls_sanitizes_unexpected_exceptions() -> None:
 
 async def test_tool_call_and_should_confirm_avoid_per_call_reflection(monkeypatch: pytest.MonkeyPatch) -> None:
     """Hot Tool.call and Tool.should_confirm invocations do not call inspect.signature per request."""
-    import inspect
 
     def confirm_large(arguments: dict[str, Any], context: Any) -> bool:
         return int(arguments.get("count", 0)) > 5

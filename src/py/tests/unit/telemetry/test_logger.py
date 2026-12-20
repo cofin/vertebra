@@ -2,6 +2,7 @@
 
 import io
 import logging
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -12,6 +13,8 @@ import pytest
 import vertebra.telemetry.logger as logger_mod
 from vertebra.telemetry import LoggingConfig, LogHandler, LogSink, TraceContext
 from vertebra.telemetry.logger import TRACE_LEVEL
+from vertebra.telemetry.logging_setup import DevFormatter, JsonFormatter, StructuredFormatter
+from vertebra.utils.serializers import decode_json
 
 
 def test_w3c_traceparent_and_non_blocking_rust_log_handler() -> None:
@@ -590,9 +593,6 @@ def test_log_handler_prefers_explicit_trace_fields_and_breaks_cycles() -> None:
 
 def test_deduplicated_formatters_and_log_handler_preserve_exact_output() -> None:
     """LogHandler (plain/JSON), DevFormatter, StructuredFormatter, and JsonFormatter share helpers with exact parity."""
-    import sys
-
-    from vertebra.telemetry.logging_setup import DevFormatter, JsonFormatter, StructuredFormatter
 
     def _fail() -> None:
         msg = "boom"
@@ -634,7 +634,7 @@ def test_deduplicated_formatters_and_log_handler_preserve_exact_output() -> None
     cyclic: dict[str, Any] = {}
     cyclic["self"] = cyclic
     record.cyclic = cyclic
-    json_out = msgspec.json.decode(JsonFormatter().format(record))
+    json_out = decode_json(JsonFormatter().format(record))
     assert json_out["level"] == "ERROR"
     assert json_out["msg"] == "failed job"
     assert json_out["trace_id"] == "trace-123"

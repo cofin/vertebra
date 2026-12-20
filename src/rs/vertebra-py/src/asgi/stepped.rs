@@ -32,21 +32,22 @@ impl SteppedCoroutine {
     }
 
     fn set_self_task(&self, task: Py<PyAny>) {
-        self.lock_state().self_task = Some(task);
+        let prev = self.lock_state().self_task.replace(task);
+        drop(prev);
     }
 
     fn step_ptr(&self, py: Python<'_>, mut arg_ptr: *mut ffi::PyObject) -> PyResult<Py<PyAny>> {
-        if let Some(first) = self.lock_state().first_yielded.take() {
-            return Ok(first);
-        }
+        let mut coro = {
+            let mut st = self.lock_state();
+            if let Some(first) = st.first_yielded.take() {
+                return Ok(first);
+            }
+            match st.coro {
+                Some(ref c) => c.clone_ref(py),
+                None => return Err(PyStopIteration::new_err(py.None())),
+            }
+        };
         loop {
-            let coro = {
-                let st = self.lock_state();
-                match st.coro {
-                    Some(ref c) => c.clone_ref(py),
-                    None => return Err(PyStopIteration::new_err(py.None())),
-                }
-            };
             let mut yielded: *mut ffi::PyObject = std::ptr::null_mut();
             // SAFETY: GIL is attached (`py`); `coro.as_ptr()` and `arg_ptr` stay borrowed for
             // `PyIter_Send`, which writes a fresh owned `PyObject*` to `yielded` on `PYGEN_NEXT`/`PYGEN_RETURN`.
@@ -65,24 +66,30 @@ impl SteppedCoroutine {
                         // `PyObject*` return value from `PyIter_Send` with the GIL attached.
                         unsafe { Bound::from_owned_ptr(py, yielded) }.unbind()
                     };
-                    let (old_coro, fin) = {
+                    let (old_coro, fin, mut old_task) = {
                         let mut st = self.lock_state();
-                        (st.coro.take(), st.finalizer.take())
+                        (st.coro.take(), st.finalizer.take(), st.self_task.take())
                     };
                     drop(old_coro);
                     if let Some(fin) = fin
                         && let Some(followup_coro) = fin.on_return(py, ret_val.bind(py))?
                     {
                         let next_fin = fin.into_stream_done(py);
-                        let mut st = self.lock_state();
-                        st.coro = Some(followup_coro);
-                        st.finalizer = Some(next_fin);
-                        drop(st);
+                        let next_coro = followup_coro.clone_ref(py);
+                        {
+                            let mut st = self.lock_state();
+                            st.coro = Some(followup_coro);
+                            st.finalizer = Some(next_fin);
+                            if st.self_task.is_none() {
+                                st.self_task = old_task.take();
+                            }
+                        }
+                        drop(old_task);
+                        coro = next_coro;
                         // SAFETY: GIL is attached (`py`); `Py_None()` returns a borrowed pointer to immortal `None`.
                         arg_ptr = unsafe { ffi::Py_None() };
                         continue;
                     }
-                    let old_task = self.lock_state().self_task.take();
                     drop(old_task);
                     return Err(PyStopIteration::new_err(ret_val));
                 }
@@ -169,10 +176,12 @@ impl SteppedCoroutine {
         match res {
             Ok(yielded) => Ok(yielded.unbind()),
             Err(err) => {
-                let old_coro = self.lock_state().coro.take();
+                let (old_coro, fin, mut old_task) = {
+                    let mut st = self.lock_state();
+                    (st.coro.take(), st.finalizer.take(), st.self_task.take())
+                };
                 drop(old_coro);
                 if err.is_instance_of::<PyStopIteration>(py) {
-                    let fin = self.lock_state().finalizer.take();
                     if let Some(fin) = fin {
                         let val_bound = err
                             .value(py)
@@ -184,20 +193,19 @@ impl SteppedCoroutine {
                                 let mut st = self.lock_state();
                                 st.coro = Some(followup_coro);
                                 st.finalizer = Some(next_fin);
+                                if st.self_task.is_none() {
+                                    st.self_task = old_task.take();
+                                }
                             }
+                            drop(old_task);
                             // SAFETY: GIL is attached (`py`); `Py_None()` returns a borrowed pointer to
                             // immortal `None` kept valid for the `step_ptr` call.
                             return self.step_ptr(py, unsafe { ffi::Py_None() });
                         }
                     }
-                    let old_task = self.lock_state().self_task.take();
                     drop(old_task);
                     return Err(err);
                 }
-                let (old_task, fin) = {
-                    let mut st = self.lock_state();
-                    (st.self_task.take(), st.finalizer.take())
-                };
                 drop(old_task);
                 if let Ok(asyncio) = py.import(pyo3::intern!(py, "asyncio"))
                     && let Ok(cancelled_cls) = asyncio.getattr(pyo3::intern!(py, "CancelledError"))

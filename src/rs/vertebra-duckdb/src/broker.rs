@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -14,9 +14,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
 use vertebra_core::broker::DIALECT_TAG_DUCKDB;
 use vertebra_core::shm::ShmRegion;
-use vertebra_db::arrow_shm::{
-    ACTIVE_ARROW_SHM_REGIONS, ShmArrowStreamWriter, release_shm_arrow_frame,
-};
+use vertebra_db::arrow_shm::{ShmArrowStreamWriter, require_named_arrow_region};
 use vertebra_db::broker_state::{
     BrokerDialect, BrokerExecOutcome, BrokerPinnedOp, BrokerRequestContext, BrokerUnpinnedOp,
     GenericBrokerEngine,
@@ -34,89 +32,103 @@ use crate::sql::sql_returns_rows;
 const DUCKDB_BROKER_ARROW_SPILL_ROWS: usize = 256;
 const DUCKDB_MAX_ACTIVE_SHM: usize = 64;
 
-type DuckActiveCancelMap = HashMap<u64, (u32, u64, Arc<AtomicBool>)>;
+struct DuckActiveCancel {
+    lease: Option<(u32, u64)>,
+    unpinned: bool,
+    flag: Arc<AtomicBool>,
+}
+
+fn cancel_lease(ctx: BrokerRequestContext) -> Option<(u32, u64)> {
+    (ctx.lease_generation != 0).then_some((ctx.lease_slot, ctx.lease_generation))
+}
 
 struct DuckDBPoolEntry {
     inner: Arc<DuckDBInner>,
-    active_shm: Mutex<VecDeque<String>>,
-    active_cancels: Mutex<DuckActiveCancelMap>,
+    active_cancels: Mutex<HashMap<u64, DuckActiveCancel>>,
     next_cancel_id: AtomicU64,
 }
 
 impl DuckDBPoolEntry {
-    fn register_active_shm(
-        &self,
-        shm_name: &str,
-        region: Arc<ShmRegion>,
-    ) -> Result<(), DuckDBClientError> {
-        vertebra_db::arrow_shm::require_named_arrow_region(&region)
-            .map_err(DuckDBClientError::ShmArrow)?;
-        let key = shm_name.to_string();
-        ACTIVE_ARROW_SHM_REGIONS.insert(key.clone(), region);
-        let evicted = {
-            let mut guard = self
-                .active_shm
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.retain(|existing| ACTIVE_ARROW_SHM_REGIONS.contains_key(existing));
-            let oldest = (guard.len() >= DUCKDB_MAX_ACTIVE_SHM)
-                .then(|| guard.pop_front())
-                .flatten();
-            guard.push_back(key);
-            oldest
-        };
-        if let Some(old_name) = evicted {
-            let _ = release_shm_arrow_frame(&old_name);
-        }
-        Ok(())
-    }
-
-    fn arm_pinned_cancel(&self, ctx: BrokerRequestContext) -> PinnedCancelGuard<'_> {
+    fn arm_pinned_cancel(&self, ctx: BrokerRequestContext) -> ActiveCancelGuard<'_> {
         let flag = Arc::new(AtomicBool::new(false));
-        if ctx.lease_generation == 0 {
-            return PinnedCancelGuard {
+        let Some(lease) = cancel_lease(ctx) else {
+            return ActiveCancelGuard {
                 entry: self,
                 token: 0,
                 flag,
             };
-        }
+        };
+        self.insert_cancel(Some(lease), false, flag)
+    }
+
+    fn arm_unpinned_cancel(&self, ctx: BrokerRequestContext) -> ActiveCancelGuard<'_> {
+        let flag = self.inner.register_cancel_flag();
+        self.insert_cancel(cancel_lease(ctx), true, flag)
+    }
+
+    fn insert_cancel(
+        &self,
+        lease: Option<(u32, u64)>,
+        unpinned: bool,
+        flag: Arc<AtomicBool>,
+    ) -> ActiveCancelGuard<'_> {
         let token = self.next_cancel_id.fetch_add(1, Ordering::Relaxed);
         self.active_cancels
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(
                 token,
-                (ctx.lease_slot, ctx.lease_generation, Arc::clone(&flag)),
+                DuckActiveCancel {
+                    lease,
+                    unpinned,
+                    flag: Arc::clone(&flag),
+                },
             );
-        PinnedCancelGuard {
+        ActiveCancelGuard {
             entry: self,
             token,
             flag,
         }
     }
 
-    fn cancel_slot(&self, slot: u32, generation: u64) {
-        let flags: Vec<Arc<AtomicBool>> = self
+    fn cancel_scope(&self, target: Option<(u32, u64)>) {
+        let entries: Vec<(bool, Arc<AtomicBool>)> = self
             .active_cancels
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
-            .filter(|(s, g, _)| *s == slot && *g == generation)
-            .map(|(_, _, f)| Arc::clone(f))
+            .filter(|entry| entry.lease == target)
+            .map(|entry| (entry.unpinned, Arc::clone(&entry.flag)))
             .collect();
-        for flag in flags {
-            flag.store(true, Ordering::Release);
+        for (unpinned, flag) in entries {
+            if unpinned {
+                if !flag.swap(true, Ordering::AcqRel) {
+                    self.inner.interrupt_matching(&flag);
+                }
+            } else {
+                flag.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn cancel_all_flags(&self) {
+        let guard = self
+            .active_cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for entry in guard.values() {
+            entry.flag.store(true, Ordering::Release);
         }
     }
 }
 
-struct PinnedCancelGuard<'a> {
+struct ActiveCancelGuard<'a> {
     entry: &'a DuckDBPoolEntry,
     token: u64,
     flag: Arc<AtomicBool>,
 }
 
-impl Drop for PinnedCancelGuard<'_> {
+impl Drop for ActiveCancelGuard<'_> {
     fn drop(&mut self) {
         if self.token != 0 {
             self.entry
@@ -146,21 +158,16 @@ impl DuckExecTarget<'_> {
         }
     }
 
-    fn query_arrow_payload(
+    fn query_named_arrow_shm(
         &mut self,
         sql: String,
         params: BoundParams,
         batch_size: usize,
-        threshold_rows: usize,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<ArrowResultPayload, DuckDBClientError> {
         match self {
-            Self::Inner(inner) => {
-                inner.query_arrow_payload(sql, params, batch_size, threshold_rows, cancel_flag)
-            }
-            Self::Pinned(tx) => {
-                tx.query_arrow_payload(sql, params, batch_size, threshold_rows, cancel_flag)
-            }
+            Self::Inner(inner) => inner.query_named_arrow_shm(sql, params, batch_size, cancel_flag),
+            Self::Pinned(tx) => tx.query_named_arrow_shm(sql, params, batch_size, cancel_flag),
         }
     }
 
@@ -179,7 +186,6 @@ impl DuckExecTarget<'_> {
 
 fn execute_on_target(
     mut target: DuckExecTarget<'_>,
-    entry: &DuckDBPoolEntry,
     norm_sql: String,
     bound: BoundParams,
     chunk_rows: u64,
@@ -188,14 +194,14 @@ fn execute_on_target(
     if sql_returns_rows(&norm_sql) {
         if chunk_rows > 0 {
             let batch_size = usize::try_from(chunk_rows.max(1024)).unwrap_or(65536);
-            return match target.query_arrow_payload(norm_sql, bound, batch_size, 0, cancel_flag)? {
+            return match target.query_named_arrow_shm(norm_sql, bound, batch_size, cancel_flag)? {
                 ArrowResultPayload::Shm {
                     shm_name,
                     row_count,
                     region,
                     ..
                 } => {
-                    entry.register_active_shm(&shm_name, Arc::clone(&region))?;
+                    require_named_arrow_region(&region).map_err(DuckDBClientError::ShmArrow)?;
                     Ok(BrokerExecOutcome::ArrowShm {
                         rowcount: i64::try_from(row_count).unwrap_or(i64::MAX),
                         columns: Vec::new(),
@@ -203,16 +209,15 @@ fn execute_on_target(
                         region,
                     })
                 }
-                ArrowResultPayload::Inline { .. } => {
-                    unreachable!("threshold_rows=0 enforces SHM")
-                }
+                ArrowResultPayload::Inline { .. } => Err(DuckDBClientError::ShmArrow(
+                    "named Arrow SHM query returned inline payload".to_string(),
+                )),
             };
         }
         let res = target.query_sql(norm_sql, bound, cancel_flag)?;
         if res.rows.len() > DUCKDB_BROKER_ARROW_SPILL_ROWS {
             let row_count = res.rows.len();
             let (shm_name, region) = encode_rows_to_arrow_shm(&res.columns, &res.rows)?;
-            entry.register_active_shm(&shm_name, Arc::clone(&region))?;
             return Ok(BrokerExecOutcome::ArrowShm {
                 rowcount: i64::try_from(row_count).unwrap_or(i64::MAX),
                 columns: res.columns,
@@ -520,7 +525,7 @@ fn encode_rows_to_arrow_shm(
     }
 
     let seg_name = next_shm_name("/vtb-dd", '-');
-    let mut shm_writer = ShmArrowStreamWriter::create(&seg_name, ipc_buf.len() + 64, &[])
+    let mut shm_writer = ShmArrowStreamWriter::create_named(&seg_name, ipc_buf.len() + 64, &[])
         .map_err(DuckDBClientError::ShmArrow)?;
     shm_writer
         .append_raw_stream_chunk(&ipc_buf, row_count)
@@ -555,6 +560,10 @@ impl BrokerDialect for DuckDBBrokerDialect {
         PlaceholderStyle::QuestionMark
     }
 
+    fn max_active_shm_per_pool(&self) -> Option<usize> {
+        Some(DUCKDB_MAX_ACTIVE_SHM)
+    }
+
     fn open_pool(&self, dsn: &str, max_size: u32) -> Result<Arc<Self::Pool>, String> {
         if max_size == 0 {
             return Err("DuckDB pool max_size must be >= 1".to_string());
@@ -577,23 +586,18 @@ impl BrokerDialect for DuckDBBrokerDialect {
         .map_err(|e| e.to_string())?;
         Ok(Arc::new(DuckDBPoolEntry {
             inner,
-            active_shm: Mutex::new(VecDeque::new()),
             active_cancels: Mutex::new(HashMap::new()),
             next_cancel_id: AtomicU64::new(1),
         }))
     }
 
+    fn begin_close_pool(&self, entry: &Arc<Self::Pool>) {
+        entry.cancel_all_flags();
+        entry.inner.interrupt_all();
+    }
+
     fn close_pool(&self, entry: Arc<Self::Pool>) {
         entry.inner.close_all();
-        let pending: Vec<String> = entry
-            .active_shm
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .drain(..)
-            .collect();
-        for shm_name in pending {
-            let _ = release_shm_arrow_frame(&shm_name);
-        }
     }
 
     fn acquire_native(
@@ -631,7 +635,6 @@ impl BrokerDialect for DuckDBBrokerDialect {
                 };
                 execute_on_target(
                     DuckExecTarget::Pinned(tx),
-                    pool,
                     norm_sql,
                     bound,
                     ctx.chunk_rows,
@@ -703,14 +706,13 @@ impl BrokerDialect for DuckDBBrokerDialect {
                 } else {
                     BoundParams::Positional(params.iter().map(scalar_to_duck_value).collect())
                 };
-                let cancel_flag = pool.inner.register_cancel_flag();
+                let cancel_guard = pool.arm_unpinned_cancel(ctx);
                 execute_on_target(
                     DuckExecTarget::Inner(&pool.inner),
-                    pool,
                     norm_sql,
                     bound,
                     ctx.chunk_rows,
-                    &cancel_flag,
+                    &cancel_guard.flag,
                 )
             }
             BrokerUnpinnedOp::ExecuteMany { .. } => Err(DuckDBClientError::NotSupported(
@@ -725,12 +727,17 @@ impl BrokerDialect for DuckDBBrokerDialect {
         }
     }
 
+    fn discard_connection(&self, pool: &Arc<Self::Pool>, conn: Self::Conn) {
+        self.reset_connection(pool, conn);
+    }
+
     fn cancel_handle(&self, conn: &Self::Conn) -> Option<Self::CancelToken> {
         conn.tx.as_ref().map(PinnedDuckTx::interrupt_handle)
     }
 
-    fn trigger_cancel(&self, token: &Self::CancelToken) {
+    fn trigger_cancel(&self, token: &Self::CancelToken) -> Result<(), Self::Error> {
         token.interrupt();
+        Ok(())
     }
 
     fn cancel_request(
@@ -738,11 +745,7 @@ impl BrokerDialect for DuckDBBrokerDialect {
         pool: &Arc<Self::Pool>,
         ctx: BrokerRequestContext,
     ) -> Result<(), Self::Error> {
-        if ctx.lease_generation == 0 {
-            pool.inner.interrupt_all();
-        } else {
-            pool.cancel_slot(ctx.lease_slot, ctx.lease_generation);
-        }
+        pool.cancel_scope(cancel_lease(ctx));
         Ok(())
     }
 
@@ -838,5 +841,71 @@ mod tests {
         broker.close_pool(pool);
         assert_eq!(resp.status, 0);
         assert_eq!(resp.rowcount, 0);
+    }
+
+    #[test]
+    fn broker_enforces_active_shm_cap_for_unclosed_unleased_queries() {
+        assert_eq!(
+            DuckDBBrokerDialect.max_active_shm_per_pool(),
+            Some(DUCKDB_MAX_ACTIVE_SHM)
+        );
+        let broker = DuckDBBrokerBackend::new();
+        let pool = broker.open_pool(":memory:", 1).unwrap();
+        for req_id in 1..=(DUCKDB_MAX_ACTIVE_SHM as u64 + 4) {
+            let resp = decode_response(
+                &broker
+                    .execute(
+                        pool,
+                        &encode_request_frame(
+                            DbRpcOp::Execute,
+                            req_id,
+                            0,
+                            0,
+                            Some("SELECT i AS n FROM range(260) AS t(i)"),
+                            None,
+                        ),
+                    )
+                    .unwrap(),
+            );
+            assert_eq!(resp.status, 0, "req {req_id} failed: {:?}", resp.err_msg);
+            assert!(resp.arrow_shm.is_some());
+        }
+        assert_eq!(broker.engine.active_shm_count(), DUCKDB_MAX_ACTIVE_SHM);
+        assert_eq!(broker.engine.active_cursor_count(), DUCKDB_MAX_ACTIVE_SHM);
+        broker.close_pool(pool);
+        assert_eq!(broker.engine.active_shm_count(), 0);
+        assert_eq!(broker.engine.active_cursor_count(), 0);
+    }
+
+    #[test]
+    fn cancel_scope_isolates_unleased_from_leased_and_pinned() {
+        let entry = DuckDBBrokerDialect.open_pool(":memory:", 2).unwrap();
+        let ctx = |slot, generation| BrokerRequestContext {
+            pool_id: 1,
+            lease_slot: slot,
+            lease_generation: generation,
+            request_id: 1,
+            chunk_rows: 0,
+        };
+        let unleased = entry.arm_unpinned_cancel(ctx(0, 0));
+        let leased_unpinned = entry.arm_unpinned_cancel(ctx(1, 2));
+        let pinned = entry.arm_pinned_cancel(ctx(2, 3));
+
+        DuckDBBrokerDialect
+            .cancel_request(&entry, ctx(0, 0))
+            .unwrap();
+        assert!(unleased.flag.load(Ordering::Acquire));
+        assert!(!leased_unpinned.flag.load(Ordering::Acquire));
+        assert!(!pinned.flag.load(Ordering::Acquire));
+
+        DuckDBBrokerDialect
+            .cancel_request(&entry, ctx(1, 2))
+            .unwrap();
+        assert!(leased_unpinned.flag.load(Ordering::Acquire));
+        assert!(!pinned.flag.load(Ordering::Acquire));
+
+        drop((unleased, leased_unpinned, pinned));
+        assert!(entry.active_cancels.lock().unwrap().is_empty());
+        DuckDBBrokerDialect.close_pool(entry);
     }
 }

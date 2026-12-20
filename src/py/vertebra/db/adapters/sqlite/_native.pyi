@@ -172,6 +172,7 @@ class SyncSQLiteClient:
         json_decode_mode: Literal["decode", "raw"] = "decode",
         list_names: bool = False,
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]: ...
+    @overload
     def fetch_structs[T](
         self,
         sql: str,
@@ -179,9 +180,28 @@ class SyncSQLiteClient:
         schema_type: type[T],
         *,
         json_decode_mode: Literal["decode", "raw"] = "decode",
-    ) -> list[T]:
-        """Construct schema instances directly from SQLite rows."""
-
+        return_raw_on_mismatch: Literal[False] = False,
+    ) -> list[T]: ...
+    @overload
+    def fetch_structs[T](
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        return_raw_on_mismatch: Literal[True],
+    ) -> list[T] | tuple[list[tuple[Any, ...]], tuple[str, ...]]: ...
+    @overload
+    def fetch_structs[T](
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        return_raw_on_mismatch: bool = False,
+    ) -> list[T] | tuple[list[tuple[Any, ...]], tuple[str, ...]]: ...
     def fetch_json_bytes(
         self,
         sql: str,
@@ -432,6 +452,7 @@ class AsyncSQLiteClient:
         json_decode_mode: Literal["decode", "raw"] = "decode",
         list_names: bool = False,
     ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]]: ...
+    @overload
     def fetch_structs[T](
         self,
         sql: str,
@@ -439,9 +460,28 @@ class AsyncSQLiteClient:
         schema_type: type[T],
         *,
         json_decode_mode: Literal["decode", "raw"] = "decode",
-    ) -> Awaitable[list[T]]:
-        """Construct schema instances directly from SQLite rows."""
-
+        return_raw_on_mismatch: Literal[False] = False,
+    ) -> Awaitable[list[T]]: ...
+    @overload
+    def fetch_structs[T](
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        return_raw_on_mismatch: Literal[True],
+    ) -> Awaitable[list[T] | tuple[list[tuple[Any, ...]], tuple[str, ...]]]: ...
+    @overload
+    def fetch_structs[T](
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        return_raw_on_mismatch: bool = False,
+    ) -> Awaitable[list[T] | tuple[list[tuple[Any, ...]], tuple[str, ...]]]: ...
     def fetch_json_bytes(
         self,
         sql: str,

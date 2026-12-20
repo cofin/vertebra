@@ -506,3 +506,225 @@ pub fn is_read_only_command(cmd: &[u8]) -> bool {
         .iter()
         .any(|candidate| cmd.eq_ignore_ascii_case(candidate))
 }
+
+fn matches_ascii_cmd(token: &[u8], list: &[&[u8]]) -> bool {
+    list.iter()
+        .any(|candidate| token.eq_ignore_ascii_case(candidate))
+}
+
+/// Determine whether a RESP command may mutate keys, switch databases, or alter tracking state.
+///
+/// Kept separate from [`is_read_only_command`] so commands like `PUBLISH` and `SPUBLISH`
+/// preserve the local L1 cache without being routed to `READONLY` replicas.
+#[must_use]
+pub(crate) fn command_may_invalidate_cache(args: &[Vec<u8>]) -> bool {
+    const NON_MUTATING_CMDS: &[&[u8]] = &[
+        b"PING",
+        b"ECHO",
+        b"INFO",
+        b"DBSIZE",
+        b"SCAN",
+        b"TIME",
+        b"PUBLISH",
+        b"SPUBLISH",
+        b"PUBSUB",
+        b"TYPE",
+        b"KEYS",
+        b"RANDOMKEY",
+        b"EXPIRETIME",
+        b"PEXPIRETIME",
+        b"GETRANGE",
+        b"SUBSTR",
+        b"GETBIT",
+        b"BITCOUNT",
+        b"BITPOS",
+        b"HKEYS",
+        b"HVALS",
+        b"HSCAN",
+        b"HSTRLEN",
+        b"HRANDFIELD",
+        b"HEXPIRETIME",
+        b"HPEXPIRETIME",
+        b"SSCAN",
+        b"SMISMEMBER",
+        b"SRANDMEMBER",
+        b"SDIFF",
+        b"SINTER",
+        b"SINTERCARD",
+        b"SUNION",
+        b"ZSCAN",
+        b"ZCARD",
+        b"ZCOUNT",
+        b"ZLEXCOUNT",
+        b"ZRANK",
+        b"ZREVRANK",
+        b"ZREVRANGE",
+        b"ZREVRANGEBYSCORE",
+        b"ZRANGEBYLEX",
+        b"ZREVRANGEBYLEX",
+        b"ZMSCORE",
+        b"ZRANDMEMBER",
+        b"LINDEX",
+        b"LPOS",
+        b"XINFO",
+        b"XPENDING",
+        b"XREAD",
+        b"DUMP",
+        b"OBJECT",
+        b"MEMORY",
+        b"ROLE",
+        b"LASTSAVE",
+        b"COMMAND",
+        b"SENTINEL",
+        b"WAIT",
+        b"WAITAOF",
+        b"WATCH",
+        b"UNWATCH",
+        b"DISCARD",
+        b"ASKING",
+        b"EVAL_RO",
+        b"EVALSHA_RO",
+        b"FCALL_RO",
+        b"SORT_RO",
+        b"GEOPOS",
+        b"GEODIST",
+        b"GEOHASH",
+        b"GEOSEARCH",
+    ];
+    const SAFE_CLIENT_SUBCMDS: &[&[u8]] = &[
+        b"ID",
+        b"GETNAME",
+        b"SETNAME",
+        b"SETINFO",
+        b"INFO",
+        b"LIST",
+        b"GETREDIR",
+        b"TRACKINGINFO",
+        b"HELP",
+        b"CAPA",
+        b"NO-EVICT",
+        b"NO-TOUCH",
+        b"PAUSE",
+        b"UNPAUSE",
+        b"UNBLOCK",
+    ];
+    const SAFE_SCRIPT_SUBCMDS: &[&[u8]] = &[b"EXISTS", b"LOAD", b"SHOW", b"FLUSH", b"HELP"];
+    const SAFE_CLUSTER_SUBCMDS: &[&[u8]] = &[
+        b"INFO",
+        b"NODES",
+        b"SHARDS",
+        b"SLOTS",
+        b"KEYSLOT",
+        b"MYID",
+        b"MYSHARDID",
+        b"LINKS",
+        b"COUNTKEYSINSLOT",
+        b"GETKEYSINSLOT",
+        b"HELP",
+    ];
+    const SAFE_CONFIG_SUBCMDS: &[&[u8]] = &[b"GET", b"HELP"];
+
+    let Some(cmd) = args.first() else {
+        return false;
+    };
+    if is_read_only_command(cmd) || matches_ascii_cmd(cmd, NON_MUTATING_CMDS) {
+        return false;
+    }
+    if cmd.eq_ignore_ascii_case(b"CLIENT") {
+        return !args
+            .get(1)
+            .is_some_and(|sub| matches_ascii_cmd(sub, SAFE_CLIENT_SUBCMDS));
+    }
+    if cmd.eq_ignore_ascii_case(b"SCRIPT") {
+        return !args
+            .get(1)
+            .is_some_and(|sub| matches_ascii_cmd(sub, SAFE_SCRIPT_SUBCMDS));
+    }
+    if cmd.eq_ignore_ascii_case(b"CLUSTER") {
+        return !args
+            .get(1)
+            .is_some_and(|sub| matches_ascii_cmd(sub, SAFE_CLUSTER_SUBCMDS));
+    }
+    if cmd.eq_ignore_ascii_case(b"CONFIG") {
+        return !args
+            .get(1)
+            .is_some_and(|sub| matches_ascii_cmd(sub, SAFE_CONFIG_SUBCMDS));
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cmd(parts: &[&str]) -> Vec<Vec<u8>> {
+        parts.iter().map(|p| p.as_bytes().to_vec()).collect()
+    }
+
+    #[test]
+    fn cache_invalidation_classifier_separates_from_replica_routing() {
+        for safe in [
+            &[][..],
+            &["GET", "k"],
+            &["PING"],
+            &["ping", "hi"],
+            &["ECHO", "hello"],
+            &["INFO", "server"],
+            &["DBSIZE"],
+            &["SCAN", "0"],
+            &["TIME"],
+            &["PUBLISH", "ch", "msg"],
+            &["SPUBLISH", "sch", "msg"],
+            &["CLIENT", "ID"],
+            &["CLIENT", "GETNAME"],
+            &["CLIENT", "SETNAME", "vtb"],
+            &["CLIENT", "INFO"],
+            &["CLIENT", "LIST"],
+            &["CLIENT", "TRACKINGINFO"],
+            &["CLIENT", "CAPA", "redirect"],
+            &["SCRIPT", "LOAD", "return 1"],
+            &["CLUSTER", "SHARDS"],
+            &["CONFIG", "GET", "maxmemory"],
+        ] {
+            assert!(
+                !command_may_invalidate_cache(&cmd(safe)),
+                "expected {safe:?} to preserve L1 cache"
+            );
+        }
+
+        for evicting in [
+            &["SELECT", "1"][..],
+            &["FLUSHDB"],
+            &["FLUSHALL"],
+            &["SWAPDB", "0", "1"],
+            &["RESET"],
+            &["HELLO", "2"],
+            &["CLIENT"],
+            &["CLIENT", "TRACKING", "ON"],
+            &["CLIENT", "TRACKING", "OFF"],
+            &["CLIENT", "CACHING", "NO"],
+            &["CLIENT", "KILL", "ID", "1"],
+            &["SET", "k", "v"],
+            &["DEL", "k"],
+            &["MSET", "a", "1", "b", "2"],
+            &["RENAME", "a", "b"],
+            &["GETDEL", "k"],
+            &["EVAL", "return 1", "0"],
+            &["EVALSHA", "deadbeef", "0"],
+            &["MULTI"],
+            &["EXEC"],
+            &["CLUSTER", "RESET"],
+            &["CONFIG", "SET", "maxmemory", "0"],
+        ] {
+            assert!(
+                command_may_invalidate_cache(&cmd(evicting)),
+                "expected {evicting:?} to invalidate L1 cache"
+            );
+        }
+
+        assert!(!is_read_only_command(b"PUBLISH"));
+        assert!(!is_read_only_command(b"SPUBLISH"));
+        assert!(!is_read_only_command(b"publish"));
+        assert!(!is_read_only_command(b"spublish"));
+    }
+}

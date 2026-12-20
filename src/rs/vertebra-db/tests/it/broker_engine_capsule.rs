@@ -614,8 +614,9 @@ fn generic_broker_engine_pinning_fencing_savepoints_and_arrow_paging() {
             Some(Arc::clone(&conn.cancel_flag))
         }
 
-        fn trigger_cancel(&self, token: &Self::CancelToken) {
+        fn trigger_cancel(&self, token: &Self::CancelToken) -> Result<(), Self::Error> {
             token.fetch_add(1, Ordering::AcqRel);
+            Ok(())
         }
 
         fn classify_error(&self, _err: &Self::Error) -> (&'static str, Option<String>) {
@@ -721,7 +722,7 @@ fn generic_broker_engine_pinning_fencing_savepoints_and_arrow_paging() {
     assert!(exhausted_text.contains("DataError"));
     assert!(exhausted_text.contains("exhausted Arrow cursor"));
 
-    // 5. Commit unpins and resets the connection; a second Commit fails with ProgrammingError.
+    // 5. Commit unpins and resets the connection; a second Commit fails with InterfaceError.
     let commit = engine
         .execute(
             pool_id,
@@ -736,7 +737,9 @@ fn generic_broker_engine_pinning_fencing_savepoints_and_arrow_paging() {
             &encode_req(DbRpcOp::Commit, 11, 1, 2, None, None, 0),
         )
         .expect("second commit");
-    assert!(String::from_utf8_lossy(&second_commit).contains("cannot COMMIT: no transaction"));
+    let second_commit_text = String::from_utf8_lossy(&second_commit);
+    assert!(second_commit_text.contains("InterfaceError"));
+    assert!(second_commit_text.contains("cannot COMMIT: no transaction"));
 
     // 6. Close pool drains any remaining active SHM segments.
     engine.close_pool(pool_id);
@@ -745,4 +748,497 @@ fn generic_broker_engine_pinning_fencing_savepoints_and_arrow_paging() {
             .iter()
             .any(|entry| entry.key().contains("vtb-mockdb-"))
     );
+}
+
+#[test]
+fn generic_broker_engine_cancel_cursors_shm_cap_and_close_pool_cancel() {
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
+
+    use vertebra_db::broker_state::{
+        BrokerArrowPage, BrokerArrowResult, BrokerDialect, BrokerExecOutcome, BrokerPinnedOp,
+        BrokerRequestContext, GenericBrokerEngine,
+    };
+
+    fn encode_req(
+        op: DbRpcOp,
+        request_id: u64,
+        slot: u32,
+        generation: u64,
+        sql: Option<&str>,
+        chunk_rows: u64,
+    ) -> Vec<u8> {
+        let mut frame = DbRpcHeader::new(op, request_id, slot, generation)
+            .encode()
+            .to_vec();
+        frame.push(0x9a);
+        frame.push(DBRPC_VERSION as u8);
+        frame.push(op as u8);
+        frame.push(request_id as u8);
+        frame.push(slot as u8);
+        frame.push(generation as u8);
+        match sql {
+            Some(s) => {
+                assert!(s.len() <= 31);
+                frame.push(0xa0 | (s.len() as u8));
+                frame.extend_from_slice(s.as_bytes());
+            }
+            None => frame.push(0xc0),
+        }
+        frame.push(0xc0);
+        frame.push(0xc0);
+        frame.push(chunk_rows as u8);
+        frame.push(0xc0);
+        frame
+    }
+
+    struct CancelSignal {
+        cancelled: Mutex<bool>,
+        cv: Condvar,
+        fail_trigger: AtomicBool,
+    }
+
+    struct TestPool {
+        begin_close_called: AtomicBool,
+        slow_entered: (Mutex<bool>, Condvar),
+        unpinned_entered: (Mutex<bool>, Condvar),
+        unpinned_release: (Mutex<bool>, Condvar),
+        cleared_before_rollback: AtomicBool,
+        discards: AtomicUsize,
+    }
+
+    struct TestConn {
+        signal: Arc<CancelSignal>,
+    }
+
+    struct TestDialect {
+        pool_ref: Mutex<Option<Arc<TestPool>>>,
+        last_signal: Mutex<Option<Arc<CancelSignal>>>,
+        events: Mutex<Vec<&'static str>>,
+    }
+
+    impl BrokerDialect for TestDialect {
+        type Pool = TestPool;
+        type Conn = TestConn;
+        type CancelToken = Arc<CancelSignal>;
+        type Error = String;
+
+        fn dialect_tag(&self) -> u16 {
+            101
+        }
+
+        fn dialect_name(&self) -> &'static str {
+            "mockcap"
+        }
+
+        fn placeholder_style(&self) -> PlaceholderStyle {
+            PlaceholderStyle::QuestionMark
+        }
+
+        fn max_active_shm_per_pool(&self) -> Option<usize> {
+            Some(2)
+        }
+
+        fn open_pool(&self, _dsn: &str, _max_size: u32) -> Result<Arc<Self::Pool>, String> {
+            let pool = Arc::new(TestPool {
+                begin_close_called: AtomicBool::new(false),
+                slow_entered: (Mutex::new(false), Condvar::new()),
+                unpinned_entered: (Mutex::new(false), Condvar::new()),
+                unpinned_release: (Mutex::new(false), Condvar::new()),
+                cleared_before_rollback: AtomicBool::new(false),
+                discards: AtomicUsize::new(0),
+            });
+            *self.pool_ref.lock().unwrap() = Some(Arc::clone(&pool));
+            Ok(pool)
+        }
+
+        fn begin_close_pool(&self, pool: &Arc<Self::Pool>) {
+            pool.begin_close_called.store(true, Ordering::Release);
+            self.events.lock().unwrap().push("begin_close");
+        }
+
+        fn acquire_native(
+            &self,
+            _pool: &Arc<Self::Pool>,
+            _ctx: BrokerRequestContext,
+        ) -> Result<Self::Conn, Self::Error> {
+            let signal = Arc::new(CancelSignal {
+                cancelled: Mutex::new(false),
+                cv: Condvar::new(),
+                fail_trigger: AtomicBool::new(false),
+            });
+            *self.last_signal.lock().unwrap() = Some(Arc::clone(&signal));
+            Ok(TestConn { signal })
+        }
+
+        fn execute_pinned(
+            &self,
+            pool: &Arc<Self::Pool>,
+            conn: &mut Self::Conn,
+            op: BrokerPinnedOp<'_>,
+            _ctx: BrokerRequestContext,
+        ) -> Result<BrokerExecOutcome, Self::Error> {
+            match op {
+                BrokerPinnedOp::Execute { sql: "ROWS", .. } => Ok(BrokerExecOutcome::Rows {
+                    rowcount: 3,
+                    columns: vec!["n".to_string()],
+                    rows: vec![
+                        vec![DbRpcScalar::Int(1)],
+                        vec![DbRpcScalar::Int(2)],
+                        vec![DbRpcScalar::Int(3)],
+                    ],
+                }),
+                BrokerPinnedOp::Execute { sql: "ARROW", .. } => {
+                    let mut pages = VecDeque::new();
+                    pages.push_back(BrokerArrowPage {
+                        ipc_bytes: b"a1".to_vec(),
+                        row_count: 1,
+                    });
+                    pages.push_back(BrokerArrowPage {
+                        ipc_bytes: b"a2".to_vec(),
+                        row_count: 1,
+                    });
+                    Ok(BrokerExecOutcome::Arrow(BrokerArrowResult {
+                        columns: vec!["n".to_string()],
+                        pages,
+                    }))
+                }
+                BrokerPinnedOp::Execute {
+                    sql: "ARROW_WAIT", ..
+                } => {
+                    *pool.unpinned_entered.0.lock().unwrap() = true;
+                    pool.unpinned_entered.1.notify_all();
+                    let guard = pool.unpinned_release.0.lock().unwrap();
+                    let (g, wait_res) = pool
+                        .unpinned_release
+                        .1
+                        .wait_timeout_while(guard, Duration::from_secs(5), |r| !*r)
+                        .unwrap();
+                    assert!(
+                        !wait_res.timed_out() && *g,
+                        "timed out waiting for ARROW_WAIT release"
+                    );
+                    let mut pages = VecDeque::new();
+                    pages.push_back(BrokerArrowPage {
+                        ipc_bytes: b"late".to_vec(),
+                        row_count: 1,
+                    });
+                    Ok(BrokerExecOutcome::Arrow(BrokerArrowResult {
+                        columns: vec!["n".to_string()],
+                        pages,
+                    }))
+                }
+                BrokerPinnedOp::Execute { sql: "SLOW", .. } => {
+                    *pool.slow_entered.0.lock().unwrap() = true;
+                    pool.slow_entered.1.notify_all();
+                    let guard = conn.signal.cancelled.lock().unwrap();
+                    let (g, _) = conn
+                        .signal
+                        .cv
+                        .wait_timeout_while(guard, Duration::from_secs(5), |c| !*c)
+                        .unwrap();
+                    if *g {
+                        Err("cancelled".to_string())
+                    } else {
+                        Err("timed out waiting for close_pool cancel".to_string())
+                    }
+                }
+                BrokerPinnedOp::Begin(Some("FAIL_BEGIN")) => Err("begin failed".to_string()),
+                BrokerPinnedOp::Rollback => {
+                    if !*conn.signal.cancelled.lock().unwrap() {
+                        pool.cleared_before_rollback.store(true, Ordering::Release);
+                    }
+                    Ok(BrokerExecOutcome::Count {
+                        rowcount: 0,
+                        lastrowid: None,
+                    })
+                }
+                _ => Ok(BrokerExecOutcome::Count {
+                    rowcount: 0,
+                    lastrowid: None,
+                }),
+            }
+        }
+
+        fn reset_connection(&self, _pool: &Arc<Self::Pool>, _conn: Self::Conn) {}
+
+        fn discard_connection(&self, pool: &Arc<Self::Pool>, _conn: Self::Conn) {
+            pool.discards.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn cancel_handle(&self, conn: &Self::Conn) -> Option<Self::CancelToken> {
+            Some(Arc::clone(&conn.signal))
+        }
+
+        fn trigger_cancel(&self, token: &Self::CancelToken) -> Result<(), Self::Error> {
+            self.events.lock().unwrap().push("trigger_cancel");
+            if token.fail_trigger.load(Ordering::Acquire) {
+                return Err("kill query failed".to_string());
+            }
+            *token.cancelled.lock().unwrap() = true;
+            token.cv.notify_all();
+            Ok(())
+        }
+
+        fn clear_cancel(&self, conn: &mut Self::Conn) {
+            *conn.signal.cancelled.lock().unwrap() = false;
+        }
+
+        fn cancel_request(
+            &self,
+            _pool: &Arc<Self::Pool>,
+            _ctx: BrokerRequestContext,
+        ) -> Result<(), Self::Error> {
+            self.events.lock().unwrap().push("cancel_request");
+            Ok(())
+        }
+
+        fn classify_error(&self, _err: &Self::Error) -> (&'static str, Option<String>) {
+            ("OperationalError", None)
+        }
+    }
+
+    let engine = GenericBrokerEngine::new(TestDialect {
+        pool_ref: Mutex::new(None),
+        last_signal: Mutex::new(None),
+        events: Mutex::new(Vec::new()),
+    });
+    let pool_id = engine.open_pool("mock://cap", 4).unwrap();
+    let pool = engine.dialect().pool_ref.lock().unwrap().clone().unwrap();
+
+    // Failed Begin discards even when is_connection_broken returns false.
+    let bad_begin = engine
+        .execute(
+            pool_id,
+            &encode_req(DbRpcOp::Begin, 1, 0, 1, Some("FAIL_BEGIN"), 0),
+        )
+        .unwrap();
+    assert_eq!(bad_begin[2], 1);
+    assert_eq!(pool.discards.load(Ordering::Acquire), 1);
+
+    // Exact cancel of an arrow cursor keeps a sibling row cursor (and vice versa).
+    assert_eq!(
+        engine
+            .execute(
+                pool_id,
+                &encode_req(DbRpcOp::Execute, 10, 0, 0, Some("ROWS"), 1)
+            )
+            .unwrap()[2],
+        0
+    );
+    assert_eq!(
+        engine
+            .execute(
+                pool_id,
+                &encode_req(DbRpcOp::Execute, 11, 0, 0, Some("ARROW"), 1)
+            )
+            .unwrap()[2],
+        0
+    );
+    assert_eq!(
+        engine
+            .execute(pool_id, &encode_req(DbRpcOp::Cancel, 11, 0, 0, None, 0))
+            .unwrap()[2],
+        0
+    );
+    assert_eq!(
+        engine
+            .execute(pool_id, &encode_req(DbRpcOp::FetchChunk, 10, 0, 0, None, 1))
+            .unwrap()[2],
+        0
+    );
+    // Reusing request_id 10 for a Count clears the remaining row cursor.
+    assert_eq!(
+        engine
+            .execute(
+                pool_id,
+                &encode_req(DbRpcOp::Execute, 10, 0, 0, Some("NOOP"), 0)
+            )
+            .unwrap()[2],
+        0
+    );
+    assert_eq!(engine.active_cursor_count(), 0);
+
+    // Exact cancel of a row cursor keeps a sibling Arrow cursor, and a missing non-zero
+    // request_id does not wipe sibling cursors in either unleased or leased scope.
+    assert_eq!(
+        engine
+            .execute(
+                pool_id,
+                &encode_req(DbRpcOp::Execute, 12, 0, 0, Some("ROWS"), 1)
+            )
+            .unwrap()[2],
+        0
+    );
+    assert_eq!(
+        engine
+            .execute(
+                pool_id,
+                &encode_req(DbRpcOp::Execute, 13, 0, 0, Some("ARROW"), 1)
+            )
+            .unwrap()[2],
+        0
+    );
+    assert_eq!(
+        engine
+            .execute(
+                pool_id,
+                &encode_req(DbRpcOp::Execute, 14, 2, 1, Some("ROWS"), 1)
+            )
+            .unwrap()[2],
+        0
+    );
+    assert_eq!(
+        engine
+            .execute(
+                pool_id,
+                &encode_req(DbRpcOp::Execute, 15, 2, 1, Some("ARROW"), 1)
+            )
+            .unwrap()[2],
+        0
+    );
+    assert_eq!(
+        engine
+            .execute(pool_id, &encode_req(DbRpcOp::Cancel, 99, 0, 0, None, 0))
+            .unwrap()[2],
+        0
+    );
+    assert_eq!(
+        engine
+            .execute(pool_id, &encode_req(DbRpcOp::Cancel, 98, 2, 1, None, 0))
+            .unwrap()[2],
+        0
+    );
+    assert_eq!(engine.active_cursor_count(), 4);
+    assert_eq!(
+        engine
+            .execute(pool_id, &encode_req(DbRpcOp::Cancel, 12, 0, 0, None, 0))
+            .unwrap()[2],
+        0
+    );
+    assert_eq!(
+        engine
+            .execute(pool_id, &encode_req(DbRpcOp::FetchChunk, 12, 0, 0, None, 1))
+            .unwrap()[2],
+        1
+    );
+    assert_eq!(
+        engine
+            .execute(pool_id, &encode_req(DbRpcOp::FetchChunk, 13, 0, 0, None, 1))
+            .unwrap()[2],
+        0
+    );
+    // request_id == 0 triggers the scope-wide fallback only within the matching scope.
+    assert_eq!(
+        engine
+            .execute(pool_id, &encode_req(DbRpcOp::Cancel, 0, 0, 0, None, 0))
+            .unwrap()[2],
+        0
+    );
+    assert_eq!(engine.active_cursor_count(), 2);
+    assert_eq!(
+        engine
+            .execute(pool_id, &encode_req(DbRpcOp::Cancel, 0, 2, 1, None, 0))
+            .unwrap()[2],
+        0
+    );
+    assert_eq!(engine.active_cursor_count(), 0);
+    assert_eq!(engine.active_shm_count(), 0);
+
+    // Active SHM cap (2) evicts oldest segment and its arrow cursor.
+    for req_id in [20, 21, 22, 23] {
+        assert_eq!(
+            engine
+                .execute(
+                    pool_id,
+                    &encode_req(DbRpcOp::Execute, req_id, 0, 0, Some("ARROW"), 1)
+                )
+                .unwrap()[2],
+            0
+        );
+    }
+    assert_eq!(engine.active_shm_count(), 2);
+    assert_eq!(engine.active_cursor_count(), 2);
+
+    // trigger_cancel error propagates, and cancel_request runs before trigger_cancel.
+    assert_eq!(
+        engine
+            .execute(pool_id, &encode_req(DbRpcOp::Begin, 30, 1, 1, None, 0))
+            .unwrap()[2],
+        0
+    );
+    let sig = engine
+        .dialect()
+        .last_signal
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap();
+    sig.fail_trigger.store(true, Ordering::Release);
+    engine.dialect().events.lock().unwrap().clear();
+    let cancel_err = engine
+        .execute(pool_id, &encode_req(DbRpcOp::Cancel, 31, 1, 1, None, 0))
+        .unwrap();
+    assert_eq!(cancel_err[2], 1);
+    assert!(String::from_utf8_lossy(&cancel_err).contains("kill query failed"));
+    assert_eq!(
+        *engine.dialect().events.lock().unwrap(),
+        vec!["cancel_request", "trigger_cancel"]
+    );
+    sig.fail_trigger.store(false, Ordering::Release);
+
+    // close_pool calls begin_close_pool and triggers pinned cancel before locking slot,
+    // and an in-flight unpinned Arrow publish after close_pool does not leak SHM.
+    std::thread::scope(|scope| {
+        let slow = scope.spawn(|| {
+            engine
+                .execute(
+                    pool_id,
+                    &encode_req(DbRpcOp::Execute, 32, 1, 1, Some("SLOW"), 0),
+                )
+                .unwrap()
+        });
+        let late_arrow = scope.spawn(|| {
+            engine.execute(
+                pool_id,
+                &encode_req(DbRpcOp::Execute, 33, 0, 0, Some("ARROW_WAIT"), 1),
+            )
+        });
+        {
+            let g = pool.slow_entered.0.lock().unwrap();
+            let (g, wait_res) = pool
+                .slow_entered
+                .1
+                .wait_timeout_while(g, Duration::from_secs(5), |e| !*e)
+                .unwrap();
+            assert!(
+                !wait_res.timed_out() && *g,
+                "timed out waiting for SLOW query to enter"
+            );
+        }
+        {
+            let g = pool.unpinned_entered.0.lock().unwrap();
+            let (g, wait_res) = pool
+                .unpinned_entered
+                .1
+                .wait_timeout_while(g, Duration::from_secs(5), |e| !*e)
+                .unwrap();
+            assert!(
+                !wait_res.timed_out() && *g,
+                "timed out waiting for ARROW_WAIT query to enter"
+            );
+        }
+        engine.close_pool(pool_id);
+        let slow_resp = slow.join().unwrap();
+        assert!(String::from_utf8_lossy(&slow_resp).contains("cancelled"));
+        *pool.unpinned_release.0.lock().unwrap() = true;
+        pool.unpinned_release.1.notify_all();
+        assert!(late_arrow.join().unwrap().is_err());
+    });
+    assert!(pool.begin_close_called.load(Ordering::Acquire));
+    assert!(pool.cleared_before_rollback.load(Ordering::Acquire));
+    assert_eq!(engine.active_shm_count(), 0);
+    assert_eq!(engine.active_cursor_count(), 0);
 }

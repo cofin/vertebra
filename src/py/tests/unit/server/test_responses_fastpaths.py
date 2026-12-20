@@ -18,7 +18,7 @@ from vertebra.framework import Vertebra
 from vertebra.framework.app import _make_handler_id
 from vertebra.framework.telemetry import TelemetryConfig, TelemetryPlugin
 from vertebra.server import responses
-from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
+from vertebra.server.dispatch.exceptions import ExceptionDispatchContext, mark_observation_before_send
 from vertebra.storage import AsyncObjectStore, SyncObjectStore
 from vertebra.storage.streaming import StreamingStorageResponse
 from vertebra.utils.serializers import encode_json_bytes
@@ -124,8 +124,6 @@ async def test_await_async_item_observation_before_send_skips_materialize_and_pr
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Observation-only before_send skips _materialize_response on plain returns and calls hook(resp, req) on Response."""
-    from vertebra.server.dispatch.exceptions import mark_observation_before_send
-
     plugin = TelemetryPlugin(TelemetryConfig(service_name="obs-async", span_capacity=16))
     app = Vertebra(plugins=[plugin])
 

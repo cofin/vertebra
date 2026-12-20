@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -45,9 +46,24 @@ from vertebra.extensions.sqlspec.adapters import (
 from vertebra.extensions.sqlspec.adapters import (
     PostgresSyncDriver as SQLSpecPostgresSyncDriver,
 )
+from vertebra.extensions.sqlspec.adapters.bigquery.litestar import BigQueryLitestarStore
+from vertebra.extensions.sqlspec.adapters.databricks.litestar import DatabricksLitestarStore
+from vertebra.extensions.sqlspec.adapters.datafusion.litestar import DataFusionLitestarStore
+from vertebra.extensions.sqlspec.adapters.db2.litestar import DB2LitestarStore
+from vertebra.extensions.sqlspec.adapters.duckdb.litestar import DuckDBLitestarStore
+from vertebra.extensions.sqlspec.adapters.mssql.litestar import MSSQLLitestarStore
+from vertebra.extensions.sqlspec.adapters.mysql.litestar import MySQLLitestarStore
 from vertebra.extensions.sqlspec.adapters.oracle import OracleAsyncConfig, OracleSyncConfig
 from vertebra.extensions.sqlspec.adapters.oracle import reconcile as oracle_reconcile
+from vertebra.extensions.sqlspec.adapters.oracle.litestar import OracleLitestarStore
+from vertebra.extensions.sqlspec.adapters.postgres import litestar as pg_litestar
 from vertebra.extensions.sqlspec.adapters.postgres import reconcile as postgres_reconcile
+from vertebra.extensions.sqlspec.adapters.postgres.litestar import PostgresLitestarStore
+from vertebra.extensions.sqlspec.adapters.spanner.litestar import SpannerLitestarStore
+from vertebra.extensions.sqlspec.adapters.sqlite.litestar import SQLiteLitestarStore
+from vertebra.extensions.sqlspec.adapters.sybase.litestar import SybaseLitestarStore
+from vertebra.extensions.sqlspec.reconcile import AdapterReconcilerSpec, _resolve_extension_targets
+from vertebra.extensions.sqlspec.store import SQLSpecStore, _fn_accepts_session_kwargs
 
 
 class _SyncPipelinePort(SyncSQLiteDriver):
@@ -1281,8 +1297,6 @@ def test_postgres_and_oracle_add_extension_migrations_discovery(engine: str, use
 
 def test_reconcile_runner_merges_nested_ctx_ext_override() -> None:
     """Verify _resolve_extension_targets merges nested ctx_ext[runner_ext] overrides and validates mappings."""
-    from vertebra.extensions.sqlspec.reconcile import AdapterReconcilerSpec, _resolve_extension_targets
-
     cfg = PostgresSyncConfig(
         dsn="postgresql://localhost:5432/app",
         share_pool=False,
@@ -1325,21 +1339,6 @@ def test_reconcile_runner_merges_nested_ctx_ext_override() -> None:
 
 def test_all_twelve_litestar_stores_preformat_sql_without_per_call_table_ref(monkeypatch: pytest.MonkeyPatch) -> None:
     """All 12 adapter Litestar stores pre-format SQL in __init__ and reuse cached strings per query."""
-    from datetime import UTC, datetime
-
-    from vertebra.extensions.sqlspec.adapters.bigquery.litestar import BigQueryLitestarStore
-    from vertebra.extensions.sqlspec.adapters.databricks.litestar import DatabricksLitestarStore
-    from vertebra.extensions.sqlspec.adapters.datafusion.litestar import DataFusionLitestarStore
-    from vertebra.extensions.sqlspec.adapters.db2.litestar import DB2LitestarStore
-    from vertebra.extensions.sqlspec.adapters.duckdb.litestar import DuckDBLitestarStore
-    from vertebra.extensions.sqlspec.adapters.mssql.litestar import MSSQLLitestarStore
-    from vertebra.extensions.sqlspec.adapters.mysql.litestar import MySQLLitestarStore
-    from vertebra.extensions.sqlspec.adapters.oracle.litestar import OracleLitestarStore
-    from vertebra.extensions.sqlspec.adapters.postgres import litestar as pg_litestar
-    from vertebra.extensions.sqlspec.adapters.postgres.litestar import PostgresLitestarStore
-    from vertebra.extensions.sqlspec.adapters.spanner.litestar import SpannerLitestarStore
-    from vertebra.extensions.sqlspec.adapters.sqlite.litestar import SQLiteLitestarStore
-    from vertebra.extensions.sqlspec.adapters.sybase.litestar import SybaseLitestarStore
 
     class _Cfg:
         is_async = False
@@ -1396,9 +1395,6 @@ def test_all_twelve_litestar_stores_preformat_sql_without_per_call_table_ref(mon
 
 def test_sqlspec_store_preformats_dialect_sql_and_caches_session_kwarg_probe() -> None:
     """SQLSpecStore pre-formats DDL and query SQL in __init__ and caches Spanner session kwarg probes."""
-    from datetime import UTC, datetime
-
-    from vertebra.extensions.sqlspec.store import SQLSpecStore, _fn_accepts_session_kwargs
 
     class _FakeSpannerConfig:
         is_async = False

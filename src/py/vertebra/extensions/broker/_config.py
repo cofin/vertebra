@@ -104,6 +104,7 @@ class BrokerMetrics(msgspec.Struct, frozen=True):
     statement_cache_misses: int = 0
     statement_cache_evictions: int = 0
     pools: dict[str, PoolMetrics] = msgspec.field(default_factory=dict)
+    statement_cache_l1_hits: int = 0
 
 
 class StatementPlan(msgspec.Struct, frozen=True, gc=False, cache_hash=True):

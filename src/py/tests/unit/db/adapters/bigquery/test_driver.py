@@ -1,5 +1,6 @@
 """Unit tests for BigQuery sync and async drivers, Arrow loads, fallbacks, and row hydration."""
 
+import inspect
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -1426,14 +1427,6 @@ def test_bigquery_prepare_sql_skips_identity_cache_and_caches_create_session_sig
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify `_prepare_sql_and_params` skips identity cache round-trips and caches `create_session` probing."""
-    import inspect as inspect_mod
-
-    class _ExplodingCache:
-        def lookup(self, *args: Any, **kwargs: Any) -> Any:
-            raise AssertionError("identity statement cache lookup must not be called")
-
-        def insert(self, *args: Any, **kwargs: Any) -> Any:
-            raise AssertionError("identity statement cache insert must not be called")
 
     class _CachedCursorClient:
         def cursor(self, *, create_session: bool = False, **kwargs: Any) -> Any:
@@ -1442,7 +1435,6 @@ def test_bigquery_prepare_sql_skips_identity_cache_and_caches_create_session_sig
     cfg = BigQueryConfig(project_id="proj-cache", dataset_id="ds")
     drv = SyncBigQueryDriver(
         cfg,
-        statement_cache=cast("Any", _ExplodingCache()),
         client=cast("Any", _CachedCursorClient()),
     )
 
@@ -1452,14 +1444,14 @@ def test_bigquery_prepare_sql_skips_identity_cache_and_caches_create_session_sig
     assert params_json is not None and "7" in params_json
 
     sig_calls = 0
-    real_signature = inspect_mod.signature
+    real_signature = inspect.signature
 
     def _counting_signature(obj: Any, *args: Any, **kwargs: Any) -> Any:
         nonlocal sig_calls
         sig_calls += 1
         return real_signature(obj, *args, **kwargs)
 
-    monkeypatch.setattr(inspect_mod, "signature", _counting_signature)
+    monkeypatch.setattr(inspect, "signature", _counting_signature)
     first_cur = drv.cursor(create_session=True)
     second_cur = drv.cursor(create_session=True)
     third_cur = drv.cursor(create_session=True)

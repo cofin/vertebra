@@ -11,7 +11,17 @@ from typing import Any, cast
 
 import pytest
 
-from vertebra._vertebra import ArrowCursor, Headers
+from vertebra._vertebra import (
+    ArrowCursor,
+    Headers,
+    JWTGuard,
+    LogSink,
+    RateLimiter,
+    SharedCache,
+    SharedQueue,
+    StatementCache,
+    stable_hash64,
+)
 from vertebra.db.driver import InterfaceError
 
 _GIL_EXEMPT_MODULES: tuple[str, ...] = (
@@ -443,8 +453,6 @@ def test_postgres_import_preserves_disabled_gil_in_child() -> None:
 
 def test_stable_hash64_bytearray_and_strided_memoryview_parity() -> None:
     """Verify stable_hash64 hashes bytearray and strided memoryview via PEP 3118 without UAF."""
-    from vertebra._vertebra import stable_hash64
-
     payload = b"vertebra-pep3118-buffer-hash"
     ba = bytearray(payload)
     mv = memoryview(payload)
@@ -458,15 +466,6 @@ def test_stable_hash64_bytearray_and_strided_memoryview_parity() -> None:
 
 def test_frozen_vertebra_py_classes_concurrent_access() -> None:
     """Verify frozen vertebra-py classes handle concurrent access and SharedQueue.close without BorrowMutError."""
-    from vertebra._vertebra import (
-        JWTGuard,
-        LogSink,
-        RateLimiter,
-        SharedCache,
-        SharedQueue,
-        StatementCache,
-    )
-
     queue_name = f"ft-queue-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     cache_name = f"ft-cache-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     queue = SharedQueue(queue_name, capacity=64, slot_bytes=128)

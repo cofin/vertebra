@@ -4,7 +4,7 @@ import asyncio
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import Enum
-from typing import Any
+from typing import Any, cast
 
 import msgspec
 import pytest
@@ -28,10 +28,13 @@ from vertebra.agent import (
     WorkflowPlanStep,
     WorkflowReservation,
 )
+from vertebra.agent.workflow import _topology
+from vertebra.agent.workflow import engine as workflow_engine_mod
+from vertebra.agent.workflow import graph as workflow_graph_mod
 from vertebra.agent.workflow_store import MemoryWorkflowCheckpointStore, StoredCheckpoint
 from vertebra.framework.realtime.live import LiveStateRoom
 from vertebra.utils.concurrency import TaskGroup
-from vertebra.utils.serializers import encode_json_bytes
+from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
 async def test_dynamic_workflow_waves_and_cycle_refusal() -> None:
@@ -128,7 +131,7 @@ def test_workflow_engine_store_ttl_default_and_explicit() -> None:
     explicit_engine = WorkflowEngine(store_ttl_seconds=120)
     assert explicit_engine.store_ttl_seconds == 120
     with pytest.raises(TypeError):
-        WorkflowEngine(watchdog_interval=10.0)  # type: ignore[call-arg]
+        cast("Any", WorkflowEngine)(watchdog_interval=10.0)
 
 
 @pytest.mark.parametrize("terminal_status", ["completed", "failed", "cancelled"])
@@ -1075,7 +1078,7 @@ async def test_sqlspec_session_store_propagates_non_integrity_errors() -> None:
         async def execute(self, sql: str, params: dict[str, Any]) -> Any:
             raise RuntimeError("transient connection failure")
 
-    store = SQLSpecSessionStore(_FailingDriver())  # type: ignore[arg-type]
+    store = SQLSpecSessionStore(cast("Any", _FailingDriver()))
     with pytest.raises(RuntimeError, match="transient connection failure"):
         await store.save("alice", "s1", [AgentMessage(role="user", content="hi")])
     assert select_calls == 1
@@ -1104,23 +1107,15 @@ def test_validate_json_schema_rejects_non_finite_floats_without_type(
 
 async def test_hundred_node_dag_zero_frame_key_json_decodes(monkeypatch: pytest.MonkeyPatch) -> None:
     """100-node DAG executes with zero frame-key JSON decodes and resumed snapshots rebuild latest_by_node."""
-    from vertebra.agent.workflow import _runner, _topology, scheduler
-    from vertebra.agent.workflow import engine as engine_mod
-    from vertebra.agent.workflow import graph as graph_mod
-    from vertebra.utils.serializers import decode_json as real_decode
-
     decode_calls = 0
 
     def counting_decode(data: Any, *args: Any, **kwargs: Any) -> Any:
         nonlocal decode_calls
         decode_calls += 1
-        return real_decode(data, *args, **kwargs)
+        return decode_json(data, *args, **kwargs)
 
-    monkeypatch.setattr(_topology, "decode_json", counting_decode)
-    monkeypatch.setattr(scheduler, "decode_json", counting_decode)
-    monkeypatch.setattr(_runner, "decode_json", counting_decode)
-    monkeypatch.setattr(engine_mod, "decode_json", counting_decode)
-    monkeypatch.setattr(graph_mod, "decode_json", counting_decode)
+    monkeypatch.setattr(workflow_engine_mod, "decode_json", counting_decode)
+    monkeypatch.setattr(workflow_graph_mod, "decode_json", counting_decode)
 
     async def inc(ctx: WorkflowContext, val: int) -> int:
         return val + 1
@@ -1149,9 +1144,7 @@ async def test_hundred_node_dag_zero_frame_key_json_decodes(monkeypatch: pytest.
 
 
 def test_build_local_context_copy_on_write_branch_isolation() -> None:
-    """Sibling local contexts share parent state until mutated and never bleed writes across branches."""
-    from vertebra.agent.workflow._topology import build_local_context
-
+    """Sibling local contexts snapshot parent containers and never bleed writes across branches."""
     parent = WorkflowContext(
         run_id="run-cow",
         workflow_name="wf-cow",
@@ -1160,9 +1153,11 @@ def test_build_local_context_copy_on_write_branch_isolation() -> None:
         completed_nodes={"start"},
         active_routes={"start": ["branch_a", "branch_b"]},
     )
-    branch_a = build_local_context(parent)
-    branch_b = build_local_context(parent)
+    branch_a = _topology.build_local_context(parent)
+    branch_b = _topology.build_local_context(parent)
 
+    assert type(branch_a.state) is dict
+    assert type(branch_a.completed_nodes) is set
     assert branch_a.get("shared") == 1
     assert branch_b.get("shared") == 1
     assert "start" in branch_a.completed_nodes
@@ -1172,13 +1167,21 @@ def test_build_local_context_copy_on_write_branch_isolation() -> None:
     branch_a.completed_nodes.add("a_done")
     branch_a.active_routes["start"].append("extra")
 
-    assert parent.state == {"shared": 1}
+    got_b = branch_b.active_routes.get("start")
+    assert got_b is not None
+    got_b.append("only_b")
+    parent.state["after"] = 99
+    parent.completed_nodes.add("parent_after")
+
+    assert branch_a.active_routes["start"] == ["branch_a", "branch_b", "extra"]
+    assert branch_b.active_routes["start"] == ["branch_a", "branch_b", "only_b"]
+    assert parent.active_routes["start"] == ["branch_a", "branch_b"]
+    assert parent.state == {"shared": 1, "after": 99}
     assert branch_b.state == {"shared": 1}
     assert "only_a" not in branch_b.state
     assert "a_done" not in parent.completed_nodes
     assert "a_done" not in branch_b.completed_nodes
-    assert parent.active_routes["start"] == ["branch_a", "branch_b"]
-    assert branch_b.active_routes["start"] == ["branch_a", "branch_b"]
+    assert "parent_after" not in branch_a.completed_nodes
 
 
 async def test_concurrent_live_room_runs_preserve_per_run_state() -> None:
@@ -1220,13 +1223,67 @@ async def test_concurrent_live_room_runs_preserve_per_run_state() -> None:
     assert state_b.node_outputs == {"step": "done:B"}
 
 
+def test_frame_store_order_popitem_ior_and_context_coercion() -> None:
+    """_FrameStore keeps insertion order, updates indexes on popitem and |=, and WorkflowContext coerces frames."""
+    store = workflow_graph_mod._FrameStore()
+    k1 = '[[],"a",1,null]'
+    k2 = '[[],"b",1,null]'
+    k3 = '[[],"a",2,null]'
+    store[k1] = {"status": "done"}
+    store |= {k2: {"status": "running"}, k3: {"status": "done"}}
+
+    assert [key for key, _parsed, _val in store.iter_path(())] == [k1, k2, k3]
+    latest_a = store.latest_for_node((), "a")
+    assert latest_a is not None
+    assert latest_a[0] == 2
+
+    popped_key, _ = store.popitem()
+    assert popped_key == k3
+    assert k3 not in store.parsed_keys
+    assert [key for key, _parsed, _val in store.iter_path(())] == [k1, k2]
+    reverted_a = store.latest_for_node((), "a")
+    assert reverted_a is not None
+    assert reverted_a[0] == 1
+
+    ctx = WorkflowContext(run_id="r-coerce", workflow_name="wf-coerce")
+    ctx.frames = {k1: {"status": "done"}}
+    assert isinstance(ctx.frames, workflow_graph_mod._FrameStore)
+    assert ctx.latest_by_node[((), "a")][1] == k1
+
+
+def test_workflow_engine_max_live_states_lru_and_cross_loop() -> None:
+    """WorkflowEngine evicts oldest live states past max_live_states and works across separate event loops."""
+    with pytest.raises(ValueError, match="max_live_states"):
+        WorkflowEngine(max_live_states=0)
+
+    room = LiveStateRoom(channel="workflow:lru", state=WorkflowLiveState())
+    engine = WorkflowEngine(live_room=room, max_live_states=2)
+
+    async def echo(_ctx: WorkflowContext, val: str) -> str:
+        return val
+
+    wf = Workflow(name="lru_wf", nodes=(FunctionNode(echo, name="echo"),))
+
+    ctx_r1 = asyncio.run(engine.run(wf, input="1", run_id="r1"))
+    asyncio.run(engine.run(wf, input="2", run_id="r2"))
+    assert engine.live_state_for("r1") is not None
+    assert engine.live_state_for("r2") is not None
+
+    asyncio.run(engine._publish_live_state(ctx_r1, revision=2))
+    asyncio.run(engine.run(wf, input="3", run_id="r3"))
+    assert engine.live_state_for("r2") is None
+    assert engine.live_state_for("r1") is not None
+    assert engine.live_state_for("r3") is not None
+
+
 async def test_cancelled_run_cas_conflict_re_raises_cancelled_error() -> None:
     """A CAS conflict while committing cancellation cleanup never masks asyncio.CancelledError."""
     started = asyncio.Event()
+    never_done = asyncio.Event()
 
     async def hang_step(ctx: WorkflowContext) -> str:
         started.set()
-        await asyncio.sleep(10)
+        await never_done.wait()
         return "never"
 
     class _ConflictOnCancelStore(MemoryWorkflowCheckpointStore):
@@ -1268,3 +1325,43 @@ async def test_cancelled_run_cas_conflict_re_raises_cancelled_error() -> None:
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+
+
+async def test_workflow_engine_adopts_room_state_and_assigns_run_id_under_lock() -> None:
+    """Adopted room.state receives run_id while _workflow_lock is held and is not re-adopted by another run."""
+    engine_ref: list[WorkflowEngine] = []
+    observed: list[tuple[str, bool]] = []
+
+    class _ObservedLiveState(WorkflowLiveState):
+        def __setattr__(self, name: str, value: Any) -> None:
+            if name == "run_id" and engine_ref:
+                observed.append((str(value), engine_ref[0]._workflow_lock.locked()))
+            super().__setattr__(name, value)
+
+    initial = _ObservedLiveState()
+    room = LiveStateRoom(channel="workflow:adopt", state=initial)
+    engine = WorkflowEngine(live_room=room, max_live_states=1)
+    engine_ref.append(engine)
+
+    ctx_r1 = WorkflowContext(run_id="r1", workflow_name="adopt_wf")
+    ctx_r2 = WorkflowContext(run_id="r2", workflow_name="adopt_wf")
+    ctx_r3 = WorkflowContext(run_id="r3", workflow_name="adopt_wf")
+
+    await engine._publish_live_state(ctx_r1, revision=1)
+    assert engine.live_state_for("r1") is initial
+    assert initial.run_id == "r1"
+    assert observed == [("r1", True)]
+
+    await engine._publish_live_state(ctx_r2, revision=1)
+    assert engine.live_state_for("r1") is None
+    assert engine.live_state_for("r2") is not initial
+
+    room.state = initial
+    await engine._publish_live_state(ctx_r3, revision=1)
+    assert engine.live_state_for("r3") is not initial
+    assert initial.run_id == "r1"
+
+    room.state = initial
+    await engine._publish_live_state(ctx_r1, revision=2)
+    assert engine.live_state_for("r1") is initial
+    assert observed == [("r1", True), ("r1", True)]

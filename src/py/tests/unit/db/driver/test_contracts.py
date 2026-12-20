@@ -63,7 +63,15 @@ from vertebra.db.dbapi import (
     InterfaceError,
     SyncDBAPIConnection,
 )
-from vertebra.db.driver import DATABRICKS_DIALECT_TAG, DB2_DIALECT_TAG, MONGODB_DIALECT_TAG, SYBASE_DIALECT_TAG
+from vertebra.db.driver import (
+    DATABRICKS_DIALECT_TAG,
+    DB2_DIALECT_TAG,
+    MONGODB_DIALECT_TAG,
+    SYBASE_DIALECT_TAG,
+    AsyncDatabaseDriver,
+    BaseDatabaseConfig,
+    SyncDatabaseDriver,
+)
 from vertebra.db.driver._common import (
     SPANGRES_DIALECT_TAG,
 )
@@ -223,6 +231,7 @@ class _ContractBigQueryClient:
         )
 
     def close(self) -> Any:
+        self._conn.close()
         if self._async_mode:
 
             async def _coro() -> None:
@@ -507,6 +516,7 @@ class _ContractSpannerClient:
         return self._wrap({"commit_timestamp_micros": 1_700_000_000_000_000, "mutation_count": count})
 
     def close(self) -> Any:
+        self._conn.close()
         return self._wrap(None)
 
     def update_ddl(self, statements: Sequence[str]) -> Any:
@@ -1608,8 +1618,6 @@ def test_bigquery_and_spanner_drivers_raise_missing_dependency_when_wheel_absent
 
 async def test_select_one_hydrates_only_first_row() -> None:
     """`select_one` and `select_one_or_none` hydrate a 1-tuple instead of all N returned rows."""
-    from vertebra.db.driver import AsyncDatabaseDriver, BaseDatabaseConfig, SyncDatabaseDriver
-
     sample_rows: list[tuple[Any, ...]] = [(1, "a"), (2, "b"), (3, "c")]
 
     class _SyncCountingDriver(SyncDatabaseDriver[BaseDatabaseConfig]):

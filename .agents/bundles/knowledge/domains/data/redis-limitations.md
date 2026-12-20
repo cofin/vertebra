@@ -9,6 +9,9 @@ generated:
   at: "2026-11-16T01:40:00Z"
 verified:
   - by: agent:executor
+    at: "2026-12-20T20:55:00Z"
+    commit: "712f80c60"
+  - by: agent:executor
     at: "2026-12-19T18:45:00Z"
     commit: "48cc1425"
   - by: agent:executor
@@ -65,6 +68,7 @@ sources:
 - **Pub/Sub Channel Isolation**: [`SyncRedisListener`](../../../../../src/rs/vertebra-redis/src/pubsub.rs)[^redis-pubsub-rs] and `AsyncRedisListener` maintain a separate persistent stream connection dedicated to SUBSCRIBE, PSUBSCRIBE, and SSUBSCRIBE frames; applications should not share notification listeners with high-frequency request/response pools.
 - **Cluster Shard Redirection & Replica Routing**: [`RespEngine`](../../../../../src/rs/vertebra-resp/src/client.rs)[^redis-client-core-rs] automatically follows `MOVED` and `ASK` redirects up to the configured retry budget and updates the slot map surfaced through `slot_map()`; permanent node re-sharding requires updating the cluster slot map via topology refresh. `RedisConfig` keeps `read_from_replicas=False` and `enable_capa_redirect=False` by default and forwards explicit opt-in values into [`SyncRedisClient`](../../../../../src/rs/vertebra-redis/src/py_client.rs)[^redis-py-client-rs] / `AsyncRedisClient` via `RedisBuildOptions` without altering Valkey defaults.
 - **Script Caching Discipline**: Lua scripts execute via `EVALSHA` and fall back to `EVAL` upon encountering `NOSCRIPT`; ephemeral servers or flushed script caches incur a one-round-trip script upload penalty.
+- **`NOLOOP` and L1 tracking scope**: Both RESP3 and RESP2 `REDIRECT` handshakes enable `NOLOOP` on `CLIENT TRACKING ON` [^redis-client-core-rs]. When a caller shares one Redis driver with a cache store and writes directly through the driver, the server suppresses self-invalidation pushes on that connection. Writes from other connections still push, and driver-level writes silently evict the driver's own L1 cache. Running `SELECT` on a pooled connection silently flushes L1 once because `TrackingCache` is not scoped by database index. `RespEngine::evalsha_with_optional_fallback` also calls `evict_local_all()` after every execution (except `NOSCRIPT` without a fallback script), even on runtime errors, because Lua scripts do not roll back writes and can mutate undeclared keys under `NOLOOP`.
 
 [^redis-config-py]: `src/py/vertebra/db/adapters/redis/config.py::RedisConfig` — Redis URL validation, memory rejection, Azure Entra scope, and cluster/sentinel topologies.
 [^redis-sync-py]: `src/py/vertebra/db/adapters/redis/driver.py::SyncRedisDriver` — Sync/async Redis driver layout, `slot_map`, and Sentinel rediscovery.

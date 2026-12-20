@@ -1,6 +1,7 @@
 """Base Embedder interface, default Google Vertex factory, VectorCache integration, and GenAI telemetry."""
 
 import asyncio
+import sys
 import threading
 from collections.abc import Awaitable, Mapping, Sequence
 from typing import Any, Literal, cast
@@ -104,19 +105,6 @@ class Embedder:
         """Return the most recent OpenTelemetry `GenAiUsage` snapshot."""
         return self._last_usage
 
-    async def _embed_cached_single(self, text: str, *, task: str, title: str | None = None) -> VectorView:
-        """Look up or compute a single vector and populate `VectorCache` on miss."""
-        lookup_key = f"{title}|{text}" if title else text
-        if self._cache is not None:
-            cached = self._cache.lookup(self._model, task, lookup_key)
-            if cached is not None:
-                self._record_usage((), cached_texts=(text,))
-                return cached
-        vec = await self._embed_single_impl(text, task=task, title=title)
-        if self._cache is not None and vec.dimensions == self._cache.dimensions:
-            self._cache.insert(self._model, task, lookup_key, vec)
-        return vec
-
     async def embed_query(self, text: str) -> VectorView:
         """Embed a singular search query and return a zero-copy PEP 3118 `VectorView`."""
         return await self._embed_cached_single(text, task="query")
@@ -132,22 +120,6 @@ class Embedder:
     def embed_document_sync(self, text: str, *, title: str | None = None) -> VectorView:
         """Synchronously embed a singular document."""
         return self._run_sync(self.embed_document(text, title=title))
-
-    @staticmethod
-    def _assemble_vector_batch(vectors: Sequence[VectorView]) -> VectorBatchView:
-        """Assemble `VectorView` rows into a contiguous `VectorBatchView` without float boxing."""
-        count = len(vectors)
-        dims = vectors[0].dimensions
-        row_bytes = dims * 4
-        if all(vec.dtype == "float32" and vec.dimensions == dims and vec.nbytes == row_bytes for vec in vectors):
-            buf = bytearray(count * row_bytes)
-            for idx, vec in enumerate(vectors):
-                start = idx * row_bytes
-                with memoryview(vec) as mv, mv.cast("B") as byte_mv:
-                    buf[start : start + row_bytes] = byte_mv
-            with memoryview(buf) as buf_mv, buf_mv.cast("f") as f32_mv:
-                return VectorBatchView.from_flat_f32(f32_mv, count, dims, normalize=False)
-        return VectorBatchView.from_f32_rows([vec.to_list() for vec in vectors], normalize=False)
 
     async def embed_many(
         self,
@@ -235,6 +207,37 @@ class Embedder:
         """Execute off-GIL SIMD top-k similarity search over a `VectorBatchView`."""
         query_vec = self.embed_query_sync(query) if isinstance(query, str) else query
         return candidates.top_k(query_vec, k=top_k, metric=metric)
+
+    async def _embed_cached_single(self, text: str, *, task: str, title: str | None = None) -> VectorView:
+        """Look up or compute a single vector and populate `VectorCache` on miss."""
+        lookup_key = f"{title}|{text}" if title else text
+        if self._cache is not None:
+            cached = self._cache.lookup(self._model, task, lookup_key)
+            if cached is not None:
+                self._record_usage((), cached_texts=(text,))
+                return cached
+        vec = await self._embed_single_impl(text, task=task, title=title)
+        if self._cache is not None and vec.dimensions == self._cache.dimensions:
+            self._cache.insert(self._model, task, lookup_key, vec)
+        return vec
+
+    @staticmethod
+    def _assemble_vector_batch(vectors: Sequence[VectorView]) -> VectorBatchView:
+        """Assemble `VectorView` rows into a contiguous `VectorBatchView` without float boxing."""
+        count = len(vectors)
+        dims = vectors[0].dimensions
+        row_bytes = dims * 4
+        if all(vec.dtype == "float32" and vec.dimensions == dims and vec.nbytes == row_bytes for vec in vectors):
+            buf = bytearray(count * row_bytes)
+            for idx, vec in enumerate(vectors):
+                start = idx * row_bytes
+                with memoryview(vec) as mv, mv.cast("B") as byte_mv:
+                    buf[start : start + row_bytes] = byte_mv
+            if sys.byteorder == "little":
+                return VectorBatchView.from_f32_bytes(buf, count, dims, normalize=False)
+            with memoryview(buf) as buf_mv, buf_mv.cast("f") as f32_mv:
+                return VectorBatchView.from_flat_f32(f32_mv, count, dims, normalize=False)
+        return VectorBatchView.from_f32_rows([vec.to_list() for vec in vectors], normalize=False)
 
     async def _embed_single_impl(
         self,

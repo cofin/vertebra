@@ -524,7 +524,7 @@ async def test_lazy_sse_enforces_stream_cap_cancels_on_caller_cancel_and_preserv
     async def hang_tool() -> str:
         started.set()
         try:
-            await asyncio.sleep(10)
+            await asyncio.Event().wait()
         except asyncio.CancelledError:
             cancelled.set()
             raise

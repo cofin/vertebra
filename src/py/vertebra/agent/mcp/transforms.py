@@ -694,11 +694,17 @@ def _make_transformed_tool_callable(
     """Build an async wrapper enforcing hidden args, injecting defaults, preserving DI, and transforming results."""
     frozen_defaults = dict(default_args)
     di_params = tuple(
-        param.replace(kind=inspect.Parameter.KEYWORD_ONLY)
+        param.replace(
+            kind=inspect.Parameter.KEYWORD_ONLY,
+            annotation=orig_tool.resolved_hints.get(param_name, param.annotation),
+        )
         for param_name, param in orig_tool.signature.parameters.items()
         if param_name in orig_tool._injected_params and param_name != "context"
     )
     di_param_names = frozenset(param.name for param in di_params)
+    var_kw_name = "kwargs"
+    while var_kw_name in di_param_names:
+        var_kw_name = f"_{var_kw_name}"
 
     async def _call_inner(context: Any, kwargs: dict[str, Any]) -> Any:
         resolved_deps: dict[str, Any] = {}
@@ -741,11 +747,12 @@ def _make_transformed_tool_callable(
             annotation=ctx_annotation,
         ),
         *di_params,
-        inspect.Parameter("kwargs", inspect.Parameter.VAR_KEYWORD, annotation=Any),
+        inspect.Parameter(var_kw_name, inspect.Parameter.VAR_KEYWORD, annotation=Any),
     ]
-    annotations: dict[str, Any] = {"context": ctx_annotation, "kwargs": Any, "return": Any}
+    annotations: dict[str, Any] = {"context": ctx_annotation, var_kw_name: Any, "return": Any}
     for param in di_params:
-        annotations[param.name] = orig_tool.resolved_hints.get(param.name, param.annotation)
+        if param.annotation is not inspect.Parameter.empty:
+            annotations[param.name] = param.annotation
     _wrapper.__name__ = tool_name
     _wrapper.__annotations__ = annotations
     wrapper_obj: Any = _wrapper

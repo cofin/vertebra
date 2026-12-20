@@ -145,7 +145,6 @@ class _OracleConfigMixin(_AdapterLifecycleMixin):
         self._user_connection_hook = user_hook
         if user_hook is not None:
             self.driver_features["on_connection_create"] = user_hook
-            self._init_cached_feature_flags()
 
     def build_connection_config(
         self,

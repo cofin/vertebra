@@ -116,6 +116,7 @@ class CoreBase:
     _extensions: dict[str, dict[str, Any]]
     _parameter_headers: "dict[str, tuple[ToolSpec, MCPParameterHeaders]]"
     _listen_registrations: "dict[str, ListenRegistration]"
+    _listen_registrations_lock: "threading.Lock"
     _event_subscriptions: "dict[str, EventPushRegistration]"
     _event_stream_index: "dict[str, str]"
     _event_subscriptions_lock: "threading.Lock"
@@ -187,6 +188,8 @@ class CoreBase:
         ) -> "TaskRecord": ...
 
         def cancel_task_execution(self, task_id: str, reason: str | None = None) -> None: ...
+
+        def notify_task_updated(self, task: "TaskRecord") -> int: ...
 
         @staticmethod
         def _jsonrpc_http_error(

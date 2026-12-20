@@ -7,7 +7,6 @@ use arrow_array::{
     ArrayRef, BinaryArray, BooleanArray, Date32Array, Float64Array, Int64Array, RecordBatch,
     StringArray, TimestampMicrosecondArray,
 };
-use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use chrono::Datelike;
 use tiberius::ColumnType;
@@ -231,23 +230,6 @@ pub fn rows_to_record_batch(
 
     RecordBatch::try_new(schema, columns_out)
         .map_err(|e| MssqlError::data(format!("failed to construct Arrow RecordBatch: {e}")))
-}
-
-/// Serialize a [`RecordBatch`] into an Arrow IPC stream byte vector.
-pub fn encode_batch_to_ipc_stream(batch: &RecordBatch) -> Result<Vec<u8>, MssqlError> {
-    let mut buf = Vec::with_capacity(4096);
-    {
-        let mut writer = StreamWriter::try_new(&mut buf, batch.schema_ref()).map_err(|e| {
-            MssqlError::data(format!("failed to initialize Arrow StreamWriter: {e}"))
-        })?;
-        writer
-            .write(batch)
-            .map_err(|e| MssqlError::data(format!("failed to write Arrow RecordBatch: {e}")))?;
-        writer
-            .finish()
-            .map_err(|e| MssqlError::data(format!("failed to finalize Arrow StreamWriter: {e}")))?;
-    }
-    Ok(buf)
 }
 
 fn write_batch_to_shm(batch: &RecordBatch) -> Result<ShmArrowBatchPart, MssqlError> {

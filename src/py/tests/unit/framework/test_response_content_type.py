@@ -322,10 +322,7 @@ def test_worker_async_dispatch_returns_route_content_type(
     assert req_id == 12
     assert status_code == 200
     assert driven_req is request
-    if via_worker:
-        assert coro.__qualname__.endswith("._tracked")
-    else:
-        assert coro.__qualname__ == handler.__qualname__
+    assert coro.__qualname__ == handler.__qualname__
     assert asyncio.run(coro) == value
     assert raw_header == _encode_content_type_header(expected_type)
     assert content_type == compiled[hid].content_type

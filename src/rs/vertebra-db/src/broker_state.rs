@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use vertebra_core::shm::ShmRegion;
@@ -41,6 +41,12 @@ fn next_broker_shm_name(prefix: &str) -> String {
 
 fn lock_mutex<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn release_owned_shm_batch(regions: Vec<(String, Arc<ShmRegion>)>) {
+    for (name, region) in regions {
+        let _ = release_owned_shm_arrow_region(&name, &region);
+    }
 }
 
 /// Request metadata forwarded to [`BrokerDialect`] execution and cancellation hooks.
@@ -221,8 +227,20 @@ pub trait BrokerDialect: Send + Sync + 'static {
         false
     }
 
+    /// Optional per-pool cap on retained `VTBARROW` shared-memory segments.
+    ///
+    /// When exceeded, the oldest segment for that pool and any matching Arrow cursor are evicted
+    /// and released.
+    fn max_active_shm_per_pool(&self) -> Option<usize> {
+        None
+    }
+
     /// Open a bounded native pool for `dsn` and `max_size`.
     fn open_pool(&self, dsn: &str, max_size: u32) -> Result<Arc<Self::Pool>, String>;
+
+    /// Begin closing `pool` before pinned cancel tokens are triggered and pinned slot locks are
+    /// acquired (for example, closing acquisition permits and cancelling unpinned queries).
+    fn begin_close_pool(&self, _pool: &Arc<Self::Pool>) {}
 
     /// Drain or close a pool when removed from the broker registry.
     fn close_pool(&self, _pool: Arc<Self::Pool>) {}
@@ -310,7 +328,13 @@ pub trait BrokerDialect: Send + Sync + 'static {
     }
 
     /// Trigger cancellation on a previously captured pinned cancel token.
-    fn trigger_cancel(&self, _token: &Self::CancelToken) {}
+    fn trigger_cancel(&self, _token: &Self::CancelToken) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// Clear any armed cancellation state on an evicted pinned connection before issuing a cleanup
+    /// `Rollback`.
+    fn clear_cancel(&self, _conn: &mut Self::Conn) {}
 
     /// Trigger unpinned or request-scoped cancellation (e.g. `lease_generation == 0` pool cancel
     /// or per-request cancel registry).
@@ -337,6 +361,7 @@ pub trait BrokerDialect: Send + Sync + 'static {
 }
 
 type PinnedConnSlot<C> = Arc<Mutex<Option<(u64, C)>>>;
+type ObservedPinnedSlot<C> = (u64, PinnedConnSlot<C>);
 type PinnedSlotMap<C, K> = HashMap<(u64, u32), PinnedSlotState<C, K>>;
 type ArrowCursorKey = (u64, u32, u64, u64);
 
@@ -344,7 +369,7 @@ struct PinnedSlotState<C, K> {
     high_water_gen: u64,
     begin_seq: u64,
     entry: Option<PinnedConnSlot<C>>,
-    cancel_token: Option<(u64, K)>,
+    cancel_token: Option<(u64, u64, Arc<K>)>,
 }
 
 impl<C, K> Default for PinnedSlotState<C, K> {
@@ -382,15 +407,116 @@ enum TxControlLookup<C> {
     Active(Option<PinnedConnSlot<C>>),
 }
 
+#[derive(Default)]
+struct ActiveShmTable {
+    entries: HashMap<String, (u64, Arc<ShmRegion>)>,
+    order: HashMap<u64, VecDeque<String>>,
+}
+
+impl ActiveShmTable {
+    fn insert(
+        &mut self,
+        pool_id: u64,
+        name: String,
+        region: Arc<ShmRegion>,
+        limit: Option<usize>,
+    ) -> Vec<(String, Arc<ShmRegion>)> {
+        let mut evicted = Vec::new();
+        if let Some((prev_pool, prev_region)) = self
+            .entries
+            .insert(name.clone(), (pool_id, Arc::clone(&region)))
+        {
+            if let Some(queue) = self.order.get_mut(&prev_pool) {
+                queue.retain(|existing| existing != &name);
+                if queue.is_empty() {
+                    self.order.remove(&prev_pool);
+                }
+            }
+            if !Arc::ptr_eq(&prev_region, &region) {
+                evicted.push((name.clone(), prev_region));
+            }
+        }
+        if let Some(max_entries) = limit {
+            let queue = self.order.entry(pool_id).or_default();
+            queue.push_back(name);
+            while queue.len() > max_entries {
+                let Some(oldest) = queue.pop_front() else {
+                    break;
+                };
+                if let Some((_, old_region)) = self.entries.remove(&oldest) {
+                    evicted.push((oldest, old_region));
+                }
+            }
+            if queue.is_empty() {
+                self.order.remove(&pool_id);
+            }
+        }
+        evicted
+    }
+
+    fn remove(&mut self, name: &str) -> Option<(u64, Arc<ShmRegion>)> {
+        let removed = self.entries.remove(name)?;
+        if let Some(queue) = self.order.get_mut(&removed.0) {
+            queue.retain(|existing| existing != name);
+            if queue.is_empty() {
+                self.order.remove(&removed.0);
+            }
+        }
+        Some(removed)
+    }
+
+    fn remove_if_same(
+        &mut self,
+        name: &str,
+        region: &Arc<ShmRegion>,
+    ) -> Option<(u64, Arc<ShmRegion>)> {
+        if !self
+            .entries
+            .get(name)
+            .is_some_and(|(_, existing)| Arc::ptr_eq(existing, region))
+        {
+            return None;
+        }
+        self.remove(name)
+    }
+
+    fn drain_pool(&mut self, pool_id: u64) -> Vec<(String, Arc<ShmRegion>)> {
+        self.order.remove(&pool_id);
+        let names: Vec<String> = self
+            .entries
+            .iter()
+            .filter_map(|(name, (pid, _))| (*pid == pool_id).then_some(name.clone()))
+            .collect();
+        names
+            .into_iter()
+            .filter_map(|name| self.entries.remove(&name).map(|(_, region)| (name, region)))
+            .collect()
+    }
+
+    fn drain_all(&mut self) -> Vec<(String, Arc<ShmRegion>)> {
+        self.order.clear();
+        self.entries
+            .drain()
+            .map(|(name, (_, region))| (name, region))
+            .collect()
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// Shared broker state machine parameterized by [`BrokerDialect`].
 pub struct GenericBrokerEngine<D: BrokerDialect> {
     dialect: D,
     next_pool_id: AtomicU64,
     pools: RwLock<HashMap<u64, Arc<D::Pool>>>,
     pinned: Mutex<PinnedSlotMap<D::Conn, D::CancelToken>>,
+    // Lock order when nested: `arrow_cursors` -> `row_cursors` -> `active_shm`.
     arrow_cursors: Mutex<HashMap<ArrowCursorKey, ArrowPageCursor>>,
     row_cursors: Mutex<HashMap<ArrowCursorKey, PagedRowCursor>>,
-    active_shm: Mutex<HashMap<String, (u64, Arc<ShmRegion>)>>,
+    row_cursor_count: AtomicUsize,
+    active_shm: Mutex<ActiveShmTable>,
 }
 
 impl<D: BrokerDialect> GenericBrokerEngine<D> {
@@ -404,7 +530,8 @@ impl<D: BrokerDialect> GenericBrokerEngine<D> {
             pinned: Mutex::new(HashMap::new()),
             arrow_cursors: Mutex::new(HashMap::new()),
             row_cursors: Mutex::new(HashMap::new()),
-            active_shm: Mutex::new(HashMap::new()),
+            row_cursor_count: AtomicUsize::new(0),
+            active_shm: Mutex::new(ActiveShmTable::default()),
         }
     }
 
@@ -424,12 +551,90 @@ impl<D: BrokerDialect> GenericBrokerEngine<D> {
             .is_empty()
     }
 
-    /// Retain `region` in the active SHM map until explicit release or backend/pool close.
-    pub fn retain_shm(&self, pool_id: u64, shm_name: &str, region: Arc<ShmRegion>) -> String {
-        let norm = normalize_shm_name(shm_name);
-        ACTIVE_ARROW_SHM_REGIONS.insert(norm.clone(), Arc::clone(&region));
-        lock_mutex(&self.active_shm).insert(norm.clone(), (pool_id, region));
-        norm
+    fn remove_row_cursor(&self, key: &ArrowCursorKey) {
+        if self.row_cursor_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut row_cursors = lock_mutex(&self.row_cursors);
+        if row_cursors.remove(key).is_some() {
+            self.row_cursor_count
+                .store(row_cursors.len(), Ordering::Release);
+        }
+    }
+
+    fn record_active_shm_locked(
+        &self,
+        cursors: &mut HashMap<ArrowCursorKey, ArrowPageCursor>,
+        pool_id: u64,
+        prev_shm: Option<String>,
+        norm_name: &str,
+        region: &Arc<ShmRegion>,
+        limit: Option<usize>,
+    ) -> Vec<(String, Arc<ShmRegion>)> {
+        let mut active_shm = lock_mutex(&self.active_shm);
+        let mut to_release = Vec::new();
+        if let Some(old_name) = prev_shm
+            && old_name != norm_name
+            && let Some((_, old_region)) = active_shm.remove(&old_name)
+        {
+            to_release.push((old_name, old_region));
+        }
+        let evicted = active_shm.insert(pool_id, norm_name.to_string(), Arc::clone(region), limit);
+        if !evicted.is_empty() {
+            // Check `entries` so same-name replacement keeps the new cursor while `Some(0)` prunes it.
+            cursors.retain(|_, cursor| {
+                !evicted.iter().any(|(name, _)| {
+                    cursor.current_shm == *name && !active_shm.entries.contains_key(name)
+                })
+            });
+            to_release.extend(evicted);
+        }
+        to_release
+    }
+
+    fn install_arrow_cursor(
+        &self,
+        pool_id: u64,
+        key: ArrowCursorKey,
+        cursor: ArrowPageCursor,
+        norm_name: &str,
+        region: &Arc<ShmRegion>,
+    ) {
+        let limit = self.dialect.max_active_shm_per_pool();
+        let to_release = {
+            let mut cursors = lock_mutex(&self.arrow_cursors);
+            let prev_shm = cursors.insert(key, cursor).map(|old| old.current_shm);
+            self.record_active_shm_locked(&mut cursors, pool_id, prev_shm, norm_name, region, limit)
+        };
+        release_owned_shm_batch(to_release);
+    }
+
+    fn rollback_published_arrow_if_closed(
+        &self,
+        pool_id: u64,
+        key: ArrowCursorKey,
+        norm_name: &str,
+        region: &Arc<ShmRegion>,
+    ) -> Result<(), String> {
+        if self.get_pool(pool_id).is_some() {
+            return Ok(());
+        }
+        {
+            let mut cursors = lock_mutex(&self.arrow_cursors);
+            let mut active_shm = lock_mutex(&self.active_shm);
+            if cursors
+                .get(&key)
+                .is_some_and(|cursor| cursor.current_shm == norm_name)
+            {
+                cursors.remove(&key);
+            }
+            let _ = active_shm.remove_if_same(norm_name, region);
+        }
+        let _ = release_owned_shm_arrow_region(norm_name, region);
+        Err(format!(
+            "unknown {} broker pool id {pool_id}",
+            self.dialect.dialect_name()
+        ))
     }
 
     /// Release and unlink a retained `VTBARROW` shared-memory segment by name.
@@ -453,7 +658,13 @@ impl<D: BrokerDialect> GenericBrokerEngine<D> {
     /// Return the number of active paged cursors currently retained by the broker.
     #[must_use]
     pub fn active_cursor_count(&self) -> usize {
-        lock_mutex(&self.row_cursors).len() + lock_mutex(&self.arrow_cursors).len()
+        let arrow_len = lock_mutex(&self.arrow_cursors).len();
+        let row_len = if self.row_cursor_count.load(Ordering::Acquire) == 0 {
+            0
+        } else {
+            lock_mutex(&self.row_cursors).len()
+        };
+        arrow_len + row_len
     }
 
     /// Close all pools, roll back and reset pinned transactions, and release all retained SHM.
@@ -462,30 +673,41 @@ impl<D: BrokerDialect> GenericBrokerEngine<D> {
             let mut guard = self.pools.write().unwrap_or_else(PoisonError::into_inner);
             std::mem::take(&mut *guard)
         };
-        let pinned_entries: Vec<(u64, PinnedConnSlot<D::Conn>)> = {
+        let (pinned_entries, cancel_tokens) = {
             let mut guard = lock_mutex(&self.pinned);
-            guard
-                .drain()
-                .filter_map(|((pool_id, _), state)| state.entry.map(|entry| (pool_id, entry)))
-                .collect()
+            let mut entries = Vec::new();
+            let mut tokens = Vec::new();
+            for ((pool_id, _), state) in guard.drain() {
+                if let Some((_, _, tok)) = state.cancel_token {
+                    tokens.push(tok);
+                }
+                if let Some(entry) = state.entry {
+                    entries.push((pool_id, entry));
+                }
+            }
+            (entries, tokens)
         };
+        for pool in pools.values() {
+            self.dialect.begin_close_pool(pool);
+        }
+        for tok in cancel_tokens {
+            let _ = self.dialect.trigger_cancel(&tok);
+        }
         for (pool_id, slot) in pinned_entries {
             if let Some(pool) = pools.get(&pool_id) {
                 self.cleanup_evicted_slot(pool_id, pool, slot);
             }
         }
         let shms: Vec<(String, Arc<ShmRegion>)> = {
-            lock_mutex(&self.arrow_cursors).clear();
-            lock_mutex(&self.row_cursors).clear();
-            let mut active = lock_mutex(&self.active_shm);
-            active
-                .drain()
-                .map(|(name, (_, region))| (name, region))
-                .collect()
+            let mut arrow_cursors = lock_mutex(&self.arrow_cursors);
+            let mut row_cursors = lock_mutex(&self.row_cursors);
+            let mut active_shm = lock_mutex(&self.active_shm);
+            arrow_cursors.clear();
+            row_cursors.clear();
+            self.row_cursor_count.store(0, Ordering::Release);
+            active_shm.drain_all()
         };
-        for (name, region) in shms {
-            let _ = release_owned_shm_arrow_region(&name, &region);
-        }
+        release_owned_shm_batch(shms);
         for (_, pool) in pools {
             self.dialect.close_pool(pool);
         }
@@ -552,11 +774,19 @@ impl<D: BrokerDialect> GenericBrokerEngine<D> {
         for shm in shms_to_release {
             self.release_shm_name(&shm);
         }
-        lock_mutex(&self.row_cursors).retain(|&(pid, slot, generation, _), _| {
-            !(pid == pool_id
-                && slot == lease_slot
-                && min_generation.is_none_or(|min_gen| generation > 0 && generation < min_gen))
-        });
+        if self.row_cursor_count.load(Ordering::Acquire) > 0 {
+            let mut row_cursors = lock_mutex(&self.row_cursors);
+            let before = row_cursors.len();
+            row_cursors.retain(|&(pid, slot, generation, _), _| {
+                !(pid == pool_id
+                    && slot == lease_slot
+                    && min_generation.is_none_or(|min_gen| generation > 0 && generation < min_gen))
+            });
+            if row_cursors.len() != before {
+                self.row_cursor_count
+                    .store(row_cursors.len(), Ordering::Release);
+            }
+        }
     }
 
     fn cancel_cursors(
@@ -566,81 +796,83 @@ impl<D: BrokerDialect> GenericBrokerEngine<D> {
         lease_generation: u64,
         request_id: u64,
     ) {
+        let key = (pool_id, lease_slot, lease_generation, request_id);
+        let matches_scope = |pid: u64, slot: u32, generation: u64| {
+            pid == pool_id
+                && slot == lease_slot
+                && if lease_generation > 0 {
+                    generation > 0 && generation <= lease_generation
+                } else {
+                    generation == 0
+                }
+        };
         let shms_to_release: Vec<String> = {
-            let mut cursors = lock_mutex(&self.arrow_cursors);
-            if let Some(cursor) =
-                cursors.remove(&(pool_id, lease_slot, lease_generation, request_id))
-            {
-                vec![cursor.current_shm]
-            } else {
-                let keys: Vec<ArrowCursorKey> = cursors
+            let mut arrow_cursors = lock_mutex(&self.arrow_cursors);
+            let exact_arrow = arrow_cursors.remove(&key);
+            let mut row_cursors = (self.row_cursor_count.load(Ordering::Acquire) > 0)
+                .then(|| lock_mutex(&self.row_cursors));
+            let exact_row = row_cursors.as_mut().and_then(|map| {
+                let removed = map.remove(&key);
+                if removed.is_some() {
+                    self.row_cursor_count.store(map.len(), Ordering::Release);
+                }
+                removed
+            });
+            if exact_arrow.is_some() || exact_row.is_some() {
+                exact_arrow.into_iter().map(|c| c.current_shm).collect()
+            } else if request_id == 0 {
+                let keys: Vec<ArrowCursorKey> = arrow_cursors
                     .keys()
                     .copied()
-                    .filter(|&(pid, slot, generation, _)| {
-                        pid == pool_id
-                            && slot == lease_slot
-                            && if lease_generation > 0 {
-                                generation > 0 && generation <= lease_generation
-                            } else {
-                                generation == 0
-                            }
-                    })
+                    .filter(|&(pid, slot, generation, _)| matches_scope(pid, slot, generation))
                     .collect();
+                if let Some(map) = row_cursors.as_mut() {
+                    let before = map.len();
+                    map.retain(|&(pid, slot, generation, _), _| {
+                        !matches_scope(pid, slot, generation)
+                    });
+                    if map.len() != before {
+                        self.row_cursor_count.store(map.len(), Ordering::Release);
+                    }
+                }
                 keys.into_iter()
-                    .filter_map(|key| cursors.remove(&key).map(|c| c.current_shm))
+                    .filter_map(|k| arrow_cursors.remove(&k).map(|c| c.current_shm))
                     .collect()
+            } else {
+                Vec::new()
             }
         };
         for shm in shms_to_release {
             self.release_shm_name(&shm);
         }
-        let mut row_cursors = lock_mutex(&self.row_cursors);
-        if row_cursors
-            .remove(&(pool_id, lease_slot, lease_generation, request_id))
-            .is_none()
-        {
-            row_cursors.retain(|&(pid, slot, generation, _), _| {
-                !(pid == pool_id
-                    && slot == lease_slot
-                    && if lease_generation > 0 {
-                        generation > 0 && generation <= lease_generation
-                    } else {
-                        generation == 0
-                    })
-            });
-        }
     }
 
     fn retire_pool_resources(&self, pool_id: u64) {
-        let shms_from_cursors: Vec<String> = {
+        let shms_to_release: Vec<(String, Arc<ShmRegion>)> = {
             let mut cursors = lock_mutex(&self.arrow_cursors);
+            let mut active_shm = lock_mutex(&self.active_shm);
             let keys: Vec<ArrowCursorKey> = cursors
                 .keys()
                 .copied()
                 .filter(|&(pid, _, _, _)| pid == pool_id)
                 .collect();
-            keys.into_iter()
-                .filter_map(|key| cursors.remove(&key).map(|c| c.current_shm))
-                .collect()
+            let mut removed = Vec::new();
+            for key in keys {
+                if let Some(cursor) = cursors.remove(&key)
+                    && let Some((_, region)) = active_shm.remove(&cursor.current_shm)
+                {
+                    removed.push((cursor.current_shm, region));
+                }
+            }
+            removed.extend(active_shm.drain_pool(pool_id));
+            removed
         };
-        for shm in shms_from_cursors {
-            self.release_shm_name(&shm);
-        }
-        lock_mutex(&self.row_cursors).retain(|&(pid, _, _, _), _| pid != pool_id);
-
-        let remaining_shms: Vec<(String, Arc<ShmRegion>)> = {
-            let mut active = lock_mutex(&self.active_shm);
-            let names: Vec<String> = active
-                .iter()
-                .filter_map(|(name, (pid, _))| (*pid == pool_id).then_some(name.clone()))
-                .collect();
-            names
-                .into_iter()
-                .filter_map(|name| active.remove(&name).map(|(_, region)| (name, region)))
-                .collect()
-        };
-        for (name, region) in remaining_shms {
-            let _ = release_owned_shm_arrow_region(&name, &region);
+        release_owned_shm_batch(shms_to_release);
+        {
+            let mut row_cursors = lock_mutex(&self.row_cursors);
+            row_cursors.retain(|&(pid, _, _, _), _| pid != pool_id);
+            self.row_cursor_count
+                .store(row_cursors.len(), Ordering::Release);
         }
     }
 
@@ -655,6 +887,7 @@ impl<D: BrokerDialect> GenericBrokerEngine<D> {
             guard.take().map(|(_, conn)| conn)
         };
         if let Some(mut conn) = conn {
+            self.dialect.clear_cancel(&mut conn);
             let ctx = BrokerRequestContext {
                 pool_id,
                 lease_slot: 0,
@@ -665,11 +898,10 @@ impl<D: BrokerDialect> GenericBrokerEngine<D> {
             let res = self
                 .dialect
                 .execute_pinned(pool, &mut conn, BrokerPinnedOp::Rollback, ctx);
-            match &res {
-                Err(err) if self.dialect.is_connection_broken(&conn, err) => {
-                    self.dialect.discard_connection(pool, conn);
-                }
-                _ => self.dialect.reset_connection(pool, conn),
+            if res.is_err() {
+                self.dialect.discard_connection(pool, conn);
+            } else {
+                self.dialect.reset_connection(pool, conn);
             }
         }
     }
@@ -698,23 +930,35 @@ impl<D: BrokerDialect> GenericBrokerEngine<D> {
         lease_slot: u32,
         new_gen: u64,
         target: &PinnedConnSlot<D::Conn>,
-    ) {
+    ) -> bool {
+        let mut reloop = false;
         {
             let mut guard = lock_mutex(&self.pinned);
             if let Some(state) = guard.get_mut(&(pool_id, lease_slot)) {
-                state.high_water_gen = state.high_water_gen.max(new_gen);
-                state.begin_seq = state.begin_seq.wrapping_add(1);
-                if state
+                let prev_hw = state.high_water_gen;
+                let is_same = state
                     .entry
                     .as_ref()
-                    .is_some_and(|existing| Arc::ptr_eq(existing, target))
-                {
+                    .is_some_and(|existing| Arc::ptr_eq(existing, target));
+                if is_same {
+                    state.high_water_gen = prev_hw.max(new_gen);
+                    state.begin_seq = state.begin_seq.wrapping_add(1);
                     state.entry = None;
                     state.cancel_token = None;
+                } else if state.entry.is_none() {
+                    if new_gen > prev_hw {
+                        state.high_water_gen = new_gen;
+                        state.begin_seq = state.begin_seq.wrapping_add(1);
+                    }
+                } else if new_gen > prev_hw {
+                    reloop = true;
                 }
             }
         }
-        self.retire_cursors_for_slot(pool_id, lease_slot, Some(new_gen));
+        if !reloop {
+            self.retire_cursors_for_slot(pool_id, lease_slot, Some(new_gen));
+        }
+        reloop
     }
 
     fn publish_arrow_result(
@@ -723,6 +967,13 @@ impl<D: BrokerDialect> GenericBrokerEngine<D> {
         req: &DbRpcDecodedRequest,
         mut arrow: BrokerArrowResult,
     ) -> Result<Vec<u8>, String> {
+        let key = (
+            pool_id,
+            req.lease_slot,
+            req.lease_generation,
+            req.request_id,
+        );
+        self.remove_row_cursor(&key);
         let first_page = arrow.pages.pop_front().unwrap_or(BrokerArrowPage {
             ipc_bytes: Vec::new(),
             row_count: 0,
@@ -730,26 +981,20 @@ impl<D: BrokerDialect> GenericBrokerEngine<D> {
         let shm_name = next_broker_shm_name(self.dialect.dialect_name());
         let (norm_name, _byte_len, region) =
             write_shm_arrow_region(&shm_name, &first_page.ipc_bytes)?;
-        lock_mutex(&self.active_shm).insert(norm_name.clone(), (pool_id, region));
 
         let has_more = !arrow.pages.is_empty();
-        let key = (
+        self.install_arrow_cursor(
             pool_id,
-            req.lease_slot,
-            req.lease_generation,
-            req.request_id,
-        );
-        let prev = lock_mutex(&self.arrow_cursors).insert(
             key,
             ArrowPageCursor {
                 current_shm: norm_name.clone(),
                 columns: arrow.columns.clone(),
                 remaining: arrow.pages,
             },
+            &norm_name,
+            &region,
         );
-        if let Some(old) = prev {
-            self.release_shm_name(&old.current_shm);
-        }
+        self.rollback_published_arrow_if_closed(pool_id, key, &norm_name, &region)?;
 
         let resp = DbRpcEncodedResponse::ok_arrow_shm(
             req.request_id,
@@ -769,28 +1014,31 @@ impl<D: BrokerDialect> GenericBrokerEngine<D> {
         columns: Vec<String>,
         shm_name: String,
         region: Arc<ShmRegion>,
-    ) -> Vec<u8> {
-        let norm_name = self.retain_shm(pool_id, &shm_name, region);
+    ) -> Result<Vec<u8>, String> {
+        let norm_name = normalize_shm_name(&shm_name);
         let key = (
             pool_id,
             req.lease_slot,
             req.lease_generation,
             req.request_id,
         );
-        let prev = lock_mutex(&self.arrow_cursors).insert(
+        self.remove_row_cursor(&key);
+        ACTIVE_ARROW_SHM_REGIONS.insert(norm_name.clone(), Arc::clone(&region));
+        self.install_arrow_cursor(
+            pool_id,
             key,
             ArrowPageCursor {
                 current_shm: norm_name.clone(),
                 columns: columns.clone(),
                 remaining: VecDeque::new(),
             },
+            &norm_name,
+            &region,
         );
-        if let Some(old) = prev {
-            self.release_shm_name(&old.current_shm);
-        }
+        self.rollback_published_arrow_if_closed(pool_id, key, &norm_name, &region)?;
         let resp = DbRpcEncodedResponse::ok_arrow_shm(req.request_id, rowcount, columns, norm_name)
             .with_has_more(false);
-        encode_dbrpc_response_frame(&resp)
+        Ok(encode_dbrpc_response_frame(&resp))
     }
 
     fn encode_outcome(
@@ -799,13 +1047,22 @@ impl<D: BrokerDialect> GenericBrokerEngine<D> {
         req: &DbRpcDecodedRequest,
         outcome: BrokerExecOutcome,
     ) -> Result<Vec<u8>, String> {
+        let key = (
+            pool_id,
+            req.lease_slot,
+            req.lease_generation,
+            req.request_id,
+        );
         match outcome {
             BrokerExecOutcome::Count {
                 rowcount,
                 lastrowid,
-            } => Ok(encode_dbrpc_response_frame(
-                &DbRpcEncodedResponse::ok_count(req.request_id, rowcount, lastrowid),
-            )),
+            } => {
+                self.remove_row_cursor(&key);
+                Ok(encode_dbrpc_response_frame(
+                    &DbRpcEncodedResponse::ok_count(req.request_id, rowcount, lastrowid),
+                ))
+            }
             BrokerExecOutcome::Rows {
                 rowcount,
                 columns,
@@ -814,6 +1071,7 @@ impl<D: BrokerDialect> GenericBrokerEngine<D> {
                 if req.chunk_rows > 0 {
                     let chunk_size = usize::try_from(req.chunk_rows).unwrap_or(usize::MAX).max(1);
                     if rows.len() <= chunk_size {
+                        self.remove_row_cursor(&key);
                         let page_len = i64::try_from(rows.len()).unwrap_or(i64::MAX);
                         return Ok(encode_dbrpc_response_frame(
                             &DbRpcEncodedResponse::ok_rows(req.request_id, page_len, columns, rows)
@@ -822,25 +1080,32 @@ impl<D: BrokerDialect> GenericBrokerEngine<D> {
                     }
                     let rest = rows.split_off(chunk_size);
                     let page_len = i64::try_from(rows.len()).unwrap_or(i64::MAX);
-                    let key = (
-                        pool_id,
-                        req.lease_slot,
-                        req.lease_generation,
-                        req.request_id,
-                    );
-                    lock_mutex(&self.row_cursors).insert(
-                        key,
-                        PagedRowCursor {
-                            columns: columns.clone(),
-                            remaining: VecDeque::from(rest),
-                            chunk_rows: chunk_size,
-                        },
-                    );
+                    {
+                        let mut row_cursors = lock_mutex(&self.row_cursors);
+                        row_cursors.insert(
+                            key,
+                            PagedRowCursor {
+                                columns: columns.clone(),
+                                remaining: VecDeque::from(rest),
+                                chunk_rows: chunk_size,
+                            },
+                        );
+                        self.row_cursor_count
+                            .store(row_cursors.len(), Ordering::Release);
+                    }
+                    if self.get_pool(pool_id).is_none() {
+                        self.remove_row_cursor(&key);
+                        return Err(format!(
+                            "unknown {} broker pool id {pool_id}",
+                            self.dialect.dialect_name()
+                        ));
+                    }
                     return Ok(encode_dbrpc_response_frame(
                         &DbRpcEncodedResponse::ok_rows(req.request_id, page_len, columns, rows)
                             .with_has_more(true),
                     ));
                 }
+                self.remove_row_cursor(&key);
                 Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::ok_rows(
                     req.request_id,
                     rowcount,
@@ -855,10 +1120,9 @@ impl<D: BrokerDialect> GenericBrokerEngine<D> {
                 shm_name,
                 region,
             } => {
+                self.remove_row_cursor(&key);
                 crate::arrow_shm::require_named_arrow_region(&region)?;
-                Ok(self.publish_prewritten_arrow_shm(
-                    pool_id, req, rowcount, columns, shm_name, region,
-                ))
+                self.publish_prewritten_arrow_shm(pool_id, req, rowcount, columns, shm_name, region)
             }
         }
     }
@@ -868,7 +1132,7 @@ impl<D: BrokerDialect> GenericBrokerEngine<D> {
         pool_id: u64,
         lease_slot: u32,
         lease_generation: u64,
-    ) -> Result<Option<PinnedConnSlot<D::Conn>>, u64> {
+    ) -> Result<Option<ObservedPinnedSlot<D::Conn>>, u64> {
         if lease_generation == 0 {
             return Ok(None);
         }
@@ -882,7 +1146,7 @@ impl<D: BrokerDialect> GenericBrokerEngine<D> {
             return Err(state.high_water_gen);
         }
         if let Some(slot) = state.entry.as_ref() {
-            return Ok(Some(Arc::clone(slot)));
+            return Ok(Some((state.high_water_gen, Arc::clone(slot))));
         }
         if lease_generation > state.high_water_gen {
             state.high_water_gen = lease_generation;
@@ -1012,24 +1276,41 @@ impl<D: BrokerDialect> BrokerPoolBackend for GenericBrokerEngine<D> {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&pool_id);
-        let evicted_slots: Vec<PinnedConnSlot<D::Conn>> = {
+        let (evicted_slots, cancel_tokens) = {
             let mut guard = lock_mutex(&self.pinned);
             let keys: Vec<(u64, u32)> = guard
                 .keys()
                 .copied()
                 .filter(|&(pid, _)| pid == pool_id)
                 .collect();
-            keys.into_iter()
-                .filter_map(|key| guard.remove(&key).and_then(|state| state.entry))
-                .collect()
+            let mut slots = Vec::new();
+            let mut tokens = Vec::new();
+            for key in keys {
+                if let Some(state) = guard.remove(&key) {
+                    if let Some((_, _, tok)) = state.cancel_token {
+                        tokens.push(tok);
+                    }
+                    if let Some(entry) = state.entry {
+                        slots.push(entry);
+                    }
+                }
+            }
+            (slots, tokens)
         };
         if let Some(pool) = removed_pool {
+            self.dialect.begin_close_pool(&pool);
+            for tok in cancel_tokens {
+                let _ = self.dialect.trigger_cancel(&tok);
+            }
             for slot in evicted_slots {
                 self.cleanup_evicted_slot(pool_id, &pool, slot);
             }
             self.retire_pool_resources(pool_id);
             self.dialect.close_pool(pool);
         } else {
+            for tok in cancel_tokens {
+                let _ = self.dialect.trigger_cancel(&tok);
+            }
             self.retire_pool_resources(pool_id);
         }
     }
@@ -1067,7 +1348,7 @@ impl<D: BrokerDialect> PoolRequestHandler<'_, D> {
             TxControlLookup::Missing { allow: false } => {
                 return Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
                     req.request_id,
-                    "ProgrammingError",
+                    "InterfaceError",
                     format!("cannot {op_name}: no transaction is in progress"),
                 )));
             }
@@ -1091,7 +1372,7 @@ impl<D: BrokerDialect> PoolRequestHandler<'_, D> {
                 }
                 return Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
                     req.request_id,
-                    "ProgrammingError",
+                    "InterfaceError",
                     format!("cannot {op_name}: no transaction is in progress for lease generation"),
                 )));
             }
@@ -1104,7 +1385,7 @@ impl<D: BrokerDialect> PoolRequestHandler<'_, D> {
                 }
                 return Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
                     req.request_id,
-                    "ProgrammingError",
+                    "InterfaceError",
                     format!("cannot {op_name}: no transaction is in progress"),
                 )));
             }
@@ -1119,7 +1400,7 @@ impl<D: BrokerDialect> PoolRequestHandler<'_, D> {
             }
             return Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
                 req.request_id,
-                "ProgrammingError",
+                "InterfaceError",
                 format!("cannot {op_name}: no transaction is in progress"),
             )));
         };
@@ -1143,11 +1424,10 @@ impl<D: BrokerDialect> PoolRequestHandler<'_, D> {
                 .engine
                 .dialect
                 .execute_pinned(&self.pool, &mut conn, op, ctx);
-            match &res {
-                Err(err) if self.engine.dialect.is_connection_broken(&conn, err) => {
-                    self.engine.dialect.discard_connection(&self.pool, conn);
-                }
-                _ => self.engine.dialect.reset_connection(&self.pool, conn),
+            if res.is_err() {
+                self.engine.dialect.discard_connection(&self.pool, conn);
+            } else {
+                self.engine.dialect.reset_connection(&self.pool, conn);
             }
             match res {
                 Ok(outcome) => self.engine.encode_outcome(self.pool_id, req, outcome),
@@ -1157,7 +1437,7 @@ impl<D: BrokerDialect> PoolRequestHandler<'_, D> {
             let Some((_, ref mut conn)) = *conn_guard else {
                 return Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
                     req.request_id,
-                    "ProgrammingError",
+                    "InterfaceError",
                     format!("cannot {op_name}: no transaction is in progress"),
                 )));
             };
@@ -1203,23 +1483,25 @@ impl<D: BrokerDialect> PoolRequestHandler<'_, D> {
             )));
         };
         let ctx = BrokerRequestContext::from_request(self.pool_id, req);
-        let pinned_slot = match self.engine.inspect_pinned_for_execute(
-            self.pool_id,
-            req.lease_slot,
-            req.lease_generation,
-        ) {
-            Ok(slot) => slot,
-            Err(expected) => {
-                return Ok(encode_stale_generation_err(
-                    req.request_id,
-                    req.lease_slot,
-                    expected,
-                    req.lease_generation,
-                ));
-            }
-        };
-
-        if let Some(slot) = pinned_slot {
+        loop {
+            let pinned_slot = match self.engine.inspect_pinned_for_execute(
+                self.pool_id,
+                req.lease_slot,
+                req.lease_generation,
+            ) {
+                Ok(slot) => slot,
+                Err(expected) => {
+                    return Ok(encode_stale_generation_err(
+                        req.request_id,
+                        req.lease_slot,
+                        expected,
+                        req.lease_generation,
+                    ));
+                }
+            };
+            let Some((observed_gen, slot)) = pinned_slot else {
+                break;
+            };
             let stale_to_evict: Option<D::Conn> = {
                 let mut conn_guard = lock_mutex(&slot);
                 if let Some((pinned_gen, ref mut conn)) = *conn_guard {
@@ -1307,6 +1589,11 @@ impl<D: BrokerDialect> PoolRequestHandler<'_, D> {
                     }
                 } else {
                     drop(conn_guard);
+                    if req.lease_generation > observed_gen {
+                        self.engine
+                            .clear_pinned_if_same(self.pool_id, req.lease_slot, &slot);
+                        continue;
+                    }
                     if let Err(expected) = self.engine.check_not_stale_generation(
                         self.pool_id,
                         req.lease_slot,
@@ -1326,26 +1613,31 @@ impl<D: BrokerDialect> PoolRequestHandler<'_, D> {
                     )));
                 }
             };
+            let mut reloop = false;
             if let Some(mut stale) = stale_to_evict {
-                self.engine.clear_stale_after_eviction(
+                reloop = self.engine.clear_stale_after_eviction(
                     self.pool_id,
                     req.lease_slot,
                     req.lease_generation,
                     &slot,
                 );
+                self.engine.dialect.clear_cancel(&mut stale);
                 let rb_res = self.engine.dialect.execute_pinned(
                     &self.pool,
                     &mut stale,
                     BrokerPinnedOp::Rollback,
                     ctx,
                 );
-                match &rb_res {
-                    Err(err) if self.engine.dialect.is_connection_broken(&stale, err) => {
-                        self.engine.dialect.discard_connection(&self.pool, stale);
-                    }
-                    _ => self.engine.dialect.reset_connection(&self.pool, stale),
+                if rb_res.is_err() {
+                    self.engine.dialect.discard_connection(&self.pool, stale);
+                } else {
+                    self.engine.dialect.reset_connection(&self.pool, stale);
                 }
             }
+            if reloop {
+                continue;
+            }
+            break;
         }
 
         if !is_execute_many && req.chunk_rows > 0 {
@@ -1449,11 +1741,7 @@ impl<D: BrokerDialect> BrokerDbrpcHandler for PoolRequestHandler<'_, D> {
         ) {
             Ok(outcome) => outcome,
             Err(err) => {
-                if self.engine.dialect.is_connection_broken(&conn, &err) {
-                    self.engine.dialect.discard_connection(&self.pool, conn);
-                } else {
-                    self.engine.dialect.reset_connection(&self.pool, conn);
-                }
+                self.engine.dialect.discard_connection(&self.pool, conn);
                 return Ok(self.engine.encode_dialect_err(req.request_id, &err));
             }
         };
@@ -1467,7 +1755,8 @@ impl<D: BrokerDialect> BrokerDbrpcHandler for PoolRequestHandler<'_, D> {
                 if state.high_water_gen > req.lease_generation || state.begin_seq != begin_seq {
                     (false, Some(state.high_water_gen), None)
                 } else {
-                    state.cancel_token = cancel_token.map(|tok| (req.lease_generation, tok));
+                    state.cancel_token =
+                        cancel_token.map(|tok| (req.lease_generation, begin_seq, Arc::new(tok)));
                     let prev = state.entry.replace(Arc::clone(&new_slot));
                     (true, None, prev)
                 }
@@ -1595,7 +1884,7 @@ impl<D: BrokerDialect> BrokerDbrpcHandler for PoolRequestHandler<'_, D> {
             req.lease_generation,
             req.request_id,
         );
-        {
+        if self.engine.row_cursor_count.load(Ordering::Acquire) > 0 {
             let mut row_cursors = lock_mutex(&self.engine.row_cursors);
             if let Some(cursor) = row_cursors.get_mut(&key) {
                 let take_n = if req.chunk_rows > 0 {
@@ -1609,10 +1898,14 @@ impl<D: BrokerDialect> BrokerDbrpcHandler for PoolRequestHandler<'_, D> {
                 let cols = if has_more {
                     cursor.columns.clone()
                 } else {
-                    row_cursors
+                    let cols = row_cursors
                         .remove(&key)
                         .map(|c| c.columns)
-                        .unwrap_or_default()
+                        .unwrap_or_default();
+                    self.engine
+                        .row_cursor_count
+                        .store(row_cursors.len(), Ordering::Release);
+                    cols
                 };
                 let page_len = i64::try_from(page.len()).unwrap_or(i64::MAX);
                 return Ok(encode_dbrpc_response_frame(
@@ -1657,22 +1950,31 @@ impl<D: BrokerDialect> BrokerDbrpcHandler for PoolRequestHandler<'_, D> {
                     )));
                 }
             };
-        lock_mutex(&self.engine.active_shm).insert(norm_name.clone(), (self.pool_id, region));
-
-        let prev_shm = {
+        let limit = self.engine.dialect.max_active_shm_per_pool();
+        let to_release = {
             let mut cursors = lock_mutex(&self.engine.arrow_cursors);
             let Some(cursor) = cursors.get_mut(&key) else {
                 drop(cursors);
-                self.engine.release_shm_name(&norm_name);
+                let _ = release_owned_shm_arrow_region(&norm_name, &region);
                 return Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
                     req.request_id,
                     "DataError",
                     "Arrow cursor was closed or retired during FETCH_CHUNK",
                 )));
             };
-            std::mem::replace(&mut cursor.current_shm, norm_name.clone())
+            let prev_shm = std::mem::replace(&mut cursor.current_shm, norm_name.clone());
+            self.engine.record_active_shm_locked(
+                &mut cursors,
+                self.pool_id,
+                Some(prev_shm),
+                &norm_name,
+                &region,
+                limit,
+            )
         };
-        self.engine.release_shm_name(&prev_shm);
+        release_owned_shm_batch(to_release);
+        self.engine
+            .rollback_published_arrow_if_closed(self.pool_id, key, &norm_name, &region)?;
 
         let resp = DbRpcEncodedResponse::ok_arrow_shm(
             req.request_id,
@@ -1701,34 +2003,31 @@ impl<D: BrokerDialect> BrokerDbrpcHandler for PoolRequestHandler<'_, D> {
                     req.lease_generation,
                 ));
             }
-            let taken = {
-                let mut guard = lock_mutex(&self.engine.pinned);
+            // Run request-scoped cancellation first so dialects like DuckDB record their
+            // cancellation flag before the pinned interrupt signal fires.
+            let req_res = self.engine.dialect.cancel_request(&self.pool, ctx);
+            let token = {
+                let guard = lock_mutex(&self.engine.pinned);
                 guard
-                    .get_mut(&(self.pool_id, req.lease_slot))
+                    .get(&(self.pool_id, req.lease_slot))
                     .and_then(|state| {
-                        let matches = state
+                        if state.entry.is_none() || state.high_water_gen != req.lease_generation {
+                            return None;
+                        }
+                        state
                             .cancel_token
                             .as_ref()
-                            .is_some_and(|(slot_gen, _)| *slot_gen == req.lease_generation);
-                        if matches {
-                            state.cancel_token.take()
-                        } else {
-                            None
-                        }
+                            .and_then(|(slot_gen, token_seq, tok)| {
+                                (*slot_gen == req.lease_generation && *token_seq == state.begin_seq)
+                                    .then(|| Arc::clone(tok))
+                            })
                     })
             };
-            if let Some((slot_gen, tok)) = taken {
-                self.engine.dialect.trigger_cancel(&tok);
-                let mut guard = lock_mutex(&self.engine.pinned);
-                if let Some(state) = guard.get_mut(&(self.pool_id, req.lease_slot))
-                    && state.cancel_token.is_none()
-                    && state.entry.is_some()
-                    && state.high_water_gen == slot_gen
-                {
-                    state.cancel_token = Some((slot_gen, tok));
-                }
-            }
-            self.engine.dialect.cancel_request(&self.pool, ctx)
+            let tok_res = match token {
+                Some(tok) => self.engine.dialect.trigger_cancel(&tok),
+                None => Ok(()),
+            };
+            tok_res.and(req_res)
         };
         self.engine.cancel_cursors(
             self.pool_id,
@@ -1751,7 +2050,7 @@ impl<D: BrokerDialect> BrokerDbrpcHandler for PoolRequestHandler<'_, D> {
             req.lease_generation,
             req.request_id,
         );
-        lock_mutex(&self.engine.row_cursors).remove(&key);
+        self.engine.remove_row_cursor(&key);
         let removed = lock_mutex(&self.engine.arrow_cursors).remove(&key);
         if let Some(cursor) = removed {
             self.engine.release_shm_name(&cursor.current_shm);
@@ -1759,5 +2058,399 @@ impl<D: BrokerDialect> BrokerDbrpcHandler for PoolRequestHandler<'_, D> {
         Ok(encode_dbrpc_response_frame(
             &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    use vertebra_core::dbrpc::{DBRPC_VERSION, DbRpcHeader, DbRpcOp};
+
+    use super::*;
+
+    fn encode_req(
+        op: DbRpcOp,
+        request_id: u8,
+        slot: u8,
+        generation: u8,
+        sql: Option<&str>,
+    ) -> Vec<u8> {
+        let mut frame = DbRpcHeader::new(
+            op,
+            u64::from(request_id),
+            u32::from(slot),
+            u64::from(generation),
+        )
+        .encode()
+        .to_vec();
+        frame.push(0x9a);
+        frame.push(DBRPC_VERSION as u8);
+        frame.push(op as u8);
+        frame.push(request_id);
+        frame.push(slot);
+        frame.push(generation);
+        match sql {
+            Some(s) => {
+                assert!(s.len() <= 31);
+                frame.push(0xa0 | (s.len() as u8));
+                frame.extend_from_slice(s.as_bytes());
+            }
+            None => frame.push(0xc0),
+        }
+        frame.push(0xc0);
+        frame.push(0xc0);
+        frame.push(0);
+        frame.push(0xc0);
+        frame
+    }
+
+    struct UnitDialect {
+        shm_limit: Option<usize>,
+        next_conn: AtomicU64,
+        rolled_back: Mutex<Vec<u64>>,
+        cancelled: Mutex<Vec<u64>>,
+    }
+
+    impl UnitDialect {
+        fn new(shm_limit: Option<usize>) -> Self {
+            Self {
+                shm_limit,
+                next_conn: AtomicU64::new(1),
+                rolled_back: Mutex::new(Vec::new()),
+                cancelled: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl BrokerDialect for UnitDialect {
+        type Pool = ();
+        type Conn = u64;
+        type CancelToken = u64;
+        type Error = String;
+
+        fn dialect_tag(&self) -> u16 {
+            202
+        }
+
+        fn dialect_name(&self) -> &'static str {
+            "unitbrk"
+        }
+
+        fn placeholder_style(&self) -> PlaceholderStyle {
+            PlaceholderStyle::QuestionMark
+        }
+
+        fn max_active_shm_per_pool(&self) -> Option<usize> {
+            self.shm_limit
+        }
+
+        fn open_pool(&self, _dsn: &str, _max_size: u32) -> Result<Arc<Self::Pool>, String> {
+            Ok(Arc::new(()))
+        }
+
+        fn acquire_native(
+            &self,
+            _pool: &Arc<Self::Pool>,
+            _ctx: BrokerRequestContext,
+        ) -> Result<Self::Conn, Self::Error> {
+            Ok(self.next_conn.fetch_add(1, Ordering::Relaxed))
+        }
+
+        fn execute_pinned(
+            &self,
+            _pool: &Arc<Self::Pool>,
+            conn: &mut Self::Conn,
+            op: BrokerPinnedOp<'_>,
+            _ctx: BrokerRequestContext,
+        ) -> Result<BrokerExecOutcome, Self::Error> {
+            match op {
+                BrokerPinnedOp::Rollback => {
+                    lock_mutex(&self.rolled_back).push(*conn);
+                    Ok(BrokerExecOutcome::Count {
+                        rowcount: 0,
+                        lastrowid: None,
+                    })
+                }
+                BrokerPinnedOp::Execute { sql: "ARROW", .. } => {
+                    let mut pages = VecDeque::new();
+                    pages.push_back(BrokerArrowPage {
+                        ipc_bytes: b"p1".to_vec(),
+                        row_count: 1,
+                    });
+                    Ok(BrokerExecOutcome::Arrow(BrokerArrowResult {
+                        columns: vec!["x".to_string()],
+                        pages,
+                    }))
+                }
+                _ => Ok(BrokerExecOutcome::Count {
+                    rowcount: 0,
+                    lastrowid: None,
+                }),
+            }
+        }
+
+        fn reset_connection(&self, _pool: &Arc<Self::Pool>, _conn: Self::Conn) {}
+
+        fn cancel_handle(&self, conn: &Self::Conn) -> Option<Self::CancelToken> {
+            Some(*conn)
+        }
+
+        fn trigger_cancel(&self, token: &Self::CancelToken) -> Result<(), Self::Error> {
+            lock_mutex(&self.cancelled).push(*token);
+            Ok(())
+        }
+
+        fn classify_error(&self, _err: &Self::Error) -> (&'static str, Option<String>) {
+            ("OperationalError", None)
+        }
+
+        fn select_arrow_ipc(
+            &self,
+            _pool: &Arc<Self::Pool>,
+            _conn: Option<&mut Self::Conn>,
+            req: &DbRpcDecodedRequest,
+        ) -> Result<Option<BrokerArrowResult>, Self::Error> {
+            if req.sql.as_deref() == Some("DIRECT_ARROW") {
+                let mut pages = VecDeque::new();
+                pages.push_back(BrokerArrowPage {
+                    ipc_bytes: b"direct".to_vec(),
+                    row_count: 1,
+                });
+                return Ok(Some(BrokerArrowResult {
+                    columns: vec!["x".to_string()],
+                    pages,
+                }));
+            }
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn clear_stale_after_eviction_preserves_concurrent_begin_and_reloops_on_newer_gen() {
+        let engine = GenericBrokerEngine::new(UnitDialect::new(None));
+        let pool_id = engine.open_pool("unit://", 2).unwrap();
+
+        let old_slot: PinnedConnSlot<u64> = Arc::new(Mutex::new(None));
+        let live_slot: PinnedConnSlot<u64> = Arc::new(Mutex::new(Some((2, 20))));
+        lock_mutex(&engine.pinned).insert(
+            (pool_id, 0),
+            PinnedSlotState {
+                high_water_gen: 2,
+                begin_seq: 7,
+                entry: Some(Arc::clone(&live_slot)),
+                cancel_token: Some((2, 7, Arc::new(20))),
+            },
+        );
+
+        // Concurrent eviction at <= prev_hw must not bump begin_seq or disable Cancel.
+        assert!(!engine.clear_stale_after_eviction(pool_id, 0, 2, &old_slot));
+        assert!(!engine.clear_stale_after_eviction(pool_id, 0, 1, &old_slot));
+        {
+            let guard = lock_mutex(&engine.pinned);
+            let state = guard.get(&(pool_id, 0)).unwrap();
+            assert_eq!((state.high_water_gen, state.begin_seq), (2, 7));
+            assert!(Arc::ptr_eq(state.entry.as_ref().unwrap(), &live_slot));
+        }
+
+        // Concurrent eviction at > prev_hw with a different live entry requests re-loop
+        // without advancing high_water_gen past the live entry's pinned_gen.
+        assert!(engine.clear_stale_after_eviction(pool_id, 0, 3, &old_slot));
+        {
+            let guard = lock_mutex(&engine.pinned);
+            let state = guard.get(&(pool_id, 0)).unwrap();
+            assert_eq!((state.high_water_gen, state.begin_seq), (2, 7));
+        }
+        let cancel_resp = engine
+            .execute(pool_id, &encode_req(DbRpcOp::Cancel, 1, 0, 2, None))
+            .unwrap();
+        assert_eq!(cancel_resp[2], 0);
+        assert_eq!(*lock_mutex(&engine.dialect().cancelled), vec![20]);
+
+        // Matching target clears entry, advances high_water_gen, and bumps begin_seq.
+        assert!(!engine.clear_stale_after_eviction(pool_id, 0, 3, &live_slot));
+        {
+            let guard = lock_mutex(&engine.pinned);
+            let state = guard.get(&(pool_id, 0)).unwrap();
+            assert_eq!((state.high_water_gen, state.begin_seq), (3, 8));
+            assert!(state.entry.is_none());
+            assert!(state.cancel_token.is_none());
+        }
+
+        // Empty entry only bumps begin_seq when new_gen > prev_hw.
+        assert!(!engine.clear_stale_after_eviction(pool_id, 0, 3, &old_slot));
+        assert_eq!(
+            lock_mutex(&engine.pinned)
+                .get(&(pool_id, 0))
+                .map(|s| (s.high_water_gen, s.begin_seq)),
+            Some((3, 8))
+        );
+        assert!(!engine.clear_stale_after_eviction(pool_id, 0, 4, &old_slot));
+        assert_eq!(
+            lock_mutex(&engine.pinned)
+                .get(&(pool_id, 0))
+                .map(|s| (s.high_water_gen, s.begin_seq)),
+            Some((4, 9))
+        );
+
+        // End-to-end re-loop: slot_g1 is evicted while slot_g2 (gen 2) replaces it before
+        // clear_stale_after_eviction runs for gen 3; both connections must be rolled back.
+        let slot_g1: PinnedConnSlot<u64> = Arc::new(Mutex::new(Some((1, 101))));
+        let slot_g2: PinnedConnSlot<u64> = Arc::new(Mutex::new(Some((2, 102))));
+        lock_mutex(&engine.pinned).insert(
+            (pool_id, 1),
+            PinnedSlotState {
+                high_water_gen: 1,
+                begin_seq: 1,
+                entry: Some(Arc::clone(&slot_g1)),
+                cancel_token: Some((1, 1, Arc::new(101))),
+            },
+        );
+        let held = lock_mutex(&slot_g1);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                engine
+                    .execute(
+                        pool_id,
+                        &encode_req(DbRpcOp::Execute, 9, 1, 3, Some("NOOP")),
+                    )
+                    .unwrap()
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Arc::strong_count(&slot_g1) < 3 {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for execute to observe slot_g1"
+                );
+                std::thread::yield_now();
+            }
+            lock_mutex(&engine.pinned).insert(
+                (pool_id, 1),
+                PinnedSlotState {
+                    high_water_gen: 2,
+                    begin_seq: 2,
+                    entry: Some(Arc::clone(&slot_g2)),
+                    cancel_token: Some((2, 2, Arc::new(102))),
+                },
+            );
+            drop(held);
+            let resp = worker.join().unwrap();
+            assert_eq!(resp[2], 0);
+        });
+        assert_eq!(*lock_mutex(&engine.dialect().rolled_back), vec![101, 102]);
+        let guard = lock_mutex(&engine.pinned);
+        let state = guard.get(&(pool_id, 1)).unwrap();
+        assert_eq!(state.high_water_gen, 3);
+        assert!(state.entry.is_none());
+    }
+
+    #[test]
+    fn zero_shm_limit_prunes_cursor_and_releases_region_and_tracks_row_cursor_count() {
+        let engine = GenericBrokerEngine::new(UnitDialect::new(Some(0)));
+        let pool_id = engine.open_pool("unit://zero", 1).unwrap();
+
+        let req = DbRpcDecodedRequest {
+            version: DBRPC_VERSION,
+            op: DbRpcOp::Execute,
+            request_id: 7,
+            lease_slot: 0,
+            lease_generation: 0,
+            sql: Some("DIRECT_ARROW".to_string()),
+            params: Vec::new(),
+            named_params: None,
+            savepoint: None,
+            chunk_rows: 1,
+        };
+        {
+            let mut row_cursors = lock_mutex(&engine.row_cursors);
+            row_cursors.insert(
+                (pool_id, 0, 0, 7),
+                PagedRowCursor {
+                    columns: vec!["x".to_string()],
+                    remaining: VecDeque::from(vec![vec![DbRpcScalar::Int(1)]]),
+                    chunk_rows: 1,
+                },
+            );
+            engine
+                .row_cursor_count
+                .store(row_cursors.len(), Ordering::Release);
+        }
+        assert_eq!(engine.row_cursor_count.load(Ordering::Acquire), 1);
+
+        let handler = PoolRequestHandler {
+            engine: &engine,
+            pool_id,
+            pool: engine.get_pool(pool_id).unwrap(),
+        };
+        let resp = handler.handle_execute(&req).unwrap();
+        assert_eq!(resp[2], 0);
+        assert_eq!(engine.row_cursor_count.load(Ordering::Acquire), 0);
+        assert_eq!(engine.active_shm_count(), 0);
+        assert_eq!(engine.active_cursor_count(), 0);
+
+        let raw_name = next_broker_shm_name("unitzero");
+        let (norm_name, _, region) = write_shm_arrow_region(&raw_name, b"pre").unwrap();
+        let _ = ACTIVE_ARROW_SHM_REGIONS.remove(&norm_name);
+        engine
+            .publish_prewritten_arrow_shm(pool_id, &req, 1, vec!["x".to_string()], raw_name, region)
+            .unwrap();
+        assert_eq!(engine.active_shm_count(), 0);
+        assert_eq!(engine.active_cursor_count(), 0);
+        assert!(!ACTIVE_ARROW_SHM_REGIONS.contains_key(&norm_name));
+    }
+
+    #[test]
+    fn concurrent_arrow_publish_and_cancel_leaves_no_orphaned_shm() {
+        let engine = GenericBrokerEngine::new(UnitDialect::new(None));
+        let pool_id = engine.open_pool("unit://race", 4).unwrap();
+        let stop = AtomicBool::new(false);
+        let mut published_names = Vec::with_capacity(64);
+        std::thread::scope(|scope| {
+            let canceller = scope.spawn(|| {
+                while !stop.load(Ordering::Acquire) {
+                    let _ = engine.execute(pool_id, &encode_req(DbRpcOp::Cancel, 1, 0, 0, None));
+                }
+            });
+            for _ in 0..64 {
+                let raw_name = next_broker_shm_name("unitrace");
+                let (norm_name, _, region) = write_shm_arrow_region(&raw_name, b"race").unwrap();
+                let _ = ACTIVE_ARROW_SHM_REGIONS.remove(&norm_name);
+                let req = DbRpcDecodedRequest {
+                    version: DBRPC_VERSION,
+                    op: DbRpcOp::Execute,
+                    request_id: 1,
+                    lease_slot: 0,
+                    lease_generation: 0,
+                    sql: None,
+                    params: Vec::new(),
+                    named_params: None,
+                    savepoint: None,
+                    chunk_rows: 0,
+                };
+                engine
+                    .publish_prewritten_arrow_shm(
+                        pool_id,
+                        &req,
+                        1,
+                        vec!["x".to_string()],
+                        raw_name,
+                        region,
+                    )
+                    .unwrap();
+                let _ = engine.execute(pool_id, &encode_req(DbRpcOp::Close, 1, 0, 0, None));
+                published_names.push(norm_name);
+            }
+            stop.store(true, Ordering::Release);
+            canceller.join().unwrap();
+        });
+        for norm_name in published_names {
+            assert!(
+                !ACTIVE_ARROW_SHM_REGIONS.contains_key(&norm_name),
+                "region {norm_name} leaked after close/cancel"
+            );
+        }
+        assert_eq!(engine.active_cursor_count(), 0);
+        assert_eq!(engine.active_shm_count(), 0);
     }
 }

@@ -1,6 +1,7 @@
 """Verify continuation validation, isolation, and atomic one-time redemption."""
 
 import logging
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,7 @@ from vertebra.agent.mcp.mrtr import (
     CONFIRMED_ACTION_CONTEXT_KEY,
     AsyncMCPContinuationStore,
     CacheMRTRStore,
+    MCPContinuationRecord,
     MCPInputRequest,
     MCPInputRequired,
     MCPStepContinuation,
@@ -547,8 +549,6 @@ async def test_mcp_config_continuation_signing_key_validation_and_warning_fallba
 
 async def test_mrtr_cache_store_offloads_remote_sync_and_aconsume_preserves_grant_on_invalid_retry() -> None:
     """CacheMRTRStore offloads remote SyncCacheStore calls and aconsume validates before burning grants."""
-    import threading
-
     loop_thread_id = threading.get_ident()
     seen_threads: list[int] = []
 
@@ -644,3 +644,66 @@ async def test_mrtr_cache_store_offloads_remote_sync_and_aconsume_preserves_gran
             caller,
             _CAPABILITIES,
         )
+
+
+async def test_mrtr_clones_input_required_and_cache_peek_honors_consumed_marker() -> None:
+    """MRTRManager isolates stored MCPInputRequired from caller mutation and CacheMRTRStore.peek checks :consumed."""
+    manager = MRTRManager(signing_key=b"m" * 32)
+    caller = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t1"))
+    enum_values = ["EU", "US"]
+    state_payload: dict[str, Any] = {"nested": {"step": 1}}
+    required = MCPInputRequired(
+        input_requests={
+            "region": MCPInputRequest(
+                method="elicitation/create",
+                params={
+                    "message": "Pick region",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {"region": {"type": "string", "enum": enum_values}},
+                        "required": ["region"],
+                    },
+                },
+            )
+        },
+        state=state_payload,
+    )
+    issued = manager.issue(_METHOD, _PARAMS, caller, _CAPABILITIES, required)
+    enum_values.append("APAC")
+    state_payload["nested"]["step"] = 999
+
+    with pytest.raises(JSONRPCException, match="invalid elicitation response"):
+        manager.consume(
+            _METHOD,
+            {
+                **_PARAMS,
+                "requestState": issued["requestState"],
+                "inputResponses": {"region": {"action": "accept", "content": {"region": "APAC"}}},
+            },
+            caller,
+            _CAPABILITIES,
+        )
+
+    continuation = manager.consume(
+        _METHOD,
+        {
+            **_PARAMS,
+            "requestState": issued["requestState"],
+            "inputResponses": {"region": {"action": "accept", "content": {"region": "EU"}}},
+        },
+        caller,
+        _CAPABILITIES,
+    )
+    assert isinstance(continuation, MCPStepContinuation)
+    assert continuation.state == {"nested": {"step": 1}}
+
+    backing = AsyncCacheStore("memory://", key_prefix="mrtr-peek:")
+    try:
+        store = CacheMRTRStore(backing, key_prefix="mrtr-peek:", clock=lambda: 100.0)
+        record = MCPContinuationRecord(digest=b"d" * 32, expires_at=200.0, input_required=required)
+        assert await store.issue("grant-1", record, ttl_seconds=60.0) is True
+        assert await store.peek("grant-1") is not None
+        await backing.set(f"{store._relative_prefix}grant-1:consumed", b"1", ttl=60.0)
+        assert await store.peek("grant-1") is None
+    finally:
+        await backing.aclose()

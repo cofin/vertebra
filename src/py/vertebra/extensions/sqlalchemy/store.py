@@ -40,7 +40,6 @@ class SQLAlchemyStore:
         "_stmt_delete_all",
         "_stmt_delete_expired",
         "_stmt_exists",
-        "_stmt_expires_in",
         "_stmt_fallback_insert",
         "_stmt_fallback_update",
         "_stmt_get",
@@ -109,7 +108,6 @@ class SQLAlchemyStore:
         self._stmt_delete: Any = sa.delete(table).where(table.c.key == bp_key)
         self._stmt_delete_all: Any = sa.delete(table)
         self._stmt_exists: Any = sa.select(table.c.expires_at).where(table.c.key == bp_key, live_filter)
-        self._stmt_expires_in: Any = self._stmt_exists
         self._stmt_delete_expired: Any = sa.delete(table).where(
             table.c.expires_at.is_not(None),
             table.c.expires_at <= bp_now,
@@ -364,16 +362,6 @@ class SQLAlchemyStore:
         self._upsert_cache[normalized] = compiled
         return compiled
 
-    def _build_upsert_stmt(
-        self,
-        key: str,
-        payload: bytes,
-        expires_at: datetime | None,
-        dialect: str,
-    ) -> Any | None:
-        _ = (key, payload, expires_at)
-        return self._get_upsert_stmt(dialect)
-
     async def _upsert_async(
         self,
         executor: Any,
@@ -478,7 +466,7 @@ class SQLAlchemyStore:
     async def _expires_in_async(self, executor: Any, key: str, dialect: str) -> int | None:
         now = datetime.now(UTC)
         row = (
-            await executor.execute(self._stmt_expires_in, {"p_key": key, "p_now": _bind_timestamp(now, dialect)})
+            await executor.execute(self._stmt_exists, {"p_key": key, "p_now": _bind_timestamp(now, dialect)})
         ).first()
         return _row_remaining_seconds(row)
 
@@ -530,7 +518,7 @@ class SQLAlchemyStore:
 
     def _expires_in_sync(self, key: str) -> int | None:
         now = datetime.now(UTC)
-        return _row_remaining_seconds(self._fetch_expiry_row_sync(self._stmt_expires_in, key, now))
+        return _row_remaining_seconds(self._fetch_expiry_row_sync(self._stmt_exists, key, now))
 
     def _delete_expired_sync(self, now: datetime) -> int:
         if self._kind == "sync_engine":

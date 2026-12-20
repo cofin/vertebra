@@ -15,6 +15,7 @@ import msgspec
 import pytest
 
 import vertebra.telemetry.otel as otel_module
+from vertebra._vertebra import SpanBuffer
 from vertebra.build.codegen._ir import ObjectType
 from vertebra.framework.telemetry import TelemetryConfig
 from vertebra.server.platform import CgroupQuota, LameDuckController, ZPagesRegistry
@@ -652,7 +653,6 @@ def test_zero_rtt_oracle_and_postgres_sqlcommenter_and_sanitizer() -> None:
 
 def test_span_buffer_cyclic_gc_collection() -> None:
     """Verify a reference cycle stored in native SpanBuffer is reclaimed by gc.collect()."""
-    from vertebra._vertebra import SpanBuffer
 
     class _CycleNode:
         buf: Any

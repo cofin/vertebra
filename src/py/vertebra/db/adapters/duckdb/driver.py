@@ -6,7 +6,7 @@ import logging
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, Self, overload
 
 from vertebra._vertebra import InterfaceError, NotFoundError, RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.duckdb.config import DuckDBConfig, DuckDBSecretConfig
@@ -19,7 +19,7 @@ from vertebra.db.arrow import (
     is_arrow_bulk_input,
 )
 from vertebra.db.driver import AsyncDatabaseDriver, SyncDatabaseDriver
-from vertebra.db.driver._common import CommonDriverMixin, is_msgspec_struct_type
+from vertebra.db.driver._common import CommonDriverMixin, can_fetch_structs_schema
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.module_loader import ensure_module
@@ -464,17 +464,57 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
             return 0
         return int(self._run_many(sql, parameter_sets))
 
+    @overload
     def execute_with_description(
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
         *,
         json_decode_mode: Literal["decode", "raw"] = "decode",
+        list_names: Literal[False] = False,
         **kwargs: Any,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]: ...
+
+    @overload
+    def execute_with_description(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        list_names: Literal[True],
+        **kwargs: Any,
+    ) -> tuple[list[tuple[Any, ...]], list[str]]: ...
+
+    @overload
+    def execute_with_description(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        list_names: bool = False,
+        **kwargs: Any,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]: ...
+
+    def execute_with_description(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        list_names: bool = False,
+        **kwargs: Any,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
         """Execute SQL and return `(tuple_rows, column_names)` preserving column names on empty result sets."""
-        if json_decode_mode == "decode":
-            result: tuple[list[tuple[Any, ...]], tuple[str, ...]] = self._fetch_rows(sql, parameters)
+        result: tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]
+        if list_names:
+            if json_decode_mode == "decode":
+                result = self._fetch_rows(sql, parameters, list_names=True)
+            else:
+                result = self._fetch_rows(sql, parameters, json_decode_mode=json_decode_mode, list_names=True)
+        elif json_decode_mode == "decode":
+            result = self._fetch_rows(sql, parameters)
         else:
             result = self._fetch_rows(sql, parameters, json_decode_mode=json_decode_mode)
         return result
@@ -551,11 +591,19 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
         if schema_type is None or schema_type is dict:
             dict_rows: list[Any] = self._fetch_dicts(sql, parameters)
             return dict_rows
-        if is_msgspec_struct_type(schema_type):
-            try:
-                return self.fetch_structs(sql, parameters, schema_type, **kwargs)
-            except (TypeError, AttributeError):
-                pass
+        if can_fetch_structs_schema(schema_type):
+            result = self._fetch_structs(
+                sql,
+                parameters,
+                schema_type,
+                json_decode_mode=kwargs.get("json_decode_mode", "decode"),
+                return_raw_on_mismatch=True,
+            )
+            if isinstance(result, tuple):
+                rows, cols = result
+                return self.hydrate_rows(rows, cols, schema_type)
+            struct_rows: list[Any] = result
+            return struct_rows
         rows, cols = self._fetch_rows(sql, parameters)
         return self.hydrate_rows(rows, cols, schema_type)
 
@@ -998,17 +1046,57 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
             return 0
         return int(await self._run_many(sql, parameter_sets))
 
+    @overload
     async def execute_with_description(
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
         *,
         json_decode_mode: Literal["decode", "raw"] = "decode",
+        list_names: Literal[False] = False,
         **kwargs: Any,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]: ...
+
+    @overload
+    async def execute_with_description(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        list_names: Literal[True],
+        **kwargs: Any,
+    ) -> tuple[list[tuple[Any, ...]], list[str]]: ...
+
+    @overload
+    async def execute_with_description(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        list_names: bool = False,
+        **kwargs: Any,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]: ...
+
+    async def execute_with_description(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        list_names: bool = False,
+        **kwargs: Any,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
         """Execute SQL and return `(rows, column_names)` asynchronously preserving column names on empty result sets."""
-        if json_decode_mode == "decode":
-            result: tuple[list[tuple[Any, ...]], tuple[str, ...]] = await self._fetch_rows(sql, parameters)
+        result: tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]
+        if list_names:
+            if json_decode_mode == "decode":
+                result = await self._fetch_rows(sql, parameters, list_names=True)
+            else:
+                result = await self._fetch_rows(sql, parameters, json_decode_mode=json_decode_mode, list_names=True)
+        elif json_decode_mode == "decode":
+            result = await self._fetch_rows(sql, parameters)
         else:
             result = await self._fetch_rows(sql, parameters, json_decode_mode=json_decode_mode)
         return result
@@ -1085,11 +1173,19 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
         if schema_type is None or schema_type is dict:
             dict_rows: list[Any] = await self._fetch_dicts(sql, parameters)
             return dict_rows
-        if is_msgspec_struct_type(schema_type):
-            try:
-                return await self.fetch_structs(sql, parameters, schema_type, **kwargs)
-            except (TypeError, AttributeError):
-                pass
+        if can_fetch_structs_schema(schema_type):
+            result = await self._fetch_structs(
+                sql,
+                parameters,
+                schema_type,
+                json_decode_mode=kwargs.get("json_decode_mode", "decode"),
+                return_raw_on_mismatch=True,
+            )
+            if isinstance(result, tuple):
+                rows, cols = result
+                return self.hydrate_rows(rows, cols, schema_type)
+            struct_rows: list[Any] = result
+            return struct_rows
         rows, cols = await self._fetch_rows(sql, parameters)
         return self.hydrate_rows(rows, cols, schema_type)
 

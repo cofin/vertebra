@@ -510,9 +510,11 @@ class SyncMongoDBChangeStreamSource(_BaseMongoDBChangeStreamSource[_SyncAggregat
         self._ensure_open()
         self._load_initial_checkpoint_sync()
         resolved_token, resolved_next_id, cached = self._prepare_ack_request(target, resume_token, next_event_id)
-        if cached is not None or resolved_token is None:
-            assert cached is not None
+        if cached is not None:
             return cached
+        if resolved_token is None:
+            msg = "Cannot acknowledge MongoDB change stream without a resume token or cached checkpoint"
+            raise ValueError(msg)
         return self._persist_checkpoint(resolved_token, resolved_next_id)
 
     def poll_once(self) -> list[ChangeEvent]:
@@ -685,9 +687,11 @@ class AsyncMongoDBChangeStreamSource(_BaseMongoDBChangeStreamSource[_AsyncAggreg
         self._ensure_open()
         await self._ensure_checkpoint_loaded()
         resolved_token, resolved_next_id, cached = self._prepare_ack_request(target, resume_token, next_event_id)
-        if cached is not None or resolved_token is None:
-            assert cached is not None
+        if cached is not None:
             return cached
+        if resolved_token is None:
+            msg = "Cannot acknowledge MongoDB change stream without a resume token or cached checkpoint"
+            raise ValueError(msg)
         return await self._persist_checkpoint(resolved_token, resolved_next_id)
 
     async def poll_once(self) -> list[ChangeEvent]:

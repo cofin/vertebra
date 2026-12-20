@@ -324,7 +324,8 @@ def _extract_vendor_code(exc_obj: BaseException) -> int | None:
                 return raw
             if isinstance(raw, str):
                 stripped = raw.strip()
-                if stripped.lstrip("+-").isdigit():
+                digits = stripped[1:] if stripped[:1] in {"+", "-"} else stripped
+                if digits.isascii() and digits.isdigit():
                     return int(stripped)
     return None
 
@@ -521,15 +522,15 @@ class _DeclarativeTypeCompiler(compiler.GenericTypeCompiler):
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
-        for visit_name, sql_name in cls._STATIC_TYPES.items():
+        for visit_name, sql_name in cls.__dict__.get("_STATIC_TYPES", {}).items():
             method_name = f"visit_{visit_name}"
             if method_name not in cls.__dict__:
                 setattr(cls, method_name, _make_static_type_visitor(sql_name))
-        for visit_name, (sql_name, fallback) in cls._LENGTH_TYPES.items():
+        for visit_name, (sql_name, fallback) in cls.__dict__.get("_LENGTH_TYPES", {}).items():
             method_name = f"visit_{visit_name}"
             if method_name not in cls.__dict__:
                 setattr(cls, method_name, _make_length_type_visitor(sql_name, fallback))
-        for alias_name, target_name in cls._TYPE_ALIASES.items():
+        for alias_name, target_name in cls.__dict__.get("_TYPE_ALIASES", {}).items():
             method_name = f"visit_{alias_name}"
             target_method = getattr(cls, f"visit_{target_name}", None)
             if method_name not in cls.__dict__ and target_method is not None:
@@ -571,11 +572,11 @@ class _NamedBindSQLCompiler(compiler.SQLCompiler):
         **kw: Any,
     ) -> str:
         """Normalize bind parameter names to valid [A-Za-z_][A-Za-z0-9_]* identifiers."""
-        if not escaped_from and not _VALID_NAMED_BIND_RE.match(name):
+        if not _VALID_NAMED_BIND_RE.match(name):
             normalized = _ILLEGAL_NAMED_BIND_CHARS_RE.sub("_", name)
             if not normalized or normalized[0].isdigit():
                 normalized = f"_{normalized}"
-            escaped_from = name
+            escaped_from = escaped_from or name
             name = normalized
         return super().bindparam_string(
             name,
@@ -677,20 +678,6 @@ class _GoogleSQLCompiler(_NamedBindSQLCompiler):
         _ = operator
         return f"{self.process(binary.left, **kw)}[OFFSET({self.process(binary.right, **kw)})]"
 
-    def _compile_unnest_in(
-        self,
-        binary: elements.BinaryExpression[Any],
-        keyword: str,
-        **kw: Any,
-    ) -> str | None:
-        right = binary.right
-        if not (getattr(right.type, "_is_array", False) or isinstance(right.type, sqltypes.ARRAY)):
-            return None
-        if isinstance(right, BindParameter) and right.expanding:
-            right = right._clone(maintain_key=True)
-            right.expanding = False
-        return f"{self.process(binary.left, **kw)} {keyword} UNNEST({self.process(right, **kw)})"
-
     def visit_in_op_binary(
         self,
         binary: elements.BinaryExpression[Any],
@@ -751,6 +738,20 @@ class _GoogleSQLCompiler(_NamedBindSQLCompiler):
         return (
             f"SAFE_CAST({self.process(cast_expr.clause, **kwargs)} AS {self.process(cast_expr.typeclause, **kwargs)})"
         )
+
+    def _compile_unnest_in(
+        self,
+        binary: elements.BinaryExpression[Any],
+        keyword: str,
+        **kw: Any,
+    ) -> str | None:
+        right = binary.right
+        if not (getattr(right.type, "_is_array", False) or isinstance(right.type, sqltypes.ARRAY)):
+            return None
+        if isinstance(right, BindParameter) and right.expanding:
+            right = right._clone(maintain_key=True)
+            right.expanding = False
+        return f"{self.process(binary.left, **kw)} {keyword} UNNEST({self.process(right, **kw)})"
 
     def _ensure_where_clause(self, statement: Any) -> Any:
         where_criteria = getattr(statement, "_where_criteria", None)

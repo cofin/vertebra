@@ -279,6 +279,9 @@ impl SharedCache {
 
     #[inline]
     pub(super) fn write_tombstone_locked(slot: &ShmCacheSlot, odd_seq: u64) {
+        // Pair with readers' `fence(Acquire)` before `seq2` so relaxed slot stores
+        // stay ordered after the caller's odd-sequence CAS on ARM64.
+        std::sync::atomic::fence(Ordering::Release);
         slot.key_hash.store(0, Ordering::Relaxed);
         slot.expiry_ns.store(0, Ordering::Relaxed);
         slot.key_len.store(0, Ordering::Relaxed);
@@ -312,6 +315,7 @@ impl SharedCache {
         debug_assert!(key.len() <= SHM_CACHE_MAX_KEY_BYTES);
         debug_assert!(value.len() <= SHM_CACHE_MAX_VALUE_BYTES);
 
+        std::sync::atomic::fence(Ordering::Release);
         Self::write_key_locked(slot, key);
 
         let mut val_buf = [0u8; SHM_CACHE_MAX_VALUE_BYTES];
@@ -344,6 +348,7 @@ impl SharedCache {
         debug_assert!(key.len() <= SHM_CACHE_MAX_KEY_BYTES);
         debug_assert!(val_len > SHM_CACHE_MAX_VALUE_BYTES);
 
+        std::sync::atomic::fence(Ordering::Release);
         Self::write_key_locked(slot, key);
         slot.value[0].store(entry.ticket, Ordering::Relaxed);
         slot.value[1].store(entry.digest, Ordering::Relaxed);

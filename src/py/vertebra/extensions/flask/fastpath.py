@@ -1,6 +1,7 @@
 """Zero-copy C-API fastpath dispatcher for opt-in Flask view functions."""
 
 import inspect
+import io
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Self, cast, get_type_hints
 
@@ -9,7 +10,6 @@ import msgspec
 from vertebra._vertebra import Request, Response, WsgiEnviron, WsgiInput
 from vertebra.extensions.flask.router import RouteCompiler
 from vertebra.extensions.web.wsgi_fastpath import WsgiDirectRouteBase
-from vertebra.extensions.web.wsgi_offload import extract_wsgi_request_headers
 from vertebra.server.routing.compiled import CompiledRouteBase, coerce_path_param
 from vertebra.server.routing.direct import serialize_fastpath_special_result
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -315,22 +315,52 @@ def _read_plain_wsgi_body(environ: dict[str, Any]) -> bytes:
     return b""
 
 
+def _extract_wsgi_request_headers(environ: Mapping[str, Any]) -> list[tuple[bytes, bytes]]:
+    """Extract PEP 3333 WSGI request headers into lowercase latin-1 byte pairs."""
+    headers: list[tuple[bytes, bytes]] = []
+    for key, value in environ.items():
+        if value is None:
+            continue
+        if key.startswith("HTTP_"):
+            header_name = key[5:].replace("_", "-").lower().encode("latin-1")
+            headers.append((header_name, str(value).encode("latin-1")))
+        elif key == "CONTENT_TYPE" and value:
+            headers.append((b"content-type", str(value).encode("latin-1")))
+        elif key == "CONTENT_LENGTH" and value:
+            headers.append((b"content-length", str(value).encode("latin-1")))
+    return headers
+
+
 def _build_request_from_plain_wsgi(
-    environ: dict[str, Any], path_params: dict[str, str], raw_body: bytes
-) -> Request | None:
-    method = str(environ.get("REQUEST_METHOD", environ.get("method", "GET"))).upper()
-    path_info = str(environ.get("PATH_INFO", environ.get("path", "/")) or "/")
-    qs = str(environ.get("QUERY_STRING", "") or "")
-    full_path = f"{path_info}?{qs}" if qs and "?" not in path_info else path_info
-    scheme = str(environ.get("wsgi.url_scheme", environ.get("scheme", "http"))).lower()
-    raw_headers = environ.get("headers")
-    req_headers = (
-        list(raw_headers)
-        if isinstance(raw_headers, (list, tuple)) and "REQUEST_METHOD" not in environ
-        else extract_wsgi_request_headers(environ)
-    )
+    environ: dict[str, Any], path_params: dict[str, str]
+) -> tuple[Request, bytes] | None:
+    """Build a ``Request`` from a plain WSGI dict without exhausting ``wsgi.input`` on failure or ``WsgiInput``."""
     try:
-        return Request.from_parts(
+        method = str(environ.get("REQUEST_METHOD", environ.get("method", "GET"))).upper()
+        path_info = str(environ.get("PATH_INFO", environ.get("path", "/")) or "/")
+        qs = str(environ.get("QUERY_STRING", "") or "")
+        full_path = f"{path_info}?{qs}" if qs and "?" not in path_info else path_info
+        scheme = str(environ.get("wsgi.url_scheme", environ.get("scheme", "http"))).lower()
+        raw_headers = environ.get("headers")
+        req_headers = (
+            list(raw_headers)
+            if isinstance(raw_headers, (list, tuple)) and "REQUEST_METHOD" not in environ
+            else _extract_wsgi_request_headers(environ)
+        )
+    except (TypeError, ValueError):
+        return None
+
+    wsgi_inp = environ.get("wsgi.input")
+    if isinstance(wsgi_inp, WsgiInput):
+        with wsgi_inp.body_view as view:
+            raw_body = view.tobytes()
+        drained_stream = False
+    else:
+        drained_stream = wsgi_inp is not None and hasattr(wsgi_inp, "read")
+        raw_body = _read_plain_wsgi_body(environ)
+
+    try:
+        built = Request.from_parts(
             method=method,
             path=full_path,
             body=raw_body,
@@ -339,7 +369,10 @@ def _build_request_from_plain_wsgi(
             path_params=path_params,
         )
     except (TypeError, ValueError, RuntimeError):
+        if drained_stream:
+            environ["wsgi.input"] = io.BytesIO(raw_body)
         return None
+    return built, raw_body
 
 
 def _prepare_flask_kwargs(
@@ -365,10 +398,10 @@ def _prepare_flask_kwargs(
         elif isinstance(request_or_environ, WsgiEnviron):
             kwargs["request"] = request_or_environ.request()
         else:
-            plain_body = _read_plain_wsgi_body(request_or_environ)
-            built_request = _build_request_from_plain_wsgi(request_or_environ, path_params, plain_body)
-            if built_request is None:
+            built = _build_request_from_plain_wsgi(request_or_environ, path_params)
+            if built is None:
                 return None
+            built_request, plain_body = built
             kwargs["request"] = built_request
 
     if compiled.body_param_name is not None:

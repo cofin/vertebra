@@ -340,7 +340,14 @@ fn encode_sse_message_into(message: &Bound<'_, PyDict>, out: &mut Vec<u8>) -> Py
 }
 
 /// Rust-native ASGI 3.0 HTTP protocol state machine (`receive`, `send`).
-#[pyclass(name = "AsgiProtocol", frozen, immutable_type)]
+#[cfg_attr(
+    not(Py_GIL_DISABLED),
+    pyclass(name = "AsgiProtocol", frozen, freelist = 128, immutable_type)
+)]
+#[cfg_attr(
+    Py_GIL_DISABLED,
+    pyclass(name = "AsgiProtocol", frozen, immutable_type)
+)]
 pub struct AsgiProtocol {
     body_source: AsgiBodySource,
     request_id: u64,
@@ -534,16 +541,14 @@ impl AsgiProtocol {
         }
     }
 
-    pub(crate) fn take_completed_for_batch(
+    fn take_completed_locked(
         &self,
         py: Python<'_>,
+        mut st: MutexGuard<'_, AsgiProtocolState>,
         is_return: bool,
     ) -> PyResult<Option<FlushedProtocolResponse>> {
         let mut finalize_stream_status: Option<u16> = None;
         let maybe_unary = {
-            let Ok(mut st) = self.state.lock() else {
-                return Ok(None);
-            };
             if st.streaming {
                 if is_return && self.direct_submit && !st.stream_closed {
                     st.stream_closed = true;
@@ -570,6 +575,7 @@ impl AsgiProtocol {
                 }
             }
         };
+        drop(st);
         if let Some(status) = finalize_stream_status {
             closed_streams::forget_stream_with_py(py, self.request_id);
             match ResponseSubmitter::submit_stream_frame_inner(
@@ -590,6 +596,17 @@ impl AsgiProtocol {
         Ok(maybe_unary)
     }
 
+    pub(crate) fn take_completed_for_batch(
+        &self,
+        py: Python<'_>,
+        is_return: bool,
+    ) -> PyResult<Option<FlushedProtocolResponse>> {
+        let Ok(st) = self.state.lock() else {
+            return Ok(None);
+        };
+        self.take_completed_locked(py, st, is_return)
+    }
+
     #[inline]
     pub(crate) fn is_streaming_open(&self) -> bool {
         self.state
@@ -603,16 +620,18 @@ impl AsgiProtocol {
         err: &PyErr,
     ) -> Option<FlushedProtocolResponse> {
         self.take_error_status_for_batch(py, is_payload_too_large(py, err))
+            .ok()
+            .flatten()
     }
 
     fn take_error_status_for_batch(
         &self,
         py: Python<'_>,
         payload_too_large: bool,
-    ) -> Option<FlushedProtocolResponse> {
+    ) -> PyResult<Option<FlushedProtocolResponse>> {
         let mut error_stream_status: Option<u16> = None;
         let maybe_unary = {
-            let mut st = self.state.lock().ok()?;
+            let mut st = self.lock_state()?;
             if st.streaming {
                 if self.direct_submit && !st.stream_closed {
                     st.stream_closed = true;
@@ -649,14 +668,15 @@ impl AsgiProtocol {
                 b"",
             );
         }
-        maybe_unary
+        Ok(maybe_unary)
     }
 
     pub(crate) fn finalize_async_return(&self, py: Python<'_>) -> PyResult<()> {
         if !self.direct_submit {
             return Ok(());
         }
-        if let Some(flushed) = self.take_completed_for_batch(py, true)? {
+        let st = self.lock_state()?;
+        if let Some(flushed) = self.take_completed_locked(py, st, true)? {
             flushed.submit_raw(py)?;
         }
         Ok(())
@@ -674,7 +694,7 @@ impl AsgiProtocol {
         if !self.direct_submit {
             return Ok(());
         }
-        if let Some(flushed) = self.take_error_status_for_batch(py, payload_too_large) {
+        if let Some(flushed) = self.take_error_status_for_batch(py, payload_too_large)? {
             flushed.submit_raw(py)?;
         }
         Ok(())
@@ -685,29 +705,32 @@ impl AsgiProtocol {
 impl AsgiProtocol {
     #[new]
     #[pyo3(signature = (body=None, request_id=0, *, direct_submit=false, loop_obj=None))]
-    pub fn py_new(
-        py: Python<'_>,
+    pub fn py_new<'py>(
+        py: Python<'py>,
         body: Option<&Bound<'_, PyAny>>,
         request_id: u64,
         direct_submit: bool,
         loop_obj: Option<Py<PyAny>>,
-    ) -> PyResult<Self> {
+    ) -> PyResult<Bound<'py, Self>> {
         let owned = match body {
             Some(b) if !b.is_none() => crate::response::extract_buffer_bytes(py, b)?,
             _ => Bytes::new(),
         };
-        Ok(Self {
-            body_source: AsgiBodySource::Owned(owned),
-            request_id,
-            direct_submit,
-            state: Mutex::new(AsgiProtocolState {
-                status: 200,
-                immediate_submit: direct_submit,
-                loop_obj,
-                ..AsgiProtocolState::default()
-            }),
-            disconnected: AtomicBool::new(false),
-        })
+        crate::request::new_gc_tracked(
+            py,
+            Self {
+                body_source: AsgiBodySource::Owned(owned),
+                request_id,
+                direct_submit,
+                state: Mutex::new(AsgiProtocolState {
+                    status: 200,
+                    immediate_submit: direct_submit,
+                    loop_obj,
+                    ..AsgiProtocolState::default()
+                }),
+                disconnected: AtomicBool::new(false),
+            },
+        )
     }
 
     pub fn receive(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -1176,5 +1199,116 @@ impl AsgiProtocol {
         }
 
         Ok(get_empty_awaitable(py)?.into_any())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::asgi::AsgiScope;
+    use crate::request::Request;
+    use crate::wsgi::WsgiEnviron;
+
+    #[test]
+    fn finalize_async_propagates_poisoned_state_lock() {
+        Python::attach(|py| {
+            let proto = Arc::new(AsgiProtocol {
+                body_source: AsgiBodySource::Owned(Bytes::new()),
+                request_id: 77,
+                direct_submit: true,
+                state: Mutex::new(AsgiProtocolState::default()),
+                disconnected: AtomicBool::new(false),
+            });
+            let poisoned = Arc::clone(&proto);
+            let _ = std::thread::spawn(move || {
+                let _guard = poisoned.state.lock().unwrap();
+                panic!("poison state");
+            })
+            .join();
+            let ret_err = proto.finalize_async_return(py).unwrap_err();
+            assert!(ret_err.is_instance_of::<PyRuntimeError>(py));
+            let err_err = proto.finalize_async_error_status(py, false).unwrap_err();
+            assert!(err_err.is_instance_of::<PyRuntimeError>(py));
+            assert!(proto.take_completed_for_batch(py, true).unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn freelist_recycled_scope_environ_and_protocol_stay_gc_tracked() {
+        Python::attach(|py| {
+            let locals = PyDict::new(py);
+            locals
+                .set_item("AsgiScope", py.get_type::<AsgiScope>())
+                .unwrap();
+            locals
+                .set_item("AsgiProtocol", py.get_type::<AsgiProtocol>())
+                .unwrap();
+            locals
+                .set_item("WsgiEnviron", py.get_type::<WsgiEnviron>())
+                .unwrap();
+            locals
+                .set_item("Request", py.get_type::<Request>())
+                .unwrap();
+            py.run(
+                c"
+import asyncio, gc, weakref
+
+class Node:
+    pass
+
+async def main():
+    req = Request.from_parts('GET', '/warm')
+    warm_s = [AsgiScope.from_parts(path=f'/w/{i}') for i in range(140)]
+    warm_e = [WsgiEnviron.from_parts(path=f'/w/{i}') for i in range(140)]
+    warm_p = [AsgiProtocol(b'', request_id=i) for i in range(140)]
+    del warm_s, warm_e, warm_p
+
+    for round_idx in range(2):
+        refs = []
+        for i in range(140):
+            s = AsgiScope.from_parts(path=f'/s/{i}') if i % 3 == 0 else (AsgiScope() if i % 3 == 1 else req.asgi_scope())
+            assert gc.is_tracked(s)
+            ns = Node()
+            s['state']['node'] = ns
+            ns.owner = s
+            refs.append(weakref.ref(ns))
+            del s, ns
+
+            e = WsgiEnviron.from_parts(path=f'/e/{i}') if i % 2 == 0 else req.wsgi_environ()
+            assert gc.is_tracked(e)
+            ne = Node()
+            e['node'] = ne
+            ne.owner = e
+            refs.append(weakref.ref(ne))
+            del e, ne
+
+            if i % 2 == 0:
+                p = AsgiProtocol(b'', request_id=1000 + i)
+                assert gc.is_tracked(p)
+                await p.receive()
+                fut = p.receive()
+                np = Node()
+                fut.add_done_callback(lambda _f, p=p, n=np: (p, n))
+                np.owner = p
+                refs.append(weakref.ref(np))
+                del fut, p, np
+            else:
+                np = Node()
+                p = AsgiProtocol(b'', request_id=2000 + i, loop_obj=np)
+                assert gc.is_tracked(p)
+                np.owner = p
+                refs.append(weakref.ref(np))
+                del p, np
+
+        gc.collect()
+        assert all(r() is None for r in refs), f'leaked cycle in round {round_idx}'
+
+asyncio.run(main())
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .unwrap();
+        });
     }
 }

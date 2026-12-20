@@ -207,7 +207,11 @@ fn build_extensions_dict<'py>(py: Python<'py>, is_tls: bool) -> PyResult<Bound<'
 }
 
 /// Lazy ASGI 3.0 scope with a 24-slot bitmask-tracked inline cache.
-#[pyclass(mapping, name = "AsgiScope", immutable_type)]
+#[cfg_attr(
+    not(Py_GIL_DISABLED),
+    pyclass(mapping, name = "AsgiScope", freelist = 128, immutable_type)
+)]
+#[cfg_attr(Py_GIL_DISABLED, pyclass(mapping, name = "AsgiScope", immutable_type))]
 pub struct AsgiScope {
     batch: Arc<BatchSnapshot>,
     index: usize,
@@ -462,16 +466,16 @@ impl AsgiScope {
 impl AsgiScope {
     #[new]
     #[pyo3(signature = (root_path=None))]
-    pub fn py_new(root_path: Option<String>) -> Self {
+    pub fn py_new<'py>(py: Python<'py>, root_path: Option<String>) -> PyResult<Bound<'py, Self>> {
         let snapshot = SyntheticRequest::build("GET", "/", None, b"", b"", 0, 0, "1.1");
-        Self::new(snapshot, 0, root_path.unwrap_or_default())
+        crate::request::new_gc_tracked(py, Self::new(snapshot, 0, root_path.unwrap_or_default()))
     }
 
     /// Construct a standalone `AsgiScope` directly from HTTP components for unit tests and direct dispatch.
     #[staticmethod]
     #[pyo3(signature = (*, method="GET", path="/", query_string="", headers=None, root_path="", http_version="1.1", scheme="http", body=None))]
-    pub fn from_parts(
-        py: Python<'_>,
+    pub fn from_parts<'py>(
+        py: Python<'py>,
         method: &str,
         path: &str,
         query_string: &str,
@@ -480,7 +484,7 @@ impl AsgiScope {
         http_version: &str,
         scheme: &str,
         body: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
+    ) -> PyResult<Bound<'py, Self>> {
         let raw_headers = encode_headers_compact(&headers.unwrap_or_default());
         let body_bytes = match body {
             Some(b) if !b.is_none() => crate::response::extract_buffer_bytes(py, b)?,
@@ -504,7 +508,7 @@ impl AsgiScope {
             PyString::new(py, decoded_path.as_ref()).into_any().unbind(),
         );
         scope.set_cached(6, PyBytes::new(py, path.as_bytes()).into_any().unbind());
-        Ok(scope)
+        crate::request::new_gc_tracked(py, scope)
     }
 
     #[staticmethod]

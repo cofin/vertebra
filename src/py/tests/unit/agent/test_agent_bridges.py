@@ -1,5 +1,6 @@
 """Unit tests for direct agent bridges (agent_to_a2a, agent_to_mcp, mcp_to_tools, discover_mcp_tools)."""
 
+import asyncio
 import base64
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from typing import Any, cast
@@ -30,6 +31,7 @@ from vertebra.agent import (
 )
 from vertebra.agent.a2a.models import AgentSkill, DataPart, Message, TextPart
 from vertebra.agent.a2a.tasks import A2ATaskStore
+from vertebra.agent.bridges.acp import acp_to_tools
 from vertebra.agent.confirmation import ConfirmationTicket
 from vertebra.agent.core.context import ProgressReporter
 from vertebra.agent.core.schema import tool
@@ -984,11 +986,8 @@ async def test_workflow_to_mcp_progress_request_input_pause_and_resume(use_exist
 
 async def test_acp_to_tools_shields_close_session_on_cancellation() -> None:
     """Cancelling an ephemeral acp_to_tools call still completes client.close_session under shield_cleanup."""
-    import asyncio
-
-    from vertebra.agent.bridges.acp import acp_to_tools
-
     prompt_started = asyncio.Event()
+    never_done = asyncio.Event()
     closed_sessions: list[str] = []
 
     class _FakeACPClient:
@@ -999,11 +998,14 @@ async def test_acp_to_tools_shields_close_session_on_cancellation() -> None:
         async def prompt(self, session_id: str, prompt: str, *, on_update: Any = None) -> dict[str, str]:
             _ = session_id, prompt, on_update
             prompt_started.set()
-            await asyncio.sleep(10.0)
+            await never_done.wait()
             return {"stopReason": "end_turn"}
 
         async def close_session(self, session_id: str) -> None:
-            await asyncio.sleep(0)
+            loop = asyncio.get_running_loop()
+            tick: asyncio.Future[None] = loop.create_future()
+            loop.call_soon(tick.set_result, None)
+            await tick
             closed_sessions.append(session_id)
 
     tools = acp_to_tools(cast("Any", _FakeACPClient()), cwd="/repo")

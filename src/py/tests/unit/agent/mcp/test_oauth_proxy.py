@@ -1,9 +1,11 @@
 """Zero-socket unit tests for OAuthProxy, OIDCProxy, RFC 7662 introspection, PKCE provider, and SEP-835 step-up."""
 
+import asyncio
 import base64
 import hashlib
 import logging
 import sys
+import time
 from collections.abc import Buffer, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, Self
@@ -40,12 +42,14 @@ from vertebra.agent.mcp.oauth_proxy import (
     verify_pkce_s256,
 )
 from vertebra.agent.mcp.oauth_proxy import models as oauth_proxy_mod
+from vertebra.agent.mcp.oauth_proxy import oidc as oidc_mod
+from vertebra.agent.mcp.oauth_proxy import proxy as oauth_proxy_impl_mod
 from vertebra.agent.mcp.routes import AsgiMCPApp, MCPBindingsConfig, MCPHttpHandler, WsgiMCPApp
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.framework import Vertebra
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.concurrency import TaskGroup, run_sync
+from vertebra.utils.concurrency import TaskGroup, fail_after, run_sync
 from vertebra.utils.module_loader import MissingDependencyError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -2347,8 +2351,6 @@ async def test_oauth_proxy_lazy_head_eviction_and_native_public_dns_bypass(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """OAuthProxy avoids per-insert O(N) _prune_expired scans and skips OS DNS for owned public AsyncHttpClient."""
-    import vertebra.agent.mcp.oauth_proxy.models as oauth_models
-
     prune_calls = 0
     original_prune = OAuthProxy._prune_expired
 
@@ -2394,12 +2396,12 @@ async def test_oauth_proxy_lazy_head_eviction_and_native_public_dns_bypass(
         os_dns_calls.append(host)
         return ("93.184.216.34",)
 
-    monkeypatch.setattr(oauth_models, "resolve_os_host_ips", _spy_os_dns)
+    monkeypatch.setattr(oauth_proxy_mod, "resolve_os_host_ips", _spy_os_dns)
 
     owned_proxy = OAuthProxy(_proxy_config(), clock=clock)
     try:
         assert owned_proxy._native_public_client is True
-        await oauth_models._assert_safe_remote_url(
+        await oauth_proxy_mod._assert_safe_remote_url(
             "https://idp.example.com/token",
             allow_insecure_localhost=False,
             dns_resolver=None,
@@ -2408,6 +2410,24 @@ async def test_oauth_proxy_lazy_head_eviction_and_native_public_dns_bypass(
             label="upstream_token_endpoint",
         )
         assert os_dns_calls == []
+
+        owned_reg = await owned_proxy.handle_request(
+            "POST",
+            "/oauth/register",
+            body=encode_json_bytes({"redirect_uris": [CLIENT_REDIRECT]}),
+        )
+        owned_cid = decode_json(owned_reg.body)["client_id"]
+        owned_auth = await owned_proxy.handle_request(
+            "GET",
+            "/oauth/authorize",
+            query_string=(
+                f"response_type=code&client_id={owned_cid}&redirect_uri={CLIENT_REDIRECT}"
+                f"&code_challenge={challenge}&code_challenge_method=S256"
+            ),
+        )
+        assert owned_auth.status == 302
+        assert len(os_dns_calls) == 1
+        os_dns_calls.clear()
     finally:
         await owned_proxy.aclose()
 
@@ -2415,7 +2435,7 @@ async def test_oauth_proxy_lazy_head_eviction_and_native_public_dns_bypass(
     try:
         borrowed_proxy = OAuthProxy(_proxy_config(), client=injected, clock=clock)
         assert borrowed_proxy._native_public_client is False
-        await oauth_models._assert_safe_remote_url(
+        await oauth_proxy_mod._assert_safe_remote_url(
             "https://idp.example.com/token",
             allow_insecure_localhost=False,
             dns_resolver=None,
@@ -2426,3 +2446,378 @@ async def test_oauth_proxy_lazy_head_eviction_and_native_public_dns_bypass(
         assert os_dns_calls == ["idp.example.com"]
     finally:
         injected.close()
+
+
+@pytest.mark.parametrize("use_cache_store", [False, True])
+async def test_oauth_proxy_concurrent_refresh_issues_single_upstream_post_and_preserves_502_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    use_cache_store: bool,
+) -> None:
+    """Concurrent refresh calls serialize to one upstream POST, and a 502 leaves the refresh token retryable."""
+    clock = _Clock()
+    store = AsyncCacheStore("memory://", key_prefix="vtb:oauth-race:", _clock=clock) if use_cache_store else None
+    proxy = OAuthProxy(
+        _proxy_config(default_scopes=("mcp:read",)),
+        client=_MockTransport(_upstream_token_handler(expires_in=60, scope="mcp:read")),
+        clock=clock,
+        cache_store=store,
+    )
+    try:
+        reg_resp = await proxy.handle_request(
+            "POST",
+            "/oauth/register",
+            body=encode_json_bytes(
+                {"redirect_uris": [CLIENT_REDIRECT], "token_endpoint_auth_method": "client_secret_post"}
+            ),
+        )
+        reg_doc = decode_json(reg_resp.body)
+        client_id = reg_doc["client_id"]
+        client_secret = reg_doc["client_secret"]
+
+        verifier = generate_pkce_verifier()
+        auth_resp = await proxy.handle_request(
+            "GET",
+            "/oauth/authorize",
+            query_string=(
+                f"response_type=code&client_id={client_id}&redirect_uri={CLIENT_REDIRECT}"
+                f"&code_challenge={derive_pkce_challenge(verifier)}&code_challenge_method=S256"
+            ),
+        )
+        up_state = parse_qs(urlsplit(auth_resp.headers["Location"]).query)["state"][0]
+        cb_resp = await proxy.handle_request("GET", "/oauth/callback", query_string=f"code=up-race&state={up_state}")
+        proxy_code = parse_qs(urlsplit(cb_resp.headers["Location"]).query)["code"][0]
+        tok_resp = await proxy.handle_request(
+            "POST",
+            "/oauth/token",
+            headers={"content-type": "application/x-www-form-urlencoded"},
+            body=(
+                f"grant_type=authorization_code&client_id={client_id}&client_secret={client_secret}"
+                f"&code={proxy_code}&redirect_uri={CLIENT_REDIRECT}&code_verifier={verifier}"
+            ).encode(),
+        )
+        refresh_token = decode_json(tok_resp.body)["refresh_token"]
+        refresh_body = (
+            f"grant_type=refresh_token&client_id={client_id}&client_secret={client_secret}"
+            f"&refresh_token={refresh_token}"
+        ).encode()
+
+        clock.now += 120.0
+        upstream_calls = 0
+        fail_next = True
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _fake_post_upstream(_self: OAuthProxy, form: dict[str, str]) -> dict[str, Any]:
+            nonlocal upstream_calls
+            assert form["grant_type"] == "refresh_token"
+            upstream_calls += 1
+            if fail_next:
+                raise MCPAuthError("upstream HTTP 502")
+            entered.set()
+            await release.wait()
+            return {"access_token": "up-new-at", "refresh_token": "up-new-rt", "expires_in": 60}
+
+        monkeypatch.setattr(OAuthProxy, "_post_upstream_token", _fake_post_upstream)
+
+        failed = await proxy.handle_request(
+            "POST",
+            "/oauth/token",
+            headers={"content-type": "application/x-www-form-urlencoded"},
+            body=refresh_body,
+        )
+        assert failed.status == 400
+        assert upstream_calls == 1
+
+        fail_next = False
+        upstream_calls = 0
+        t1 = asyncio.create_task(
+            proxy.handle_request(
+                "POST",
+                "/oauth/token",
+                headers={"content-type": "application/x-www-form-urlencoded"},
+                body=refresh_body,
+            )
+        )
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        t2 = asyncio.create_task(
+            proxy.handle_request(
+                "POST",
+                "/oauth/token",
+                headers={"content-type": "application/x-www-form-urlencoded"},
+                body=refresh_body,
+            )
+        )
+        loop = asyncio.get_running_loop()
+        tick: asyncio.Future[None] = loop.create_future()
+        loop.call_soon(tick.set_result, None)
+        await tick
+        release.set()
+
+        r1, r2 = await asyncio.gather(t1, t2)
+        assert sorted((r1.status, r2.status)) == [200, 400]
+        assert upstream_calls == 1
+        assert not proxy._refresh_locks
+        assert not proxy._refresh_in_flight
+    finally:
+        await proxy.aclose()
+        if store is not None:
+            await store.aclose()
+
+
+async def _issue_test_refresh_token(proxy: OAuthProxy) -> tuple[str, bytes]:
+    """Register a client and complete an authorization-code exchange returning ``(refresh_token, form_body)``."""
+    reg_resp = await proxy.handle_request(
+        "POST",
+        "/oauth/register",
+        body=encode_json_bytes(
+            {"redirect_uris": [CLIENT_REDIRECT], "token_endpoint_auth_method": "client_secret_post"}
+        ),
+    )
+    reg_doc = decode_json(reg_resp.body)
+    client_id = reg_doc["client_id"]
+    client_secret = reg_doc["client_secret"]
+    verifier = generate_pkce_verifier()
+    auth_resp = await proxy.handle_request(
+        "GET",
+        "/oauth/authorize",
+        query_string=(
+            f"response_type=code&client_id={client_id}&redirect_uri={CLIENT_REDIRECT}"
+            f"&code_challenge={derive_pkce_challenge(verifier)}&code_challenge_method=S256"
+        ),
+    )
+    up_state = parse_qs(urlsplit(auth_resp.headers["Location"]).query)["state"][0]
+    cb_resp = await proxy.handle_request("GET", "/oauth/callback", query_string=f"code=up-code&state={up_state}")
+    proxy_code = parse_qs(urlsplit(cb_resp.headers["Location"]).query)["code"][0]
+    tok_resp = await proxy.handle_request(
+        "POST",
+        "/oauth/token",
+        headers={"content-type": "application/x-www-form-urlencoded"},
+        body=(
+            f"grant_type=authorization_code&client_id={client_id}&client_secret={client_secret}"
+            f"&code={proxy_code}&redirect_uri={CLIENT_REDIRECT}&code_verifier={verifier}"
+        ).encode(),
+    )
+    refresh_token = str(decode_json(tok_resp.body)["refresh_token"])
+    refresh_body = (
+        f"grant_type=refresh_token&client_id={client_id}&client_secret={client_secret}&refresh_token={refresh_token}"
+    ).encode()
+    return refresh_token, refresh_body
+
+
+async def test_oidc_proxy_discovery_checks_discovered_endpoints_with_native_public_client_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OIDCProxy.discover validates discovered endpoints with native_public_client=False even with an owned client."""
+    oidc_cfg = OIDCProxyConfig(
+        issuer=PROXY_ISSUER,
+        oidc_issuer=UPSTREAM_ISSUER,
+        upstream_client_id=UPSTREAM_CLIENT_ID,
+        upstream_client_secret=UPSTREAM_CLIENT_SECRET,
+        resource=RESOURCE_URL,
+        allowed_redirect_uris=(CLIENT_REDIRECT,),
+        default_scopes=("openid", "mcp:read"),
+    )
+    checks: list[tuple[str, bool, bool]] = []
+
+    async def _record_safe_url(
+        _url: str,
+        *,
+        allow_insecure_localhost: bool = False,
+        dns_resolver: Any = None,
+        enforce_os_dns: bool = False,
+        native_public_client: bool = False,
+        label: str = "",
+    ) -> None:
+        _ = (allow_insecure_localhost, dns_resolver)
+        checks.append((label, enforce_os_dns, native_public_client))
+
+    def _handle(_req: _CapturedRequest) -> HttpResponse:
+        return _json_reply(
+            200,
+            {
+                "issuer": UPSTREAM_ISSUER,
+                "authorization_endpoint": f"{UPSTREAM_ISSUER}/auth",
+                "token_endpoint": f"{UPSTREAM_ISSUER}/token",
+                "jwks_uri": f"{UPSTREAM_ISSUER}/jwks",
+            },
+        )
+
+    monkeypatch.setattr(oidc_mod, "_assert_safe_remote_url", _record_safe_url)
+    proxy = OIDCProxy(oidc_cfg, clock=_Clock())
+    orig_client = proxy._client
+    proxy._client = _MockTransport(_handle)
+    try:
+        assert proxy._uses_native_client is True
+        assert proxy._native_public_client is True
+        await proxy.discover()
+        assert checks == [
+            ("OIDC discovery URL", True, True),
+            ("OIDC authorization_endpoint", True, False),
+            ("OIDC token_endpoint", True, False),
+            ("OIDC jwks_uri", True, False),
+        ]
+    finally:
+        proxy._client = orig_client
+        await proxy.aclose()
+
+
+async def test_oauth_proxy_memory_refresh_in_flight_blocks_non_refreshing_pop() -> None:
+    """Memory-mode non-refreshing caller returns 400 without popping a token currently in _refresh_in_flight."""
+    clock = _Clock()
+    proxy = OAuthProxy(
+        _proxy_config(default_scopes=("mcp:read",)),
+        client=_MockTransport(_upstream_token_handler(expires_in=60, scope="mcp:read")),
+        clock=clock,
+    )
+    try:
+        refresh_token, refresh_body = await _issue_test_refresh_token(proxy)
+        digest = oauth_proxy_mod._sha256_digest(refresh_token)
+        proxy._refresh_in_flight.add(digest)
+        blocked = await proxy.handle_request(
+            "POST",
+            "/oauth/token",
+            headers={"content-type": "application/x-www-form-urlencoded"},
+            body=refresh_body,
+        )
+        assert blocked.status == 400
+        assert digest in proxy._refresh_tokens
+
+        proxy._refresh_in_flight.discard(digest)
+        allowed = await proxy.handle_request(
+            "POST",
+            "/oauth/token",
+            headers={"content-type": "application/x-www-form-urlencoded"},
+            body=refresh_body,
+        )
+        assert allowed.status == 200
+        assert digest not in proxy._refresh_tokens
+    finally:
+        await proxy.aclose()
+
+
+async def test_oauth_proxy_cache_refresh_claim_ownership_timeout_and_clock_recheck(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cache-mode refresh claims guard non-expired tokens, bound upstream timeout, check ownership, and recheck clock."""
+    clock = _Clock()
+    store = AsyncCacheStore("memory://", key_prefix="vtb:oauth-claim:", _clock=clock)
+    proxy = OAuthProxy(
+        _proxy_config(default_scopes=("mcp:read",), refresh_token_ttl_seconds=180.0),
+        client=_MockTransport(_upstream_token_handler(expires_in=60, scope="mcp:read")),
+        clock=clock,
+        cache_store=store,
+    )
+    try:
+        rt_live, body_live = await _issue_test_refresh_token(proxy)
+        claim_live = f"{proxy._cache_key('rt', rt_live)}:refreshing"
+        await store.set(claim_live, b"held-by-other-01", ttl=30.0)
+        rejected = await proxy.handle_request(
+            "POST",
+            "/oauth/token",
+            headers={"content-type": "application/x-www-form-urlencoded"},
+            body=body_live,
+        )
+        assert rejected.status == 400
+        assert await store.get(claim_live) == b"held-by-other-01"
+        await store.delete(claim_live)
+
+        added_claims: list[tuple[str, int, float]] = []
+        advance_on_add = [0.0]
+        orig_cache_add = OAuthProxy._cache_add
+
+        async def _spy_cache_add(self: OAuthProxy, key: str, value: bytes, *, ttl: float | None = None) -> bool:
+            added_claims.append((key, len(value), ttl if ttl is not None else 0.0))
+            ok = await orig_cache_add(self, key, value, ttl=ttl)
+            if ok and advance_on_add[0] > 0.0:
+                clock.now += advance_on_add[0]
+                advance_on_add[0] = 0.0
+            return ok
+
+        monkeypatch.setattr(OAuthProxy, "_cache_add", _spy_cache_add)
+        ok_resp = await proxy.handle_request(
+            "POST",
+            "/oauth/token",
+            headers={"content-type": "application/x-www-form-urlencoded"},
+            body=body_live,
+        )
+        assert ok_resp.status == 200
+        assert any(key == claim_live and length == 16 for key, length, _ in added_claims)
+        assert await store.get(claim_live) is None
+
+        rt_slow, body_slow = await _issue_test_refresh_token(proxy)
+        claim_slow = f"{proxy._cache_key('rt', rt_slow)}:refreshing"
+        clock.now += 120.0
+        captured_budgets: list[float] = []
+        real_fail_after = fail_after
+
+        def _fast_fail_after(delay: float) -> Any:
+            captured_budgets.append(delay)
+            return real_fail_after(min(delay, 0.05))
+
+        upstream_calls = 0
+
+        async def _slow_upstream(_self: OAuthProxy, _form: dict[str, str]) -> dict[str, Any]:
+            nonlocal upstream_calls
+            upstream_calls += 1
+            await asyncio.Event().wait()
+            return {"access_token": "never"}
+
+        monkeypatch.setattr(oauth_proxy_impl_mod, "fail_after", _fast_fail_after)
+        monkeypatch.setattr(OAuthProxy, "_post_upstream_token", _slow_upstream)
+        added_claims.clear()
+        timed_out = await asyncio.wait_for(
+            proxy.handle_request(
+                "POST",
+                "/oauth/token",
+                headers={"content-type": "application/x-www-form-urlencoded"},
+                body=body_slow,
+            ),
+            timeout=5.0,
+        )
+        assert timed_out.status == 400
+        assert upstream_calls == 1
+        assert len(captured_budgets) == 1
+        slow_ttl = next(ttl for key, _length, ttl in added_claims if key == claim_slow)
+        assert 0.0 < captured_budgets[0] <= slow_ttl - min(5.0, slow_ttl * 0.25) < slow_ttl
+        assert await store.get(claim_slow) is None
+
+        owner_key = "manual:refreshing"
+        owner_a = b"owner-a-01234567"
+        owner_b = b"owner-b-01234567"
+        await store.set(owner_key, owner_a, ttl=60.0)
+        await proxy._release_refresh_claim(
+            owner_key, owner_b, deadline_mono=time.monotonic() + 60.0, deadline_clock=clock.now + 60.0
+        )
+        assert await store.get(owner_key) == owner_a
+        await proxy._release_refresh_claim(
+            owner_key, owner_a, deadline_mono=time.monotonic() + 60.0, deadline_clock=clock.now
+        )
+        assert await store.get(owner_key) == owner_a
+        await proxy._release_refresh_claim(
+            owner_key, owner_a, deadline_mono=time.monotonic() + 60.0, deadline_clock=clock.now + 60.0
+        )
+        assert await store.get(owner_key) is None
+
+        peek_nows: list[float] = []
+        orig_peek = OAuthProxy._peek_cached_record
+
+        async def _spy_peek(self: OAuthProxy, kind: str, raw_value: str, cls: Any, now_val: float) -> Any:
+            peek_nows.append(now_val)
+            return await orig_peek(self, kind, raw_value, cls, now_val)
+
+        monkeypatch.setattr(OAuthProxy, "_peek_cached_record", _spy_peek)
+        upstream_calls = 0
+        advance_on_add[0] = 100.0
+        before_clock = clock.now
+        expired_resp = await proxy.handle_request(
+            "POST",
+            "/oauth/token",
+            headers={"content-type": "application/x-www-form-urlencoded"},
+            body=body_slow,
+        )
+        assert expired_resp.status == 400
+        assert upstream_calls == 0
+        assert peek_nows == [before_clock, before_clock + 100.0]
+    finally:
+        await proxy.aclose()
+        await store.aclose()

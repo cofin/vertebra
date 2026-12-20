@@ -52,7 +52,7 @@ def validate_no_redirect_client(client: AsyncHttpClient | AsyncHttpRequester | N
 
 def check_replay_timestamp(timestamp_raw: str | None, *, now: float, tolerance_s: float) -> bool:
     """Validate an ASCII integer UNIX timestamp against a replay tolerance window."""
-    if not timestamp_raw or not timestamp_raw.isascii() or not timestamp_raw.isdigit():
+    if not timestamp_raw or len(timestamp_raw) > 20 or not timestamp_raw.isascii() or not timestamp_raw.isdigit():
         return False
     try:
         timestamp_int = int(timestamp_raw)

@@ -821,6 +821,72 @@ fn tiered_ring_set_concurrent_non_small_send_and_clear_never_strands() {
 
     producer.join().expect("producer panicked");
     assert_eq!(seen.len(), TOTAL as usize);
+    // Clear any tier bit set by the producer resuming `mark_tier_active` after the
+    // consumer already drained the final frame.
+    assert_eq!(
+        set.drain_frames_with(32, |_| {}).expect("trailing drain"),
+        0
+    );
     assert_eq!(set.active_tier_mask(), 0);
     assert!(!set.has_any_data());
+}
+
+#[test]
+fn tiered_ring_set_prepare_sleep_repairs_missing_active_tier_bits_and_sync_error_marks_bit() {
+    use crate::channel::ChannelError;
+    use crate::sync::SyncError;
+    use std::sync::atomic::Ordering;
+
+    let config = TieredRingConfig::compact();
+    let set = TieredRingSet::create(&config).expect("create");
+
+    for (ring, cid) in [(&set.medium, 101u64), (&set.large, 102), (&set.xlarge, 103)] {
+        let body = b"unmarked";
+        let total = RESPONSE_HEADER_SIZE + body.len();
+        ring.try_send_with(total, 0, |slot| {
+            write_response_frame(slot, cid, 200, crate::ipc::FLAG_FINAL, b"", body);
+        })
+        .expect("direct ring send");
+    }
+
+    assert_eq!(set.active_tier_mask(), 0);
+    assert!(set.has_any_data());
+    assert_eq!(set.drain_frames_with(8, |_| {}).expect("drain"), 0);
+
+    assert!(!set.prepare_sleep());
+    assert_eq!(set.small.consumer_sleeping().load(Ordering::SeqCst), 0);
+    assert_eq!(
+        set.active_tier_mask(),
+        TIER_BIT_MEDIUM | TIER_BIT_LARGE | TIER_BIT_XLARGE
+    );
+
+    let mut seen = Vec::new();
+    assert_eq!(
+        set.drain_frames_with(8, |frame| seen.push(frame.correlation_id))
+            .expect("drain repaired"),
+        3
+    );
+    assert_eq!(seen, vec![101, 102, 103]);
+    assert_eq!(set.active_tier_mask(), 0);
+    assert!(set.prepare_sleep());
+    set.cancel_sleep();
+
+    assert!(matches!(
+        set.finish_tier_send(TIER_BIT_MEDIUM, Err(ChannelError::Full)),
+        Err(RingPairError::Channel(ChannelError::Full))
+    ));
+    assert_eq!(set.active_tier_mask(), 0);
+
+    assert!(matches!(
+        set.finish_tier_send(
+            TIER_BIT_LARGE,
+            Err(ChannelError::Sync(SyncError::Unsupported))
+        ),
+        Err(RingPairError::Channel(ChannelError::Sync(
+            SyncError::Unsupported
+        )))
+    ));
+    assert_eq!(set.active_tier_mask(), TIER_BIT_LARGE);
+    assert_eq!(set.drain_frames_with(8, |_| {}).expect("clear empty"), 0);
+    assert_eq!(set.active_tier_mask(), 0);
 }

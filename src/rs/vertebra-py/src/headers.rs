@@ -98,51 +98,34 @@ const PATH_PARAM_NAME_LIMIT: usize = 256;
 /// A path parameter name and the `str` every request shares for it.
 type SharedName = (Box<[u8]>, Py<PyString>);
 
-/// Thread-local cache of path parameter names and their shared `str` objects.
-///
-/// Drops cached `Py<PyString>` entries only when the Python runtime is still attachable;
-/// if interpreter shutdown has already completed, entries are forgotten safely.
-struct TlsParamNames(RefCell<Vec<SharedName>>);
-
-impl Drop for TlsParamNames {
-    fn drop(&mut self) {
-        let entries = std::mem::take(self.0.get_mut());
-        if entries.is_empty() {
-            return;
-        }
-        let mut entries = Some(entries);
-        let attached = Python::try_attach(|_| {
-            drop(entries.take());
-        });
-        if attached.is_none() {
-            std::mem::forget(entries);
-        }
-    }
-}
-
 thread_local! {
     /// Path parameter names seen on this thread, each with its shared `str`.
     ///
     /// Names come from route templates, so the set is small and fixed after startup.
-    static PATH_PARAM_NAMES: TlsParamNames = const { TlsParamNames(RefCell::new(Vec::new())) };
+    /// `Py<PyString>::drop` defers unattached decrefs during TLS teardown without calling
+    /// `PyGILState_Ensure`.
+    static PATH_PARAM_NAMES: RefCell<Vec<SharedName>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Return the thread-local shared `str` for a path parameter name, creating it on first sight.
 fn path_param_name<'py>(py: Python<'py>, name: &[u8]) -> PyResult<Bound<'py, PyString>> {
-    let found = PATH_PARAM_NAMES.with(|cache| {
-        cache
-            .0
-            .borrow()
-            .iter()
-            .find(|(known, _)| known.as_ref() == name)
-            .map(|(_, shared)| shared.bind(py).clone())
-    });
+    let found = PATH_PARAM_NAMES
+        .try_with(|cache| {
+            cache
+                .try_borrow()
+                .ok()?
+                .iter()
+                .find(|(known, _)| known.as_ref() == name)
+                .map(|(_, shared)| shared.bind(py).clone())
+        })
+        .ok()
+        .flatten();
     if let Some(shared) = found {
         return Ok(shared);
     }
     let created = wire_str(py, name)?;
-    PATH_PARAM_NAMES.with(|cache| {
-        if let Ok(mut names) = cache.0.try_borrow_mut()
+    let _ = PATH_PARAM_NAMES.try_with(|cache| {
+        if let Ok(mut names) = cache.try_borrow_mut()
             && names.len() < PATH_PARAM_NAME_LIMIT
             && !names.iter().any(|(known, _)| known.as_ref() == name)
         {

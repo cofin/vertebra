@@ -908,13 +908,34 @@ impl Db2ClientCore {
         sql: String,
         params: Vec<Db2Param>,
     ) -> Result<Db2StatementOutcome, Db2Error> {
+        self.run_statement_inner(sql, params, false).await
+    }
+
+    pub(crate) async fn run_statement_materializing_lobs_async(
+        self: Arc<Self>,
+        sql: String,
+        params: Vec<Db2Param>,
+    ) -> Result<Db2StatementOutcome, Db2Error> {
+        self.run_statement_inner(sql, params, true).await
+    }
+
+    async fn run_statement_inner(
+        self: Arc<Self>,
+        sql: String,
+        params: Vec<Db2Param>,
+        materialize_lobs: bool,
+    ) -> Result<Db2StatementOutcome, Db2Error> {
         self.check_usable()?;
         let mut guard = self.conn.lock().await;
         self.ensure_connected_guard(&mut guard).await?;
         let Some(ref mut owned) = *guard else {
             return Err(Db2Error::config("client is closed"));
         };
-        let res = Db2StatementRunner::run_statement(owned, &sql, &params, false).await;
+        let res = if materialize_lobs {
+            Db2StatementRunner::run_statement_materializing_lobs(owned, &sql, &params, false).await
+        } else {
+            Db2StatementRunner::run_statement(owned, &sql, &params, false).await
+        };
         self.in_transaction
             .store(owned.in_transaction, Ordering::Release);
         res

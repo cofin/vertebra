@@ -171,6 +171,9 @@ impl WebTransportStream {
 
     /// Read up to `max_bytes` from the receive half of this stream. Returns empty `Bytes` on EOF.
     pub async fn recv(&self, max_bytes: usize) -> Result<Bytes, WebTransportError> {
+        if max_bytes == 0 {
+            return Ok(Bytes::new());
+        }
         let mut guard = self.recv.lock().await;
         recv_bounded(&mut *guard, max_bytes).await
     }
@@ -228,6 +231,9 @@ impl WebTransportRecvStream {
 
     /// Read up to `max_bytes` from this receive stream. Returns empty `Bytes` on EOF.
     pub async fn recv(&self, max_bytes: usize) -> Result<Bytes, WebTransportError> {
+        if max_bytes == 0 {
+            return Ok(Bytes::new());
+        }
         let mut guard = self.recv.lock().await;
         recv_bounded(&mut *guard, max_bytes).await
     }

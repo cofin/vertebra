@@ -268,7 +268,7 @@ import {
 | `A2AClient` | Class | Agent-to-Agent client supporting `JSONRPC` and `HTTP+JSON` bindings, same-origin `AgentCard` discovery, and remote task management. |
 | `A2AClientError` | Class | Typed A2A error carrying optional HTTP `status`, JSON-RPC `code`, and `data`. |
 | `A2AClientOptions` | Type | Endpoint, base URL, `headers`, `signal`, `tokenProvider`, and custom `transport` options for `A2AClient`. |
-| `AgentStreamClient`, `AgentStreamClientOptions`, `SseEventMeta`, `isAgentStreamFrame`, `AgentChatRequest`, `GenerationOptions`, `ServiceTier`, `AgentUsage`, `WorkflowResumeResult` | Class / Fn / Type | Streams `AgentRuntime` SSE frames (`streamChat(request, onFrame, { signal, headers, credentials, csrf, timeoutMs })`, passing `SseEventMeta` to `onFrame`), resumes workflows (`resumeWorkflow()`), and types chat options, service tiers, and usage. |
+| `AgentStreamClient`, `AgentStreamClientOptions`, `SseEventMeta`, `isAgentStreamFrame`, `AgentChatRequest`, `GenerationOptions`, `ServiceTier`, `AgentUsage`, `WorkflowResumeResult` | Class / Fn / Type | Streams `AgentRuntime` SSE frames via `streamChat(request, onFrame, { signal })` and passes `SseEventMeta` to `onFrame`. Set `headers`, `credentials`, `csrf`, and `timeoutMs` on `AgentStreamClientOptions`. Also resumes workflows (`resumeWorkflow()`) and types chat options, service tiers, and usage. |
 | `AgentStreamEventType`, `AgentStreamFrameBase`, `AgentStreamFrame`, `AgentDeltaFrame`, `AgentThoughtFrame`, `AgentToolCallFrame`, `AgentToolResultFrame`, `AgentTransferFrame`, `AgentConfirmationRequiredFrame`, `AgentWorkflowProgressFrame`, `AgentRequestInputFrame`, `AgentScreeningFlushFrame`, `AgentScreeningReplacedFrame`, `AgentDoneFrame`, `AgentErrorFrame` | Type | Discriminated SSE frame types emitted by `AgentRuntime` and hooks. |
 | `WorkflowLiveSubscriber`, `WorkflowLiveStatePayload`, `PendingInterruptPayload` | Class / Type | Subscribes to `WorkflowEngine` steps, routes, and `RequestInput` interrupts bound to `roomName` (`dispose()` detaches owned transports and drops listeners). |
 | `createLiveContextUpdateFrame`, `isGeminiLiveGoAwayEvent`, `isGeminiLiveSessionResumptionUpdateEvent`, `GeminiLiveContextUpdateEvent`, `GeminiLiveBridgeGoAwayEvent`, `GeminiLiveRawGoAwayEvent`, `GeminiLiveGoAwayEvent`, `GeminiLiveSessionResumptionUpdateEvent`, `GeminiLiveServerEvent` | Fn / Type | Gemini Live context updates, `goAway` and `sessionResumptionUpdate` guards, and server event types. |
@@ -321,7 +321,7 @@ Import A2UI v1.0 surface helpers from `@vertebra/client` or `@vertebra/client/ag
 
 ### Streaming, cancellation & WebMCP confirmation
 
-`AgentStreamClient.streamChat` parses WHATWG SSE (`LF`/`CR`/`CRLF`, joining consecutive `data:` lines with `\n`), passing JSON or raw strings (empty `data:` as `""`) and any unterminated trailing event to `onFrame`; aborting `signal` rejects with `signal.reason`, and the reader always releases.
+`AgentStreamClient.streamChat` parses WHATWG SSE (`LF`, `CR`, and `CRLF`) and joins consecutive `data:` lines with `\n`. Each event, including an unterminated trailing event, must be valid JSON. Non-JSON or empty `data:` frames throw `Error("Invalid chat stream payload")`. Aborting `signal` rejects with `signal.reason`, and the reader always releases.
 
 `registerWebMCPTools` keeps one `MCPClient` per resolved endpoint, resolving relative `mcpEndpoint`/tool paths against `manifestUrl` (or the page for inline manifests). Request `headers` are sent only to the manifest origin or origins listed in `trustedOrigins`.
 
@@ -347,15 +347,15 @@ Import APEX bridge helpers from `@vertebra/client` or `@vertebra/client/apex`:
 
 | Export | Kind | Description |
 | --- | --- | --- |
-| `ArrowStreamClient` | Class | Fetches binary Apache Arrow IPC streams (`fetchBytes()`, `streamChunks()`, `fetchStream()`) as raw `Uint8Array` chunks with split-prefix header verification. |
-| `ArrowStreamOptions` | Type | `endpoint` URL and custom request `headers` options for `ArrowStreamClient`. |
+| `ArrowStreamClient` | Class | Fetches binary Apache Arrow IPC streams (`fetchBytes()`, `streamChunks()`) as raw `Uint8Array` chunks with split-prefix header checks. |
+| `ArrowStreamOptions` | Type | `endpoint`, `headers`, `fetchImpl`, `timeoutMs`, `retry`, `tokenProvider`, and `csrf` options (`ArrowStreamRetryOptions` is exported from `@vertebra/client/arrow` only). |
 | `ARROW_STREAM_MIME`, `ARROW_FILE_MIME` | Const | MIME constants (`application/vnd.apache.arrow.stream`, `application/vnd.apache.arrow.file`). |
 | `ARROW_FILE_MAGIC` | Const | 6-byte `ARROW1` magic header (`hasIpcHeader` checks all 6 magic bytes plus 2 zero padding bytes or `0xFFFFFFFF`). |
 | `ARROW_CONTINUATION_MARKER` | Const | `0xFFFFFFFF` continuation marker for Arrow IPC message framing. |
 | `WASMClient` | Class | Fetches, validates, compiles, instantiates, and calls WebAssembly modules in the browser with detached-buffer-safe copies. |
 | `WASMClientOptions` | Type | Import object, `maxMemoryPages`, and `memoryAbi` (`"borrowed" | "owned-v1"`) options for `WASMClient`. |
 | `WasmMemoryAbi` | Type | Linear-memory ownership contract (`"borrowed"` default or `"owned-v1"` freeing guest allocations via `free(ptr, size)`). |
-| `WASM_MAGIC_BYTES` | Const | 4-byte `\0asm` binary magic header verified before compilation. |
+| `WASM_MAGIC_BYTES` | Const | 8-byte `\0asm\x01\0\0\0` binary magic and version header verified before compilation. |
 | `TraceContext` | Class | W3C Trace Context (`traceparent` and `tracestate`) parser, CSPRNG generator, and case-insensitive header injector preserving `tracestate`. |
 
 ## Frontend Framework Adapters

@@ -484,16 +484,16 @@ coverage:                                           ## Run Python tests with bra
 	@echo "${OK} Coverage report: htmlcov/index.html"
 
 RS_CRATE_MIN_LINES := \
+	vertebra-resp:65 \
 	vertebra-mssql:64 \
 	vertebra-db2:62 \
-	vertebra-resp:62 \
 	vertebra-duckdb:60 \
 	vertebra-mysql:58 \
-	vertebra-sqlite:57 \
+	vertebra-sqlite:58 \
 	vertebra-bigquery:56 \
 	vertebra-postgres:56 \
 	vertebra-spanner:56 \
-	vertebra-py:49 \
+	vertebra-py:54 \
 	vertebra-oracle:49 \
 	vertebra-redis:0 \
 	vertebra-valkey:0
@@ -756,24 +756,36 @@ bench-diff:                                         ## Compare latest benchmark 
 
 .PHONY: rs-bench
 rs-bench:                                           ## Run Rust Criterion benchmarks
-	@mkdir -p src/rs/target && touch src/rs/target/.criterion-start
+	@mkdir -p "$(CARGO_TARGET_DIR)"
+	@target_dir="$$(cd "$(CARGO_TARGET_DIR)" && pwd)"
+	@touch "$$target_dir/.criterion-start"
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@cd src/rs && \
-		cargo bench -p vertebra-core --features compression --locked && \
-		cargo bench -p vertebra-http --features python,tls,http3,compression --bench server_throughput --bench static_serving --bench sse_hub --locked && \
-		cargo bench -p vertebra-postgres --bench postgres_native --locked
+		CARGO_TARGET_DIR="$$target_dir" cargo bench -p vertebra-core --features compression --locked && \
+		CARGO_TARGET_DIR="$$target_dir" cargo bench -p vertebra-http --features python,tls,http3,compression --bench server_throughput --bench static_serving --bench sse_hub --locked && \
+		CARGO_TARGET_DIR="$$target_dir" cargo bench -p vertebra-postgres --bench postgres_native --locked
 
 .PHONY: bench-micro
 bench-micro:                                        ## Run Python micro-benchmarks
 	@uv run --no-sync --group bench python -m tools.benchmarks.micro
 
 .PHONY: bench-baseline
-bench-baseline: rs-bench                            ## Record benchmark baseline (NAME=pre-refactor by default)
-	@uv run --no-sync --group bench python -m tools.benchmarks.baseline record --name "$(NAME)"
+bench-baseline: rs-bench                            ## Record benchmark baseline (NAME=pre-refactor by default; BENCH_ARGS= to customize)
+	@uv run --no-sync --group bench python -m tools.benchmarks.baseline record --name "$(NAME)" $${BENCH_ARGS:-}
+
+.PHONY: _bench-check-pre
+_bench-check-pre:
+	@case " $${BENCH_ARGS:-} " in \
+		*" --current "*|*" --current="*) ;; \
+		*) if [ -d "tools/benchmarks/baselines/$(BASELINE)" ] && [ ! -d "tools/benchmarks/results/current" ]; then \
+			echo "${ERROR} Baseline $(BASELINE) has supplemental reports; populate tools/benchmarks/results/current/ before running bench-check." >&2; \
+			exit 1; \
+		fi ;; \
+	esac
 
 .PHONY: bench-check
-bench-check: rs-bench                               ## Compare current benchmarks against baseline (BASELINE=pre-refactor)
-	@uv run --no-sync --group bench python -m tools.benchmarks.baseline check --baseline "$(BASELINE)"
+bench-check: _bench-check-pre rs-bench              ## Compare current benchmarks against baseline (BASELINE=pre-refactor; reads tools/benchmarks/results/current/ for supplemental reports)
+	@uv run --no-sync --group bench python -m tools.benchmarks.baseline check --baseline "$(BASELINE)" $${BENCH_ARGS:-}
 
 .PHONY: postgres-bench
 postgres-bench:                                     ## Run Criterion postgres_native benches

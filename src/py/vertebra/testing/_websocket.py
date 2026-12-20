@@ -496,15 +496,6 @@ class AsyncWebSocketTestSession:
         self._closed = True
         self._raise_server_error(allow_http_denial="websocket.http.response" in (self._scope.get("extensions") or {}))
 
-    async def _send_frame(self, payload: dict[str, Any]) -> None:
-        """Validate open state and enqueue one outbound client WebSocket frame."""
-        self._ensure_open_for_send()
-        incoming = self._incoming
-        if incoming is None:
-            msg = "WebSocket session is not connected"
-            raise RuntimeError(msg)
-        await incoming.put(payload)
-
     async def send_text(self, data: str) -> None:
         """Send a UTF-8 text frame to the mounted ASGI WebSocket application."""
         await self._send_frame({"type": "websocket.receive", "text": data})
@@ -575,6 +566,21 @@ class AsyncWebSocketTestSession:
                 await self._incoming.put(disconnect_event)
         await self._finish_task()
 
+    async def aclose(self, *, suppress_server_error: bool = False) -> None:
+        """Close the session cleanly and surface any unraised server exception when appropriate."""
+        await self.close(code=1000)
+        if not suppress_server_error and self._server_exception is not None and not self._server_exception_raised:
+            self._raise_server_error()
+
+    async def _send_frame(self, payload: dict[str, Any]) -> None:
+        """Validate open state and enqueue one outbound client WebSocket frame."""
+        self._ensure_open_for_send()
+        incoming = self._incoming
+        if incoming is None:
+            msg = "WebSocket session is not connected"
+            raise RuntimeError(msg)
+        await incoming.put(payload)
+
     def _raise_server_error(self, *, allow_http_denial: bool = False) -> NoReturn:
         """Propagate the recorded server exception or raise a 1011 disconnect/denial error."""
         self._server_exception_raised = True
@@ -594,12 +600,6 @@ class AsyncWebSocketTestSession:
             headers=self._reject_headers,
             body=b"".join(self._reject_chunks),
         )
-
-    async def aclose(self, *, suppress_server_error: bool = False) -> None:
-        """Close the session cleanly and surface any unraised server exception when appropriate."""
-        await self.close(code=1000)
-        if not suppress_server_error and self._server_exception is not None and not self._server_exception_raised:
-            self._raise_server_error()
 
     def _ensure_open_for_send(self) -> None:
         """Verify the session can accept outbound frames or raise the appropriate disconnect/server error."""

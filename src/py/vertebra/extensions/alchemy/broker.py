@@ -1,8 +1,10 @@
 """SQLAlchemy session connection leasing broker and transport integration."""
 
 import contextlib
+import inspect
 import threading
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+import types
+from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Generator
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from vertebra.db.driver import InterfaceError, cached_pid
@@ -448,7 +450,7 @@ class AsyncSessionBroker(_BaseSessionBroker):
             target_lease.release()
             return True
         if callable(release_fn := getattr(target_lease, "release", None)):
-            await _call_session_method_async(release_fn)
+            await _call_session_method_async(release_fn, on_loop=self._transport_is_async)
             return True
         if isinstance(target_lease, str):
             if isinstance(self.transport, AsyncBrokerTransport):
@@ -458,14 +460,40 @@ class AsyncSessionBroker(_BaseSessionBroker):
         return False
 
 
-async def _call_session_method_async(fn: Callable[[], Any]) -> None:
-    """Await an async callable directly or offload a blocking sync method via ``run_sync``."""
-    if is_coroutine_callable(fn):
-        await fn()
+def _is_loop_bound_callable(fn: Callable[[], Any]) -> bool:
+    """Return whether ``fn`` is an async callable, PyO3/native method, or bound to an async handle."""
+    if is_coroutine_callable(fn) or isinstance(fn, types.BuiltinMethodType):
+        return True
+    owner = getattr(fn, "__self__", None)
+    if owner is None:
+        return False
+    return (
+        isinstance(owner, (contextlib.AbstractAsyncContextManager, AsyncIterable))
+        or getattr(owner, "is_async", False) is True
+    )
+
+
+async def _call_session_method_async(fn: Callable[[], Any], *, on_loop: bool = False) -> None:
+    """Invoke async callables and native/async handles on the loop, offloading blocking sync methods.
+
+    Plain Python callables not bound to an async context manager, async iterable, or ``is_async=True``
+    handle must be either ``async def`` or strictly synchronous; returning an ``Awaitable`` from an
+    offloaded sync callable raises ``TypeError``.
+    """
+    if on_loop or _is_loop_bound_callable(fn):
+        res = fn()
+        if isinstance(res, Awaitable):
+            await res
         return
     res = await run_sync(fn)
     if isinstance(res, Awaitable):
-        await res
+        if inspect.iscoroutine(res):
+            res.close()
+        msg = (
+            f"Synchronous session callable {fn!r} returned an awaitable after worker-thread offload; "
+            "define it with 'async def' or expose an async handle (__aenter__, __aiter__, or is_async=True)"
+        )
+        raise TypeError(msg)
 
 
 def _validate_session_transport(transport: object) -> tuple[SessionBrokerTransport, bool]:

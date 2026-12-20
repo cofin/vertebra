@@ -1,9 +1,9 @@
 """Cloud Spanner hash-sharded Litestar session store supporting GoogleSQL and Spangres TTL."""
 
-from dataclasses import replace
 from datetime import datetime
 from typing import Any, ClassVar, Literal
 
+import msgspec
 from sqlspec.config import LitestarConfig
 from sqlspec.extensions.litestar.store import CompanionIndex
 from sqlspec.migrations.schema import SchemaTarget
@@ -43,7 +43,7 @@ _GOOGLESQL_TEMPLATES = LitestarSQLTemplates(
     delete_expired_param="iso_now",
 )
 
-_SPANGRES_TEMPLATES = replace(
+_SPANGRES_TEMPLATES = msgspec.structs.replace(
     _GOOGLESQL_TEMPLATES,
     set_sql=(
         "INSERT INTO {table} (shard_id, session_id, data, expires_at) "

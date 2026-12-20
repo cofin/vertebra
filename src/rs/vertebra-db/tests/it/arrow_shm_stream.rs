@@ -111,6 +111,14 @@ fn shm_arrow_writer_and_unregistered_region_fall_back_to_in_process_on_simulated
         let schema_frame = vec![0xA5u8; 40];
         let named = ShmArrowStreamWriter::create(&shm_name, 4096, &schema_frame).unwrap();
         assert!(is_shm_permission_error(&named.finish().unwrap_err()));
+        let named_only_err = ShmArrowStreamWriter::create_named(&shm_name, 4096, &schema_frame)
+            .err()
+            .expect("create_named must fail before allocating anonymous fallback");
+        assert!(is_shm_permission_error(&named_only_err));
+        assert!(
+            named_only_err.contains("simulated EPERM"),
+            "expected original OS error, got: {named_only_err}"
+        );
         let mut writer = ShmArrowStreamWriter::create(&shm_name, 4096, &schema_frame)
             .expect("create writer under simulated EPERM");
         let batch_frame = vec![0x5Au8; 6000];
@@ -189,7 +197,24 @@ fn write_batches_to_shm_ipc_handles_inline_threshold_and_eperm_in_process_fallba
         let err = vertebra_db::arrow_shm::write_shm_arrow_frame(&shm_name, b"ipc")
             .expect_err("a name-only consumer cannot attach an anonymous mapping");
         assert!(is_shm_permission_error(&err));
+        assert!(
+            err.contains("simulated EPERM"),
+            "expected original OS error, got: {err}"
+        );
         assert!(!ACTIVE_ARROW_SHM_REGIONS.contains_key(&format!("/{shm_name}")));
+        let batch_writer_err = match vertebra_db::arrow_shm::ShmArrowBatchWriter::create_named(
+            &shm_name,
+            64 * 1024,
+            schema.as_ref(),
+        ) {
+            Ok(_) => panic!("ShmArrowBatchWriter::create_named must fail under simulated EPERM"),
+            Err(err) => err,
+        };
+        assert!(is_shm_permission_error(&batch_writer_err));
+        assert!(
+            batch_writer_err.contains("simulated EPERM"),
+            "expected original OS error, got: {batch_writer_err}"
+        );
         let delivery = write_batches_to_shm_ipc(&shm_name, &schema, &[batch], 0)
             .expect("write_batches_to_shm_ipc under EPERM must use in-process ShmRegion");
         match delivery {

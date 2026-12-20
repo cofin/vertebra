@@ -8,7 +8,7 @@ use vertebra_core::broker::{
     BrokerError, LeaseGrant as RsLeaseGrant, LeaseTableStats, MAX_CONFIGURABLE_PARTITIONS,
     PartitionStats as RsPartitionStats, PoolPartitionSpec, ShmLeaseTable,
 };
-use vertebra_core::shm::{ShmError, ShmRegion};
+use vertebra_core::shm::ShmRegion;
 
 use super::cache::StatementCache;
 use super::{
@@ -191,26 +191,6 @@ fn lease_quarantined_error(py: Python<'_>, slot_index: u32, generation: u64, msg
     pyo3::exceptions::PyRuntimeError::new_err(msg)
 }
 
-fn is_shm_permission_fallback(err: &ShmError) -> bool {
-    let ShmError::Sys(io_err) = err else {
-        return false;
-    };
-    if io_err.kind() == std::io::ErrorKind::PermissionDenied {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        matches!(
-            io_err.raw_os_error(),
-            Some(libc::EPERM | libc::EACCES | libc::EROFS | libc::ENOSYS)
-        )
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
-}
-
 #[pyclass(frozen, immutable_type)]
 #[derive(Clone)]
 pub struct LeaseBroker {
@@ -251,7 +231,7 @@ impl LeaseBroker {
         );
         let region = match ShmRegion::create(req_size) {
             Ok(region) => region,
-            Err(err) if is_shm_permission_fallback(&err) => ShmRegion::create_in_process(req_size)
+            Err(err) if err.is_permission_error() => ShmRegion::create_in_process(req_size)
                 .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?,
             Err(e) => return Err(pyo3::exceptions::PyRuntimeError::new_err(e.to_string())),
         };
@@ -904,26 +884,27 @@ mod tests {
     use std::io;
     use std::sync::{Arc, Barrier};
 
+    use vertebra_core::shm::ShmError;
+
     use super::*;
 
     #[test]
     fn shm_permission_fallback_classifier_matches_sandbox_errors() {
-        assert!(is_shm_permission_fallback(&ShmError::Sys(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "denied",
-        ))));
+        assert!(
+            ShmError::Sys(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+                .is_permission_error()
+        );
         #[cfg(unix)]
         {
             for code in [libc::EPERM, libc::EACCES, libc::EROFS, libc::ENOSYS] {
-                assert!(is_shm_permission_fallback(&ShmError::Sys(
-                    io::Error::from_raw_os_error(code)
-                )));
+                assert!(ShmError::Sys(io::Error::from_raw_os_error(code)).is_permission_error());
             }
-            assert!(!is_shm_permission_fallback(&ShmError::Sys(
-                io::Error::from_raw_os_error(libc::ENOMEM)
-            )));
+            assert!(
+                !ShmError::Sys(io::Error::from_raw_os_error(libc::ENOMEM)).is_permission_error()
+            );
+            assert!(!ShmError::Sys(io::Error::from_raw_os_error(libc::EIO)).is_permission_error());
         }
-        assert!(!is_shm_permission_fallback(&ShmError::InvalidSize));
+        assert!(!ShmError::InvalidSize.is_permission_error());
     }
 
     #[test]

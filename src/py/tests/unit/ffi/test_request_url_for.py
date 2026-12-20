@@ -176,6 +176,9 @@ def test_worker_process_batch_binds_app_once_per_request_batch(monkeypatch: pyte
             for req in self._requests:
                 req._bind_app(app_obj)
 
+        def has_reserved(self) -> bool:
+            return any(req.handler_id in worker_mod.runner._RESERVED_HANDLER_IDS for req in self._requests)
+
         def __len__(self) -> int:
             return len(self._requests)
 

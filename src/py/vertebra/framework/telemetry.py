@@ -569,7 +569,10 @@ class TelemetryPlugin(InitPlugin):
                     else:
                         append_trace_header(response, traceparent)
                     return None
-                return b"\x0btraceparent\x37\x00" + traceparent.encode("ascii")
+                encoded = traceparent.encode("ascii")
+                if len(encoded) == 55:
+                    return b"\x0btraceparent\x37\x00" + encoded
+                return b"\x0btraceparent" + len(encoded).to_bytes(2, "little") + encoded
             return None
 
         def propagate_direct_headers(request: Any, response: Any) -> None:

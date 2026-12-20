@@ -19,9 +19,7 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 use vertebra_db::py_async::{
     ReadyAwaitable, TaskAwaitable, ready_ok, spawn_blocking_completion_with_cancel,
 };
-use vertebra_db::py_cursor::{
-    lock_state, names_to_py_list as shared_names_to_py_list, rows_to_structs,
-};
+use vertebra_db::py_cursor::{lock_state, names_to_py_list, rows_to_structs_or_raw};
 use vertebra_db::wire_encode::validate_json;
 
 use crate::DUCKDB_COMPLETION_DRAINER_ATTR;
@@ -212,17 +210,6 @@ pub(crate) fn names_to_py_tuple<'py>(
     PyTuple::new(py, names)
 }
 
-#[allow(
-    dead_code,
-    reason = "consumed by ch03:t05 DuckDB client fetch_rows opt-in list_names path"
-)]
-pub(crate) fn names_to_py_list<'py>(
-    py: Python<'py>,
-    columns: &[String],
-) -> PyResult<Bound<'py, PyList>> {
-    shared_names_to_py_list(py, columns)
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum JsonDecodeMode {
     Decode,
@@ -270,12 +257,14 @@ pub(crate) fn outcome_to_structs<'py>(
     outcome: StatementOutcome,
     schema_type: &Bound<'py, PyAny>,
     mode: JsonDecodeMode,
-) -> PyResult<Bound<'py, PyList>> {
-    rows_to_structs(
+    return_raw_on_mismatch: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    rows_to_structs_or_raw(
         py,
         outcome.columns.as_deref().unwrap_or_default(),
         &outcome.rows,
         schema_type,
+        return_raw_on_mismatch,
         |py, idx, value| mode.cell(py, &outcome.column_hints, idx, value),
     )
 }
@@ -315,10 +304,6 @@ pub(crate) fn outcome_to_rows<'py>(
     Ok((rows, names))
 }
 
-#[allow(
-    dead_code,
-    reason = "consumed by ch03:t05 DuckDB client fetch_rows opt-in list_names path"
-)]
 pub(crate) fn outcome_to_rows_list_names<'py>(
     py: Python<'py>,
     outcome: StatementOutcome,
@@ -523,10 +508,6 @@ macro_rules! impl_duckdb_cursor_methods {
             }
 
             #[getter]
-            #[allow(
-                clippy::unused_self,
-                reason = "PyO3 #[getter] requires &self to implement the DB-API 2.0 lastrowid property"
-            )]
             pub fn lastrowid(&self) -> Option<i64> {
                 None
             }

@@ -721,7 +721,10 @@ macro_rules! impl_async_buffered_cursor_methods {
                 exc_tb: Option<&::pyo3::Bound<'_, ::pyo3::PyAny>>,
             ) -> ::pyo3::PyResult<::pyo3::Py<$crate::py_async::ReadyAwaitable>> {
                 let _ = (exc_type, exc_val, exc_tb);
-                let _ = self.close(py)?;
+                {
+                    let $slf = self;
+                    $crate::py_cursor::lock_state($state_expr).close();
+                }
                 $crate::py_async::ready_ok(
                     py,
                     ::pyo3::types::PyBool::new(py, false)
@@ -850,7 +853,17 @@ impl StructHydrationPlan {
             Ok(Self::Keywords(tuple.unbind()))
         };
         static IS_STRUCT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-        let is_struct = IS_STRUCT.import(py, "msgspec.inspect", "is_struct_type")?;
+        // Import the parent `msgspec` package first so CPython's per-module import lock order
+        // matches `import msgspec` (whose `__init__.py` imports `msgspec.inspect`).
+        let is_struct = IS_STRUCT
+            .get_or_try_init(py, || -> PyResult<Py<PyAny>> {
+                Ok(py
+                    .import("msgspec")?
+                    .getattr(pyo3::intern!(py, "inspect"))?
+                    .getattr(pyo3::intern!(py, "is_struct_type"))?
+                    .unbind())
+            })?
+            .bind(py);
         if columns.is_empty() || !is_struct.call1((schema,))?.is_truthy()? {
             return keywords();
         }
@@ -931,15 +944,22 @@ impl StructHydrationPlan {
     }
 }
 
-/// Convert cells in source order and call the schema once per row, reusing the
-/// cached column plan, keyword names, argument storage, and owned cell references.
-pub fn rows_to_structs<'py, S, T, F>(
+enum StructHydrationFailure {
+    Mismatch {
+        row_idx: Option<usize>,
+        converted_row: Vec<Py<PyAny>>,
+    },
+    Error(PyErr),
+}
+
+fn hydrate_rows_to_structs<'py, S, T, F>(
     py: Python<'py>,
     columns: &[S],
     rows: &[Vec<T>],
     schema_type: &Bound<'py, PyAny>,
-    mut convert_cell: F,
-) -> PyResult<Bound<'py, PyList>>
+    capture_mismatch: bool,
+    convert_cell: &mut F,
+) -> Result<Bound<'py, PyList>, StructHydrationFailure>
 where
     S: AsRef<str>,
     F: FnMut(Python<'py>, usize, &T) -> PyResult<Py<PyAny>>,
@@ -947,9 +967,21 @@ where
     if rows.is_empty() {
         return Ok(PyList::empty(py));
     }
-    let list_len = isize::try_from(rows.len())
-        .map_err(|_| PyValueError::new_err("row count exceeds Python list capacity"))?;
-    let resolved = StructHydrationPlan::resolve(py, schema_type, columns)?;
+    let list_len = isize::try_from(rows.len()).map_err(|_| {
+        StructHydrationFailure::Error(PyValueError::new_err(
+            "row count exceeds Python list capacity",
+        ))
+    })?;
+    let resolved = match StructHydrationPlan::resolve(py, schema_type, columns) {
+        Ok(resolved) => resolved,
+        Err(err) if capture_mismatch && err.is_instance_of::<PyTypeError>(py) => {
+            return Err(StructHydrationFailure::Mismatch {
+                row_idx: None,
+                converted_row: Vec::new(),
+            });
+        }
+        Err(err) => return Err(StructHydrationFailure::Error(err)),
+    };
     let plan = resolved.as_plan();
     let width = columns.len();
     let (nargs, names) = match plan {
@@ -957,15 +989,9 @@ where
         _ => (width, std::ptr::null_mut()),
     };
 
-    // SAFETY: `PyList_New(list_len)` allocates a fresh `list` with NULL-initialized slots;
-    // CPython's `list_dealloc` safely ignores unpopulated NULL slots on early error return.
-    let list_ptr = unsafe { ffi::PyList_New(list_len) };
-    if list_ptr.is_null() {
-        return Err(PyErr::fetch(py));
-    }
-    // SAFETY: `list_ptr` is a fresh owned `PyList` reference.
-    let output = unsafe { Bound::from_owned_ptr(py, list_ptr).cast_into_unchecked::<PyList>() };
-
+    // Collect into a Rust Vec before allocating the GC-tracked PyList so callbacks or
+    // concurrent free-threaded GC walks never observe NULL-initialized list elements.
+    let mut instances: Vec<Py<PyAny>> = Vec::with_capacity(rows.len());
     let mut cells = Vec::with_capacity(width);
     let mut stack = [std::ptr::null_mut(); 33];
     let mut heap;
@@ -978,14 +1004,13 @@ where
 
     for (row_idx, row) in rows.iter().enumerate() {
         if row.len() != width {
-            return Err(PyValueError::new_err(format!(
-                "expected {width} columns, got {}",
-                row.len()
+            return Err(StructHydrationFailure::Error(PyValueError::new_err(
+                format!("expected {width} columns, got {}", row.len()),
             )));
         }
         cells.clear();
         for (index, cell) in row.iter().enumerate() {
-            cells.push(convert_cell(py, index, cell)?);
+            cells.push(convert_cell(py, index, cell).map_err(StructHydrationFailure::Error)?);
         }
         if let StructHydrationPlan::Permuted(order) = plan {
             for (slot, &index) in args[1..].iter_mut().zip(order.iter()) {
@@ -1008,14 +1033,92 @@ where
             )
         };
         if instance_ptr.is_null() {
-            return Err(PyErr::fetch(py));
+            let err = PyErr::fetch(py);
+            if capture_mismatch && err.is_instance_of::<PyTypeError>(py) {
+                return Err(StructHydrationFailure::Mismatch {
+                    row_idx: Some(row_idx),
+                    converted_row: cells,
+                });
+            }
+            return Err(StructHydrationFailure::Error(err));
         }
-        // SAFETY: `row_idx < rows.len()` and `PyList_SET_ITEM` steals `instance_ptr`.
+        // SAFETY: `instance_ptr` is a non-null new reference returned by `PyObject_Vectorcall`.
+        instances.push(unsafe { Bound::from_owned_ptr(py, instance_ptr).unbind() });
+    }
+
+    // SAFETY: `list_len == instances.len()` and every slot is populated immediately below with
+    // no intervening Python calls or GC safepoints.
+    let list_ptr = unsafe { ffi::PyList_New(list_len) };
+    if list_ptr.is_null() {
+        return Err(StructHydrationFailure::Error(PyErr::fetch(py)));
+    }
+    for (row_idx, instance) in instances.into_iter().enumerate() {
+        // SAFETY: `row_idx < list_len`, `list_ptr` is a fresh unshared `PyList`, and
+        // `PyList_SET_ITEM` steals the owned reference from `instance.into_ptr()`.
         unsafe {
-            ffi::PyList_SET_ITEM(output.as_ptr(), row_idx as isize, instance_ptr);
+            ffi::PyList_SET_ITEM(list_ptr, row_idx as isize, instance.into_ptr());
         }
     }
-    Ok(output)
+    // SAFETY: `list_ptr` is a fresh owned `PyList` with all `list_len` elements initialized.
+    Ok(unsafe { Bound::from_owned_ptr(py, list_ptr).cast_into_unchecked::<PyList>() })
+}
+
+/// Hydrate `rows` into `schema_type` instances, or return `(rows, column_names)` when
+/// `return_raw_on_mismatch` is `true` and struct plan resolution or `schema_type`
+/// construction fails with `TypeError`.
+///
+/// Errors raised by `convert_cell` (including `TypeError`) and non-`TypeError` exceptions raised
+/// by `schema_type` propagate unchanged.
+pub fn rows_to_structs_or_raw<'py, S, T, F>(
+    py: Python<'py>,
+    columns: &[S],
+    rows: &[Vec<T>],
+    schema_type: &Bound<'py, PyAny>,
+    return_raw_on_mismatch: bool,
+    mut convert_cell: F,
+) -> PyResult<Bound<'py, PyAny>>
+where
+    S: AsRef<str>,
+    F: FnMut(Python<'py>, usize, &T) -> PyResult<Py<PyAny>>,
+{
+    match hydrate_rows_to_structs(
+        py,
+        columns,
+        rows,
+        schema_type,
+        return_raw_on_mismatch,
+        &mut convert_cell,
+    ) {
+        Ok(list) => Ok(list.into_any()),
+        Err(StructHydrationFailure::Error(err)) => Err(err),
+        Err(StructHydrationFailure::Mismatch {
+            row_idx,
+            mut converted_row,
+        }) => {
+            let width = columns.len();
+            let mut raw_rows = Vec::with_capacity(rows.len());
+            let mut items = Vec::with_capacity(width);
+            for (idx, row) in rows.iter().enumerate() {
+                if row_idx == Some(idx) {
+                    raw_rows.push(PyTuple::new(py, converted_row.drain(..))?);
+                    continue;
+                }
+                if row.len() != width {
+                    return Err(PyValueError::new_err(format!(
+                        "expected {width} columns, got {}",
+                        row.len()
+                    )));
+                }
+                for (col_idx, cell) in row.iter().enumerate() {
+                    items.push(convert_cell(py, col_idx, cell)?);
+                }
+                raw_rows.push(PyTuple::new(py, items.drain(..))?);
+            }
+            let list = PyList::new(py, raw_rows)?;
+            let names = PyTuple::new(py, columns.iter().map(AsRef::as_ref))?;
+            Ok(PyTuple::new(py, [list.as_any(), names.as_any()])?.into_any())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1029,7 +1132,7 @@ mod tests {
 
     use super::{
         BufferedCursorState, BufferedExecutingGuard, CursorResultState, PlanLruCache,
-        build_description_7tuple, lock_state, rows_to_structs, rows_to_tuples,
+        build_description_7tuple, lock_state, rows_to_structs_or_raw, rows_to_tuples,
     };
 
     fn hydrate<'py>(
@@ -1042,9 +1145,11 @@ mod tests {
             .iter()
             .map(|name| name.to_string())
             .collect::<Vec<_>>();
-        rows_to_structs(py, &columns, rows, schema, |py, _, value| {
+        rows_to_structs_or_raw(py, &columns, rows, schema, false, |py, _, value| {
             Ok(value.into_pyobject(py)?.into_any().unbind())
-        })
+        })?
+        .cast_into::<PyList>()
+        .map_err(Into::into)
     }
 
     #[test]
@@ -1485,11 +1590,12 @@ def custom(**kwargs):
 
             // 0 columns with a callable accepting no args.
             let zero_factory = py.eval(c"lambda: 'zero'", None, None).expect("zero lambda");
-            let zero_res = rows_to_structs(
+            let zero_res = rows_to_structs_or_raw(
                 py,
                 &[] as &[&str],
                 &[Vec::<usize>::new(), Vec::new()],
                 &zero_factory,
+                false,
                 |py, _, v| Ok(v.into_pyobject(py)?.into_any().unbind()),
             )
             .unwrap();
@@ -1502,11 +1608,12 @@ def custom(**kwargs):
             let one_factory = py
                 .eval(c"lambda *, x: x * 10", None, None)
                 .expect("one lambda");
-            let one_res = rows_to_structs(
+            let one_res = rows_to_structs_or_raw(
                 py,
                 &["x"],
                 &[vec![2usize], vec![5usize]],
                 &one_factory,
+                false,
                 |py, _, v| Ok(v.into_pyobject(py)?.into_any().unbind()),
             )
             .unwrap();
@@ -1532,11 +1639,12 @@ def custom(**kwargs):
                 let cls = msgspec
                     .call_method1("defstruct", (format!("DynStruct{round}"), fields))
                     .unwrap();
-                let rows = rows_to_structs(
+                let rows = rows_to_structs_or_raw(
                     py,
                     &["a", "b"],
                     &[vec![10usize, 20usize]],
                     &cls,
+                    false,
                     |py, _, v| Ok(v.into_pyobject(py)?.into_any().unbind()),
                 )
                 .unwrap();
@@ -1551,17 +1659,180 @@ def custom(**kwargs):
 
             // Builtin C callable (`dict`) is not weakrefable in CPython; must fall back cleanly.
             let dict_cls = py.get_type::<pyo3::types::PyDict>();
-            let dict_rows = rows_to_structs(
+            let dict_rows = rows_to_structs_or_raw(
                 py,
                 &["k1", "k2"],
                 &[vec![1usize, 2usize]],
                 dict_cls.as_any(),
+                false,
                 |py, _, v| Ok(v.into_pyobject(py)?.into_any().unbind()),
             )
             .unwrap();
             let first = dict_rows.get_item(0).unwrap();
             assert_eq!(first.get_item("k1").unwrap().extract::<usize>().unwrap(), 1);
             assert_eq!(first.get_item("k2").unwrap().extract::<usize>().unwrap(), 2);
+        });
+    }
+
+    #[test]
+    fn rows_to_structs_does_not_expose_partial_list_to_gc_and_supports_raw_mismatch() {
+        Python::initialize();
+        Python::attach(|py| {
+            let module = PyModule::from_code(
+                py,
+                pyo3::ffi::c_str!(
+                    r#"
+import gc
+import msgspec
+
+class Item(msgspec.Struct):
+    a: int
+    b: int
+
+seen = []
+observed_list_referrers = []
+
+def probe(*, a):
+    if seen:
+        refs = [obj for obj in gc.get_referrers(seen[0]) if type(obj) is list and obj is not seen]
+        observed_list_referrers.extend(refs)
+    marker = {"a": a}
+    seen.append(marker)
+    return marker
+
+def raise_value_error(*, a):
+    raise ValueError("bad value")
+
+def fail_second(*, a):
+    if a == 2:
+        raise TypeError("row 2 mismatch")
+    return a
+"#
+                ),
+                c"struct_gc_probe.py",
+                c"struct_gc_probe",
+            )
+            .unwrap();
+
+            let probe = module.getattr("probe").unwrap();
+            let hydrated = rows_to_structs_or_raw(
+                py,
+                &["a"],
+                &[vec![1usize], vec![2usize], vec![3usize]],
+                &probe,
+                false,
+                |py, _, v| Ok(v.into_pyobject(py)?.into_any().unbind()),
+            )
+            .unwrap()
+            .cast_into::<PyList>()
+            .unwrap();
+            assert_eq!(hydrated.len(), 3);
+            assert_eq!(
+                module
+                    .getattr("observed_list_referrers")
+                    .unwrap()
+                    .len()
+                    .unwrap(),
+                0
+            );
+
+            let item = module.getattr("Item").unwrap();
+            let rows = vec![vec![10usize, 20usize], vec![30usize, 40usize]];
+
+            let mut conversions = 0usize;
+            let raw = super::rows_to_structs_or_raw(
+                py,
+                &["a", "unexpected"],
+                &rows,
+                &item,
+                true,
+                |py, _, v| {
+                    conversions += 1;
+                    Ok(v.into_pyobject(py)?.into_any().unbind())
+                },
+            )
+            .unwrap();
+            let (raw_rows, raw_cols): (Vec<(usize, usize)>, (String, String)) =
+                raw.extract().unwrap();
+            assert_eq!(raw_rows, vec![(10, 20), (30, 40)]);
+            assert_eq!(raw_cols, ("a".to_string(), "unexpected".to_string()));
+            assert_eq!(conversions, 4);
+
+            let dup =
+                super::rows_to_structs_or_raw(py, &["a", "a"], &rows, &item, true, |py, _, v| {
+                    Ok(v.into_pyobject(py)?.into_any().unbind())
+                })
+                .unwrap();
+            let (dup_rows, dup_cols): (Vec<(usize, usize)>, (String, String)) =
+                dup.extract().unwrap();
+            assert_eq!(dup_rows, vec![(10, 20), (30, 40)]);
+            assert_eq!(dup_cols, ("a".to_string(), "a".to_string()));
+
+            let fail_second = module.getattr("fail_second").unwrap();
+            let second = super::rows_to_structs_or_raw(
+                py,
+                &["a"],
+                &[vec![1usize], vec![2usize], vec![3usize]],
+                &fail_second,
+                true,
+                |py, _, v| Ok(v.into_pyobject(py)?.into_any().unbind()),
+            )
+            .unwrap();
+            let (second_rows, second_cols): (Vec<(usize,)>, (String,)) = second.extract().unwrap();
+            assert_eq!(second_rows, vec![(1,), (2,), (3,)]);
+            assert_eq!(second_cols, ("a".to_string(),));
+
+            let strict_err = super::rows_to_structs_or_raw(
+                py,
+                &["a", "unexpected"],
+                &rows,
+                &item,
+                false,
+                |py, _, v| Ok(v.into_pyobject(py)?.into_any().unbind()),
+            )
+            .unwrap_err();
+            assert!(strict_err.is_instance_of::<PyTypeError>(py));
+
+            let raise_val = module.getattr("raise_value_error").unwrap();
+            let val_err = super::rows_to_structs_or_raw(
+                py,
+                &["a"],
+                &[vec![1usize]],
+                &raise_val,
+                true,
+                |py, _, v| Ok(v.into_pyobject(py)?.into_any().unbind()),
+            )
+            .unwrap_err();
+            assert!(val_err.is_instance_of::<PyValueError>(py));
+
+            let cell_err =
+                super::rows_to_structs_or_raw(py, &["a", "b"], &rows, &item, true, |_py, _, _| {
+                    Err(PyTypeError::new_err("cell conversion failed"))
+                })
+                .unwrap_err();
+            assert!(cell_err.is_instance_of::<PyTypeError>(py));
+
+            let ragged_plan_err = rows_to_structs_or_raw(
+                py,
+                &["a", "unexpected"],
+                &[vec![1usize]],
+                &item,
+                true,
+                |py, _, v| Ok(v.into_pyobject(py)?.into_any().unbind()),
+            )
+            .unwrap_err();
+            assert!(ragged_plan_err.is_instance_of::<PyValueError>(py));
+
+            let ragged_tail_err = rows_to_structs_or_raw(
+                py,
+                &["a"],
+                &[vec![2usize], vec![3usize, 4usize]],
+                &fail_second,
+                true,
+                |py, _, v| Ok(v.into_pyobject(py)?.into_any().unbind()),
+            )
+            .unwrap_err();
+            assert!(ragged_tail_err.is_instance_of::<PyValueError>(py));
         });
     }
 }

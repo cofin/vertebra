@@ -230,6 +230,7 @@ export function createMutationController<TInput = unknown, TOutput = unknown>(
   const activeControllers = abortable ? new Set<AbortController>() : null;
   const staticCallOptions = abortable ? null : pickCallOptions(options);
   let mutationSeq = 0;
+  let resetSeq = 0;
   let disposed = false;
 
   const abortAll = (): void => {
@@ -247,6 +248,7 @@ export function createMutationController<TInput = unknown, TOutput = unknown>(
 
   const reset = (): void => {
     mutationSeq += 1;
+    resetSeq += 1;
     abortAll();
     if (!disposed) {
       sink.onReset();
@@ -255,6 +257,7 @@ export function createMutationController<TInput = unknown, TOutput = unknown>(
 
   const mutate = async (input?: TInput): Promise<TOutput> => {
     const seq = ++mutationSeq;
+    const epoch = resetSeq;
     let controller: AbortController | null = null;
     let cleanup: (() => void) | undefined;
     let callOptions: ClientCallOptions | undefined;
@@ -277,7 +280,7 @@ export function createMutationController<TInput = unknown, TOutput = unknown>(
       if (!disposed && seq === mutationSeq) {
         sink.onSuccess(result);
       }
-      if (!disposed) {
+      if (!disposed && epoch === resetSeq) {
         options.onSuccess?.(result);
       }
       return result;
@@ -286,7 +289,7 @@ export function createMutationController<TInput = unknown, TOutput = unknown>(
       if (!disposed && seq === mutationSeq) {
         sink.onError(normalized);
       }
-      if (!disposed) {
+      if (!disposed && epoch === resetSeq) {
         options.onError?.(normalized);
       }
       throw err;

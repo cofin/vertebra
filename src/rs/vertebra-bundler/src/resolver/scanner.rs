@@ -5,13 +5,18 @@ use super::package::{CachedPackageJson, classify_js_format};
 use crate::errors::{BundlerError, Result};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    CallExpression, ExportAllDeclaration, ExportDeclaration, ExportDefaultDeclaration,
-    ExportFromDeclaration, ExportNamedDeclaration, Expression, IdentifierReference,
+    CallExpression, Class, ExportAllDeclaration, ExportDeclaration, ExportDefaultDeclaration,
+    ExportFromDeclaration, ExportNamedDeclaration, Expression, Function, IdentifierReference,
     ImportDeclaration, ImportDeclarationSpecifier, ImportExpression, ImportOrExportKind,
-    JSXElement, JSXFragment, Program, TSType, TSTypeAnnotation,
+    JSXElement, JSXFragment, Program, PropertyDefinition, TSClassImplements, TSEnumDeclaration,
+    TSExternalModuleDeclaration, TSGlobalDeclaration, TSImportEqualsDeclaration,
+    TSInterfaceDeclaration, TSNamespaceDeclaration, TSNamespaceExportDeclaration, TSType,
+    TSTypeAliasDeclaration, TSTypeAnnotation, TSTypeParameterDeclaration,
+    TSTypeParameterInstantiation, VariableDeclaration,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
+use oxc_semantic::ScopeFlags;
 use oxc_span::SourceType;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -48,7 +53,9 @@ pub(super) fn inspect_module<'a>(
     }
 
     let mut scanner = ImportScanner::default();
-    scanner.visit_program(&ret.program);
+    if !source_type.is_typescript_definition() {
+        scanner.visit_program(&ret.program);
+    }
 
     let format = match ext.as_str() {
         "cjs" | "cts" => ModuleFormat::Cjs,
@@ -170,6 +177,64 @@ impl<'a> Visit<'a> for ImportScanner {
         walk::walk_jsx_fragment(self, frag);
     }
 
+    fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
+        if !it.declare {
+            walk::walk_variable_declaration(self, it);
+        }
+    }
+
+    fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
+        if !it.declare {
+            walk::walk_function(self, it, flags);
+        }
+    }
+
+    fn visit_class(&mut self, it: &Class<'a>) {
+        if !it.declare {
+            walk::walk_class(self, it);
+        }
+    }
+
+    fn visit_property_definition(&mut self, it: &PropertyDefinition<'a>) {
+        if !it.declare {
+            walk::walk_property_definition(self, it);
+        }
+    }
+
+    fn visit_ts_enum_declaration(&mut self, it: &TSEnumDeclaration<'a>) {
+        if !it.declare {
+            walk::walk_ts_enum_declaration(self, it);
+        }
+    }
+
+    fn visit_ts_external_module_declaration(&mut self, _it: &TSExternalModuleDeclaration<'a>) {}
+
+    fn visit_ts_namespace_declaration(&mut self, it: &TSNamespaceDeclaration<'a>) {
+        if !it.declare {
+            walk::walk_ts_namespace_declaration(self, it);
+        }
+    }
+
+    fn visit_ts_global_declaration(&mut self, _it: &TSGlobalDeclaration<'a>) {}
+
+    fn visit_ts_interface_declaration(&mut self, _it: &TSInterfaceDeclaration<'a>) {}
+
+    fn visit_ts_type_alias_declaration(&mut self, _it: &TSTypeAliasDeclaration<'a>) {}
+
+    fn visit_ts_class_implements(&mut self, _it: &TSClassImplements<'a>) {}
+
+    fn visit_ts_type_parameter_declaration(&mut self, _it: &TSTypeParameterDeclaration<'a>) {}
+
+    fn visit_ts_type_parameter_instantiation(&mut self, _it: &TSTypeParameterInstantiation<'a>) {}
+
+    fn visit_ts_namespace_export_declaration(&mut self, _it: &TSNamespaceExportDeclaration<'a>) {}
+
+    fn visit_ts_import_equals_declaration(&mut self, it: &TSImportEqualsDeclaration<'a>) {
+        if it.import_kind != ImportOrExportKind::Type {
+            walk::walk_ts_import_equals_declaration(self, it);
+        }
+    }
+
     fn visit_ts_type(&mut self, _it: &TSType<'a>) {}
 
     fn visit_ts_type_annotation(&mut self, _it: &TSTypeAnnotation<'a>) {}
@@ -208,4 +273,101 @@ fn is_type_only_export_from(decl: &ExportFromDeclaration<'_>) -> bool {
 
 fn is_type_only_export_all(decl: &ExportAllDeclaration<'_>) -> bool {
     decl.export_kind == ImportOrExportKind::Type
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scan_ts(source: &str) -> ImportScanner {
+        let allocator = Allocator::default();
+        let ret = Parser::new(&allocator, source, SourceType::ts()).parse();
+        assert!(
+            ret.diagnostics.is_empty(),
+            "unexpected parse errors: {:?}",
+            ret.diagnostics
+        );
+        let mut scanner = ImportScanner::default();
+        scanner.visit_program(&ret.program);
+        scanner
+    }
+
+    #[test]
+    fn skips_ambient_typescript_declarations_and_type_only_nodes() {
+        let source = r#"
+            declare module "foo" {
+                import { Bar } from "types-only";
+                export { Baz } from "reexported-types";
+                const x: typeof module;
+            }
+            declare global {
+                interface Window {
+                    prop: typeof exports;
+                }
+            }
+            declare namespace AmbientNs {
+                import Alias = module.Bar;
+                const value: typeof module;
+                class Inner extends module.Base {}
+            }
+            interface Foo extends module.Bar {}
+            type Alias = typeof exports;
+            import type TypeAlias = require("types-only-eq");
+            declare class DeclaredClass extends module.Base {}
+            declare const declaredValue: typeof module;
+            declare function declaredFn(arg: typeof exports): void;
+            declare enum DeclaredEnum { A = 1 }
+            class Concrete implements module.Qux {
+                declare [module.key]: string;
+            }
+        "#;
+        let scanner = scan_ts(source);
+        assert!(
+            scanner.specifiers.is_empty(),
+            "unexpected specifiers: {:?}",
+            scanner.specifiers
+        );
+        assert!(!scanner.has_esm_syntax);
+        assert!(!scanner.has_cjs_syntax);
+    }
+
+    #[test]
+    fn preserves_runtime_imports_alongside_ambient_declarations() {
+        let source = r#"
+            declare module "virtual:env" {
+                import { Secret } from "ambient-only";
+            }
+            import type { OnlyType } from "type-only";
+            import { real } from "./real";
+            const cjs = require("./cjs");
+            namespace RuntimeNs {
+                export const nested = require("./ns-cjs");
+            }
+            void real;
+            void cjs;
+            void RuntimeNs;
+        "#;
+        let scanner = scan_ts(source);
+        assert_eq!(scanner.specifiers, vec!["./real", "./cjs", "./ns-cjs"]);
+        assert!(scanner.has_esm_syntax);
+        assert!(scanner.has_cjs_syntax);
+    }
+
+    #[test]
+    fn inspect_module_skips_declaration_file_imports() {
+        let allocator = Allocator::default();
+        let mut cache = HashMap::new();
+        let source = r#"import { Foo } from "missing-types"; export declare const x: Foo;"#;
+        let (format, specifiers, program) = inspect_module(
+            &allocator,
+            Path::new("types.d.ts"),
+            source,
+            None,
+            &mut cache,
+        )
+        .expect("parse .d.ts");
+        assert_eq!(format, ModuleFormat::Esm);
+        assert!(specifiers.is_empty());
+        assert!(program.is_some());
+    }
 }

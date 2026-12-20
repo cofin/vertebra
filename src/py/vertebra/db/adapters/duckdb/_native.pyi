@@ -191,6 +191,7 @@ class SyncDuckDBClient:
         status: int = 200,
     ) -> RawJsonResponse | None:
         """Return a single JSON value, or `None` when the query returns no row."""
+    @overload
     def fetch_structs[T](
         self,
         sql: str,
@@ -198,8 +199,28 @@ class SyncDuckDBClient:
         schema_type: type[T],
         *,
         json_decode_mode: Literal["decode", "raw"] = "decode",
-    ) -> list[T]:
-        """Construct schema instances directly from DuckDB rows."""
+        return_raw_on_mismatch: Literal[False] = False,
+    ) -> list[T]: ...
+    @overload
+    def fetch_structs[T](
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        return_raw_on_mismatch: Literal[True],
+    ) -> list[T] | tuple[list[tuple[Any, ...]], tuple[str, ...]]: ...
+    @overload
+    def fetch_structs[T](
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        return_raw_on_mismatch: bool = False,
+    ) -> list[T] | tuple[list[tuple[Any, ...]], tuple[str, ...]]: ...
     def fetch_dicts(
         self,
         sql: str,
@@ -469,6 +490,7 @@ class AsyncDuckDBClient:
         status: int = 200,
     ) -> Awaitable[RawJsonResponse | None]:
         """Return a single JSON value, or `None` when the query returns no row."""
+    @overload
     def fetch_structs[T](
         self,
         sql: str,
@@ -476,8 +498,28 @@ class AsyncDuckDBClient:
         schema_type: type[T],
         *,
         json_decode_mode: Literal["decode", "raw"] = "decode",
-    ) -> Awaitable[list[T]]:
-        """Construct schema instances directly from DuckDB rows."""
+        return_raw_on_mismatch: Literal[False] = False,
+    ) -> Awaitable[list[T]]: ...
+    @overload
+    def fetch_structs[T](
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        return_raw_on_mismatch: Literal[True],
+    ) -> Awaitable[list[T] | tuple[list[tuple[Any, ...]], tuple[str, ...]]]: ...
+    @overload
+    def fetch_structs[T](
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        return_raw_on_mismatch: bool = False,
+    ) -> Awaitable[list[T] | tuple[list[tuple[Any, ...]], tuple[str, ...]]]: ...
     def fetch_dicts(
         self,
         sql: str,

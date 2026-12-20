@@ -12,15 +12,15 @@ use arrow_array::{
     TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow_schema::{DataType, TimeUnit};
-use vertebra_db::civil::{civil_from_days, format_iso_date};
+use vertebra_db::civil::{days_from_civil, format_iso_date, format_iso_timestamp_us};
 use vertebra_db::wire_encode::{
     RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, encode_rows, write_json_cell,
 };
 
 use super::arrow_ipc::GuardedIpcReader;
 
-const MIN_CHRONO_DATE_DAYS: i64 = -96_464_928;
-const MAX_CHRONO_DATE_DAYS: i64 = 95_026_207;
+const MIN_CHRONO_DATE_DAYS: i64 = days_from_civil(-262_143, 1, 1);
+const MAX_CHRONO_DATE_DAYS: i64 = days_from_civil(262_142, 12, 31);
 
 enum WireTz {
     Naive,
@@ -67,6 +67,29 @@ enum WireColumn<'a> {
     Unsupported(&'a dyn Array),
 }
 
+/// Parse a strict ASCII `[+-]HH:MM`, `[+-]HHMM`, or `[+-]HH` timezone offset into seconds.
+pub(super) fn parse_fixed_offset_secs(tz: &str) -> Option<i32> {
+    let (sign, rest) = match tz.as_bytes() {
+        [b'+', rest @ ..] => (1i32, rest),
+        [b'-', rest @ ..] => (-1i32, rest),
+        _ => return None,
+    };
+    let (h0, h1, m0, m1) = match rest {
+        [h0, h1, b':', m0, m1] | [h0, h1, m0, m1] => (*h0, *h1, *m0, *m1),
+        [h0, h1] => (*h0, *h1, b'0', b'0'),
+        _ => return None,
+    };
+    if !(h0.is_ascii_digit() && h1.is_ascii_digit() && m0.is_ascii_digit() && m1.is_ascii_digit()) {
+        return None;
+    }
+    let hh = i32::from((h0 - b'0') * 10 + (h1 - b'0'));
+    let mm = i32::from((m0 - b'0') * 10 + (m1 - b'0'));
+    if hh >= 24 || mm >= 60 {
+        return None;
+    }
+    Some(sign * (hh * 3_600 + mm * 60))
+}
+
 fn parse_wire_tz(zone: Option<&str>, has_non_null: bool) -> Result<WireTz, String> {
     let Some(z) = zone else {
         return Ok(WireTz::Naive);
@@ -77,19 +100,10 @@ fn parse_wire_tz(zone: Option<&str>, has_non_null: bool) -> Result<WireTz, Strin
     if z.eq_ignore_ascii_case("UTC") || matches!(z, "Z" | "+00:00" | "+0000" | "-00:00" | "-0000") {
         return Ok(WireTz::FixedOffset(0));
     }
-    if let Some(rest) = z.strip_prefix('+').or_else(|| z.strip_prefix('-')) {
-        let sign: i32 = if z.starts_with('-') { -1 } else { 1 };
-        let (hh_s, mm_s) = match rest.split_once(':') {
-            Some((h, m)) if h.len() == 2 && m.len() == 2 => (h, m),
-            None if rest.len() == 4 => (&rest[..2], &rest[2..]),
-            _ => ("", ""),
-        };
-        if let (Ok(hh), Ok(mm)) = (hh_s.parse::<i32>(), mm_s.parse::<i32>())
-            && hh < 24
-            && mm < 60
-        {
-            return Ok(WireTz::FixedOffset(sign * (hh * 3_600 + mm * 60)));
-        }
+    if z.starts_with(['+', '-']) {
+        return parse_fixed_offset_secs(z)
+            .map(WireTz::FixedOffset)
+            .ok_or_else(|| format!("Invalid Arrow timezone {z}"));
     }
     let tz: Tz = z
         .parse()
@@ -330,50 +344,23 @@ fn format_ts_stack(
     nanos: u32,
     offset_secs: Option<i32>,
 ) -> Result<&str, String> {
+    let utc_days = secs.div_euclid(86_400);
+    if !(MIN_CHRONO_DATE_DAYS..=MAX_CHRONO_DATE_DAYS).contains(&utc_days) {
+        return Err("Invalid Arrow timestamp".into());
+    }
     let local_secs = match offset_secs {
         Some(off) => secs
             .checked_add(i64::from(off))
             .ok_or("Invalid Arrow timestamp")?,
         None => secs,
     };
-    let days = local_secs.div_euclid(86_400);
-    if !(MIN_CHRONO_DATE_DAYS..=MAX_CHRONO_DATE_DAYS).contains(&days) {
-        return Err("Invalid Arrow timestamp".into());
-    }
-    let day_secs = local_secs.rem_euclid(86_400) as u32;
-    let (year, month, day) = civil_from_days(days);
-    let mut pos = 0usize;
-    let abs_year = year.unsigned_abs();
-    if year < 0 {
-        buf[pos] = b'-';
-        pos += 1;
-    } else if abs_year > 9_999 {
-        buf[pos] = b'+';
-        pos += 1;
-    }
-    if abs_year <= 9_999 {
-        let y = abs_year as u32;
-        buf[pos] = b'0' + (y / 1_000) as u8;
-        buf[pos + 1] = b'0' + ((y / 100) % 10) as u8;
-        buf[pos + 2] = b'0' + ((y / 10) % 10) as u8;
-        buf[pos + 3] = b'0' + (y % 10) as u8;
-        pos += 4;
-    } else {
-        let mut sb = StackBuf::new();
-        let _ = write!(&mut sb, "{abs_year}");
-        buf[pos..pos + sb.len].copy_from_slice(&sb.buf[..sb.len]);
-        pos += sb.len;
-    }
-    buf[pos] = b'-';
-    pos = push_2digits(buf, pos + 1, month);
-    buf[pos] = b'-';
-    pos = push_2digits(buf, pos + 1, day);
-    buf[pos] = b'T';
-    pos = push_2digits(buf, pos + 1, day_secs / 3_600);
-    buf[pos] = b':';
-    pos = push_2digits(buf, pos + 1, (day_secs % 3_600) / 60);
-    buf[pos] = b':';
-    pos = push_2digits(buf, pos + 1, day_secs % 60);
+    let local_us = local_secs
+        .checked_mul(1_000_000)
+        .ok_or("Invalid Arrow timestamp")?;
+    let base = format_iso_timestamp_us(local_us);
+    let base_bytes = base.as_str().as_bytes();
+    buf[..base_bytes.len()].copy_from_slice(base_bytes);
+    let mut pos = base_bytes.len();
     if nanos != 0 {
         buf[pos] = b'.';
         pos += 1;
@@ -608,35 +595,29 @@ fn write_wire_cell<S: WireCellSink>(
         WireColumn::List(a, child) => {
             guard_null!(a);
             let offsets = a.offsets();
-            write_list_range(
-                child,
-                offsets[row] as usize,
-                offsets[row + 1] as usize,
-                col_idx,
-                sink,
-            )
+            let start = usize::try_from(offsets[row]).map_err(|_| "negative Arrow list offset")?;
+            let end =
+                usize::try_from(offsets[row + 1]).map_err(|_| "negative Arrow list offset")?;
+            write_list_range(child, start, end, col_idx, sink)
         }
         WireColumn::LargeList(a, child) => {
             guard_null!(a);
             let offsets = a.offsets();
-            write_list_range(
-                child,
-                offsets[row] as usize,
-                offsets[row + 1] as usize,
-                col_idx,
-                sink,
-            )
+            let start =
+                usize::try_from(offsets[row]).map_err(|_| "negative Arrow large list offset")?;
+            let end = usize::try_from(offsets[row + 1])
+                .map_err(|_| "negative Arrow large list offset")?;
+            write_list_range(child, start, end, col_idx, sink)
         }
         WireColumn::FixedSizeList(a, child) => {
             guard_null!(a);
             let start = a.value_offset_at(row);
-            write_list_range(
-                child,
-                start,
-                start + a.value_length() as usize,
-                col_idx,
-                sink,
-            )
+            let width = usize::try_from(a.value_length())
+                .map_err(|_| "negative Arrow fixed-size list width")?;
+            let end = start
+                .checked_add(width)
+                .ok_or("Arrow fixed-size list offset overflow")?;
+            write_list_range(child, start, end, col_idx, sink)
         }
         WireColumn::Struct { array, fields } => {
             guard_null!(array);
@@ -825,14 +806,70 @@ mod tests {
 
     #[test]
     fn arrow_wire_rejects_invalid_timezone() {
-        let batch = RecordBatch::try_from_iter(vec![(
-            "ts",
-            Arc::new(
-                TimestampMicrosecondArray::from(vec![Some(0)]).with_timezone("Invalid/Zone_Name"),
-            ) as ArrayRef,
+        for bad in [
+            "Invalid/Zone_Name",
+            "+-5:-5",
+            "++5:+5",
+            "+-5-5",
+            "+aéa",
+            "+😀",
+            "+24:00",
+            "+05:60",
+            "-24:00",
+            "+5:00",
+            "+",
+        ] {
+            let batch = RecordBatch::try_from_iter(vec![(
+                "ts",
+                Arc::new(TimestampMicrosecondArray::from(vec![Some(0)]).with_timezone(bad))
+                    as ArrayRef,
+            )])
+            .unwrap();
+            let err = encode_batches(&[batch], WireOutputFormat::JsonBytes).unwrap_err();
+            assert!(
+                err.contains("Invalid Arrow timezone"),
+                "unexpected error for {bad:?}: {err}"
+            );
+        }
+
+        assert_eq!(super::parse_fixed_offset_secs("+05:30"), Some(19_800));
+        assert_eq!(super::parse_fixed_offset_secs("-0530"), Some(-19_800));
+        assert_eq!(super::parse_fixed_offset_secs("+02"), Some(7_200));
+        assert_eq!(super::parse_fixed_offset_secs("-23:59"), Some(-86_340));
+    }
+
+    #[test]
+    fn arrow_wire_matches_exact_chrono_date_and_utc_timestamp_bounds() {
+        assert_eq!(super::MIN_CHRONO_DATE_DAYS, -96_465_292);
+        assert_eq!(super::MAX_CHRONO_DATE_DAYS, 95_026_236);
+
+        let mut buf = [0u8; 64];
+        let min_secs = super::MIN_CHRONO_DATE_DAYS * 86_400;
+        let max_secs = super::MAX_CHRONO_DATE_DAYS * 86_400 + 86_399;
+        assert_eq!(
+            super::format_ts_stack(&mut buf, min_secs, 0, None).unwrap(),
+            "-262143-01-01T00:00:00"
+        );
+        assert_eq!(
+            super::format_ts_stack(&mut buf, max_secs, 0, Some(3_600)).unwrap(),
+            "+262143-01-01T00:59:59+01:00"
+        );
+        assert!(super::format_ts_stack(&mut buf, min_secs - 1, 0, Some(3_600)).is_err());
+        assert!(super::format_ts_stack(&mut buf, max_secs + 1, 0, Some(-3_600)).is_err());
+
+        let valid_dates = RecordBatch::try_from_iter(vec![(
+            "d",
+            Arc::new(Date32Array::from(vec![
+                Some(super::MIN_CHRONO_DATE_DAYS as i32),
+                Some(super::MAX_CHRONO_DATE_DAYS as i32),
+            ])) as ArrayRef,
         )])
         .unwrap();
-        let err = encode_batches(&[batch], WireOutputFormat::JsonBytes).unwrap_err();
-        assert!(err.contains("Invalid Arrow timezone"));
+        let encoded = encode_batches(&[valid_dates], WireOutputFormat::JsonBytes).unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(
+            val,
+            serde_json::json!([{"d": "-262143-01-01"}, {"d": "+262142-12-31"}])
+        );
     }
 }

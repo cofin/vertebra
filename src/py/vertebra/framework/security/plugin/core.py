@@ -865,15 +865,18 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
                     await res
 
     def _route_and_plan_for_request(self, request: Request) -> tuple["Route | None", SecurityRuntimePlan | None]:
-        cached: tuple[Route | None, SecurityRuntimePlan | None] | None = request.state.get(_ROUTE_PLAN_STATE_KEY)
-        if cached is not None:
-            return cached
-        route = self._route_for(getattr(request, "app", None), request.handler_id)
+        app = getattr(request, "app", None)
+        handler_id = request.handler_id
+        cached: tuple[SecurityPlugin, Any, int, Route | None, SecurityRuntimePlan | None] | None = request.state.get(
+            _ROUTE_PLAN_STATE_KEY
+        )
+        if cached is not None and cached[0] is self and cached[1] is app and cached[2] == handler_id:
+            return cached[3], cached[4]
+        route = self._route_for(app, handler_id)
         raw_plan = route.opt.get(RUNTIME_PLAN_OPT_KEY) if route is not None else None
         plan = raw_plan if isinstance(raw_plan, SecurityRuntimePlan) else None
-        result = (route, plan)
-        request.state[_ROUTE_PLAN_STATE_KEY] = result
-        return result
+        request.state[_ROUTE_PLAN_STATE_KEY] = (self, app, handler_id, route, plan)
+        return route, plan
 
     def _plan_for_request(self, request: Request) -> SecurityRuntimePlan | None:
         return self._route_and_plan_for_request(request)[1]
@@ -1380,6 +1383,10 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
                 ),
             )
         headers_view, client_ip, excluded, raw_path = read_request_context(self, request)
+        materialized_headers: dict[str, str] | None = None
+        if self._iap_sources and any(header_name in headers_view for _name, header_name, _src in self._iap_sources):
+            materialized_headers = materialize_headers(self, request)
+            headers_view = materialized_headers
         if self._uses_mechanism_pipeline(plan):
             principal, evidence, restrictions = evaluate_mechanisms_sync(
                 self,
@@ -1400,7 +1407,9 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
             SecurityContext(
                 principal=principal,
                 client_ip=client_ip,
-                headers=materialize_headers(self, request),
+                headers=materialized_headers
+                if materialized_headers is not None
+                else materialize_headers(self, request),
                 authorization=authorization,
                 evidence=evidence,
                 restrictions=restrictions,
@@ -1422,6 +1431,10 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
                 ),
             )
         headers_view, client_ip, excluded, raw_path = read_request_context(self, request)
+        materialized_headers: dict[str, str] | None = None
+        if self._iap_sources and any(header_name in headers_view for _name, header_name, _src in self._iap_sources):
+            materialized_headers = materialize_headers(self, request)
+            headers_view = materialized_headers
         if self._uses_mechanism_pipeline(plan):
             principal, evidence, restrictions = await evaluate_mechanisms_async(
                 self,
@@ -1442,7 +1455,9 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
             SecurityContext(
                 principal=principal,
                 client_ip=client_ip,
-                headers=materialize_headers(self, request),
+                headers=materialized_headers
+                if materialized_headers is not None
+                else materialize_headers(self, request),
                 authorization=authorization,
                 evidence=evidence,
                 restrictions=restrictions,

@@ -32,6 +32,11 @@ _FASTEMBED_BACKEND_TARGET = "vertebra.embeddings._local:FastEmbedder.build_backe
 class _BrokeredEmbedder(Embedder):
     """Shared base for local embedders backed by an `EmbeddingBroker`."""
 
+    @property
+    def broker(self) -> EmbeddingBroker:
+        """Return the underlying `EmbeddingBroker`."""
+        return self._broker
+
     def _init_broker(
         self,
         *,
@@ -48,11 +53,6 @@ class _BrokeredEmbedder(Embedder):
             config=broker_config,
             backend_factory=BackendFactory(target=_FASTEMBED_BACKEND_TARGET, options=factory_options),
         )
-
-    @property
-    def broker(self) -> EmbeddingBroker:
-        """Return the underlying `EmbeddingBroker`."""
-        return self._broker
 
     def _format_text(self, text: str, *, task: str, title: str | None) -> str:
         """Hook for subclasses to format input text prior to broker submission."""
@@ -180,7 +180,11 @@ class FastEmbedder(_BrokeredEmbedder):
         threads: int | None = None,
         precision: str | None = None,
     ) -> BackendInferenceCallable:
-        """Return an inference callable that lazily loads ``fastembed.TextEmbedding`` under a thread lock."""
+        """Return an inference callable that lazily loads ``fastembed.TextEmbedding`` under a thread lock.
+
+        The model loads on the first call, so building the callable never downloads weights.
+        Only options that are not ``None`` are passed to ``TextEmbedding``.
+        """
         init_kwargs: dict[str, Any] = {
             k: v
             for k, v in (

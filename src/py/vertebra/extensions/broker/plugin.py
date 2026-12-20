@@ -37,6 +37,7 @@ class _ProjectedBrokerMetrics(NamedTuple):
     statement_cache_hits: int = 0
     statement_cache_misses: int = 0
     statement_cache_evictions: int = 0
+    statement_cache_l1_hits: int = 0
 
 
 _ZERO_PROJECTED_METRICS = _ProjectedBrokerMetrics()
@@ -110,12 +111,13 @@ class BrokerPlugin(InitPlugin):
         def provider() -> dict[str, object]:
             p = self._project_metrics(self._transport.metrics())
             total_cap = self.config.pool_size + self.config.max_overflow
-            total_lookups = p.statement_cache_hits + p.statement_cache_misses
+            total_hits = p.statement_cache_hits + p.statement_cache_l1_hits
+            total_lookups = total_hits + p.statement_cache_misses
             return {
                 "pool_size": self.config.pool_size,
                 "max_overflow": self.config.max_overflow,
                 "utilization_ratio": p.active_leases / total_cap if total_cap > 0 else 0.0,
-                "statement_cache_hit_ratio": p.statement_cache_hits / total_lookups if total_lookups > 0 else 0.0,
+                "statement_cache_hit_ratio": total_hits / total_lookups if total_lookups > 0 else 0.0,
                 **p._asdict(),
             }
 
@@ -215,6 +217,7 @@ class BrokerPlugin(InitPlugin):
             statement_cache_hits=m.statement_cache_hits,
             statement_cache_misses=m.statement_cache_misses,
             statement_cache_evictions=m.statement_cache_evictions,
+            statement_cache_l1_hits=m.statement_cache_l1_hits,
         )
 
     async def _shutdown_transport(self) -> None:

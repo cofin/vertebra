@@ -849,9 +849,9 @@ class GeminiLiveBridge:
     @staticmethod
     def _decode_upstream_frame(raw_frame: str | bytes) -> Mapping[str, Any] | None:
         if isinstance(raw_frame, str):
-            if not any(token in raw_frame for token in _UPSTREAM_CONTROL_STR_TOKENS):
+            if "\\" not in raw_frame and not any(token in raw_frame for token in _UPSTREAM_CONTROL_STR_TOKENS):
                 return None
-        elif not any(token in raw_frame for token in _UPSTREAM_CONTROL_BYTES_TOKENS):
+        elif b"\\" not in raw_frame and not any(token in raw_frame for token in _UPSTREAM_CONTROL_BYTES_TOKENS):
             return None
         try:
             decoded = decode_json(raw_frame)
@@ -985,9 +985,9 @@ class GeminiLiveBridge:
     @staticmethod
     def _is_client_setup_frame(raw_frame: str | bytes) -> bool:
         if isinstance(raw_frame, str):
-            if "setup" not in raw_frame:
+            if "\\" not in raw_frame and "setup" not in raw_frame:
                 return False
-        elif b"setup" not in raw_frame:
+        elif b"\\" not in raw_frame and b"setup" not in raw_frame:
             return False
         try:
             decoded = decode_json(raw_frame)

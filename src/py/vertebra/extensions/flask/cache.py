@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.cache.keys import resolve_relative_key_prefix
 from vertebra.extensions.web.cache_codec import (
+    FLASK_CACHE_PREFIXES,
     CacheSerializer,
     decode_framed_value,
     decode_simple_value,
@@ -15,9 +16,9 @@ from vertebra.extensions.web.cache_codec import (
     encode_simple_value,
     validate_serializer,
 )
-from vertebra.extensions.web.cache_store import LockedCacheStoreAdapter, resolve_cache_ttl
+from vertebra.extensions.web.cache_store import resolve_cache_ttl
 from vertebra.extensions.web.host_bind import HostBindingSpec, make_host_binder
-from vertebra.extensions.web.sync_bridge import call_maybe_async_sync, run_coro_sync
+from vertebra.extensions.web.sync_bridge import run_coro_sync
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
 
@@ -49,12 +50,15 @@ class CacheBackend:
         serializer: CacheSerializer = "json",
         max_entries: int = 4096,
     ) -> None:
+        if max_entries < 1:
+            msg = "max_entries must be at least 1"
+            raise ValueError(msg)
         self._default_timeout = default_timeout
         self._key_prefix = key_prefix
         self._remote_client = remote_client
         self._serializer: CacheSerializer = validate_serializer(serializer)
-        self._local: LockedCacheStoreAdapter | None = (
-            LockedCacheStoreAdapter(key_prefix="flask", max_entries=max_entries) if remote_client is None else None
+        self._local: SyncCacheStore | None = (
+            SyncCacheStore("memory://", capacity=max_entries, key_prefix="flask:") if remote_client is None else None
         )
 
     @property
@@ -66,9 +70,9 @@ class CacheBackend:
         """Synchronously retrieve ``key`` from the cache."""
         full_key = self._prefixed(key)
         if self._remote_client is not None and hasattr(self._remote_client, "get"):
-            raw_remote = call_maybe_async_sync(self._remote_client.get, full_key)
+            raw_remote = _call_remote_sync(self._remote_client.get, full_key)
             return default if raw_remote is None else decode_simple_value(raw_remote, self._serializer)
-        raw = self._local.get_sync(full_key) if self._local is not None else None
+        raw = self._local.get(full_key) if self._local is not None else None
         return default if raw is None else decode_simple_value(raw, self._serializer)
 
     async def aget(self, key: str, default: Any = None) -> Any:
@@ -84,11 +88,12 @@ class CacheBackend:
         full_key = self._prefixed(key)
         effective = self._effective_timeout(timeout)
         if self._remote_client is not None and hasattr(self._remote_client, "set"):
-            call_maybe_async_sync(self._remote_client.set, full_key, raw, ex=effective)
+            _call_remote_sync(self._remote_client.set, full_key, raw, ex=effective)
             return True
         if self._local is not None:
-            self._local.set_sync(full_key, raw, expires_in=effective)
-        return True
+            self._local.set(full_key, raw, ttl=effective)
+            return True
+        return False
 
     async def aset(self, key: str, value: Any, timeout: int | None = None) -> bool:
         """Asynchronously store ``value`` under ``key`` without duplicating into memory when remote is set."""
@@ -99,22 +104,23 @@ class CacheBackend:
             await _call_remote_async(self._remote_client.set, full_key, raw, ex=effective)
             return True
         if self._local is not None:
-            self._local.set_sync(full_key, raw, expires_in=effective)
-        return True
+            self._local.set(full_key, raw, ttl=effective)
+            return True
+        return False
 
     def delete(self, key: str) -> bool:
         """Synchronously remove ``key`` from the cache."""
         full_key = self._prefixed(key)
         if self._remote_client is not None and hasattr(self._remote_client, "delete"):
-            return bool(call_maybe_async_sync(self._remote_client.delete, full_key))
-        return self._delete_local(full_key)
+            return bool(_call_remote_sync(self._remote_client.delete, full_key))
+        return self._local.delete(full_key) if self._local is not None else False
 
     async def adelete(self, key: str) -> bool:
         """Asynchronously remove ``key`` from the cache."""
         full_key = self._prefixed(key)
         if self._remote_client is not None and hasattr(self._remote_client, "delete"):
             return bool(await _call_remote_async(self._remote_client.delete, full_key))
-        return self._delete_local(full_key)
+        return self._local.delete(full_key) if self._local is not None else False
 
     def get_many(self, *keys: str) -> list[Any]:
         """Synchronously retrieve multiple keys in positional order using batch calls when supported."""
@@ -124,17 +130,15 @@ class CacheBackend:
         rc = self._remote_client
         if rc is not None:
             if hasattr(rc, "mget"):
-                raw_values = call_maybe_async_sync(rc.mget, full_keys)
+                raw_values = _call_remote_sync(rc.mget, full_keys)
                 return [
                     None if raw is None else decode_simple_value(raw, self._serializer) for raw in (raw_values or ())
                 ]
             return [self.get(k) for k in keys]
         if self._local is None:
             return [None for _ in keys]
-        return [
-            None if (raw := self._local.get_sync(fk)) is None else decode_simple_value(raw, self._serializer)
-            for fk in full_keys
-        ]
+        raw_map = self._local.get_many(full_keys)
+        return [decode_simple_value(raw_map[fk], self._serializer) if fk in raw_map else None for fk in full_keys]
 
     async def aget_many(self, *keys: str) -> list[Any]:
         """Asynchronously retrieve multiple keys in positional order using batch calls when supported."""
@@ -160,19 +164,19 @@ class CacheBackend:
         rc = self._remote_client
         if rc is not None:
             if effective is None and hasattr(rc, "mset"):
-                call_maybe_async_sync(rc.mset, encoded)
+                _call_remote_sync(rc.mset, encoded)
                 return True
             if hasattr(rc, "set_many"):
-                call_maybe_async_sync(rc.set_many, encoded, timeout=effective)
+                _call_remote_sync(rc.set_many, encoded, timeout=effective)
                 return True
             if hasattr(rc, "set"):
                 for fk, raw in encoded.items():
-                    call_maybe_async_sync(rc.set, fk, raw, ex=effective)
+                    _call_remote_sync(rc.set, fk, raw, ex=effective)
                 return True
         if self._local is not None:
-            for fk, raw in encoded.items():
-                self._local.set_sync(fk, raw, expires_in=effective)
-        return True
+            self._local.set_many(encoded, ttl=effective)
+            return True
+        return False
 
     async def aset_many(self, mapping: "Mapping[str, Any]", timeout: int | None = None) -> bool:
         """Asynchronously store multiple key-value pairs using batch calls when supported."""
@@ -193,9 +197,9 @@ class CacheBackend:
                     await _call_remote_async(rc.set, fk, raw, ex=effective)
                 return True
         if self._local is not None:
-            for fk, raw in encoded.items():
-                self._local.set_sync(fk, raw, expires_in=effective)
-        return True
+            self._local.set_many(encoded, ttl=effective)
+            return True
+        return False
 
     def delete_many(self, *keys: "Iterable[str] | str") -> bool:
         """Synchronously delete multiple keys using batch calls when supported."""
@@ -206,19 +210,19 @@ class CacheBackend:
         rc = self._remote_client
         if rc is not None:
             if hasattr(rc, "unlink"):
-                call_maybe_async_sync(rc.unlink, *full_keys)
+                _call_remote_sync(rc.unlink, *full_keys)
                 return True
             if hasattr(rc, "delete"):
                 try:
-                    call_maybe_async_sync(rc.delete, *full_keys)
+                    _call_remote_sync(rc.delete, *full_keys)
                 except TypeError:
                     for fk in full_keys:
-                        call_maybe_async_sync(rc.delete, fk)
+                        _call_remote_sync(rc.delete, fk)
                 return True
         if self._local is not None:
-            for fk in full_keys:
-                self._local.delete_sync(fk)
-        return True
+            self._local.delete_many(full_keys)
+            return True
+        return False
 
     async def adelete_many(self, *keys: "Iterable[str] | str") -> bool:
         """Asynchronously delete multiple keys using batch calls when supported."""
@@ -239,9 +243,9 @@ class CacheBackend:
                         await _call_remote_async(rc.delete, fk)
                 return True
         if self._local is not None:
-            for fk in full_keys:
-                self._local.delete_sync(fk)
-        return True
+            self._local.delete_many(full_keys)
+            return True
+        return False
 
     def clear(self) -> bool:
         """Synchronously clear all cached entries."""
@@ -249,7 +253,7 @@ class CacheBackend:
             self._clear_remote_sync()
             return True
         if self._local is not None:
-            run_coro_sync(self._local.delete_all())
+            self._local.clear()
         return True
 
     async def aclear(self) -> bool:
@@ -258,7 +262,7 @@ class CacheBackend:
             await self._clear_remote_async()
             return True
         if self._local is not None:
-            await self._local.delete_all()
+            self._local.clear()
         return True
 
     def cached(
@@ -277,13 +281,6 @@ class CacheBackend:
         effective = self._default_timeout if timeout is None else timeout
         return effective if effective > 0 else None
 
-    def _delete_local(self, full_key: str) -> bool:
-        if self._local is None:
-            return False
-        existed = self._local.get_sync(full_key) is not None
-        self._local.delete_sync(full_key)
-        return existed
-
     def _clear_remote_sync(self) -> None:
         rc = self._remote_client
         if rc is None:
@@ -293,24 +290,24 @@ class CacheBackend:
             pattern = f"{self._key_prefix}*"
             while True:
                 try:
-                    next_cursor, keys = call_maybe_async_sync(rc.scan, cursor, match=pattern)
+                    next_cursor, keys = _call_remote_sync(rc.scan, cursor, match=pattern)
                 except TypeError:
-                    next_cursor, keys = call_maybe_async_sync(rc.scan, cursor, match_pattern=pattern)
+                    next_cursor, keys = _call_remote_sync(rc.scan, cursor, match_pattern=pattern)
                 str_keys = [k.decode("utf-8") if isinstance(k, bytes) else str(k) for k in keys]
                 if str_keys:
                     if hasattr(rc, "unlink"):
-                        call_maybe_async_sync(rc.unlink, *str_keys)
+                        _call_remote_sync(rc.unlink, *str_keys)
                     elif hasattr(rc, "delete"):
                         for item_key in str_keys:
-                            call_maybe_async_sync(rc.delete, item_key)
+                            _call_remote_sync(rc.delete, item_key)
                 cursor = int(next_cursor)
                 if cursor == 0:
                     break
             return
         if hasattr(rc, "clear"):
-            call_maybe_async_sync(rc.clear)
+            _call_remote_sync(rc.clear)
         elif hasattr(rc, "flushdb"):
-            call_maybe_async_sync(rc.flushdb)
+            _call_remote_sync(rc.flushdb)
 
     async def _clear_remote_async(self) -> None:
         rc = self._remote_client
@@ -575,6 +572,7 @@ class _FlaskCachingBackendImpl:
         return encode_framed_value(
             value,
             self._serializer,
+            prefixes=FLASK_CACHE_PREFIXES,
             allow_none_sentinel=True,
             response_encoder=_encode_response_payload,
         )
@@ -583,11 +581,25 @@ class _FlaskCachingBackendImpl:
         return decode_framed_value(
             raw,
             self._serializer,
+            prefixes=FLASK_CACHE_PREFIXES,
             response_decoder=_decode_response_payload,
         )
 
     def _resolve_ttl(self, timeout: int | float | timedelta | None) -> tuple[bool, float | None]:
         return resolve_cache_ttl(timeout, default_timeout=self.default_timeout, zero_means_forever=True)
+
+
+def _call_remote_sync(fn: "Callable[..., Any]", *args: Any, **kwargs: Any) -> Any:
+    result = fn(*args, **kwargs)
+    if not inspect.isawaitable(result):
+        return result
+    if inspect.iscoroutine(result):
+        return run_coro_sync(result)
+
+    async def _await_result() -> Any:
+        return await result
+
+    return run_coro_sync(_await_result())
 
 
 async def _call_remote_async(fn: "Callable[..., Any]", *args: Any, **kwargs: Any) -> Any:

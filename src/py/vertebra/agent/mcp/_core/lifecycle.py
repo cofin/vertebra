@@ -407,6 +407,13 @@ class LifecycleHandlers(CoreBase):
         req: JSONRPCRequest,
         context: AgentContext,
     ) -> dict[str, Any] | None:
+        chain = self._compiled_middleware
+        if chain is None:
+            chain = compile_middleware_chain(self._middleware)
+            self._compiled_middleware = chain
+        if chain is None:
+            return await router.dispatch(req, context)
+
         mcp_ctx = MCPContext.from_agent_context(
             context,
             core=cast("Any", self),
@@ -416,13 +423,6 @@ class LifecycleHandlers(CoreBase):
         prior_req_id = mcp_ctx.metadata.get("mcp_request_id")
         mcp_ctx.metadata["mcp_method"] = req.method
         mcp_ctx.metadata["mcp_request_id"] = None if req.is_notification else req.id
-
-        chain = self._compiled_middleware
-        if chain is None:
-            chain = compile_middleware_chain(self._middleware)
-            self._compiled_middleware = chain
-        if chain is None:
-            return await router.dispatch(req, context)
 
         params_dict = req.params if isinstance(req.params, dict) else {}
         target_token = _ACTIVE_MIDDLEWARE_TARGET.set((router, req.method))

@@ -1,9 +1,8 @@
 """Native static file and SPA serving plugins with Rust offload emission and Python fallback."""
 
-import collections
 import html
+import os
 import re
-import threading
 import urllib.parse
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from pathlib import Path
@@ -23,6 +22,7 @@ from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.routing.negotiation import rank_accepted_encodings
 from vertebra.framework.routing.router import Route
 from vertebra.server.offload import StaticMountOffloadSpec, register_middleware_stream_response
+from vertebra.utils._weak_cache import CopyOnWriteBoundedCache
 
 if TYPE_CHECKING:
     from vertebra.framework.app import Vertebra
@@ -484,11 +484,10 @@ def _stream_file_range(
     return _FileRangeStream(fh, length, chunk_size=chunk_size)
 
 
-_SPA_SHELL_CACHE_LOCK = threading.Lock()
 _SPA_SHELL_CACHE_MAX = 64
 _SPA_SHELL_CACHE_MAX_BYTES = 512 * 1024
-_SPA_SHELL_CACHE: collections.OrderedDict[tuple[Path, int, int, str | None], tuple[bytes, str]] = (
-    collections.OrderedDict()
+_SPA_SHELL_CACHE: CopyOnWriteBoundedCache[tuple[Path, int, int, int, int, str | None], tuple[bytes, str]] = (
+    CopyOnWriteBoundedCache(maxsize=_SPA_SHELL_CACHE_MAX)
 )
 
 
@@ -581,24 +580,19 @@ def _build_file_response(
     cached_body: bytes | None = None
     etag: str | None = None
 
-    if cache_small_body and range_header is None and file_size <= _SPA_SHELL_CACHE_MAX_BYTES:
-        cache_key = (served_path, stat_result.st_mtime_ns, file_size, content_encoding)
-        with _SPA_SHELL_CACHE_LOCK:
-            hit = _SPA_SHELL_CACHE.get(cache_key)
-            if hit is not None:
-                _SPA_SHELL_CACHE.move_to_end(cache_key)
-                cached_body, etag = hit
-        if cached_body is None:
-            etag = _format_etag(file_size, max(0, int(stat_result.st_mtime)), content_encoding)
-            try:
-                cached_body = served_path.read_bytes()
-            except OSError as exc:
-                raise NotFoundException from exc
-            with _SPA_SHELL_CACHE_LOCK:
-                _SPA_SHELL_CACHE[cache_key] = (cached_body, etag)
-                _SPA_SHELL_CACHE.move_to_end(cache_key)
-                if len(_SPA_SHELL_CACHE) > _SPA_SHELL_CACHE_MAX:
-                    _SPA_SHELL_CACHE.popitem(last=False)
+    use_shell_cache = cache_small_body and range_header is None and file_size <= _SPA_SHELL_CACHE_MAX_BYTES
+    if use_shell_cache:
+        cache_key = (
+            served_path,
+            stat_result.st_dev,
+            stat_result.st_ino,
+            stat_result.st_mtime_ns,
+            file_size,
+            content_encoding,
+        )
+        hit = _SPA_SHELL_CACHE.get(cache_key)
+        if hit is not None:
+            cached_body, etag = hit
 
     if etag is None:
         etag = _format_etag(file_size, max(0, int(stat_result.st_mtime)), content_encoding)
@@ -620,6 +614,40 @@ def _build_file_response(
     if cached_body is not None:
         header_map["content-length"] = str(len(cached_body))
         return Response(200, b"" if is_head else cached_body, list(header_map.items()), request.request_id)
+
+    if use_shell_cache and not is_head:
+        try:
+            with served_path.open("rb") as fh:
+                fd_stat = os.fstat(fh.fileno())
+                if fd_stat.st_size <= _SPA_SHELL_CACHE_MAX_BYTES:
+                    fd_key = (
+                        served_path,
+                        fd_stat.st_dev,
+                        fd_stat.st_ino,
+                        fd_stat.st_mtime_ns,
+                        fd_stat.st_size,
+                        content_encoding,
+                    )
+                    fd_hit = _SPA_SHELL_CACHE.get(fd_key)
+                    if fd_hit is not None:
+                        cached_body, fd_etag = fd_hit
+                    else:
+                        cached_body = fh.read()
+                        fd_etag = _format_etag(fd_stat.st_size, max(0, int(fd_stat.st_mtime)), content_encoding)
+                        if len(cached_body) == fd_stat.st_size:
+                            _SPA_SHELL_CACHE.set(fd_key, (cached_body, fd_etag))
+                else:
+                    file_size = fd_stat.st_size
+                    fd_etag = _format_etag(file_size, max(0, int(fd_stat.st_mtime)), content_encoding)
+        except OSError as exc:
+            raise NotFoundException from exc
+        if fd_etag != etag:
+            header_map["etag"] = fd_etag
+            if if_none_match is not None and _etag_matches(if_none_match, fd_etag):
+                return Response(304, b"", list(header_map.items()), request.request_id)
+        if cached_body is not None:
+            header_map["content-length"] = str(len(cached_body))
+            return Response(200, cached_body, list(header_map.items()), request.request_id)
 
     parsed_range = _parse_byte_range(range_header, file_size) if range_header is not None else None
     if parsed_range == "unsatisfiable":

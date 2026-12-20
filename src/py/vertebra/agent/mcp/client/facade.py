@@ -172,13 +172,6 @@ class MCPClient:
         """Probe liveness of the connected MCP server."""
         return await self._transport.ping()
 
-    def _require_transport_method(self, name: str) -> Callable[..., Any]:
-        method = getattr(self._transport, name, None)
-        if not callable(method):
-            msg = f"Transport {type(self._transport).__name__} does not support {name}"
-            raise MCPClientError(msg)
-        return cast("Callable[..., Any]", method)
-
     async def set_logging_level(self, level: str) -> dict[str, Any]:
         """Set the minimum MCP log severity emitted by the connected server."""
         return cast("dict[str, Any]", await self._require_transport_method("set_logging_level")(level))
@@ -272,6 +265,13 @@ class MCPClient:
     async def aclose(self) -> None:
         """Close the underlying transport and release all resources."""
         await self._transport.aclose()
+
+    def _require_transport_method(self, name: str) -> Callable[..., Any]:
+        method = getattr(self._transport, name, None)
+        if not callable(method):
+            msg = f"Transport {type(self._transport).__name__} does not support {name}"
+            raise MCPClientError(msg)
+        return cast("Callable[..., Any]", method)
 
     @staticmethod
     def _resolve_transport(

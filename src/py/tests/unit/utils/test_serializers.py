@@ -610,7 +610,6 @@ def test_encode_json_bytes_with_encoders_caches_mro_and_isolates_mutations() -> 
     def _encode_v2(val: _CustomBaseValue) -> str:
         return f"v2:{val.label}"
 
-    assert not hasattr(_json_mod, "_CUSTOM_ENCODER_LOCK")
     encoders: dict[Any, Any] = {_CustomBaseValue: _encode_v1}
     cache_key = tuple(encoders.items())
 
@@ -1410,21 +1409,24 @@ class _ParentChildrenStruct(msgspec.Struct, frozen=True):
 def test_type_codec_plan_orm_to_struct_projects_scalars_and_accepts_generator(use_generator: bool) -> None:
     """Verify TypeCodecPlan.orm_to_struct projects loaded SQLAlchemy scalar fields and accepts generators."""
     engine = sa.create_engine("sqlite://")
-    _SerializerOrmBase.metadata.create_all(engine)
-    with Session(engine) as session:
-        session.add(_SerializerOrmParent(id=1, data="alpha", secret="hidden-1"))
-        session.add(_SerializerOrmParent(id=2, data="beta", secret="hidden-2"))
-        session.commit()
+    try:
+        _SerializerOrmBase.metadata.create_all(engine)
+        with Session(engine) as session:
+            session.add(_SerializerOrmParent(id=1, data="alpha", secret="hidden-1"))
+            session.add(_SerializerOrmParent(id=2, data="beta", secret="hidden-2"))
+            session.commit()
 
-    plan = TypeCodecRegistry.compile(MyStruct)
-    with Session(engine) as session:
-        rows = session.scalars(sa.select(_SerializerOrmParent).order_by(_SerializerOrmParent.id)).all()
-        if use_generator:
-            result = plan.orm_to_struct((row for row in rows), ["id", "data"], no_lazy_load=True)
-            assert result == [MyStruct(id=1, data="alpha"), MyStruct(id=2, data="beta")]
-        else:
-            result = plan.orm_to_struct(rows[0], ["id", "data"], no_lazy_load=True)
-            assert result == MyStruct(id=1, data="alpha")
+        plan = TypeCodecRegistry.compile(MyStruct)
+        with Session(engine) as session:
+            rows = session.scalars(sa.select(_SerializerOrmParent).order_by(_SerializerOrmParent.id)).all()
+            if use_generator:
+                result = plan.orm_to_struct((row for row in rows), ["id", "data"], no_lazy_load=True)
+                assert result == [MyStruct(id=1, data="alpha"), MyStruct(id=2, data="beta")]
+            else:
+                result = plan.orm_to_struct(rows[0], ["id", "data"], no_lazy_load=True)
+                assert result == MyStruct(id=1, data="alpha")
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.parametrize(
@@ -1440,27 +1442,30 @@ def test_type_codec_plan_orm_to_struct_forwards_no_lazy_load_raises(
 ) -> None:
     """Verify TypeCodecPlan.orm_to_struct forwards no_lazy_load=True and raises LazyLoadError on unloaded attrs."""
     engine = sa.create_engine("sqlite://")
-    _SerializerOrmBase.metadata.create_all(engine)
-    with Session(engine) as session:
-        parent = _SerializerOrmParent(id=1, data="ada", secret="top-secret")
-        parent.children = [_SerializerOrmChild(id=10, label="child-a")]
-        session.add(parent)
-        session.commit()
+    try:
+        _SerializerOrmBase.metadata.create_all(engine)
+        with Session(engine) as session:
+            parent = _SerializerOrmParent(id=1, data="ada", secret="top-secret")
+            parent.children = [_SerializerOrmChild(id=10, label="child-a")]
+            session.add(parent)
+            session.commit()
 
-    plan = TypeCodecRegistry.compile(target_type)
-    with Session(engine) as session:
-        row = session.scalars(sa.select(_SerializerOrmParent).order_by(_SerializerOrmParent.id)).first()
-        assert row is not None
-        with pytest.raises(LazyLoadError):
-            plan.orm_to_struct(row, no_lazy_load=True)
+        plan = TypeCodecRegistry.compile(target_type)
+        with Session(engine) as session:
+            row = session.scalars(sa.select(_SerializerOrmParent).order_by(_SerializerOrmParent.id)).first()
+            assert row is not None
+            with pytest.raises(LazyLoadError):
+                plan.orm_to_struct(row, no_lazy_load=True)
 
-        hydrated = plan.orm_to_struct(row, no_lazy_load=False)
-        assert hydrated.id == 1
-        assert hydrated.data == "ada"
-        if scenario == "deferred_column":
-            assert hydrated.secret == "top-secret"
-        else:
-            assert len(hydrated.children) == 1
+            hydrated = plan.orm_to_struct(row, no_lazy_load=False)
+            assert hydrated.id == 1
+            assert hydrated.data == "ada"
+            if scenario == "deferred_column":
+                assert hydrated.secret == "top-secret"
+            else:
+                assert len(hydrated.children) == 1
+    finally:
+        engine.dispose()
 
 
 def test_json_encode_fast_path_bypasses_pydantic_lookup_and_preserves_nested_models(
@@ -1499,10 +1504,9 @@ def test_json_encode_fast_path_bypasses_pydantic_lookup_and_preserves_nested_mod
     assert calls == [model]
 
 
-def test_json_serializer_removes_dead_encoder_and_isolates_thread_local_default_encoders() -> None:
-    """Verify JSONSerializer omits _encoder and isolates default and custom encoders per thread."""
+def test_json_serializer_isolates_thread_local_default_encoders() -> None:
+    """Verify JSONSerializer reuses and isolates default and custom encoders per thread."""
     serializer = JSONSerializer.default()
-    assert not hasattr(serializer, "_encoder")
 
     assert serializer.encode_bytes({"ok": True}) == b'{"ok":true}'
     main_encoder = _schema_mod._THREAD_ENCODER_POOL.default_json_encoder

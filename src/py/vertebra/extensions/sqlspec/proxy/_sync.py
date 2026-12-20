@@ -115,18 +115,9 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncProjection):
             raw_select_runner=BaseSyncDriver._run_raw_select,
         )
 
-    def _cache_hit_owner(self) -> type[SyncDriverAdapterBase]:
-        """Return the driver class whose ``execute`` identity guards raw-select fast paths."""
-        return ProxySyncDriver
-
-    def _mark_closed(self) -> None:
-        """Invalidate bound proxy state and replace ``connection`` with ``_CLOSED_CONNECTION``."""
-        self._bound_connection = None
-        self._raw_select_executor = None
-        super()._mark_closed()
-
     def acquire_lease(self) -> tuple[int, int]:
         """Acquire a connection lease and pin an upstream session in SQLSpecSyncProvider."""
+        self._check_open()
         if self._leased:
             return self.slot_idx, self.generation
 
@@ -184,6 +175,7 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncProjection):
 
     def begin(self) -> None:
         """Begin a transaction pinned to the current connection lease."""
+        self._check_open()
         self.acquire_lease()
         resp = self._send_rpc(self._build_rpc_request("begin"))
         self._raise_for_error(resp)
@@ -335,6 +327,8 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncProjection):
                     )
                 finally:
                     self._release_arrow_shm(resp.arrow_shm_name)
+            elif resp.arrow_ipc is not None:
+                table = self._read_arrow_ipc_table(resp.arrow_ipc, resp.rowcount, resp.columns)
             else:
                 dict_rows = self._rows_to_dicts(resp.rows, resp.columns)
                 table = self._coerce_inline_arrow_table(dict_rows, columns=resp.columns)
@@ -350,8 +344,8 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncProjection):
 
     def __enter__(self) -> "ProxySyncDriver":
         """Enter context manager and acquire a pinned broker lease."""
-        self._context_entered = True
         self.acquire_lease()
+        self._context_entered = True
         return self
 
     def __exit__(
@@ -366,6 +360,16 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncProjection):
             self._close_open_streams(error=exc_type is not None)
         finally:
             self.release_lease()
+
+    def _cache_hit_owner(self) -> type[SyncDriverAdapterBase]:
+        """Return the driver class whose ``execute`` identity guards raw-select fast paths."""
+        return ProxySyncDriver
+
+    def _mark_closed(self) -> None:
+        """Invalidate bound proxy state and replace ``connection`` with ``_CLOSED_CONNECTION``."""
+        self._bound_connection = None
+        self._raw_select_executor = None
+        super()._mark_closed()
 
     @contextmanager
     def _operation_lease(self) -> Generator[None]:

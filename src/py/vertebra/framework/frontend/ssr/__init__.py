@@ -4,6 +4,7 @@ Provides native QuickJS isolate pools via vertebra-bundler with graceful
 Node/Bun sidecar subprocess fallbacks.
 """
 
+import asyncio
 import collections
 import contextlib
 import html
@@ -708,10 +709,6 @@ class _BaseSidecarSSRClient:
         self._start()
 
     @property
-    def _base_url(self) -> str:
-        return f"http://127.0.0.1:{self._port}"
-
-    @property
     def stdout_lines(self) -> tuple[str, ...]:
         """Return up to the last 100 stdout lines captured from the sidecar process."""
         return tuple(self._stdout_ring)
@@ -724,21 +721,6 @@ class _BaseSidecarSSRClient:
     def invalidate(self, paths: list[str] | None = None) -> None:
         """Invalidate cached modules in sidecar mode."""
         _ = paths
-
-    def _get_sync_http(self) -> SyncHttpClient:
-        client: SyncHttpClient | None = getattr(self, "_sync_http", None)
-        if client is None or client.closed:
-            client = SyncHttpClient(timeout_s=5.0, follow_redirects=False, trust_env=False)
-            self._sync_http = client
-        return client
-
-    def _close_sync_http(self) -> None:
-        client: SyncHttpClient | None = getattr(self, "_sync_http", None)
-        if client is not None:
-            self._sync_http = None
-            if not client.closed:
-                with contextlib.suppress(Exception):
-                    client.close()
 
     def stop(self) -> None:
         """Gracefully terminate the sidecar subprocess, close its HTTP pool and pipes, and join drain threads."""
@@ -753,11 +735,11 @@ class _BaseSidecarSSRClient:
             with contextlib.suppress(Exception):
                 self._get_sync_http().request("POST", f"{self._base_url}/shutdown", body=b"", timeout_s=1.0)
 
-        if process.poll() is None and self._signal_process(process, signal.SIGTERM):
+        if process.poll() is None and self._signal_process(process, force=False):
             try:
                 process.wait(timeout=self._SHUTDOWN_TIMEOUT)
             except subprocess.TimeoutExpired:
-                self._signal_process(process, signal.SIGKILL)
+                self._signal_process(process, force=True)
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     process.wait(timeout=2)
 
@@ -765,12 +747,32 @@ class _BaseSidecarSSRClient:
         self._join_drain_threads()
         self._close_sync_http()
 
+    @property
+    def _base_url(self) -> str:
+        return f"http://127.0.0.1:{self._port}"
+
+    def _get_sync_http(self) -> SyncHttpClient:
+        client = self._sync_http
+        if client is None or client.closed:
+            client = SyncHttpClient(timeout_s=5.0, follow_redirects=False, trust_env=False)
+            self._sync_http = client
+        return client
+
+    def _close_sync_http(self) -> None:
+        client = self._sync_http
+        if client is not None:
+            self._sync_http = None
+            if not client.closed:
+                with contextlib.suppress(Exception):
+                    client.close()
+
     @staticmethod
-    def _signal_process(process: subprocess.Popen[bytes], sig: signal.Signals) -> bool:
+    def _signal_process(process: subprocess.Popen[bytes], *, force: bool = False) -> bool:
         try:
             if hasattr(os, "killpg"):
+                sig = getattr(signal, "SIGKILL", signal.SIGTERM) if force else signal.SIGTERM
                 os.killpg(os.getpgid(process.pid), sig)
-            elif sig == signal.SIGKILL:
+            elif force:
                 process.kill()
             else:
                 process.terminate()
@@ -787,12 +789,12 @@ class _BaseSidecarSSRClient:
             pass
 
     def _join_drain_threads(self) -> None:
-        for attr in ("_stdout_thread", "_stderr_thread"):
-            thread: threading.Thread | None = getattr(self, attr, None)
-            if thread is not None:
-                setattr(self, attr, None)
-                if thread.is_alive():
-                    thread.join(timeout=1.0)
+        threads = (self._stdout_thread, self._stderr_thread)
+        self._stdout_thread = None
+        self._stderr_thread = None
+        for thread in threads:
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=1.0)
 
     @staticmethod
     def _close_pipes(process: subprocess.Popen[bytes]) -> None:
@@ -926,21 +928,6 @@ class AsyncSidecarSSRClient(_BaseSidecarSSRClient):
             return None
         return AsyncSidecarSSRClient(entry, port=config.sidecar_port)
 
-    def _get_async_http(self) -> AsyncHttpClient:
-        client: AsyncHttpClient | None = getattr(self, "_async_http", None)
-        if client is None or client.closed:
-            client = AsyncHttpClient(timeout_s=5.0, follow_redirects=False, trust_env=False)
-            self._async_http = client
-        return client
-
-    def _close_async_http(self) -> None:
-        client: AsyncHttpClient | None = getattr(self, "_async_http", None)
-        if client is not None:
-            self._async_http = None
-            if not client.closed:
-                with contextlib.suppress(Exception):
-                    client.close()
-
     async def render(self, page: dict[str, Any]) -> SSRResult:
         """Render an Inertia page object asynchronously via pooled HTTP POST to the sidecar."""
         data = encode_json(page, as_bytes=True)
@@ -964,8 +951,23 @@ class AsyncSidecarSSRClient(_BaseSidecarSSRClient):
         super().stop()
 
     async def aclose(self) -> None:
-        """Close the pooled async HTTP client and terminate the sidecar subprocess."""
-        self.stop()
+        """Close the pooled async HTTP client and terminate the sidecar subprocess off the event loop."""
+        await asyncio.to_thread(self.stop)
+
+    def _get_async_http(self) -> AsyncHttpClient:
+        client = self._async_http
+        if client is None or client.closed:
+            client = AsyncHttpClient(timeout_s=5.0, follow_redirects=False, trust_env=False)
+            self._async_http = client
+        return client
+
+    def _close_async_http(self) -> None:
+        client = self._async_http
+        if client is not None:
+            self._async_http = None
+            if not client.closed:
+                with contextlib.suppress(Exception):
+                    client.close()
 
 
 _bundler = import_optional("vertebra.build._native")

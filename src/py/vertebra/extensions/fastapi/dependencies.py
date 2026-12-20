@@ -6,6 +6,7 @@ import inspect
 import threading
 import types
 from collections.abc import Callable
+from http.cookies import CookieError, SimpleCookie
 from typing import Annotated, Any, Union, get_args, get_origin, get_type_hints
 
 import msgspec
@@ -179,6 +180,12 @@ class CompiledDependantNode(msgspec.Struct, frozen=True, kw_only=True):
     has_request_params: bool = False
     """Whether this dependency node extracts query, header, or cookie parameters."""
 
+    def __post_init__(self) -> None:
+        """Derive ``has_request_params`` from compiled parameter specs."""
+        expected = bool(self.query_param_names or self.list_query_params or self.header_params or self.cookie_params)
+        if self.has_request_params != expected:
+            msgspec.structs.force_setattr(self, "has_request_params", expected)
+
 
 class CompiledDependantPlan(msgspec.Struct, frozen=True, kw_only=True):
     """Topological execution plan for a FastAPI route's Depends() graph."""
@@ -209,6 +216,15 @@ class CompiledDependantPlan(msgspec.Struct, frozen=True, kw_only=True):
 
     has_request_params: bool = False
     """Whether any compiled node extracts query, header, or cookie parameters."""
+
+    def __post_init__(self) -> None:
+        """Derive ``needs_query`` and ``has_request_params`` from ``nodes``."""
+        needs_query = any(bool(n.query_param_names or n.list_query_params) for n in self.nodes)
+        if self.needs_query != needs_query:
+            msgspec.structs.force_setattr(self, "needs_query", needs_query)
+        has_request_params = any(n.has_request_params for n in self.nodes)
+        if self.has_request_params != has_request_params:
+            msgspec.structs.force_setattr(self, "has_request_params", has_request_params)
 
 
 def is_field_info_descriptor(obj: Any) -> bool:
@@ -355,7 +371,7 @@ def extract_oauth_scopes(dep: Any) -> tuple[str, ...]:
 
 
 def parse_cookie_header(raw_headers: Any) -> dict[str, str]:
-    """Parse ``Cookie`` header entries from ASGI headers with a fast RFC-safe splitter."""
+    """Parse ``Cookie`` header entries from ASGI headers, using ``SimpleCookie`` for quoted or escaped values."""
     cookies: dict[str, str] = {}
     for key, value in raw_headers or ():
         if isinstance(key, bytes):
@@ -364,6 +380,9 @@ def parse_cookie_header(raw_headers: Any) -> dict[str, str]:
         elif str(key).lower() != "cookie":
             continue
         part = value.decode("latin-1") if isinstance(value, bytes) else str(value)
+        if '"' in part or "\\" in part:
+            _parse_quoted_cookie_header(part, cookies)
+            continue
         for chunk in part.split(";"):
             eq_idx = chunk.find("=")
             if eq_idx <= 0:
@@ -371,22 +390,8 @@ def parse_cookie_header(raw_headers: Any) -> dict[str, str]:
             c_key = chunk[:eq_idx].strip()
             if not c_key:
                 continue
-            c_val = chunk[eq_idx + 1 :].strip()
-            if len(c_val) >= 2 and c_val[0] == '"' and c_val[-1] == '"':
-                c_val = c_val[1:-1]
-                if "\\" in c_val:
-                    c_val = c_val.replace('\\"', '"').replace("\\\\", "\\")
-            cookies[c_key] = c_val
+            cookies[c_key] = chunk[eq_idx + 1 :].strip()
     return cookies
-
-
-def _missing_error(loc_kind: str, name: str) -> dict[str, Any]:
-    return {"type": "missing", "loc": [loc_kind, name], "msg": "Field required", "input": None}
-
-
-def _value_error(loc_kind: str, name: str, exc: ValueError, raw: str, idx: int | None = None) -> dict[str, Any]:
-    loc: list[Any] = [loc_kind, name] if idx is None else [loc_kind, name, idx]
-    return {"type": "value_error", "loc": loc, "msg": str(exc), "input": raw}
 
 
 def resolve_param_default(
@@ -942,6 +947,61 @@ def get_security_scopes_cls() -> Any:
         resolved = security_mod.SecurityScopes
         _CACHED_SECURITY_SCOPES_CLS = resolved
         return resolved
+
+
+def _parse_quoted_cookie_header(part: str, cookies: dict[str, str]) -> None:
+    """Split a ``Cookie`` header on unquoted semicolons and decode quoted/escaped pairs via ``SimpleCookie``.
+
+    Splitting per pair prevents ``SimpleCookie.load`` from silently discarding an entire
+    header when an adjacent pair is malformed (such as a bare token or missing key),
+    while preserving quoted semicolons and octal escape decoding.
+    """
+    start = 0
+    in_quotes = False
+    escaped = False
+    length = len(part)
+    for idx in range(length + 1):
+        if idx < length:
+            ch = part[idx]
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and in_quotes:
+                escaped = True
+                continue
+            if ch == '"':
+                in_quotes = not in_quotes
+                continue
+            if ch != ";" or in_quotes:
+                continue
+        chunk = part[start:idx].strip()
+        start = idx + 1
+        eq_idx = chunk.find("=")
+        if eq_idx <= 0:
+            continue
+        c_key = chunk[:eq_idx].strip()
+        if not c_key:
+            continue
+        if '"' in chunk or "\\" in chunk:
+            jar: SimpleCookie = SimpleCookie()
+            try:
+                jar.load(chunk)
+            except CookieError:
+                jar.clear()
+            if jar:
+                for k, morsel in jar.items():
+                    cookies[k] = morsel.value
+                continue
+        cookies[c_key] = chunk[eq_idx + 1 :].strip()
+
+
+def _missing_error(loc_kind: str, name: str) -> dict[str, Any]:
+    return {"type": "missing", "loc": [loc_kind, name], "msg": "Field required", "input": None}
+
+
+def _value_error(loc_kind: str, name: str, exc: ValueError, raw: str, idx: int | None = None) -> dict[str, Any]:
+    loc: list[Any] = [loc_kind, name] if idx is None else [loc_kind, name, idx]
+    return {"type": "value_error", "loc": loc, "msg": str(exc), "input": raw}
 
 
 def _field_param_is_unsupported(

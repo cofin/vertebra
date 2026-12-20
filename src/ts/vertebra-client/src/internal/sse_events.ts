@@ -11,10 +11,16 @@ export interface SseEventReadOptions {
   signal?: AbortSignal;
   /** Dispatch an event the stream ends inside instead of discarding it. */
   flushAtEnd?: boolean;
+  /** Maximum UTF-8 byte length of a single line, excluding line endings. Defaults to 4 MiB. */
+  maxLineBytes?: number;
+  /** Maximum UTF-8 byte length of an event's joined `data` payload. Defaults to 16 MiB. */
+  maxEventBytes?: number;
   onLastEventId?: (id: string) => void;
   onRetry?: (retryMs: number) => void;
 }
 
+const DEFAULT_MAX_LINE_BYTES = 4 * 1024 * 1024;
+const DEFAULT_MAX_EVENT_BYTES = 16 * 1024 * 1024;
 const RETRY_DIGITS = /^[0-9]+$/;
 
 function assertSignalNotAborted(signal?: AbortSignal): void {
@@ -37,11 +43,7 @@ function hasEventStreamMediaType(contentType: string | null): boolean {
   return mediaType === "text/event-stream";
 }
 
-function acquireEventStreamReader(response: Response, signal?: AbortSignal): ReadableStreamDefaultReader<Uint8Array> {
-  if (signal?.aborted) {
-    cancelUnlockedBody(response);
-    throw signal.reason ?? new Error("The operation was aborted");
-  }
+function acquireEventStreamReader(response: Response): ReadableStreamDefaultReader<Uint8Array> {
   if (!response.ok) {
     cancelUnlockedBody(response);
     throw new TypeError(`Event stream request failed with status ${response.status}`);
@@ -59,13 +61,65 @@ function acquireEventStreamReader(response: Response, signal?: AbortSignal): Rea
 interface SseParseState {
   eventName: string;
   data: string[];
+  dataBytes: number;
   lastEventId: string | undefined;
   retryMs: number | undefined;
 }
 
+interface SseCarry {
+  text: string;
+  bytes: number;
+}
+
+interface SseReadLimits {
+  maxLineBytes: number;
+  maxEventBytes: number;
+}
+
+function resolveByteLimit(value: number | undefined, fallback: number, name: string, response: Response): number {
+  if (value === undefined) return fallback;
+  if (!Number.isSafeInteger(value) || value < 1) {
+    cancelUnlockedBody(response);
+    throw new RangeError(`Event stream ${name} must be a positive safe integer`);
+  }
+  return value;
+}
+
+function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      // TextDecoder always emits well-formed UTF-16 surrogate pairs.
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function appendLineBytes(currentBytes: number, segment: string, maxLineBytes: number): number {
+  if (currentBytes + segment.length > maxLineBytes) {
+    throw new RangeError(`Event stream line exceeds maxLineBytes (${maxLineBytes})`);
+  }
+  const nextBytes = currentBytes + utf8ByteLength(segment);
+  if (nextBytes > maxLineBytes) {
+    throw new RangeError(`Event stream line exceeds maxLineBytes (${maxLineBytes})`);
+  }
+  return nextBytes;
+}
+
 function applySseField(
   line: string,
+  lineBytes: number,
   state: SseParseState,
+  maxEventBytes: number,
   onLastEventId?: (id: string) => void,
   onRetry?: (retryMs: number) => void,
 ): void {
@@ -75,6 +129,13 @@ function applySseField(
   const raw = colon < 0 ? "" : line.slice(colon + 1);
   const value = raw.startsWith(" ") ? raw.slice(1) : raw;
   if (name === "data") {
+    // Field name, colon, and optional single leading space are ASCII (1 byte per code unit).
+    const valueBytes = lineBytes - (line.length - value.length);
+    const nextBytes = state.dataBytes + (state.data.length > 0 ? 1 : 0) + valueBytes;
+    if (nextBytes > maxEventBytes) {
+      throw new RangeError(`Event stream event exceeds maxEventBytes (${maxEventBytes})`);
+    }
+    state.dataBytes = nextBytes;
     state.data.push(value);
   } else if (name === "event") {
     state.eventName = value;
@@ -100,6 +161,7 @@ async function dispatchSseEvent(
   const payload = state.data;
   const name = state.eventName;
   state.data = [];
+  state.dataBytes = 0;
   state.eventName = "";
   if (!payload.length) return { dispatched: false, stop: false };
   const meta: SseEventMeta = {};
@@ -112,35 +174,38 @@ async function dispatchSseEvent(
 
 async function processChunkText(
   text: string,
-  carry: string,
+  carry: SseCarry,
   state: SseParseState,
+  limits: SseReadLimits,
   onEvent: (data: string, eventName: string, meta: SseEventMeta) => boolean | undefined | Promise<boolean | undefined>,
   options: SseEventReadOptions,
-): Promise<{ carry: string; dispatched: number; stopped: boolean }> {
+): Promise<{ dispatched: number; stopped: boolean }> {
   let start = 0;
-  let nextCarry = carry;
   let dispatched = 0;
   const breaks = /\r\n?|\n/g;
   let match: RegExpExecArray | null = breaks.exec(text);
   while (match) {
     const segment = text.slice(start, match.index);
-    const line = nextCarry ? nextCarry + segment : segment;
-    nextCarry = "";
+    const lineBytes = appendLineBytes(carry.bytes, segment, limits.maxLineBytes);
+    const line = carry.text ? carry.text + segment : segment;
+    carry.text = "";
+    carry.bytes = 0;
     start = breaks.lastIndex;
     if (line !== "") {
-      applySseField(line, state, options.onLastEventId, options.onRetry);
+      applySseField(line, lineBytes, state, limits.maxEventBytes, options.onLastEventId, options.onRetry);
     } else {
       const outcome = await dispatchSseEvent(state, onEvent, options.signal);
       if (outcome.dispatched) dispatched += 1;
-      if (outcome.stop) return { carry: nextCarry, dispatched, stopped: true };
+      if (outcome.stop) return { dispatched, stopped: true };
     }
     match = breaks.exec(text);
   }
   if (start < text.length) {
     const tail = text.slice(start);
-    nextCarry = nextCarry ? nextCarry + tail : tail;
+    carry.bytes = appendLineBytes(carry.bytes, tail, limits.maxLineBytes);
+    carry.text = carry.text ? carry.text + tail : tail;
   }
-  return { carry: nextCarry, dispatched, stopped: false };
+  return { dispatched, stopped: false };
 }
 
 /**
@@ -157,12 +222,20 @@ export async function readSseEvents(
   onEvent: (data: string, eventName: string, meta: SseEventMeta) => boolean | undefined | Promise<boolean | undefined>,
   options: SseEventReadOptions = {},
 ): Promise<number> {
-  const { signal, flushAtEnd, onLastEventId, onRetry } = options;
-  const reader = acquireEventStreamReader(response, signal);
+  const { signal, flushAtEnd, maxLineBytes, maxEventBytes, onLastEventId, onRetry } = options;
+  if (signal?.aborted) {
+    cancelUnlockedBody(response);
+    throw signal.reason ?? new Error("The operation was aborted");
+  }
+  const limits: SseReadLimits = {
+    maxLineBytes: resolveByteLimit(maxLineBytes, DEFAULT_MAX_LINE_BYTES, "maxLineBytes", response),
+    maxEventBytes: resolveByteLimit(maxEventBytes, DEFAULT_MAX_EVENT_BYTES, "maxEventBytes", response),
+  };
+  const reader = acquireEventStreamReader(response);
   const decoder = new TextDecoder();
-  let carry = "";
+  const carry: SseCarry = { text: "", bytes: 0 };
   let heldCr = false;
-  const state: SseParseState = { eventName: "", data: [], lastEventId: undefined, retryMs: undefined };
+  const state: SseParseState = { eventName: "", data: [], dataBytes: 0, lastEventId: undefined, retryMs: undefined };
   let dispatched = 0;
 
   const abort = () => {
@@ -177,13 +250,14 @@ export async function readSseEvents(
       const chunk: string = (heldCr ? "\r" : "") + (done ? decoder.decode() : decoder.decode(value, { stream: true }));
       heldCr = !done && chunk.endsWith("\r");
       const text = heldCr ? chunk.slice(0, -1) : chunk;
-      const step = await processChunkText(text, carry, state, onEvent, options);
-      carry = step.carry;
+      const step = await processChunkText(text, carry, state, limits, onEvent, options);
       dispatched += step.dispatched;
       if (step.stopped) return dispatched;
       if (done) break;
     }
-    if (carry !== "") applySseField(carry, state, onLastEventId, onRetry);
+    if (carry.text !== "") {
+      applySseField(carry.text, carry.bytes, state, limits.maxEventBytes, onLastEventId, onRetry);
+    }
     if (flushAtEnd) {
       const outcome = await dispatchSseEvent(state, onEvent, signal);
       if (outcome.dispatched) dispatched += 1;

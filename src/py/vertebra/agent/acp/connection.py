@@ -153,7 +153,13 @@ def create_memory_acp_pair(max_buffer_size: int = 256) -> tuple[InMemoryACPTrans
 
 
 class ACPConnection:
-    """Bidirectional ACP JSON-RPC 2.0 connection supporting concurrent RPCs in both directions."""
+    """Bidirectional ACP JSON-RPC 2.0 connection supporting concurrent RPCs in both directions.
+
+    Inbound notifications are queued on a bounded channel of size
+    ``max_queued_notifications``. When the channel is full, new notifications
+    are dropped with a warning so the reader loop stays unblocked for outbound
+    RPC responses awaited by notification handlers.
+    """
 
     def __init__(
         self,
@@ -383,7 +389,13 @@ class ACPConnection:
             if self._on_notification is not None:
                 if self._notif_send is not None:
                     try:
-                        await self._notif_send.send((method, params))
+                        self._notif_send.send_nowait((method, params))
+                    except WouldBlock:
+                        logger.warning(
+                            "Dropped ACP notification %s because queue is full (max=%d)",
+                            method,
+                            self._max_queued_notifications,
+                        )
                     except (ClosedResourceError, BrokenResourceError):
                         logger.debug("Dropped ACP notification %s on closed queue", method)
                 else:
@@ -515,6 +527,10 @@ class ACPConnection:
     ) -> None:
         try:
             await notif_send.send(barrier)
+        except asyncio.CancelledError:
+            self._pending_barriers.discard(barrier)
+            barrier.set()
+            raise
         except (ClosedResourceError, BrokenResourceError):
             self._pending_barriers.discard(barrier)
             barrier.set()

@@ -265,15 +265,21 @@ class ArrowCursor:
         if self._released:
             msg = "ArrowCursor has been released"
             raise BufferError(msg)
-        if self._shm_cursor is not None and hasattr(self._shm_cursor, "buffer_view"):
-            view: memoryview = self._shm_cursor.buffer_view()
+        shm_cursor = self._shm_cursor
+        if shm_cursor is not None and hasattr(shm_cursor, "buffer_view"):
+            view: memoryview = shm_cursor.buffer_view()
             return view
         buf = self._buffer
         if buf is None:
             msg = "ArrowCursor has been released"
             raise BufferError(msg)
-        if self._mmap is not None:
-            return memoryview(self._mmap)[: len(memoryview(buf))]
+        mm = self._mmap
+        if mm is not None:
+            try:
+                return memoryview(mm)[: len(memoryview(buf))]
+            except ValueError as exc:
+                msg = "ArrowCursor has been released"
+                raise BufferError(msg) from exc
         return memoryview(buf)
 
     def to_pyarrow(self) -> Any:

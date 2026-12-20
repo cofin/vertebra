@@ -3,7 +3,9 @@
 import asyncio
 import gc
 import sys
+import threading
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, ClassVar, Literal, assert_type, cast
 
@@ -41,6 +43,18 @@ from vertebra.extensions.sqlspec.adapters.bigquery._typing import (
     BigQueryAsyncSessionContext,
     BigQuerySyncConnectionContext,
     BigQuerySyncSessionContext,
+)
+from vertebra.extensions.sqlspec.adapters.databricks._typing import (
+    DatabricksAsyncSessionContext,
+    DatabricksSyncSessionContext,
+)
+from vertebra.extensions.sqlspec.adapters.datafusion._typing import (
+    DataFusionAsyncSessionContext,
+    DataFusionSyncSessionContext,
+)
+from vertebra.extensions.sqlspec.adapters.db2._typing import (
+    DB2AsyncSessionContext,
+    DB2SyncSessionContext,
 )
 from vertebra.extensions.sqlspec.adapters.duckdb._typing import (
     DuckDBAsyncConnectionContext,
@@ -93,6 +107,10 @@ from vertebra.extensions.sqlspec.adapters.sqlite import (
     SQLiteSyncConfig,
     SQLiteSyncConnectionContext,
     SQLiteSyncSessionContext,
+)
+from vertebra.extensions.sqlspec.adapters.sybase._typing import (
+    SybaseAsyncSessionContext,
+    SybaseSyncSessionContext,
 )
 from vertebra.extensions.sqlspec.driver import (
     AsyncAdapterConfig,
@@ -1090,6 +1108,9 @@ async def test_sqlite_and_adapter_contexts_surface_rollback_reset_and_release_fa
             self.share_pool = False
             self.driver_features = {"reset_session_on_release": reset_on_release}
 
+        def _resolve_pool_dispatch_mode(self, _pool: Any) -> int:
+            return 3
+
         def _create_tenant_lease(self) -> None:
             return None
 
@@ -1102,6 +1123,9 @@ async def test_sqlite_and_adapter_contexts_surface_rollback_reset_and_release_fa
             self.connection_instance = None
             self.share_pool = False
             self.driver_features = {"reset_session_on_release": reset_on_release}
+
+        def _resolve_pool_dispatch_mode(self, _pool: Any) -> int:
+            return 3
 
         def _create_tenant_lease(self) -> None:
             return None
@@ -1390,6 +1414,9 @@ async def test_connection_context_pool_lease_and_exit_error(mode: Literal["sync"
             self._pool = pool
             self._initialized_conns = InitializedConnections()
 
+        def _resolve_pool_dispatch_mode(self, _pool: Any) -> int:
+            return 2
+
         def _create_tenant_lease(self) -> None:
             return None
 
@@ -1450,6 +1477,9 @@ async def test_connection_context_on_acquire_replacement_and_callable_in_transac
                 "on_connection_create": _sync_hook if mode == "sync" else _async_hook
             }
             self._initialized_conns = InitializedConnections()
+
+        def _resolve_pool_dispatch_mode(self, _pool: Any) -> int:
+            return 4
 
         def _create_tenant_lease(self) -> None:
             return None
@@ -1531,6 +1561,9 @@ async def test_connection_context_enter_failure_cleanup_unshared_and_close_error
             self.connection_instance: Any = None
             self.driver_features: dict[str, Any] = {"on_connection_create": _failing_hook}
             self._initialized_conns = InitializedConnections()
+
+        def _resolve_pool_dispatch_mode(self, _pool: Any) -> int:
+            return 4
 
         def _create_tenant_lease(self) -> None:
             return None
@@ -1857,14 +1890,27 @@ async def test_async_adapter_config_acquire_pool_sync_and_companion_index(
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_fused_provide_session_and_custom_context_fallback(mode: Literal["sync", "async"]) -> None:
-    """Standard session contexts fuse connection acquisition; custom __enter__ overrides fall back cleanly."""
+    """Base session contexts fuse acquisition; SQLite lifecycle-hook and custom __enter__ overrides fall back."""
     cfg_cls = SQLiteSyncConfig if mode == "sync" else SQLiteAsyncConfig
+    base_session_cls: Any = _AdapterSyncSessionContext if mode == "sync" else _AdapterAsyncSessionContext
     cfg: Any = cfg_cls(path=":memory:", share_pool=False)
     try:
-        session_cm = cfg.provide_session()
-        async with enter_context(mode, session_cm) as session:
-            assert session_cm._fused is True
-            assert session_cm._conn_ctx is None
+        sqlite_cm = cfg.provide_session()
+        async with enter_context(mode, sqlite_cm) as session:
+            assert sqlite_cm._fused is False
+            assert sqlite_cm._conn_ctx is not None
+            assert await settle(mode, session.select_value("SELECT 1")) == 1
+
+        warm_cm = cfg.provide_session()
+        async with enter_context(mode, warm_cm) as session:
+            assert warm_cm._fused is True
+            assert warm_cm._conn_ctx is None
+            assert await settle(mode, session.select_value("SELECT 2")) == 2
+
+        fused_cm = base_session_cls(cfg)
+        async with enter_context(mode, fused_cm) as session:
+            assert fused_cm._fused is True
+            assert fused_cm._conn_ctx is None
             assert await settle(mode, session.select_value("SELECT 1")) == 1
     finally:
         await settle(mode, cfg.close())
@@ -1908,8 +1954,7 @@ async def test_fused_provide_session_and_custom_context_fallback(mode: Literal["
 
 
 def test_initialized_connections_lock_free_concurrent_and_recycled_ids() -> None:
-    """Lock-free InitializedConnections handles concurrent adds and rejects recycled object addresses."""
-    from concurrent.futures import ThreadPoolExecutor
+    """InitializedConnections handles concurrent adds, recycled addresses, and re-entrant _discard."""
 
     class _WeakConn:
         pass
@@ -1918,7 +1963,7 @@ def test_initialized_connections_lock_free_concurrent_and_recycled_ids() -> None
     conns = [_WeakConn() for _ in range(64)]
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        list(pool.map(tracker.add, conns))
+        list(pool.map(tracker.add, conns, timeout=5.0))
 
     assert len(tracker) == 64
     assert all(conn in tracker for conn in conns)
@@ -1929,3 +1974,295 @@ def test_initialized_connections_lock_free_concurrent_and_recycled_ids() -> None
     del ephemeral
     gc.collect()
     assert len(tracker) == 64
+
+    reentrant = _WeakConn()
+    tracker.add(reentrant)
+    key = id(reentrant)
+    ref = tracker._entries[key]
+    assert ref is not None
+    discard_errors: list[BaseException] = []
+
+    def _discard_under_lock() -> None:
+        try:
+            with tracker._lock:
+                tracker._discard(key, ref)
+        except (AssertionError, LookupError, RuntimeError, TypeError, ValueError) as exc:
+            discard_errors.append(exc)
+
+    discard_thread = threading.Thread(target=_discard_under_lock, daemon=True)
+    discard_thread.start()
+    discard_thread.join(timeout=5.0)
+    assert not discard_thread.is_alive()
+    assert discard_errors == []
+    assert reentrant not in tracker
+    assert len(tracker) == 64
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_connection_context_unwrap_failure_releases_and_fused_enter_failure_resets(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_unwrap_connection failures release the pooled connection and fused enter failures reset state."""
+    released: list[Any] = []
+    raw_conn = object()
+
+    class _Pool:
+        def acquire(self) -> Any:
+            if mode == "async":
+
+                async def _acq() -> Any:
+                    return raw_conn
+
+                return _acq()
+            return raw_conn
+
+        def release(self, conn: Any) -> Any:
+            released.append(conn)
+            if mode == "async":
+
+                async def _rel() -> None:
+                    return None
+
+                return _rel()
+            return None
+
+    class _Cfg:
+        connection_instance: Any = None
+        share_pool: bool = True
+        driver_features: dict[str, Any] = {}
+
+        def __init__(self) -> None:
+            self._pool = _Pool()
+            self._initialized_conns = InitializedConnections()
+
+        def _resolve_pool_dispatch_mode(self, _pool: Any) -> int:
+            return 3
+
+        def _create_tenant_lease(self) -> None:
+            return None
+
+        def provide_pool(self) -> Any:
+            if mode == "async":
+
+                async def _prov() -> _Pool:
+                    return self._pool
+
+                return _prov()
+            return self._pool
+
+    if mode == "sync":
+
+        class _BadSyncCtx(_AdapterSyncConnectionContext[Any]):
+            def _unwrap_connection(self, _raw: Any) -> Any:
+                raise RuntimeError("unwrap boom")
+
+        bad_ctx: Any = _BadSyncCtx(_Cfg())
+    else:
+
+        class _BadAsyncCtx(_AdapterAsyncConnectionContext[Any]):
+            def _unwrap_connection(self, _raw: Any) -> Any:
+                raise RuntimeError("unwrap boom")
+
+        bad_ctx = _BadAsyncCtx(_Cfg())
+
+    with pytest.raises(RuntimeError, match="unwrap boom"):
+        async with enter_context(mode, bad_ctx):
+            pass
+    assert released == [raw_conn]
+    assert bad_ctx._connection is None
+
+    cfg_cls = SQLiteSyncConfig if mode == "sync" else SQLiteAsyncConfig
+    session_cls: Any = _AdapterSyncSessionContext if mode == "sync" else _AdapterAsyncSessionContext
+    cfg: Any = cfg_cls(path=":memory:", share_pool=False)
+    try:
+
+        def _fail_driver(*_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("driver init boom")
+
+        monkeypatch.setattr(cfg_cls, "driver_type", staticmethod(_fail_driver))
+        fused_cm = session_cls(cfg)
+        with pytest.raises(RuntimeError, match="driver init boom"):
+            async with enter_context(mode, fused_cm):
+                pass
+        assert fused_cm._fused is False
+        assert fused_cm._connection is None
+    finally:
+        await settle(mode, cfg.close())
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_driver_features_copy_isolation_and_post_init_mutation(mode: Literal["sync", "async"]) -> None:
+    """Configs copy caller driver_features and observe post-__init__ hook/reset mutations."""
+    caller_features: dict[str, Any] = {"reset_session_on_release": False}
+    cfg_cls = SQLiteSyncConfig if mode == "sync" else SQLiteAsyncConfig
+    cfg: Any = cfg_cls(path=":memory:", share_pool=False, driver_features=caller_features)
+    caller_features["reset_session_on_release"] = True
+    assert cfg.driver_features.get("reset_session_on_release") is False
+
+    events: list[str] = []
+
+    class _Conn:
+        in_transaction = False
+
+        def reset_session(self) -> Any:
+            events.append("reset")
+            if mode == "async":
+
+                async def _done() -> None:
+                    return None
+
+                return _done()
+            return None
+
+    def _on_create(conn: Any) -> Any:
+        events.append("create")
+        return conn
+
+    cfg.connection_instance = _Conn()
+    cfg.driver_features["on_connection_create"] = _on_create
+    cfg.driver_features["reset_session_on_release"] = True
+    ctx_cls: Any = _AdapterSyncConnectionContext if mode == "sync" else _AdapterAsyncConnectionContext
+    async with enter_context(mode, ctx_cls(cfg)):
+        pass
+    assert events == ["create", "reset"]
+
+
+@pytest.mark.parametrize(
+    ("raw_conn", "expected"),
+    [
+        ({"database": "file:memdb1?mode=memory&cache=shared"}, False),
+        ({"url": "sqlite:///file:memdb1?mode=memory"}, False),
+        ({"url": "file:app.db?mode=ro"}, True),
+        ({"url": "file:app.db?mymode=memory"}, True),
+        ({"database": "/tmp/app.db"}, True),
+    ],
+)
+def test_resolve_share_pool_mode_memory_uris(raw_conn: dict[str, Any], expected: bool) -> None:
+    """_resolve_share_pool defaults mode=memory URIs to False without matching mode=ro or mymode=memory."""
+    assert _AdapterLifecycleMixin._resolve_share_pool(None, raw_conn) is expected
+
+
+@pytest.mark.parametrize(
+    "cfg_cls",
+    [SQLiteSyncConfig, SQLiteAsyncConfig, DuckDBSyncConfig, DuckDBAsyncConfig],
+)
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"database": ":memory:"}, id="database-memory"),
+        pytest.param({"url": "file:memdb1?mode=memory&cache=shared"}, id="url-mode-memory"),
+    ],
+)
+def test_sqlite_and_duckdb_top_level_memory_kwargs_default_share_pool_false(
+    cfg_cls: type[Any],
+    kwargs: dict[str, Any],
+) -> None:
+    """Top-level database=':memory:' and mode=memory url kwargs default share_pool to False."""
+    cfg = cfg_cls(**kwargs)
+    assert cfg.share_pool is False
+
+
+@pytest.mark.parametrize(
+    ("session_cls", "expected"),
+    [
+        (DataFusionSyncSessionContext, True),
+        (DataFusionAsyncSessionContext, True),
+        (SQLiteSyncSessionContext, True),
+        (SQLiteAsyncSessionContext, True),
+        (DuckDBSyncSessionContext, True),
+        (DuckDBAsyncSessionContext, True),
+        (SybaseSyncSessionContext, True),
+        (SybaseAsyncSessionContext, True),
+        (PostgresSyncSessionContext, True),
+        (PostgresAsyncSessionContext, True),
+        (MySQLSyncSessionContext, True),
+        (MySQLAsyncSessionContext, True),
+        (MSSQLSyncSessionContext, True),
+        (MSSQLAsyncSessionContext, True),
+        (DB2SyncSessionContext, True),
+        (DB2AsyncSessionContext, True),
+        (DatabricksSyncSessionContext, True),
+        (DatabricksAsyncSessionContext, True),
+        (OracleSyncSessionContext, False),
+        (OracleAsyncSessionContext, False),
+        (BigQuerySyncSessionContext, False),
+        (BigQueryAsyncSessionContext, False),
+    ],
+)
+def test_adapter_session_context_can_fuse_matrix(session_cls: type[Any], expected: bool) -> None:
+    """Nine cold-hook-only adapters enable session fusion while Oracle and BigQuery remain unfused."""
+    assert session_cls._can_fuse is expected
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_fused_session_delegates_custom_rollback_and_reset_hooks(mode: Literal["sync", "async"]) -> None:
+    """Fused session contexts delegate custom _rollback_conn, _should_reset, and _reset_conn on cold exits."""
+    events: list[tuple[str, Any]] = []
+    allow_reset = [True]
+
+    if mode == "sync":
+
+        class _HookedSyncConnCtx(_AdapterSyncConnectionContext[Any]):
+            def _rollback_conn(self, conn: Any) -> None:
+                events.append(("rollback", conn is not None))
+
+            def _should_reset(self, reset_on_release: bool) -> bool:
+                events.append(("should_reset", reset_on_release))
+                return reset_on_release and allow_reset[0]
+
+            def _reset_conn(self, conn: Any) -> None:
+                events.append(("reset", conn is not None))
+
+        class _HookedSyncSessionCtx(_AdapterSyncSessionContext[Any]):
+            _connection_context_type = _HookedSyncConnCtx
+
+        cfg: Any = SQLiteSyncConfig(path=":memory:", share_pool=False)
+        session_cls: Any = _HookedSyncSessionCtx
+    else:
+
+        class _HookedAsyncConnCtx(_AdapterAsyncConnectionContext[Any]):
+            async def _rollback_conn(self, conn: Any) -> None:
+                events.append(("rollback", conn is not None))
+
+            def _should_reset(self, reset_on_release: bool) -> bool:
+                events.append(("should_reset", reset_on_release))
+                return reset_on_release and allow_reset[0]
+
+            async def _reset_conn(self, conn: Any) -> None:
+                events.append(("reset", conn is not None))
+
+        class _HookedAsyncSessionCtx(_AdapterAsyncSessionContext[Any]):
+            _connection_context_type = _HookedAsyncConnCtx
+
+        cfg = SQLiteAsyncConfig(path=":memory:", share_pool=False)
+        session_cls = _HookedAsyncSessionCtx
+
+    assert session_cls._can_fuse is True
+    try:
+        async with enter_context(mode, session_cls(cfg)):
+            pass
+        assert events == []
+
+        err_cm = session_cls(cfg)
+        with pytest.raises(RuntimeError, match="boom"):
+            async with enter_context(mode, err_cm):
+                assert err_cm._fused is True
+                raise RuntimeError("boom")
+        assert events == [("rollback", True), ("should_reset", False)]
+
+        events.clear()
+        cfg.driver_features["reset_session_on_release"] = True
+        reset_cm = session_cls(cfg)
+        async with enter_context(mode, reset_cm):
+            assert reset_cm._fused is True
+        assert events == [("rollback", True), ("should_reset", True), ("reset", True)]
+
+        events.clear()
+        allow_reset[0] = False
+        skip_cm = session_cls(cfg)
+        async with enter_context(mode, skip_cm):
+            assert skip_cm._fused is True
+        assert events == [("rollback", True), ("should_reset", True)]
+    finally:
+        await settle(mode, cfg.close())

@@ -2,22 +2,27 @@
 
 import asyncio
 import inspect
+import struct
 import subprocess
 import sys
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
+import vertebra.cache._sync as cache_sync
 from tests._support.resp_server import Resp3FakeServer
 from tests._support.resp_server import resp3_server as resp3_server
 from vertebra._vertebra import LeaseBroker, SharedCache
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
-from vertebra.cache.keys import _ENVELOPE_MAGIC, _decode_envelope, _encode_envelope
-from vertebra.typing import MissingDependencyError, reset_dependency_cache
+from vertebra.cache.backends import _AsyncRespBackend, _decode_envelope_deadline, _SyncRespBackend
+from vertebra.cache.keys import _ENVELOPE_MAGIC, _INCR_EXISTING_SCRIPT, _decode_envelope, _encode_envelope
+from vertebra.storage import AsyncObjectStore, SyncObjectStore
+from vertebra.typing import MissingDependencyError, PreconditionError, reset_dependency_cache
 from vertebra.utils.serializers import encode_msgpack_bytes
 
 if TYPE_CHECKING:
@@ -1525,6 +1530,15 @@ async def test_injected_cache_does_not_retain_failed_writes_or_expired_reads() -
         async def pttl(self, key: str) -> int:
             return -2
 
+        async def execute_pipeline(self, commands: list[tuple[object, ...]]) -> list[object]:
+            replies: list[object] = []
+            for cmd in commands:
+                if cmd[0] == "GET":
+                    replies.append(await self.get(str(cmd[1])))
+                elif cmd[0] == "PTTL":
+                    replies.append(await self.pttl(str(cmd[1])))
+            return replies
+
     driver = Driver()
     cache = AsyncCacheStore.from_driver(cast("Any", driver), key_prefix="p:")
     assert cache.driver is cast("Any", driver)
@@ -1819,8 +1833,7 @@ def test_shm_l1_invalidation_drains_burst_over_64_and_isolates_segments() -> Non
 
 
 def test_sync_resp_backend_get_with_ttl_treats_pttl_minus_two_as_miss() -> None:
-    """_SyncRespBackend.get_with_ttl returns None on PTTL == -2 and preserves (raw, None) on PTTL == -1."""
-    from vertebra.cache.backends import _SyncRespBackend
+    """_SyncRespBackend.get_with_ttl returns None on PTTL == -2, 0.0 on PTTL == 0, and None TTL on PTTL == -1."""
 
     class _FakeSyncDriver:
         def __init__(self, pttl_value: int) -> None:
@@ -1834,6 +1847,9 @@ def test_sync_resp_backend_get_with_ttl_treats_pttl_minus_two_as_miss() -> None:
             _ = key
             return self.pttl_value
 
+        def execute_pipeline(self, commands: list[tuple[object, ...]]) -> list[object]:
+            return [b"val" if cmd[0] == "GET" else self.pttl_value for cmd in commands]
+
     expired_backend = _SyncRespBackend(
         cast("Any", _FakeSyncDriver(-2)),
         key_prefix="vtb:test:",
@@ -1841,6 +1857,18 @@ def test_sync_resp_backend_get_with_ttl_treats_pttl_minus_two_as_miss() -> None:
         capacity=16,
     )
     assert expired_backend.get_with_ttl("k") is None
+    assert expired_backend._misses == 1
+    assert expired_backend._hits == 0
+
+    zero_backend = _SyncRespBackend(
+        cast("Any", _FakeSyncDriver(0)),
+        key_prefix="vtb:test:",
+        default_ttl=None,
+        capacity=16,
+    )
+    assert zero_backend.get_with_ttl("k") == (b"val", 0.0)
+    assert zero_backend._hits == 1
+    assert zero_backend._misses == 0
 
     persistent_backend = _SyncRespBackend(
         cast("Any", _FakeSyncDriver(-1)),
@@ -1859,52 +1887,94 @@ def test_sync_resp_backend_get_with_ttl_treats_pttl_minus_two_as_miss() -> None:
     assert ttl_backend.get_with_ttl("k") == (b"val", 2.5)
 
 
-def test_shm_l1_steady_state_reads_bypass_fanout_lock_and_observe_writes(
+def test_shm_l1_reads_hold_fanout_lock_across_drain_and_observe_writes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Steady-state SHM L1 reads avoid _SHM_FANOUT_LOCK while still observing cross-handle writes."""
-    import vertebra.cache._sync as cache_sync
+    """SHM L1 reads hold _SHM_FANOUT_LOCK across drain/fanout so concurrent readers never miss invalidations."""
 
     class _CountingLock:
         def __init__(self, inner: threading.Lock) -> None:
             self._inner = inner
+            self._count_lock = threading.Lock()
             self.acquisitions = 0
+            self.holder: int | None = None
+            self.entering = threading.Event()
 
         def __enter__(self) -> bool:
-            self.acquisitions += 1
-            return self._inner.__enter__()
+            self.entering.set()
+            acquired = self._inner.__enter__()
+            with self._count_lock:
+                self.acquisitions += 1
+            self.holder = threading.get_ident()
+            return acquired
 
         def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+            self.holder = None
             self._inner.__exit__(exc_type, exc, tb)
 
     broker = LeaseBroker(16, 4)
-    with _shm_segment("vtb-shm-lockfree") as seg:
+    with _shm_segment("vtb-shm-fanout") as seg:
         url = f"shm://{seg}"
         store_a = SyncCacheStore(url, l1_url="memory://", key_prefix="ns-lf:", broker=broker)
         store_b = SyncCacheStore(url, l1_url="memory://", key_prefix="ns-lf:", broker=broker)
+        store_c = SyncCacheStore(url, l1_url="memory://", key_prefix="ns-lf:", broker=broker)
         try:
             store_b.set("k", b"v1")
             assert store_a.get("k") == b"v1"
-            assert store_a.get("k") == b"v1"
+            assert store_c.get("k") == b"v1"
 
             counter = _CountingLock(cache_sync._SHM_FANOUT_LOCK)
             monkeypatch.setattr(cache_sync, "_SHM_FANOUT_LOCK", counter)
 
-            for _ in range(5):
+            drain_entered = threading.Event()
+            drain_release = threading.Event()
+            held_during_drain: list[bool] = []
+            backend_cls = type(store_a._backend)
+            orig_drain = cast("Any", backend_cls).drain_invalidations
+            gate_next = [True]
+
+            def _gated_drain(self: Any) -> list[bytes]:
+                if self is store_a._backend:
+                    held_during_drain.append(counter.holder == threading.get_ident())
+                frames: list[bytes] = orig_drain(self)
+                if self is store_a._backend and frames and gate_next[0]:
+                    gate_next[0] = False
+                    drain_entered.set()
+                    assert drain_release.wait(timeout=5.0)
+                return frames
+
+            monkeypatch.setattr(backend_cls, "drain_invalidations", _gated_drain)
+
+            for _ in range(3):
                 assert store_a.get("k") == b"v1"
-            assert counter.acquisitions == 0
+            assert counter.acquisitions == 3
+            assert held_during_drain
+            assert all(held_during_drain)
+            before_drain_count = len(held_during_drain)
 
             store_b.set("k", b"v2")
-            assert store_a.get("k") == b"v2"
-            assert counter.acquisitions >= 1
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fut_a = pool.submit(store_a.get, "k")
+                try:
+                    assert drain_entered.wait(timeout=5.0)
+                    counter.entering.clear()
+                    fut_c = pool.submit(store_c.get, "k")
+                    assert counter.entering.wait(timeout=5.0)
+                    assert not fut_c.done()
+                finally:
+                    drain_release.set()
+                assert fut_a.result(timeout=5.0) == b"v2"
+                assert fut_c.result(timeout=5.0) == b"v2"
+            assert len(held_during_drain) > before_drain_count
+            assert all(held_during_drain)
         finally:
+            store_c.close()
             store_b.close()
             store_a.close()
 
 
 async def test_resp_pipelined_async_get_many_and_single_rtt_get_with_ttl() -> None:
     """_AsyncRespBackend.get_many and sync/async get_with_ttl collapse to 1 pipeline RTT and honor -2 expiry."""
-    from vertebra.cache.backends import _AsyncRespBackend, _SyncRespBackend
 
     class _PipelinedAsyncDriver:
         def __init__(self) -> None:
@@ -2023,9 +2093,6 @@ def test_sync_cache_store_mutates_l2_before_l1_and_evicts_on_touch_miss() -> Non
 
 async def test_object_backend_delete_uses_header_range_and_incr_uses_cas_retries() -> None:
     """ObjectBackend.delete reads only header bytes via get_range and incr retries CAS via if_match."""
-    from vertebra.storage import AsyncObjectStore, SyncObjectStore
-    from vertebra.typing import PreconditionError
-
     now = [100.0]
     payload_1mb = b"x" * (1024 * 1024)
 
@@ -2142,3 +2209,278 @@ async def test_object_backend_delete_uses_header_range_and_incr_uses_cas_retries
         assert await async_cache.incr("counter", 2) == 7
     finally:
         await async_cache.aclose()
+
+
+@pytest.mark.parametrize("kind", ["memory", "object", "shm"])
+async def test_incr_existing_backends(kind: str) -> None:
+    """incr_existing preserves missing/expired absence, validates ints, supports delta 0/negative, and keeps TTL."""
+    now = [500.0]
+    with ExitStack() as stack:
+        if kind == "memory":
+            sync_store = SyncCacheStore("memory://", _clock=lambda: now[0])
+            async_store = AsyncCacheStore("memory://", _clock=lambda: now[0])
+        elif kind == "object":
+            pytest.importorskip("vertebra.storage._native")
+            sync_store = SyncCacheStore("memory://", _clock=lambda: now[0])
+            sync_store._store = cast("Any", SyncObjectStore.from_memory())
+            async_store = AsyncCacheStore("memory://", _clock=lambda: now[0])
+            async_store._store = cast("Any", AsyncObjectStore.from_memory())
+        else:
+            seg_s = stack.enter_context(_shm_segment("vtb-incrs"))
+            seg_a = stack.enter_context(_shm_segment("vtb-incra"))
+            sync_store = SyncCacheStore(f"shm://{seg_s}")
+            async_store = AsyncCacheStore(f"shm://{seg_a}")
+        try:
+            assert sync_store.incr_existing("missing", 1) is None
+            assert sync_store.incr_existing("missing", 0) is None
+            assert sync_store.get("missing") is None
+            sync_store.set("k", b"10", ttl=15.0)
+            assert sync_store.incr_existing("k", 0) == 10
+            assert sync_store.incr_existing("k", 4) == 14
+            assert sync_store.incr_existing("k", -20) == -6
+            assert sync_store.get("k") == b"-6"
+            sync_store.set("bad", b"xyz")
+            with pytest.raises(ValueError, match="not a valid|invalid literal|integer"):
+                sync_store.incr_existing("bad", 0)
+
+            assert await async_store.incr_existing("missing", 1) is None
+            assert await async_store.get("missing") is None
+            await async_store.set("k", b"3", ttl=15.0)
+            assert await async_store.incr_existing("k", 0) == 3
+            assert await async_store.incr_existing("k", -5) == -2
+            assert await async_store.get("k") == b"-2"
+            await async_store.set("bad", b"xyz")
+            with pytest.raises(ValueError, match="not a valid|invalid literal|integer"):
+                await async_store.incr_existing("bad", 1)
+
+            if kind in {"memory", "object"}:
+                now[0] = 510.0
+                assert sync_store.incr_existing("k", 1) == -5
+                assert await async_store.incr_existing("k", 1) == -1
+                now[0] = 515.0
+                assert sync_store.incr_existing("k", 1) is None
+                assert sync_store.get("k") is None
+                assert await async_store.incr_existing("k", 1) is None
+                assert await async_store.get("k") is None
+        finally:
+            sync_store.close()
+            await async_store.aclose()
+
+
+def test_incr_existing_concurrent_memory_with_l1_stays_consistent() -> None:
+    """Concurrent incr_existing calls on memory+L1 keep L1 and L2 in lockstep and evict L1 on miss."""
+    store = SyncCacheStore("memory://", l1_url="memory://", capacity=32)
+    assert store._l1 is not None
+    try:
+        store.set("counter", b"0")
+        workers = 8
+        iters = 50
+        barrier = threading.Barrier(workers)
+
+        def _worker(_idx: int) -> None:
+            barrier.wait(timeout=5.0)
+            for _ in range(iters):
+                res = store.incr_existing("counter", 1)
+                assert res is not None
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for fut in [pool.submit(_worker, i) for i in range(workers)]:
+                fut.result(timeout=10.0)
+
+        expected = str(workers * iters).encode("ascii")
+        assert store._backend.get("counter") == expected
+        assert store._l1.get("counter") == expected
+
+        store._backend.delete("counter")
+        assert store.incr_existing("counter", 1) is None
+        assert store._l1.get("counter") is None
+    finally:
+        store.close()
+
+
+async def test_resp_backend_incr_existing_uses_lua_script_and_maps_errors() -> None:
+    """Sync and async RESP incr_existing invoke _INCR_EXISTING_SCRIPT, preserve TTL, and map int errors."""
+    calls: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = []
+
+    class _ScriptDriver:
+        def __init__(self, reply: Any) -> None:
+            self.reply = reply
+
+        def eval_script(self, script: str, keys: tuple[str, ...], args: tuple[str, ...]) -> Any:
+            calls.append((script, keys, args))
+            if isinstance(self.reply, Exception):
+                raise self.reply
+            return self.reply
+
+    class _AsyncScriptDriver(_ScriptDriver):
+        async def eval_script(self, script: str, keys: tuple[str, ...], args: tuple[str, ...]) -> Any:
+            return super().eval_script(script, keys, args)
+
+    sync_drv = _ScriptDriver(False)
+    sync_be = _SyncRespBackend(cast("Any", sync_drv), key_prefix="p:", default_ttl=None, capacity=16)
+    assert sync_be.incr_existing("k", 1) is None
+    sync_drv.reply = [12, 2500]
+    assert sync_be.incr_existing("k", 0) == (12, 2.5)
+    sync_drv.reply = [-3, -1]
+    assert sync_be.incr_existing("k", -15) == (-3, None)
+    sync_drv.reply = [1, -2]
+    assert sync_be.incr_existing("k", 1) == (1, 0.0)
+    sync_drv.reply = RuntimeError("ERR value is not an integer or out of range")
+    with pytest.raises(ValueError, match="not a valid integer"):
+        sync_be.incr_existing("k", 1)
+    assert all(script == _INCR_EXISTING_SCRIPT and keys == ("p:k",) for script, keys, _ in calls)
+
+    async_drv = _AsyncScriptDriver(None)
+    async_store = AsyncCacheStore.from_driver(cast("Any", async_drv), key_prefix="p:")
+    assert await async_store.incr_existing("k", 2) is None
+    async_drv.reply = [9, 1000]
+    assert await async_store.incr_existing("k", 2) == 9
+    async_drv.reply = RuntimeError("ERR value is not an integer or out of range")
+    with pytest.raises(ValueError, match="not a valid integer"):
+        await async_store.incr_existing("k", 1)
+
+
+@pytest.mark.parametrize(
+    ("encoded_deadline", "expected"),
+    [
+        (b"\xc0", (True, None)),
+        (b"\x2a", (True, 42.0)),
+        (b"\xff", (True, -1.0)),
+        (b"\xcc\xc8", (True, 200.0)),
+        (b"\xcd" + struct.pack(">H", 1000), (True, 1000.0)),
+        (b"\xce" + struct.pack(">I", 1_700_000_000), (True, 1_700_000_000.0)),
+        (b"\xcf" + struct.pack(">Q", 1_700_000_001), (True, 1_700_000_001.0)),
+        (b"\xd0" + struct.pack(">b", -50), (True, -50.0)),
+        (b"\xd1" + struct.pack(">h", -500), (True, -500.0)),
+        (b"\xd2" + struct.pack(">i", -70_000), (True, -70_000.0)),
+        (b"\xd3" + struct.pack(">q", -5_000_000_000), (True, -5_000_000_000.0)),
+        (b"\xca" + struct.pack(">f", 1.5), (True, 1.5)),
+        (b"\xcb" + struct.pack(">d", 123.25), (True, 123.25)),
+        (b"\xcb\x00\x01", (False, None)),
+        (b"\xa3bad", (False, None)),
+    ],
+)
+def test_decode_envelope_deadline_int_tags_and_truncated_fallback(
+    encoded_deadline: bytes,
+    expected: tuple[bool, float | None],
+) -> None:
+    """_decode_envelope_deadline parses msgpack numeric tags and signals full-read fallback when incomplete."""
+    assert _decode_envelope_deadline(_ENVELOPE_MAGIC + b"\x92" + encoded_deadline) == expected
+
+
+def test_object_backend_delete_full_read_fallback_and_incr_etag_guards() -> None:
+    """ObjectBackend falls back to full get on truncated headers, rejects etag=None, and retries head/get mismatches."""
+    now = [100.0]
+
+    class _GuardedStore:
+        def __init__(self, inner: SyncObjectStore) -> None:
+            self._inner = inner
+            self.truncate_range = False
+            self.drop_etag = False
+            self.mismatch_once = False
+            self.get_calls = 0
+            self.head_calls = 0
+
+        def head(self, path: str) -> Any:
+            self.head_calls += 1
+            meta = self._inner.head(path)
+            if self.drop_etag:
+                return SimpleNamespace(
+                    etag=None,
+                    version=meta.version,
+                    last_modified=meta.last_modified,
+                    size=meta.size,
+                    sha256=meta.sha256,
+                    md5=meta.md5,
+                )
+            if self.mismatch_once and self.head_calls == 2:
+                self.mismatch_once = False
+                return SimpleNamespace(
+                    etag="stale-etag",
+                    version=meta.version,
+                    last_modified=meta.last_modified,
+                    size=meta.size,
+                    sha256=meta.sha256,
+                    md5=meta.md5,
+                )
+            return meta
+
+        def get(self, path: str) -> bytes:
+            self.get_calls += 1
+            return self._inner.get(path)
+
+        def get_range(self, path: str, offset: int, length: int) -> bytes:
+            raw = self._inner.get_range(path, offset, length)
+            return raw[: len(_ENVELOPE_MAGIC) + 2] if self.truncate_range else raw
+
+        def put(self, path: str, data: bytes, **kwargs: Any) -> Any:
+            return self._inner.put(path, data, **kwargs)
+
+        def delete(self, path: str) -> None:
+            self._inner.delete(path)
+
+        def close(self) -> None:
+            self._inner.close()
+
+    guarded = _GuardedStore(SyncObjectStore.from_memory())
+    cache = SyncCacheStore("memory://", _clock=lambda: now[0])
+    cache._store = cast("Any", guarded)
+    try:
+        cache.set("item", b"value", ttl=10.0)
+        guarded.truncate_range = True
+        assert cache.delete("item") is True
+        assert guarded.get_calls == 1
+
+        cache.set("cnt", b"1")
+        guarded.get_calls = 0
+        guarded.head_calls = 0
+        guarded.mismatch_once = True
+        assert cache.incr("cnt", 2) == 3
+        assert guarded.get_calls == 2
+
+        guarded.drop_etag = True
+        with pytest.raises(PreconditionError, match="ETag"):
+            cache.incr("cnt", 1)
+        with pytest.raises(PreconditionError, match="ETag"):
+            cache.incr_existing("cnt", 1)
+    finally:
+        cache.close()
+
+
+def test_shm_incr_existing_concurrent_and_i64_overflow() -> None:
+    """SHM incr_existing updates atomically across concurrent handles and raises ValueError on i64 overflow."""
+    workers = 8
+    steps = 50
+    with _shm_segment("vtb-incr-race") as seg:
+        url = f"shm://{seg}"
+        stores = [SyncCacheStore(url) for _ in range(workers)]
+        try:
+            stores[0].set("counter", b"0", ttl=60.0)
+            barrier = threading.Barrier(workers, timeout=5.0)
+
+            def _bump(store: SyncCacheStore) -> list[int | None]:
+                barrier.wait(timeout=5.0)
+                return [store.incr_existing("counter", 1) for _ in range(steps)]
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                batches = list(pool.map(_bump, stores, timeout=5.0))
+
+            observed = [val for batch in batches for val in batch]
+            assert None not in observed
+            assert sorted(cast("list[int]", observed)) == list(range(1, workers * steps + 1))
+            assert stores[0].get("counter") == str(workers * steps).encode("ascii")
+
+            max_i64 = (1 << 63) - 1
+            min_i64 = -(1 << 63)
+            stores[0].set("max", str(max_i64).encode("ascii"))
+            with pytest.raises(ValueError, match="overflow|range|integer"):
+                stores[0].incr_existing("max", 1)
+            assert stores[0].get("max") == str(max_i64).encode("ascii")
+
+            stores[0].set("min", str(min_i64).encode("ascii"))
+            with pytest.raises(ValueError, match="overflow|range|integer"):
+                stores[0].incr_existing("min", -1)
+            assert stores[0].get("min") == str(min_i64).encode("ascii")
+        finally:
+            for store in stores:
+                store.close()

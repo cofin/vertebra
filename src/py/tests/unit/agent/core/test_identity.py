@@ -1,5 +1,6 @@
 """Unit tests for agent core identity sources (IAP, JWKS, mTLS, SPIFFE)."""
 
+import ipaddress
 import json
 import time
 from types import SimpleNamespace
@@ -429,14 +430,6 @@ def test_extract_principal_identifier_prefers_iam_principal_over_sub() -> None:
 
 def test_mtls_and_iap_identity_sources_cache_networks_and_jwks(monkeypatch: pytest.MonkeyPatch) -> None:
     """MtlsIdentitySource caches ip_network objects and IapIdentitySource caches parsed PyJWK keys."""
-    import ipaddress
-    import time
-
-    import jwt
-    from cryptography.hazmat.primitives.asymmetric import ec
-
-    from vertebra.agent.core.context import LoweredHeaders
-
     network_calls = 0
     real_ip_network = ipaddress.ip_network
 

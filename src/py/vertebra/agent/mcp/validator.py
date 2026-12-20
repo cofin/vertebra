@@ -942,7 +942,11 @@ def _validate_schema_bounds(
         if num_key not in node:
             continue
         val = node[num_key]
-        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+        if (
+            isinstance(val, bool)
+            or not isinstance(val, (int, float))
+            or (isinstance(val, float) and not math.isfinite(val))
+        ):
             findings.append(
                 MCPValidationFinding(
                     code="schema.invalid_numeric_bound",
@@ -971,8 +975,8 @@ def _validate_schema_bounds(
         and not isinstance(node["maximum"], bool)
         and isinstance(node["minimum"], (int, float))
         and isinstance(node["maximum"], (int, float))
-        and math.isfinite(node["minimum"])
-        and math.isfinite(node["maximum"])
+        and (not isinstance(node["minimum"], float) or math.isfinite(node["minimum"]))
+        and (not isinstance(node["maximum"], float) or math.isfinite(node["maximum"]))
         and node["minimum"] > node["maximum"]
     ):
         findings.append(

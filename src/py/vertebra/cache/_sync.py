@@ -311,6 +311,40 @@ class _BaseCacheStore:
             for k in [k for k in state.entries if _keys._encode_shm_key(self._key_prefix, k) == shm_key]:
                 del state.entries[k]
 
+    def _incr_existing_memory_with_local_l1(self, state: _MemoryState, key: str, delta: int) -> tuple[bool, int | None]:
+        """Atomically increment ``state`` and update a memory or SHM L1 tier inside ``state.lock``."""
+        l1 = self._l1
+        raw_l1_state = l1._state
+        mem_l1: _MemoryState | None = raw_l1_state if raw_l1_state is not None and raw_l1_state is not state else None
+        l1_backend = l1._backend
+        shm_l1 = l1_backend if mem_l1 is None and isinstance(l1_backend, _BaseSharedBackend) else None
+        if mem_l1 is None and shm_l1 is None:
+            return False, None
+        with state.lock:
+            hit = state._incr_existing_locked(key, delta)
+            if hit is None:
+                if mem_l1 is not None:
+                    mem_l1.delete(key)
+                elif shm_l1 is not None:
+                    shm_l1._delete_sync(key)
+                return True, None
+            new_val, expires_at, now = hit
+            remaining_ttl = (
+                max(0.0, expires_at - (self._clock() if now is None else now)) if expires_at is not None else None
+            )
+            encoded = str(new_val).encode("utf-8")
+            effective_l1_ttl = l1._effective_ttl(remaining_ttl)
+            if self._should_evict_l1(encoded, effective_l1_ttl):
+                if mem_l1 is not None:
+                    mem_l1.delete(key)
+                elif shm_l1 is not None:
+                    shm_l1._delete_sync(key)
+            elif mem_l1 is not None:
+                mem_l1.set(key, encoded, effective_l1_ttl)
+            elif shm_l1 is not None:
+                shm_l1._set_sync(key, encoded, effective_l1_ttl)
+            return True, new_val
+
     def _sync_shm_invalidations(self) -> None:
         """Drain SHM invalidation frames and evict matching local L1 entries."""
         if self._l1 is None or self._shm is None:
@@ -319,21 +353,16 @@ class _BaseCacheStore:
         drain_fn = (
             backend.drain_invalidations if isinstance(backend, _BaseSharedBackend) else self._shm.drain_invalidations
         )
-        first_batch = drain_fn()
-        if not first_batch and not self._pending_shm_invalidations:
-            return
         with _SHM_FANOUT_LOCK:
             frames = list(self._pending_shm_invalidations)
             self._pending_shm_invalidations.clear()
             overflowed = any(not frame for frame in frames)
             if overflowed:
                 frames = [b""]
-            batch: list[bytes] = first_batch
             while True:
+                batch = drain_fn()
                 if not batch:
-                    batch = drain_fn()
-                    if not batch:
-                        break
+                    break
                 _fanout_shm_frames_locked(self, batch)
                 if not overflowed:
                     if any(not frame for frame in batch) or len(frames) + len(batch) > _MAX_PENDING_SHM_INVALIDATIONS:
@@ -341,7 +370,8 @@ class _BaseCacheStore:
                         frames = [b""]
                     else:
                         frames.extend(batch)
-                batch = []
+        if not frames:
+            return
         for frame in frames:
             if not frame:
                 self._evict_l1_clear()
@@ -589,7 +619,7 @@ class SyncCacheStore(_BaseCacheStore):
         if hit is None:
             return None
         value, remaining_ttl = hit
-        if not self._should_evict_l1(value):
+        if not self._should_evict_l1(value, remaining_ttl):
             self._l1.set(key, value, ttl=remaining_ttl)
         return value
 
@@ -651,6 +681,36 @@ class SyncCacheStore(_BaseCacheStore):
                 self._l1.delete(key)
             else:
                 self._l1.set(key, encoded, ttl=remaining_ttl)
+        return new_val
+
+    def incr_existing(self, key: str, delta: int = 1) -> int | None:
+        """Atomically increment an existing live integer value at ``key``, returning ``None`` when absent.
+
+        Preserves the entry's existing TTL and never creates missing or expired keys.
+        When ``delta`` is ``0``, checks existence, expiry, and integer validity and returns
+        the current value or ``None``.
+
+        Raises:
+            ValueError: When the stored value is not a valid ASCII integer.
+        """
+        if self._l1 is None:
+            hit = self._backend.incr_existing(key, delta)
+            return None if hit is None else hit[0]
+        backend = self._backend
+        if type(backend) is _SyncMemoryBackend:
+            handled, value = self._incr_existing_memory_with_local_l1(backend._state, key, delta)
+            if handled:
+                return value
+        hit = backend.incr_existing(key, delta)
+        if hit is None:
+            self._l1.delete(key)
+            return None
+        new_val, remaining_ttl = hit
+        encoded = str(new_val).encode("utf-8")
+        if self._should_evict_l1(encoded, remaining_ttl):
+            self._l1.delete(key)
+        else:
+            self._l1.set(key, encoded, ttl=remaining_ttl)
         return new_val
 
     def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
@@ -807,9 +867,7 @@ class SyncCacheStore(_BaseCacheStore):
     def _bind_backend(self, backend: _SyncCacheBackend) -> None:
         self._backend = backend
         self._get = backend.get
-        self._set = (
-            self._state.set if self._state is not None and isinstance(backend, _SyncMemoryBackend) else backend.set
-        )
+        self._set = backend._state.set if type(backend) is _SyncMemoryBackend else backend.set
 
 
 _logger = logging.getLogger(__name__)

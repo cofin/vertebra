@@ -46,6 +46,7 @@ from vertebra.testing import (
     create_async_test_client,
     create_test_client,
 )
+from vertebra.testing._response import ResponseHeaders
 from vertebra.utils.serializers import encode_json_bytes, encode_msgpack_bytes
 
 
@@ -1457,8 +1458,6 @@ async def test_single_radix_lookup_through_middleware_and_rewrite_fallback(mode:
 
 def test_response_headers_get_all_o1_indexed_copy() -> None:
     """Verify ``ResponseHeaders.get_all`` uses O(1) ``_grouped`` lookup and returns a fresh mutable list copy."""
-    from vertebra.testing._response import ResponseHeaders
-
     pairs: list[tuple[str, str]] = [(f"X-Custom-{idx}", f"val-{idx}") for idx in range(47)]
     pairs.insert(5, ("Set-Cookie", "a=1; Path=/"))
     pairs.insert(20, ("set-cookie", "b=2; Path=/"))
@@ -1474,3 +1473,33 @@ def test_response_headers_get_all_o1_indexed_copy() -> None:
     first.clear()
     assert headers.get_all("set-cookie") == ["a=1; Path=/", "b=2; Path=/", "c=3; Path=/"]
     assert headers.get_all("x-missing") == []
+
+
+@pytest.mark.parametrize("method", ["get", "head", "options"])
+def test_sync_test_client_rejects_json_kwarg_on_read_methods(method: str) -> None:
+    """SyncTestClient rejects json= on GET, HEAD, and OPTIONS."""
+    app = Vertebra()
+
+    @app.get("/ping")
+    def ping() -> dict[str, bool]:
+        return {"ok": True}
+
+    with SyncTestClient(app) as sync_client:
+        sync_fn = getattr(sync_client, method)
+        with pytest.raises(TypeError, match="json"):
+            sync_fn("/ping", json={"unexpected": True})
+
+
+@pytest.mark.parametrize("method", ["get", "head", "options"])
+async def test_async_test_client_rejects_json_kwarg_on_read_methods(method: str) -> None:
+    """AsyncTestClient rejects json= on GET, HEAD, and OPTIONS."""
+    app = Vertebra()
+
+    @app.get("/ping")
+    def ping() -> dict[str, bool]:
+        return {"ok": True}
+
+    async with AsyncTestClient(app) as async_client:
+        async_fn = getattr(async_client, method)
+        with pytest.raises(TypeError, match="json"):
+            await async_fn("/ping", json={"unexpected": True})

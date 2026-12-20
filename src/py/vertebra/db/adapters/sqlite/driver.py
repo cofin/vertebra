@@ -20,7 +20,7 @@ from vertebra.db.driver import (
     InterfaceError,
     SyncDatabaseDriver,
 )
-from vertebra.db.driver._common import is_msgspec_struct_type, prepare_tabular_insert
+from vertebra.db.driver._common import can_fetch_structs_schema, prepare_tabular_insert
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.schema import to_value_type
 from vertebra.utils.text import validate_identifier
@@ -172,12 +172,6 @@ def _raise_closed(*args: Any, **kwargs: Any) -> NoReturn:
     raise InterfaceError(msg)
 
 
-def _raise_no_fetch_structs(*args: Any, **kwargs: Any) -> NoReturn:
-    """Raise `AttributeError` when a custom SQLite client double omits `fetch_structs`."""
-    msg = "SQLite client does not implement fetch_structs"
-    raise AttributeError(msg)
-
-
 class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver[SQLiteConfig]):
     """Synchronous SQLite WAL driver backed by native `vertebra.db.adapters.sqlite._native.SyncSQLiteClient`."""
 
@@ -211,7 +205,7 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
     _fetch_dict: Callable[..., dict[str, Any] | None]
     _fetch_dicts: Callable[..., list[dict[str, Any]]]
     _fetch_rows: Callable[..., tuple[list[tuple[Any, ...]], tuple[str, ...]]]
-    _fetch_structs: Callable[..., list[Any]]
+    _fetch_structs: Callable[..., Any]
     _fetch_value: Callable[..., Any]
     _run_dml: Callable[..., tuple[int, int | None]]
 
@@ -260,11 +254,18 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
         """Execute a `SELECT` query and hydrate rows into dictionaries or `schema_type` instances."""
         if schema_type is None or schema_type is dict:
             return self._fetch_dicts(sql, parameters)
-        if is_msgspec_struct_type(schema_type):
-            try:
-                return self.fetch_structs(sql, parameters, schema_type, **kwargs)
-            except (TypeError, AttributeError):
-                pass
+        if can_fetch_structs_schema(schema_type):
+            result = self._fetch_structs(
+                sql,
+                parameters,
+                schema_type,
+                json_decode_mode=kwargs.get("json_decode_mode", "decode"),
+                return_raw_on_mismatch=True,
+            )
+            if isinstance(result, tuple):
+                rows, cols = result
+                return self.hydrate_rows(rows, cols, schema_type)
+            return cast("list[Any]", result)
         rows, cols = self._fetch_rows(sql, parameters)
         return self.hydrate_rows(rows, cols, schema_type)
 
@@ -383,7 +384,8 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
         json_decode_mode: Literal["decode", "raw"] = "decode",
     ) -> list[T]:
         """Construct schema instances directly from SQLite rows."""
-        return self._fetch_structs(sql, parameters, schema_type, json_decode_mode=json_decode_mode)
+        result: list[T] = self._fetch_structs(sql, parameters, schema_type, json_decode_mode=json_decode_mode)
+        return result
 
     def execute_dml(
         self,
@@ -530,7 +532,7 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
         self._fetch_dict = client.fetch_dict
         self._fetch_dicts = client.fetch_dicts
         self._fetch_rows = client.fetch_rows
-        self._fetch_structs = getattr(client, "fetch_structs", _raise_no_fetch_structs)
+        self._fetch_structs = client.fetch_structs
         self._fetch_value = client.fetch_value
         self._run_dml = client.execute_dml
         object.__setattr__(self, "cursor", client.cursor)
@@ -550,7 +552,7 @@ class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDri
     _fetch_dict: Callable[..., Awaitable[dict[str, Any] | None]]
     _fetch_dicts: Callable[..., Awaitable[list[dict[str, Any]]]]
     _fetch_rows: Callable[..., Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...]]]]
-    _fetch_structs: Callable[..., Awaitable[list[Any]]]
+    _fetch_structs: Callable[..., Awaitable[Any]]
     _fetch_value: Callable[..., Awaitable[Any]]
     _run_dml: Callable[..., Awaitable[tuple[int, int | None]]]
 
@@ -603,11 +605,18 @@ class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDri
         """Execute a `SELECT` query and hydrate rows into dictionaries or `schema_type` instances."""
         if schema_type is None or schema_type is dict:
             return await self._fetch_dicts(sql, parameters)
-        if is_msgspec_struct_type(schema_type):
-            try:
-                return await self.fetch_structs(sql, parameters, schema_type, **kwargs)
-            except (TypeError, AttributeError):
-                pass
+        if can_fetch_structs_schema(schema_type):
+            result = await self._fetch_structs(
+                sql,
+                parameters,
+                schema_type,
+                json_decode_mode=kwargs.get("json_decode_mode", "decode"),
+                return_raw_on_mismatch=True,
+            )
+            if isinstance(result, tuple):
+                rows, cols = result
+                return self.hydrate_rows(rows, cols, schema_type)
+            return cast("list[Any]", result)
         rows, cols = await self._fetch_rows(sql, parameters)
         return self.hydrate_rows(rows, cols, schema_type)
 
@@ -726,7 +735,8 @@ class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDri
         json_decode_mode: Literal["decode", "raw"] = "decode",
     ) -> list[T]:
         """Construct schema instances directly from SQLite rows."""
-        return await self._fetch_structs(sql, parameters, schema_type, json_decode_mode=json_decode_mode)
+        result: list[T] = await self._fetch_structs(sql, parameters, schema_type, json_decode_mode=json_decode_mode)
+        return result
 
     async def execute_dml(
         self,
@@ -878,7 +888,7 @@ class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDri
         self._fetch_dict = client.fetch_dict
         self._fetch_dicts = client.fetch_dicts
         self._fetch_rows = client.fetch_rows
-        self._fetch_structs = getattr(client, "fetch_structs", _raise_no_fetch_structs)
+        self._fetch_structs = client.fetch_structs
         self._fetch_value = client.fetch_value
         self._run_dml = client.execute_dml
 

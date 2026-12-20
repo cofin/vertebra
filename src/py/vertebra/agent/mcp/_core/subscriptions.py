@@ -3,7 +3,7 @@
 import asyncio
 import contextlib
 import secrets
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 import msgspec
@@ -34,6 +34,31 @@ __all__ = ("EventPushRegistration", "ListenRegistration", "SubscriptionHandlers"
 class SubscriptionHandlers(CoreBase):
     """Stateless subscription listen streams, authorization, and list-changed emitters for ``MCPCore``."""
 
+    def notify_task_updated(self, task: TaskRecord) -> int:
+        """Push ``notifications/tasks/status`` to stateless listen streams subscribed to ``task.task_id``."""
+        with self._listen_registrations_lock:
+            registrations = tuple(self._listen_registrations.values())
+        if not registrations:
+            return 0
+        delivered = 0
+        for reg in registrations:
+            if task.task_id not in reg.task_ids or reg.owner_id != task.owner_id:
+                continue
+            payload = {
+                "jsonrpc": "2.0",
+                "method": "notifications/tasks/status",
+                "params": {
+                    "taskId": task.task_id,
+                    "status": task.status,
+                    "statusMessage": task.status_message,
+                    "isTerminal": task.is_terminal,
+                    "_meta": {SUBSCRIPTION_ID_META: reg.subscription_id},
+                },
+            }
+            if self.stream_broker.publish(reg.stream_id, self._make_sse_frame(payload, stateless=True)):
+                delivered += 1
+        return delivered
+
     def _is_family_enabled(self, kind: RegistryChangeKind) -> bool:
         if kind == "tools":
             return self.config.tools_enabled
@@ -48,7 +73,9 @@ class SubscriptionHandlers(CoreBase):
                 self._make_sse_frame({"jsonrpc": "2.0", "method": method}), sorted(session_targets)
             )
         if kind is not None:
-            for reg in list(self._listen_registrations.values()):
+            with self._listen_registrations_lock:
+                registrations = tuple(self._listen_registrations.values())
+            for reg in registrations:
                 if kind in reg.list_changed_kinds:
                     stamped = self._make_sse_frame(
                         {
@@ -82,6 +109,9 @@ class SubscriptionHandlers(CoreBase):
             self._emit_list_changed("notifications/resources/list_changed", kind="resources")
         if self.config.prompts_enabled and self.skill_catalog.expose_as_prompts:
             self._emit_list_changed("notifications/prompts/list_changed", kind="prompts")
+
+    def _on_task_status_changed(self, task: TaskRecord) -> None:
+        self.notify_task_updated(task)
 
     async def _authorize_subscription(self, uri: str, context: AgentContext) -> None:
         if not uri:
@@ -283,6 +313,8 @@ class SubscriptionHandlers(CoreBase):
                 if explicit_resource_uris:
                     acknowledged["resourceUris"] = explicit_resource_uris
 
+        stream_id = f"listen-{secrets.token_hex(12)}"
+        owner_id = self.caller_owner(context)
         raw_event_subs = notifications.get("eventSubscriptions")
         event_sub_regs: list[EventPushRegistration] = []
         if raw_event_subs is not None:
@@ -302,31 +334,33 @@ class SubscriptionHandlers(CoreBase):
                     message=f"eventSubscriptions exceeds max_subscriptions_per_session ({max_subs})",
                     req_id=frame_id,
                 )
-            owner_check = self.caller_owner(context)
-            for sub_id in dict.fromkeys(raw_event_subs):
-                reg = self._event_subscriptions.get(sub_id)
-                if reg is None or reg.owner_id != owner_check or reg.stream_id is not None or reg.closed:
-                    return self._jsonrpc_http_error(
-                        status=400,
-                        code=INVALID_PARAMS,
-                        message="Unknown or unavailable event subscription",
-                        req_id=frame_id,
-                    )
-                event_sub_regs.append(reg)
+            with self._event_subscriptions_lock:
+                for sub_id in dict.fromkeys(raw_event_subs):
+                    reg = self._event_subscriptions.get(sub_id)
+                    if reg is None or reg.owner_id != owner_id or reg.stream_id is not None or reg.closed:
+                        for claimed in event_sub_regs:
+                            if claimed.stream_id == stream_id:
+                                claimed.stream_id = None
+                        return self._jsonrpc_http_error(
+                            status=400,
+                            code=INVALID_PARAMS,
+                            message="Unknown or unavailable event subscription",
+                            req_id=frame_id,
+                        )
+                    reg.stream_id = stream_id
+                    event_sub_regs.append(reg)
             if event_sub_regs:
                 acknowledged["eventSubscriptions"] = [reg.subscription_id for reg in event_sub_regs]
 
-        stream_id = f"listen-{secrets.token_hex(12)}"
-        owner_id = self.caller_owner(context)
-        first = self._make_sse_frame(
-            {
-                "jsonrpc": "2.0",
-                "method": "notifications/subscriptions/acknowledged",
-                "params": {"_meta": {SUBSCRIPTION_ID_META: frame_id}, "notifications": acknowledged},
-            },
-            stateless=True,
-        )
         try:
+            first = self._make_sse_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/subscriptions/acknowledged",
+                    "params": {"_meta": {SUBSCRIPTION_ID_META: frame_id}, "notifications": acknowledged},
+                },
+                stateless=True,
+            )
             stream = self.stream_broker.attach(
                 stream_id,
                 owner_id=owner_id,
@@ -338,10 +372,39 @@ class SubscriptionHandlers(CoreBase):
                 evict_on_detach=True,
             )
         except StreamLimitExceededError as exc:
+            self._release_event_stream_claims(event_sub_regs, stream_id)
             return self._jsonrpc_http_error(
                 status=503, code=SESSION_CAPACITY_EXHAUSTED, message=str(exc), req_id=frame_id
             )
-        self._listen_registrations[stream_id] = ListenRegistration(
+        except BaseException:
+            self._release_event_stream_claims(event_sub_regs, stream_id)
+            raise
+        if event_sub_regs:
+            with self._event_subscriptions_lock:
+                still_active = all(
+                    self._event_subscriptions.get(reg.subscription_id) is reg
+                    and not reg.closed
+                    and reg.stream_id == stream_id
+                    for reg in event_sub_regs
+                )
+                if still_active:
+                    for reg in event_sub_regs:
+                        reg.sse_meta_id = frame_id if frame_id is not None else reg.subscription_id
+                        reg.stateless = True
+                        reg.terminate_on_stream = False
+                else:
+                    for reg in event_sub_regs:
+                        if reg.stream_id == stream_id:
+                            reg.stream_id = None
+            if not still_active:
+                await self._discard_attached_stream(stream_id, stream)
+                return self._jsonrpc_http_error(
+                    status=400,
+                    code=INVALID_PARAMS,
+                    message="Unknown or unavailable event subscription",
+                    req_id=frame_id,
+                )
+        listen_reg = ListenRegistration(
             subscription_id=frame_id,
             stream_id=stream_id,
             resource_uris=frozenset((*resource_uris, *explicit_resource_uris)),
@@ -351,12 +414,10 @@ class SubscriptionHandlers(CoreBase):
             owner_id=owner_id,
             context=context,
         )
+        with self._listen_registrations_lock:
+            self._listen_registrations[stream_id] = listen_reg
         for reg in event_sub_regs:
-            reg.stream_id = stream_id
-            reg.sse_meta_id = frame_id if frame_id is not None else reg.subscription_id
-            reg.stateless = True
-            reg.terminate_on_stream = False
-            reg.pump_task = asyncio.create_task(self._pump_event_subscription(reg))
+            self._start_event_pump(reg, stream_id)
         return MCPHttpResponse(
             status=200,
             headers={
@@ -369,34 +430,21 @@ class SubscriptionHandlers(CoreBase):
 
     def _end_listen(self, stream_id: str) -> None:
         """Drop a subscriptions/listen registration once its stream ends."""
-        listen_reg = self._listen_registrations.pop(stream_id, None)
+        with self._listen_registrations_lock:
+            listen_reg = self._listen_registrations.pop(stream_id, None)
         if listen_reg is not None:
-            for sub_id in listen_reg.event_subscription_ids:
-                event_reg = self._event_subscriptions.pop(sub_id, None)
-                if event_reg is not None:
-                    self._stop_event_registration_sync(event_reg)
+            removed: list[EventPushRegistration] = []
+            with self._event_subscriptions_lock:
+                for sub_id in listen_reg.event_subscription_ids:
+                    event_reg = self._event_subscriptions.pop(sub_id, None)
+                    if event_reg is not None:
+                        event_reg.closed = True
+                        if event_reg.stream_id is not None and event_reg.terminate_on_stream:
+                            self._event_stream_index.pop(event_reg.stream_id, None)
+                        removed.append(event_reg)
+            for event_reg in removed:
+                self._stop_event_registration_sync(event_reg)
             self.stream_broker.close_session(stream_id)
-
-    def notify_task_updated(self, task: TaskRecord) -> int:
-        """Push ``notifications/tasks/status`` to stateless listen streams subscribed to ``task.task_id``."""
-        delivered = 0
-        for reg in list(self._listen_registrations.values()):
-            if task.task_id not in reg.task_ids or reg.owner_id != task.owner_id:
-                continue
-            payload = {
-                "jsonrpc": "2.0",
-                "method": "notifications/tasks/status",
-                "params": {
-                    "taskId": task.task_id,
-                    "status": task.status,
-                    "statusMessage": task.status_message,
-                    "isTerminal": task.is_terminal,
-                    "_meta": {SUBSCRIPTION_ID_META: reg.subscription_id},
-                },
-            }
-            if self.stream_broker.publish(reg.stream_id, self._make_sse_frame(payload, stateless=True)):
-                delivered += 1
-        return delivered
 
     async def _handle_events_subscribe(
         self,
@@ -427,7 +475,7 @@ class SubscriptionHandlers(CoreBase):
         )
         self._commit_event_subscription(cap_key, reg)
         if session_id is not None:
-            reg.pump_task = asyncio.create_task(self._pump_event_subscription(reg))
+            self._start_event_pump(reg, session_id)
         return {
             "resultType": "complete",
             "subscriptionId": bound_sub.subscription_id,
@@ -445,17 +493,18 @@ class SubscriptionHandlers(CoreBase):
         subscription_id = params.get("subscriptionId")
         if not isinstance(subscription_id, str) or not subscription_id:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="A subscriptionId is required"))
-        reg = self._event_subscriptions.get(subscription_id)
         owner_id = self.caller_owner(context)
         stateless = bool(context.metadata.get("mcp_stateless_mode"))
         raw_sid = None if stateless else (context.metadata.get("mcp_session_id") or context.session_id)
         session_id = raw_sid if isinstance(raw_sid, str) and raw_sid else None
-        if reg is None or reg.owner_id != owner_id or (reg.session_id is not None and reg.session_id != session_id):
-            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Unknown event subscription"))
-        self._event_subscriptions.pop(subscription_id, None)
-        if reg.stream_id is not None and reg.terminate_on_stream:
-            self._event_stream_index.pop(reg.stream_id, None)
-        reg.closed = True
+        with self._event_subscriptions_lock:
+            reg = self._event_subscriptions.get(subscription_id)
+            if reg is None or reg.owner_id != owner_id or (reg.session_id is not None and reg.session_id != session_id):
+                raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Unknown event subscription"))
+            self._event_subscriptions.pop(subscription_id, None)
+            if reg.stream_id is not None and reg.terminate_on_stream:
+                self._event_stream_index.pop(reg.stream_id, None)
+            reg.closed = True
         await reg.subscription.aclose()
         if reg.pump_task is not None and not reg.pump_task.done():
             reg.pump_task.cancel()
@@ -492,6 +541,7 @@ class SubscriptionHandlers(CoreBase):
         owner_id = self.caller_owner(context)
         raw_sid = None if negotiated.stateless else (context.metadata.get("mcp_session_id") or context.session_id)
         session_id = raw_sid if isinstance(raw_sid, str) and raw_sid else None
+        stream_id = f"evstream-{secrets.token_hex(12)}"
         existing_sub_id = params.get("subscriptionId")
         created_here = False
         reserved_cap_key: tuple[str | None, str | None] | None = None
@@ -503,21 +553,23 @@ class SubscriptionHandlers(CoreBase):
                     message="subscriptionId must be a non-empty string",
                     req_id=frame_id,
                 )
-            existing = self._event_subscriptions.get(existing_sub_id)
-            if (
-                existing is None
-                or existing.owner_id != owner_id
-                or (existing.session_id is not None and existing.session_id != session_id)
-                or existing.stream_id is not None
-                or existing.closed
-            ):
-                return self._jsonrpc_http_error(
-                    status=200,
-                    code=INVALID_PARAMS,
-                    message="Unknown or unavailable event subscription",
-                    req_id=frame_id,
-                )
-            reg = existing
+            with self._event_subscriptions_lock:
+                existing = self._event_subscriptions.get(existing_sub_id)
+                if (
+                    existing is None
+                    or existing.owner_id != owner_id
+                    or (existing.session_id is not None and existing.session_id != session_id)
+                    or existing.stream_id is not None
+                    or existing.closed
+                ):
+                    return self._jsonrpc_http_error(
+                        status=200,
+                        code=INVALID_PARAMS,
+                        message="Unknown or unavailable event subscription",
+                        req_id=frame_id,
+                    )
+                existing.stream_id = stream_id
+                reg = existing
         else:
             try:
                 reserved_cap_key = self._reserve_event_subscription_slot(owner_id, session_id)
@@ -547,9 +599,10 @@ class SubscriptionHandlers(CoreBase):
             )
             created_here = True
 
-        stream_id = f"evstream-{secrets.token_hex(12)}"
-        self.stream_broker.open_topic(stream_id, owner_id=owner_id)
+        topic_opened = False
         try:
+            self.stream_broker.open_topic(stream_id, owner_id=owner_id)
+            topic_opened = True
             stream = self.stream_broker.attach(
                 stream_id,
                 owner_id=owner_id,
@@ -561,33 +614,57 @@ class SubscriptionHandlers(CoreBase):
                 evict_on_detach=True,
             )
         except StreamLimitExceededError as exc:
-            self.stream_broker.close_session(stream_id)
+            if topic_opened:
+                self.stream_broker.close_session(stream_id)
             if reserved_cap_key is not None:
                 self._release_event_subscription_slot(reserved_cap_key)
             if created_here:
                 await reg.subscription.aclose()
+            else:
+                self._release_event_stream_claims((reg,), stream_id)
             return self._jsonrpc_http_error(
                 status=503, code=SESSION_CAPACITY_EXHAUSTED, message=str(exc), req_id=frame_id
             )
         except BaseException:
-            self.stream_broker.close_session(stream_id)
+            if topic_opened:
+                self.stream_broker.close_session(stream_id)
             if reserved_cap_key is not None:
                 self._release_event_subscription_slot(reserved_cap_key)
             if created_here:
                 await reg.subscription.aclose()
+            else:
+                self._release_event_stream_claims((reg,), stream_id)
             raise
 
-        reg.stream_id = stream_id
-        reg.sse_meta_id = frame_id if frame_id is not None else reg.subscription_id
-        reg.stateless = negotiated.stateless
-        reg.terminate_on_stream = True
         if reserved_cap_key is not None:
+            reg.stream_id = stream_id
+            reg.sse_meta_id = frame_id if frame_id is not None else reg.subscription_id
+            reg.stateless = negotiated.stateless
+            reg.terminate_on_stream = True
             self._commit_event_subscription(reserved_cap_key, reg, stream_id=stream_id)
         else:
             with self._event_subscriptions_lock:
-                self._event_subscriptions[reg.subscription_id] = reg
-                self._event_stream_index[stream_id] = reg.subscription_id
-        reg.pump_task = asyncio.create_task(self._pump_event_subscription(reg))
+                still_active = (
+                    self._event_subscriptions.get(reg.subscription_id) is reg
+                    and not reg.closed
+                    and reg.stream_id == stream_id
+                )
+                if still_active:
+                    reg.sse_meta_id = frame_id if frame_id is not None else reg.subscription_id
+                    reg.stateless = negotiated.stateless
+                    reg.terminate_on_stream = True
+                    self._event_stream_index[stream_id] = reg.subscription_id
+                elif reg.stream_id == stream_id:
+                    reg.stream_id = None
+            if not still_active:
+                await self._discard_attached_stream(stream_id, stream)
+                return self._jsonrpc_http_error(
+                    status=200,
+                    code=INVALID_PARAMS,
+                    message="Unknown or unavailable event subscription",
+                    req_id=frame_id,
+                )
+        self._start_event_pump(reg, stream_id)
 
         sse_headers: dict[str, str] = {
             "Content-Type": "text/event-stream",
@@ -648,6 +725,37 @@ class SubscriptionHandlers(CoreBase):
             else:
                 self._pending_event_subscriptions.pop(cap_key, None)
 
+    def _release_event_stream_claims(
+        self,
+        regs: "Sequence[EventPushRegistration]",
+        stream_id: str,
+    ) -> None:
+        if not regs:
+            return
+        with self._event_subscriptions_lock:
+            for reg in regs:
+                if reg.stream_id == stream_id:
+                    reg.stream_id = None
+
+    async def _discard_attached_stream(self, stream_id: str, stream: Any) -> None:
+        aclose = getattr(stream, "aclose", None)
+        if callable(aclose):
+            await maybe_await(aclose())
+        self.stream_broker.close_session(stream_id)
+
+    def _start_event_pump(self, reg: "EventPushRegistration", stream_id: str) -> None:
+        task = asyncio.create_task(self._pump_event_subscription(reg))
+        with self._event_subscriptions_lock:
+            active = (
+                self._event_subscriptions.get(reg.subscription_id) is reg
+                and not reg.closed
+                and reg.stream_id == stream_id
+            )
+            if active:
+                reg.pump_task = task
+        if not active and not task.done():
+            task.cancel()
+
     async def _pump_event_subscription(self, reg: "EventPushRegistration") -> None:
         try:
             async for notification in reg.subscription:
@@ -684,12 +792,13 @@ class SubscriptionHandlers(CoreBase):
                 terminal=reg.terminate_on_stream,
             )
         finally:
-            reg.closed = True
+            with self._event_subscriptions_lock:
+                reg.closed = True
+                if self._event_subscriptions.get(reg.subscription_id) is reg:
+                    self._event_subscriptions.pop(reg.subscription_id, None)
+                if reg.stream_id is not None and self._event_stream_index.get(reg.stream_id) == reg.subscription_id:
+                    self._event_stream_index.pop(reg.stream_id, None)
             await reg.subscription.aclose()
-            if self._event_subscriptions.get(reg.subscription_id) is reg:
-                self._event_subscriptions.pop(reg.subscription_id, None)
-            if reg.stream_id is not None and self._event_stream_index.get(reg.stream_id) == reg.subscription_id:
-                self._event_stream_index.pop(reg.stream_id, None)
 
     def _emit_event_terminated(
         self,
@@ -724,28 +833,41 @@ class SubscriptionHandlers(CoreBase):
 
     def _end_event_stream(self, stream_id: str) -> None:
         """Clean up the event subscription when its SSE stream detaches."""
-        sub_id = self._event_stream_index.pop(stream_id, None)
-        reg = self._event_subscriptions.pop(sub_id, None) if sub_id is not None else None
+        with self._event_subscriptions_lock:
+            sub_id = self._event_stream_index.pop(stream_id, None)
+            reg = self._event_subscriptions.pop(sub_id, None) if sub_id is not None else None
+            if reg is not None:
+                reg.closed = True
         if reg is not None:
             self._stop_event_registration_sync(reg)
         self.stream_broker.close_session(stream_id)
 
     def _cleanup_session_event_subscriptions(self, session_id: str) -> None:
         """Close all event push subscriptions bound to ``session_id``."""
-        for sub_id, reg in tuple(self._event_subscriptions.items()):
-            if reg.session_id == session_id:
-                self._event_subscriptions.pop(sub_id, None)
-                if reg.stream_id is not None and reg.terminate_on_stream:
-                    self._event_stream_index.pop(reg.stream_id, None)
-                    self.stream_broker.close_session(reg.stream_id)
-                self._stop_event_registration_sync(reg)
+        removed: list[EventPushRegistration] = []
+        with self._event_subscriptions_lock:
+            for sub_id, reg in tuple(self._event_subscriptions.items()):
+                if reg.session_id == session_id:
+                    self._event_subscriptions.pop(sub_id, None)
+                    reg.closed = True
+                    if reg.stream_id is not None and reg.terminate_on_stream:
+                        self._event_stream_index.pop(reg.stream_id, None)
+                    removed.append(reg)
+        for reg in removed:
+            if reg.stream_id is not None and reg.terminate_on_stream:
+                self.stream_broker.close_session(reg.stream_id)
+            self._stop_event_registration_sync(reg)
 
     async def _close_all_event_subscriptions(self) -> None:
         """Terminate and release every active event push subscription on shutdown."""
-        for sub_id, reg in tuple(self._event_subscriptions.items()):
-            self._event_subscriptions.pop(sub_id, None)
+        with self._event_subscriptions_lock:
+            removed = list(self._event_subscriptions.values())
+            for reg in removed:
+                reg.closed = True
+            self._event_subscriptions.clear()
+            self._event_stream_index.clear()
+        for reg in removed:
             if reg.stream_id is not None and reg.terminate_on_stream:
-                self._event_stream_index.pop(reg.stream_id, None)
                 self._emit_event_terminated(reg, reason="server_closing", terminal=True)
             reg.closed = True
             if reg.pump_task is not None and not reg.pump_task.done():

@@ -322,17 +322,17 @@ class _MemoryStoreImpl(_AsyncCacheStoreAdapter):
         )
 
 
-class _DriverStoreImpl(_AsyncCacheStoreAdapter):
+class _DriverStoreImpl[DriverT, ConfigT](_AsyncCacheStoreAdapter):
     """Shared base for Valkey and Redis Litestar stores backed by AsyncCacheStore."""
 
     __slots__ = ()
-    _driver_cls: type[Any]
-    _config_cls: type[Any]
+    _driver_cls: type[DriverT]
+    _config_cls: type[ConfigT]
 
     def __init__(
         self,
-        driver: Any = None,
-        config_or_url: Any = None,
+        driver: DriverT | None = None,
+        config_or_url: ConfigT | str | None = None,
         *,
         key_prefix: str = "vertebra",
         client_tracking: bool = True,
@@ -351,7 +351,7 @@ class _DriverStoreImpl(_AsyncCacheStoreAdapter):
         return cls(config_or_url=url, key_prefix=key_prefix, client_tracking=client_tracking)
 
 
-class _ValkeyStoreImpl(_DriverStoreImpl):
+class _ValkeyStoreImpl(_DriverStoreImpl[AsyncValkeyDriver, ValkeyConfig]):
     """Litestar-compatible Store backed by AsyncCacheStore and native Valkey driver."""
 
     __slots__ = ()
@@ -359,7 +359,7 @@ class _ValkeyStoreImpl(_DriverStoreImpl):
     _config_cls = ValkeyConfig
 
 
-class _RedisStoreImpl(_DriverStoreImpl):
+class _RedisStoreImpl(_DriverStoreImpl[AsyncRedisDriver, RedisConfig]):
     """Litestar-compatible Store backed by AsyncCacheStore and native Redis driver."""
 
     __slots__ = ()

@@ -2,10 +2,7 @@
 
 use pyo3::prelude::*;
 use pyo3::types::PyType;
-use vertebra_db::py_errors::{
-    DbPyExceptionTypes, SqlStateCategory, classify_sqlstate as classify_shared_sqlstate,
-    instantiate_db_exc, resolve_db_exceptions,
-};
+use vertebra_db::py_errors::{DbPyExceptionTypes, instantiate_db_exc, resolve_db_exceptions};
 
 /// Error returned by Databricks REST v2.0, Thrift over HTTP, Arrow SHM, and token operations.
 #[derive(Debug, thiserror::Error)]
@@ -162,13 +159,14 @@ fn classify_sqlstate<'a>(
     if code == "57014" || code.eq_ignore_ascii_case("HYT00") || code.eq_ignore_ascii_case("HYT01") {
         return Some((&types.operational, true));
     }
-    match classify_shared_sqlstate(code) {
-        SqlStateCategory::Programming if code.starts_with("42") => {
-            Some((&types.programming, false))
-        }
-        SqlStateCategory::Data => Some((&types.data, false)),
-        SqlStateCategory::Integrity => Some((&types.integrity, false)),
-        _ => None,
+    if code.starts_with("42") {
+        Some((&types.programming, false))
+    } else if code.starts_with("22") {
+        Some((&types.data, false))
+    } else if code.starts_with("23") {
+        Some((&types.integrity, false))
+    } else {
+        None
     }
 }
 

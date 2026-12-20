@@ -422,10 +422,6 @@ impl GcpTokenCache {
         })
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "internal IAM generateAccessToken helper unifying impersonated and external-account flows"
-    )]
     async fn exchange_iam_generate_access_token(
         &self,
         url: &str,

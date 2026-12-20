@@ -1,16 +1,19 @@
 """Unit tests for MCP registry lifecycle, tags, transforms, server mounting, proxy, and OpenAPI import."""
 
+import inspect
+import math
 import socket
 from collections.abc import AsyncIterator, Buffer, Mapping, Sequence
 from contextlib import asynccontextmanager
-from typing import Any, cast
+from typing import Annotated, Any, cast
 
 import pytest
 
+import vertebra.agent.mcp.openapi as openapi_mod
 from tests._support.http import init_mcp_session, rpc_payload, stateless_mcp_request
 from vertebra.agent.core.guards import PermissionDeniedError
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS
-from vertebra.agent.core.schema import ToolAnnotations
+from vertebra.agent.core.schema import Tool, ToolAnnotations, tool
 from vertebra.agent.mcp import (
     PERMISSION_DENIED,
     MCPContext,
@@ -20,6 +23,7 @@ from vertebra.agent.mcp import (
     MCPStreamableHttpClient,
 )
 from vertebra.agent.mcp.client import MCPClientError
+from vertebra.agent.mcp.models import ResourceTemplateEntry
 from vertebra.agent.mcp.openapi import (
     OpenAPISecurityError,
     infer_openapi_annotations,
@@ -27,12 +31,16 @@ from vertebra.agent.mcp.openapi import (
     validate_outbound_url,
 )
 from vertebra.agent.mcp.proxy import MCPProxyServer, create_proxy_server
+from vertebra.agent.mcp.service import MCPCore
 from vertebra.agent.mcp.transforms import (
     NamespaceTransform,
     PromptsAsTools,
     ResourcesAsTools,
     ToolTransform,
+    _compile_templates,
 )
+from vertebra.agent.mcp.validator import validate_mcp_readiness
+from vertebra.framework.di import Dependency, DIRegistry
 from vertebra.utils.http_client import HttpResponse
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -1112,21 +1120,10 @@ async def test_openapi_rejects_path_traversal_segments_before_dispatch(bad_id: s
     assert called == []
 
 
-async def test_openapi_owned_public_client_skips_os_dns_and_transforms_and_validator_hardening(
+async def test_openapi_owned_public_client_skips_os_dns_and_transforms_and_validator_checks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """OpenAPI skips redundant OS DNS for owned public client, transforms escape templates and keep DI/sync_to_thread, and validator rejects non-finite bounds."""
-    import math
-    from typing import Annotated
-
-    import vertebra.agent.mcp.openapi as openapi_mod
-    from vertebra.agent.core.schema import Tool, tool
-    from vertebra.agent.mcp.models import ResourceTemplateEntry
-    from vertebra.agent.mcp.service import MCPCore
-    from vertebra.agent.mcp.transforms import _compile_templates
-    from vertebra.agent.mcp.validator import validate_mcp_readiness
-    from vertebra.framework.di import Dependency, DIRegistry
-
     dns_calls: list[tuple[str, int]] = []
 
     def _spy_os_dns(host: str, port: int) -> tuple[str, ...]:
@@ -1196,3 +1193,55 @@ async def test_openapi_owned_public_client_skips_os_dns_and_transforms_and_valid
     report = validate_mcp_readiness(bad_server)
     bound_errors = [f for f in report.findings if f.code == "schema.invalid_numeric_bound"]
     assert len(bound_errors) == 4
+
+
+_InjectedPrefix = Annotated[str, Dependency("prefix")]
+
+
+async def test_validator_accepts_huge_int_bounds_and_transform_preserves_kwargs_di_param() -> None:
+    """Validator accepts 10**400 integer bounds without OverflowError, and ToolTransform supports a DI param named kwargs."""
+    huge_server = MCPServer("huge-bounds-srv")
+    huge_server.registry.register_tool(
+        Tool(
+            lambda x: x,
+            name="huge_bounds",
+            description="Tool with huge integer schema bounds",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "ok": {"type": "integer", "minimum": -(10**400), "maximum": 10**400},
+                    "inverted": {"type": "integer", "minimum": 10**400, "maximum": 10**400 - 1},
+                },
+            },
+        )
+    )
+    report = validate_mcp_readiness(huge_server)
+    bound_findings = [f for f in report.findings if f.code == "schema.invalid_numeric_bound"]
+    assert len(bound_findings) == 1
+    assert "inverted" in bound_findings[0].message
+    assert "minimum > maximum" in bound_findings[0].message
+
+    di_registry = DIRegistry()
+    di_registry.register("prefix", lambda: "cfg", scope="app")
+
+    @tool(name="with_kwargs_dep")
+    def with_kwargs_dep(name: str, hidden: str, kwargs: "_InjectedPrefix") -> str:
+        return f"{kwargs}:{name}:{hidden}"
+
+    server = MCPServer("kwargs-di-srv")
+    server.registry.register_tool(with_kwargs_dep)
+    server.add_transform(ToolTransform("with_kwargs_dep", hide_args=("hidden",), default_args={"hidden": "ok"}))
+
+    transformed = server.registry.effective_catalog().tools["with_kwargs_dep"][1]
+    sig = inspect.signature(transformed.fn)
+    assert "kwargs" in sig.parameters
+    assert "_kwargs" in sig.parameters
+    assert sig.parameters["kwargs"].annotation == _InjectedPrefix
+
+    core = MCPCore(registry=server.registry, di_registry=di_registry)
+    try:
+        res = await rpc_payload(core, "tools/call", {"name": "with_kwargs_dep", "arguments": {"name": "item"}})
+        assert res["result"]["isError"] is False
+        assert res["result"]["content"][0]["text"] == "cfg:item:ok"
+    finally:
+        await core.aclose()

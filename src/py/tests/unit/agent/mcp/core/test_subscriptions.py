@@ -1,6 +1,8 @@
 """Unit tests for MCP subscriptions/listen filters and concurrent event subscription caps."""
 
 import asyncio
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 
 import pytest
@@ -8,6 +10,7 @@ import pytest
 from tests.unit.agent._sse import python_stream
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCException
+from vertebra.agent.mcp._core.subscriptions import EventPushRegistration, ListenRegistration
 from vertebra.agent.mcp.events import (
     BoundEventSubscription,
     EventNotification,
@@ -15,7 +18,13 @@ from vertebra.agent.mcp.events import (
     EventType,
     MemoryEventSource,
 )
-from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCPConfig, MCPHttpRequest, ResourceEntry
+from vertebra.agent.mcp.models import (
+    MCP_PROTOCOL_VERSION,
+    MCPConfig,
+    MCPHttpRequest,
+    NegotiatedProtocol,
+    ResourceEntry,
+)
 from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -112,6 +121,8 @@ async def test_concurrent_event_subscribe_enforces_cap_without_toctou_and_rolls_
     """Concurrent events/subscribe bursts never exceed max_subscriptions_per_session and release slots on failure."""
     core = MCPCore(config=MCPConfig(max_subscriptions_per_session=2))
     gate = asyncio.Event()
+    all_started = asyncio.Event()
+    started_count = 0
     should_fail = False
     sub_counter = 0
 
@@ -135,6 +146,10 @@ async def test_concurrent_event_subscribe_enforces_cap_without_toctou_and_rolls_
     alice.metadata["mcp_stateless_mode"] = True
 
     async def _attempt() -> str:
+        nonlocal started_count
+        started_count += 1
+        if started_count == 5:
+            all_started.set()
         try:
             res = await core._handle_events_subscribe({"name": "tick"}, alice)
             return str(res["subscriptionId"])
@@ -143,7 +158,7 @@ async def test_concurrent_event_subscribe_enforces_cap_without_toctou_and_rolls_
             return "cap_rejected"
 
     tasks = [asyncio.create_task(_attempt()) for _ in range(5)]
-    await asyncio.sleep(0)
+    await asyncio.wait_for(all_started.wait(), timeout=2.0)
     gate.set()
     outcomes = await asyncio.gather(*tasks)
     assert sum(1 for item in outcomes if item != "cap_rejected") == 2
@@ -160,3 +175,263 @@ async def test_concurrent_event_subscribe_enforces_cap_without_toctou_and_rolls_
     recovered = await core._handle_events_subscribe({"name": "tick"}, alice)
     assert recovered["subscriptionId"].startswith("sub-")
     await core.aclose()
+
+
+async def test_concurrent_event_subscription_pops_stop_each_registration_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent _end_event_stream and _cleanup_session_event_subscriptions pop each registration once."""
+    core = MCPCore()
+    stopped: list[str] = []
+    stop_lock = threading.Lock()
+
+    def _record_stop(reg: EventPushRegistration) -> None:
+        with stop_lock:
+            stopped.append(reg.subscription_id)
+        reg.closed = True
+
+    monkeypatch.setattr(core, "_stop_event_registration_sync", _record_stop)
+    try:
+        for idx in range(24):
+            sub_id = f"sub-{idx}"
+            stream_id = f"stream-{idx}"
+            reg = EventPushRegistration(
+                subscription=cast("BoundEventSubscription", _DummyBoundSub(sub_id)),
+                owner_id="alice",
+                session_id="sess-1",
+                stream_id=stream_id,
+                sse_meta_id=sub_id,
+                stateless=False,
+                terminate_on_stream=True,
+            )
+            core._event_subscriptions[sub_id] = reg
+            core._event_stream_index[stream_id] = sub_id
+
+        barrier = threading.Barrier(4, timeout=5.0)
+
+        def _end_streams(start: int) -> None:
+            barrier.wait(timeout=5.0)
+            for idx in range(start, 24, 2):
+                core._end_event_stream(f"stream-{idx}")
+
+        def _cleanup_session() -> None:
+            barrier.wait(timeout=5.0)
+            core._cleanup_session_event_subscriptions("sess-1")
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [
+                pool.submit(_end_streams, 0),
+                pool.submit(_end_streams, 1),
+                pool.submit(_cleanup_session),
+                pool.submit(_cleanup_session),
+            ]
+            for fut in futs:
+                fut.result(timeout=5.0)
+
+        assert sorted(stopped) == sorted(f"sub-{idx}" for idx in range(24))
+        assert not core._event_subscriptions
+        assert not core._event_stream_index
+    finally:
+        await core.aclose()
+
+
+def _make_unattached_event_reg(sub_id: str, owner_id: str | None) -> EventPushRegistration:
+    return EventPushRegistration(
+        subscription=cast("BoundEventSubscription", _DummyBoundSub(sub_id)),
+        owner_id=owner_id,
+        session_id=None,
+        stream_id=None,
+        sse_meta_id=sub_id,
+        stateless=True,
+        terminate_on_stream=False,
+    )
+
+
+async def test_subscriptions_listen_rolls_back_partial_claims_on_invalid_id_or_attach_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Partial eventSubscriptions claims roll back when a later ID is invalid or stream attach raises."""
+    core = MCPCore()
+    alice = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t1"))
+    owner_id = core.caller_owner(alice)
+    try:
+        reg1 = _make_unattached_event_reg("sub-1", owner_id)
+        reg2 = _make_unattached_event_reg("sub-2", owner_id)
+        core._event_subscriptions["sub-1"] = reg1
+        core._event_subscriptions["sub-2"] = reg2
+
+        invalid_resp = await core._handle_subscriptions_listen(
+            params={"notifications": {"eventSubscriptions": ["sub-1", "missing"]}},
+            context=alice,
+            frame_id=1,
+        )
+        assert invalid_resp.status == 400
+        assert decode_json(invalid_resp.body)["error"]["code"] == INVALID_PARAMS
+        assert reg1.stream_id is None
+        assert reg2.stream_id is None
+
+        def _fail_attach(*_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("attach failed")
+
+        monkeypatch.setattr(core.stream_broker, "attach", _fail_attach)
+        with pytest.raises(RuntimeError, match="attach failed"):
+            await core._handle_subscriptions_listen(
+                params={"notifications": {"eventSubscriptions": ["sub-1", "sub-2"]}},
+                context=alice,
+                frame_id=2,
+            )
+        assert reg1.stream_id is None
+        assert reg2.stream_id is None
+        assert core.stream_broker.owner_stream_count(owner_id) == 0
+    finally:
+        await core.aclose()
+
+
+async def test_event_subscription_unsubscribe_during_attach_does_not_resurrect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unsubscribing during attach returns INVALID_PARAMS without resurrecting or leaking owner streams."""
+    core = MCPCore()
+    source = MemoryEventSource()
+    binding = EventsBinding(
+        {"tick": (EventType(name="tick", description="tick"), source)},
+        authorize=lambda *_args: True,
+    )
+    core.register_binding(binding.binding())
+    alice = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t1"))
+    owner_id = core.caller_owner(alice)
+    orig_attach = core.stream_broker.attach
+    drop_target = ["sub-1"]
+
+    def _attach_with_unsubscribe(*args: Any, **kwargs: Any) -> Any:
+        stream = orig_attach(*args, **kwargs)
+        with core._event_subscriptions_lock:
+            removed = core._event_subscriptions.pop(drop_target[0], None)
+            if removed is not None:
+                removed.closed = True
+        return stream
+
+    monkeypatch.setattr(core.stream_broker, "attach", _attach_with_unsubscribe)
+    try:
+        reg1 = _make_unattached_event_reg("sub-1", owner_id)
+        reg2 = _make_unattached_event_reg("sub-2", owner_id)
+        core._event_subscriptions["sub-1"] = reg1
+        core._event_subscriptions["sub-2"] = reg2
+
+        listen_resp = await core._handle_subscriptions_listen(
+            params={"notifications": {"eventSubscriptions": ["sub-1", "sub-2"]}},
+            context=alice,
+            frame_id=10,
+        )
+        assert listen_resp.status == 400
+        assert decode_json(listen_resp.body)["error"]["code"] == INVALID_PARAMS
+        assert "sub-1" not in core._event_subscriptions
+        assert core._event_subscriptions.get("sub-2") is reg2
+        assert reg2.stream_id is None
+        assert not core._listen_registrations
+        assert core.stream_broker.owner_stream_count(owner_id) == 0
+
+        drop_target[0] = "sub-2"
+        stream_resp = await core._handle_events_stream(
+            params={"subscriptionId": "sub-2"},
+            context=alice,
+            frame_id=11,
+            negotiated=NegotiatedProtocol(version=MCP_PROTOCOL_VERSION, stateless=True),
+        )
+        assert stream_resp.status == 200
+        assert decode_json(stream_resp.body)["error"]["code"] == INVALID_PARAMS
+        assert "sub-2" not in core._event_subscriptions
+        assert not core._event_stream_index
+        assert core.stream_broker.owner_stream_count(owner_id) == 0
+    finally:
+        await core.aclose()
+
+
+async def test_pump_event_subscription_pops_registration_when_aclose_raises() -> None:
+    """_pump_event_subscription marks closed and removes maps before awaiting a failing aclose()."""
+
+    class _FailingCloseSub(_DummyBoundSub):
+        async def aclose(self) -> None:
+            raise RuntimeError("aclose boom")
+
+    core = MCPCore()
+    try:
+        reg = EventPushRegistration(
+            subscription=cast("BoundEventSubscription", _FailingCloseSub("sub-fail")),
+            owner_id="alice",
+            session_id=None,
+            stream_id="stream-fail",
+            sse_meta_id="sub-fail",
+            stateless=True,
+            terminate_on_stream=True,
+        )
+        core._event_subscriptions["sub-fail"] = reg
+        core._event_stream_index["stream-fail"] = "sub-fail"
+
+        with pytest.raises(RuntimeError, match="aclose boom"):
+            await core._pump_event_subscription(reg)
+
+        assert reg.closed is True
+        assert "sub-fail" not in core._event_subscriptions
+        assert "stream-fail" not in core._event_stream_index
+    finally:
+        await core.aclose()
+
+
+async def test_listen_registrations_concurrent_add_remove_and_notify(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent add, _end_listen, and notify_task_updated synchronize cleanly without dict-mutation errors."""
+    core = MCPCore()
+    alice = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t1"))
+    owner_id = core.caller_owner(alice)
+    monkeypatch.setattr(core.stream_broker, "publish", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(core.stream_broker, "close_session", lambda *_args, **_kwargs: None)
+    try:
+        task = await core.task_store.create("job", owner_id=owner_id)
+        barrier = threading.Barrier(4, timeout=5.0)
+
+        def _adder(prefix: str) -> None:
+            barrier.wait(timeout=5.0)
+            for idx in range(100):
+                stream_id = f"{prefix}-{idx}"
+                reg = ListenRegistration(
+                    subscription_id=idx,
+                    stream_id=stream_id,
+                    resource_uris=frozenset(),
+                    list_changed_kinds=frozenset(),
+                    task_ids=frozenset({task.task_id}),
+                    owner_id=owner_id,
+                    context=alice,
+                )
+                with core._listen_registrations_lock:
+                    core._listen_registrations[stream_id] = reg
+
+        def _remover() -> None:
+            barrier.wait(timeout=5.0)
+            for idx in range(100):
+                core._end_listen(f"a-{idx}")
+                core._end_listen(f"b-{idx}")
+
+        def _notifier() -> int:
+            barrier.wait(timeout=5.0)
+            total = 0
+            for _ in range(100):
+                total += core.notify_task_updated(task)
+            return total
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs: list[Any] = [
+                pool.submit(_adder, "a"),
+                pool.submit(_adder, "b"),
+                pool.submit(_remover),
+                pool.submit(_notifier),
+            ]
+            for fut in futs:
+                fut.result(timeout=5.0)
+
+        for stream_id in list(core._listen_registrations):
+            core._end_listen(stream_id)
+        assert not core._listen_registrations
+    finally:
+        await core.aclose()

@@ -509,7 +509,10 @@ impl AsyncDB2Client {
         status: i64,
         query: WireQuery,
     ) -> PyResult<Py<PyAny>> {
-        let status = raw_status(status)?;
+        let status = match raw_status(status) {
+            Ok(status) => status,
+            Err(err) => return ready_err(py, err).map(Py::into_any),
+        };
         if let Err(err) = self.core.check_usable() {
             return ready_err(py, db2_error_to_py(py, err)).map(Py::into_any);
         }
@@ -522,7 +525,9 @@ impl AsyncDB2Client {
         spawn_rust_db_task_with_attr_and_cancel(
             py,
             async move {
-                let outcome = core.run_statement_async(sql_owned, bound).await?;
+                let outcome = core
+                    .run_statement_materializing_lobs_async(sql_owned, bound)
+                    .await?;
                 Ok::<WireResult, Db2Error>(encode_db2_wire(&outcome, query))
             },
             move |py, encoded| encoded.into_response(py, status),

@@ -869,54 +869,92 @@ def test_aistudio_web_export_serve_static_enforces_dist_dir_containment(tmp_path
     export_aistudio_app(Vertebra(), bundle_dir, runtime="web", app_name="Containment Check")
     server_ts = (bundle_dir / "server.ts").read_text(encoding="utf-8")
 
-    assert 'import { extname, isAbsolute, join, relative, resolve } from "node:path";' in server_ts
+    assert 'import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";' in server_ts
+    assert 'import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";' in server_ts
     assert 'const candidate = resolve(DIST_DIR, safePath.replace(/^\\/+/, ""));' in server_ts
     assert "const rel = relative(DIST_DIR, candidate);" in server_ts
-    assert 'if (rel.startsWith("..") || isAbsolute(rel))' in server_ts
+    assert 'if (rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel))' in server_ts
+    assert 'if (decodedPath.includes("\\0"))' in server_ts
+    assert "statSync(realEntry).isFile()" in server_ts
     assert "res.writeHead(403," in server_ts
     assert server_ts.index("const rel = relative(DIST_DIR, candidate);") < server_ts.index("existsSync(candidate)")
 
-    node_cmd = _node_command()
-    if node_cmd is not None:
-        (bundle_dir / "dist").mkdir(parents=True, exist_ok=True)
-        (bundle_dir / "dist" / "index.html").write_text("<h1>ok</h1>", encoding="utf-8")
-        (bundle_dir / "secret.txt").write_text("top-secret", encoding="utf-8")
-        start_idx = server_ts.index("function serveStatic(")
-        end_idx = server_ts.index("\nasync function start()", start_idx)
-        serve_static_fn = server_ts[start_idx:end_idx]
-        harness = (
-            'import { existsSync, readFileSync } from "node:fs";\n'
-            'import { extname, isAbsolute, join, relative, resolve } from "node:path";\n'
-            'import type { ServerResponse } from "node:http";\n'
-            f"const DIST_DIR = resolve({str(bundle_dir / 'dist')!r});\n"
-            f"{serve_static_fn}\n"
-            "function probe(path: string): { status: number; body: string } {\n"
-            "  let status = 0;\n"
-            '  let body = "";\n'
-            "  const res = {\n"
-            "    writeHead(code: number) { status = code; },\n"
-            "    end(chunk: string | Buffer) { body = String(chunk); },\n"
-            "  } as unknown as ServerResponse;\n"
-            "  serveStatic(path, res);\n"
-            "  return { status, body };\n"
-            "}\n"
-            'const results = [probe("/../secret.txt"), probe("/%2e%2e/secret.txt"), probe("/")];\n'
-            "console.log(JSON.stringify(results));\n"
-        )
-        harness_path = bundle_dir / "_probe_static.ts"
-        harness_path.write_text(harness, encoding="utf-8")
-        completed = subprocess.run(
-            [*node_cmd, str(harness_path)],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=10,
-        )
-        assert completed.returncode == 0, completed.stderr
-        outcomes = decode_json(completed.stdout.encode("utf-8"))
-        assert outcomes[0]["status"] == 403
-        assert "top-secret" not in outcomes[0]["body"]
-        assert outcomes[1]["status"] == 403
-        assert "top-secret" not in outcomes[1]["body"]
-        assert outcomes[2]["status"] == 200
-        assert outcomes[2]["body"] == "<h1>ok</h1>"
+
+def test_aistudio_web_export_serve_static_runtime_containment(tmp_path: Path, node: list[str]) -> None:
+    """Exported server.ts serveStatic blocks traversal and NUL bytes at runtime under Node."""
+    bundle_dir = _prepare_serve_static_bundle(tmp_path / "web_static_runtime_check")
+    outcomes = _run_serve_static_probes(
+        bundle_dir,
+        node,
+        ("/../secret.txt", "/%2e%2e/secret.txt", "/", "/index.html%00.js", "/..foo.js", "/subdir"),
+    )
+    assert outcomes[0]["status"] == 403
+    assert "top-secret" not in outcomes[0]["body"]
+    assert outcomes[1]["status"] == 403
+    assert "top-secret" not in outcomes[1]["body"]
+    assert outcomes[2] == {"status": 200, "body": "<h1>ok</h1>"}
+    assert outcomes[3]["status"] == 400
+    assert outcomes[4] == {"status": 200, "body": "export const ok = 1;"}
+    assert outcomes[5] == {"status": 200, "body": "<h1>ok</h1>"}
+
+
+def test_aistudio_web_export_serve_static_runtime_symlink_escape(tmp_path: Path, node: list[str]) -> None:
+    """Exported server.ts serveStatic blocks symlinks escaping dist at runtime under Node."""
+    bundle_dir = _prepare_serve_static_bundle(tmp_path / "web_static_symlink_check")
+    try:
+        (bundle_dir / "dist" / "leak.txt").symlink_to(bundle_dir / "secret.txt")
+    except OSError as exc:
+        pytest.skip(f"symlink creation unavailable: {exc}")
+    outcomes = _run_serve_static_probes(bundle_dir, node, ("/leak.txt",))
+    assert outcomes[0]["status"] == 403
+    assert "top-secret" not in outcomes[0]["body"]
+
+
+def _prepare_serve_static_bundle(bundle_dir: Path) -> Path:
+    """Export a web AI Studio bundle populated with static containment fixtures."""
+    export_aistudio_app(Vertebra(), bundle_dir, runtime="web", app_name="Containment Check")
+    (bundle_dir / "dist").mkdir(parents=True, exist_ok=True)
+    (bundle_dir / "dist" / "index.html").write_text("<h1>ok</h1>", encoding="utf-8")
+    (bundle_dir / "dist" / "..foo.js").write_text("export const ok = 1;", encoding="utf-8")
+    (bundle_dir / "dist" / "subdir").mkdir()
+    (bundle_dir / "secret.txt").write_text("top-secret", encoding="utf-8")
+    return bundle_dir
+
+
+def _run_serve_static_probes(bundle_dir: Path, node: list[str], paths: Sequence[str]) -> list[dict[str, Any]]:
+    """Execute the exported serveStatic function under Node for each requested path."""
+    server_ts = (bundle_dir / "server.ts").read_text(encoding="utf-8")
+    start_idx = server_ts.index("function serveStatic(")
+    end_idx = server_ts.index("\nasync function start()", start_idx)
+    serve_static_fn = server_ts[start_idx:end_idx]
+    probes = ", ".join(f"probe({path!r})" for path in paths)
+    harness = (
+        'import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";\n'
+        'import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";\n'
+        'import type { ServerResponse } from "node:http";\n'
+        f"const DIST_DIR = resolve({str(bundle_dir / 'dist')!r});\n"
+        f"{serve_static_fn}\n"
+        "function probe(path: string): { status: number; body: string } {\n"
+        "  let status = 0;\n"
+        '  let body = "";\n'
+        "  const res = {\n"
+        "    writeHead(code: number) { status = code; },\n"
+        "    end(chunk: string | Buffer) { body = String(chunk); },\n"
+        "  } as unknown as ServerResponse;\n"
+        "  serveStatic(path, res);\n"
+        "  return { status, body };\n"
+        "}\n"
+        f"const results = [{probes}];\n"
+        "console.log(JSON.stringify(results));\n"
+    )
+    harness_path = bundle_dir / "_probe_static.ts"
+    harness_path.write_text(harness, encoding="utf-8")
+    completed = subprocess.run(
+        [*node, str(harness_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return cast("list[dict[str, Any]]", decode_json(completed.stdout.encode("utf-8")))

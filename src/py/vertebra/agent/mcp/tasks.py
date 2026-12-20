@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import hashlib
 import heapq
+import logging
 import math
 import secrets
 import threading
@@ -52,6 +53,7 @@ __all__ = [
 
 MCPTaskStatus = Literal["working", "input_required", "completed", "failed", "cancelled"]
 _UNSCOPED_OWNER: Any = object()
+_logger = logging.getLogger(__name__)
 
 
 class TaskLookupError(Exception):
@@ -153,6 +155,7 @@ class MCPTaskStore:
         self.telemetry = telemetry if telemetry is not None else AgentTelemetryRecorder()
         self.stream_broker = stream_broker
         self._broker_source: Callable[[], SseStreamBroker] | None = None
+        self._status_listeners: tuple[Callable[[TaskRecord], None], ...] = ()
         self._clock: Callable[[], float] = _clock if _clock is not None else time.time
         self._lock = threading.Lock()
         self._tasks: dict[str, TaskRecord] = {}
@@ -458,6 +461,18 @@ class MCPTaskStore:
         """
         self._broker_source = source
 
+    def add_status_listener(self, listener: Callable[[TaskRecord], None]) -> None:
+        """Register a callback invoked once for each created or committed task record."""
+        with self._lock:
+            if listener not in self._status_listeners:
+                self._status_listeners = (*self._status_listeners, listener)
+
+    def remove_status_listener(self, listener: Callable[[TaskRecord], None]) -> None:
+        """Unregister a previously registered task status callback if present."""
+        with self._lock:
+            if listener in self._status_listeners:
+                self._status_listeners = tuple(item for item in self._status_listeners if item != listener)
+
     async def _transition(self, task_id: str, owner_id: Any, rule: "_TransitionRule") -> TaskRecord:
         """Apply ``rule`` to the stored record and commit the change against the record read.
 
@@ -616,6 +631,11 @@ class MCPTaskStore:
         return datetime.fromtimestamp(self._clock(), tz=UTC).isoformat()
 
     def _emit_status(self, task: TaskRecord) -> None:
+        for listener in self._status_listeners:
+            try:
+                listener(task)
+            except Exception:
+                _logger.exception("MCP task status listener failed for task %s", task.task_id)
         if task.notification_session is None:
             return
         broker = self.stream_broker

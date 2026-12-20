@@ -35,7 +35,8 @@ const _: () = assert!(std::mem::align_of::<StatementSlot>() == 64);
 pub struct ShmStatementHeader {
     pub capacity: u32,
     pub set_mask: u32,
-    pub _pad0: [u8; 24],
+    pub invalidation_epoch: AtomicU64,
+    pub _pad0: [u8; 16],
     pub hits: AtomicU64,
     pub misses: AtomicU64,
     pub inserts: AtomicU64,
@@ -145,6 +146,7 @@ impl ShmStatementCache {
                 let hdr = &mut *header_ptr;
                 hdr.capacity = cap;
                 hdr.set_mask = (cap / 4) - 1;
+                hdr.invalidation_epoch.store(0, Ordering::Relaxed);
                 hdr.hits.store(0, Ordering::Relaxed);
                 hdr.misses.store(0, Ordering::Relaxed);
                 hdr.inserts.store(0, Ordering::Relaxed);
@@ -181,6 +183,7 @@ impl ShmStatementCache {
                 let shdr = &mut *(slice.as_mut_ptr() as *mut ShmStatementHeader);
                 shdr.capacity = cap;
                 shdr.set_mask = (cap / 4) - 1;
+                shdr.invalidation_epoch.store(0, Ordering::Relaxed);
             }
             Ok(())
         })
@@ -230,6 +233,13 @@ impl ShmStatementCache {
         self.header().capacity
     }
 
+    /// Return the shared-memory invalidation epoch, incremented after every
+    /// invalidation and after overwriting a valid slot for the same `(dialect_tag, sql_hash)`.
+    #[inline]
+    pub fn invalidation_epoch(&self) -> u64 {
+        self.header().invalidation_epoch.load(Ordering::Acquire)
+    }
+
     #[inline]
     fn claim_slot_writer(slot: &StatementSlot) -> Option<(u64, bool)> {
         let mut cur = slot.seq.load(Ordering::Acquire);
@@ -244,7 +254,12 @@ impl ShmStatementCache {
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 ) {
-                    Ok(_) => return Some((cur.wrapping_add(1), false)),
+                    Ok(_) => {
+                        // Pair with `lookup`'s `fence(Acquire)` before `seq2` so relaxed
+                        // slot stores stay ordered after the odd sequence on ARM64.
+                        std::sync::atomic::fence(Ordering::Release);
+                        return Some((cur.wrapping_add(1), false));
+                    }
                     Err(actual) => {
                         cur = actual;
                     }
@@ -264,7 +279,10 @@ impl ShmStatementCache {
                         Ordering::AcqRel,
                         Ordering::Acquire,
                     ) {
-                        Ok(_) => return Some((next_odd, true)),
+                        Ok(_) => {
+                            std::sync::atomic::fence(Ordering::Release);
+                            return Some((next_odd, true));
+                        }
                         Err(actual) => {
                             cur = actual;
                             last_odd_seq = 0;
@@ -339,6 +357,8 @@ impl ShmStatementCache {
                 }
                 Self::publish_slot_seq(slot, claimed_odd);
             }
+            // Bump even when `removed == 0` so worker L1 caches drop entries already evicted from SHM.
+            hdr.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
             return removed;
         }
 
@@ -366,11 +386,13 @@ impl ShmStatementCache {
             Self::publish_slot_seq(slot, claimed_odd);
         }
 
+        hdr.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
         removed
     }
 
     pub fn invalidate_all(&self) {
-        let cap = self.header().capacity as usize;
+        let hdr = self.header();
+        let cap = hdr.capacity as usize;
         for idx in 0..cap {
             let slot = self.slot(idx);
             let seq = slot.seq.load(Ordering::Acquire);
@@ -385,6 +407,7 @@ impl ShmStatementCache {
                 Self::publish_slot_seq(slot, claimed_odd);
             }
         }
+        hdr.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn lookup(&self, dialect_tag: u8, raw_sql: &[u8]) -> Option<StatementPlanEntry> {
@@ -531,7 +554,11 @@ impl ShmStatementCache {
         let Some((claimed_odd, recovered_stuck)) = Self::claim_slot_writer(slot) else {
             return false;
         };
-        let was_valid = (slot.dialect_and_clock.load(Ordering::Relaxed) & VALID_BIT) != 0;
+        let prev_dc = slot.dialect_and_clock.load(Ordering::Relaxed);
+        let was_valid = (prev_dc & VALID_BIT) != 0;
+        let overwrote_same_key = was_valid
+            && (prev_dc as u8) == dialect_tag
+            && slot.sql_hash.load(Ordering::Relaxed) == hash;
         let was_eviction = recovered_stuck || was_valid;
 
         let mut payload_buf = [0u8; STMT_SLOT_PAYLOAD_BYTES];
@@ -564,6 +591,9 @@ impl ShmStatementCache {
         slot.sql_hash.store(hash, Ordering::Relaxed);
 
         Self::publish_slot_seq(slot, claimed_odd);
+        if overwrote_same_key {
+            hdr.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
+        }
 
         hdr.inserts.fetch_add(1, Ordering::Relaxed);
         if was_eviction {
@@ -821,5 +851,61 @@ mod tests {
             slot0.dialect_and_clock.load(Ordering::Acquire) & CLOCK_REF_BIT,
             0
         );
+    }
+
+    #[test]
+    fn test_statement_cache_invalidation_epoch_tracks_invalidations_and_overwrites() {
+        assert_eq!(std::mem::size_of::<ShmStatementHeader>(), 64);
+        assert_eq!(std::mem::align_of::<ShmStatementHeader>(), 64);
+
+        let req_size = ShmStatementCache::required_size(4);
+        let region = Arc::new(ShmRegion::create(req_size).unwrap());
+        let writer =
+            ShmStatementCache::from_region_at_offset(Arc::clone(&region), 0, 4, true).unwrap();
+        let reader =
+            ShmStatementCache::from_region_at_offset(Arc::clone(&region), 0, 4, false).unwrap();
+        assert_eq!(writer.invalidation_epoch(), 0);
+        assert_eq!(reader.invalidation_epoch(), 0);
+
+        // Fresh inserts (including same SQL under a different dialect) and evicting a
+        // different key do not bump the invalidation epoch.
+        assert!(writer.insert(1, b"SELECT 1", 0, b"c1", b"p1"));
+        assert!(writer.insert(2, b"SELECT 1", 0, b"c1_d2", b"p1"));
+        assert!(writer.insert(1, b"SELECT 2", 0, b"c2", b"p2"));
+        assert!(writer.insert(1, b"SELECT 3", 0, b"c3", b"p3"));
+        assert!(writer.insert(1, b"SELECT 4", 0, b"c4", b"p4"));
+        assert_eq!(reader.invalidation_epoch(), 0);
+
+        // Overwriting an existing valid slot with the same (dialect_tag, sql_hash) bumps.
+        assert!(writer.insert(1, b"SELECT 4", 0, b"c4_v2", b"p4"));
+        assert_eq!(reader.invalidation_epoch(), 1);
+        assert_eq!(
+            reader.lookup(1, b"SELECT 4").unwrap().compiled_sql,
+            b"c4_v2"
+        );
+
+        // Selective invalidate bumps both when a slot matches and when removed == 0.
+        assert_eq!(writer.invalidate(1, Some(b"SELECT 4")), 1);
+        assert_eq!(reader.invalidation_epoch(), 2);
+        assert_eq!(writer.invalidate(1, Some(b"SELECT 4")), 0);
+        assert_eq!(reader.invalidation_epoch(), 3);
+        assert_eq!(writer.invalidate(1, Some(b"SELECT never_present")), 0);
+        assert_eq!(reader.invalidation_epoch(), 4);
+
+        // Dialect-wide invalidate bumps unconditionally.
+        assert!(writer.invalidate(1, None) > 0);
+        assert_eq!(reader.invalidation_epoch(), 5);
+        assert_eq!(writer.invalidate(1, None), 0);
+        assert_eq!(reader.invalidation_epoch(), 6);
+
+        // invalidate_all bumps unconditionally, including on an already-empty cache.
+        writer.invalidate_all();
+        assert_eq!(reader.invalidation_epoch(), 7);
+        writer.invalidate_all();
+        assert_eq!(reader.invalidation_epoch(), 8);
+
+        // Re-initializing the header resets the epoch to 0.
+        let reset = ShmStatementCache::from_region_at_offset(region, 0, 4, true).unwrap();
+        assert_eq!(reset.invalidation_epoch(), 0);
     }
 }

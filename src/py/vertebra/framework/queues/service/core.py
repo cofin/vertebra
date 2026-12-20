@@ -55,6 +55,7 @@ class QueueService:
         "_forever_identities",
         "_identity_lock",
         "_max_results_cache",
+        "_min_task_interval_seconds",
         "_owned_app_di_contexts",
         "_results_cache",
         "_running_contexts",
@@ -80,6 +81,7 @@ class QueueService:
     ) -> None:
         self._config: QueueConfig | QueueBackendSettings = config or QueueBackendSettings()
         self._tasks: dict[str, TaskDef] = {}
+        self._min_task_interval_seconds: float | None = None
         self._backend: QueueBackend = backend or self._build_backend(self._config)
         self._di_registry: DIRegistry | None = di_registry
         self._app_di_context: DIContext | None = app_di_context
@@ -144,8 +146,22 @@ class QueueService:
         """Register a ``TaskDef`` or callable ``Task`` with the queue service."""
         resolved = task_def if isinstance(task_def, TaskDef) else task_def.__vertebra_task__
         with self._di_lock:
+            previous = self._tasks.get(resolved.name)
             self._tasks[resolved.name] = resolved
             self._task_inspection_cache.clear()
+            if (
+                previous is not None
+                and previous.interval_seconds is not None
+                and previous.interval_seconds == self._min_task_interval_seconds
+            ):
+                intervals = [
+                    item.interval_seconds for item in self._tasks.values() if item.interval_seconds is not None
+                ]
+                self._min_task_interval_seconds = min(intervals) if intervals else None
+            elif resolved.interval_seconds is not None and (
+                self._min_task_interval_seconds is None or resolved.interval_seconds < self._min_task_interval_seconds
+            ):
+                self._min_task_interval_seconds = resolved.interval_seconds
         return resolved
 
     def bind_di(
@@ -442,12 +458,16 @@ class QueueService:
         return await self.drain_once(batch_size=count)
 
     async def close(self) -> None:
-        """Close event streams, service-owned DI contexts, and underlying backend resources."""
-        self._event_log.close()
+        """Flush and close event streams, service-owned DI contexts, and underlying backend resources."""
+        first_exc: BaseException | None = None
+        try:
+            await self._event_log.aclose()
+        except BaseException as exc:
+            _logger.debug("QueueService event log close raised exception", exc_info=True)
+            first_exc = exc
         with self._di_lock:
             owned_contexts = list(self._owned_app_di_contexts.values())
             self._owned_app_di_contexts.clear()
-        first_exc: BaseException | None = None
         try:
             for ctx in reversed(owned_contexts):
                 try:

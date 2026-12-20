@@ -47,7 +47,7 @@ from vertebra.agent.mcp.proxy import (
 from vertebra.agent.mcp.server import MCPServer
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.agent.mcp.transports.memory import InMemoryMCPTransport
-from vertebra.utils.serializers import encode_json_bytes
+from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
 class _DuckTool(msgspec.Struct):
@@ -210,6 +210,12 @@ class _StubCore:
         """Pop the next scripted raw JSON-RPC response."""
         _ = (frame, context)
         return self._responses.pop(0) if self._responses else None
+
+    async def _dispatch_request(self, req: Any, context: AgentContext, *, stateless: bool = False) -> Any:
+        """Pop and decode the next scripted JSON-RPC response for in-process proxy dispatch."""
+        _ = (req, context, stateless)
+        raw = self._responses.pop(0) if self._responses else None
+        return None if raw is None else decode_json(raw)
 
 
 def test_resolve_proxy_target_variants_and_errors() -> None:
@@ -834,3 +840,58 @@ async def test_core_proxy_backend_rpc_dispatches_in_process_without_json_roundtr
     reply = await backend.call_tool("add", {"a": 19, "b": 23}, AgentContext())
     assert reply["isError"] is False
     assert reply["content"][0]["text"] == "42"
+
+
+async def test_core_proxy_normalizes_nested_raw_in_struct_and_snapshots_mounts_on_add_mount() -> None:
+    """_CoreProxyBackend normalizes msgspec.Raw nested inside Structs and ProxyDispatcher snapshots mounts."""
+
+    class _Envelope(msgspec.Struct, frozen=True):
+        label: str
+        payload: msgspec.Raw
+
+    class _StructCore:
+        config = MCPConfig(server_name="struct-core")
+        registry = MCPServer("struct-reg").registry
+
+        async def _dispatch_request(self, _req: Any, _ctx: AgentContext, *, stateless: bool = False) -> dict[str, Any]:
+            _ = stateless
+            return {"jsonrpc": "2.0", "id": "1", "result": _Envelope(label="ok", payload=msgspec.Raw(b'{"n":7}'))}
+
+    backend = _CoreProxyBackend(cast("Any", _StructCore()))
+    normalized = await backend._rpc("custom/get", {}, AgentContext())
+    assert normalized == {"label": "ok", "payload": {"n": 7}}
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class _SlowBackend:
+        def __init__(self, tool_name: str, *, gate: bool = False) -> None:
+            self._tool_name = tool_name
+            self._gate = gate
+
+        async def list_tools(self, _context: AgentContext | None) -> list[dict[str, Any]]:
+            if self._gate:
+                entered.set()
+                await release.wait()
+            return [{"name": self._tool_name, "inputSchema": {"type": "object"}}]
+
+        def get_item_tags(self, _kind: Any, _key: str, _item: Mapping[str, Any] | None = None) -> frozenset[str]:
+            return frozenset()
+
+        async def aclose(self) -> None:
+            return None
+
+    host = MCPServer("snap-host")
+    dispatcher = ProxyDispatcher((ProxyMount(cast("Any", _SlowBackend("first", gate=True)), namespace="a"),))
+    host._composable_core.attach_proxy_dispatcher(dispatcher)
+
+    list_task = asyncio.create_task(dispatcher.list_tools(host._composable_core, {}, AgentContext()))
+    await asyncio.wait_for(entered.wait(), timeout=2.0)
+    dispatcher.add_mount(ProxyMount(cast("Any", _SlowBackend("second")), namespace="b"))
+    release.set()
+
+    first_res = await asyncio.wait_for(list_task, timeout=2.0)
+    assert [item["name"] for item in first_res["tools"]] == ["a_first"]
+
+    second_res = await dispatcher.list_tools(host._composable_core, {}, AgentContext())
+    assert [item["name"] for item in second_res["tools"]] == ["a_first", "b_second"]

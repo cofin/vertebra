@@ -1209,13 +1209,14 @@ def test_event_loop_pool_eager_nested_task_naming_is_isolated(
     pool = EventLoopPool(size=size, inline_single_loop=inline_single_loop, loop_backend=LoopBackend.ASYNCIO)
     try:
         recorded: dict[str, str] = {}
+        release = asyncio.Event()
 
         async def _child(slot: str) -> str:
             current = asyncio.current_task()
             assert current is not None
             immediate = current.get_name()
             recorded[f"{slot}_immediate"] = immediate
-            await asyncio.sleep(0)
+            await release.wait()
             assert current.get_name() == immediate
             return immediate
 
@@ -1228,6 +1229,7 @@ def test_event_loop_pool_eager_nested_task_naming_is_isolated(
             unnamed_child = running.create_task(_child("unnamed"))
             parent_after = current.get_name()
             assert parent_before == parent_after
+            release.set()
             explicit_name = await explicit_child
             unnamed_name = await unnamed_child
             return parent_before, explicit_name, unnamed_name
@@ -1248,5 +1250,58 @@ def test_event_loop_pool_eager_nested_task_naming_is_isolated(
         assert unnamed_name == "vertebra.loop.shard.0.task.1"
         assert recorded["explicit_immediate"] == "nested.explicit.child"
         assert recorded["unnamed_immediate"] == "vertebra.loop.shard.0.task.1"
+    finally:
+        pool.stop()
+
+
+@pytest.mark.parametrize("supports_factory", [True, False], ids=["custom-factory", "no-factory"])
+def test_event_loop_pool_forwards_eager_start_when_delegating_on_py314(
+    monkeypatch: pytest.MonkeyPatch,
+    supports_factory: bool,
+) -> None:
+    """Delegated create_task forwards eager_start on Python 3.14+ and omits it on earlier versions."""
+    pool = EventLoopPool(size=1, inline_single_loop=True, loop_backend=LoopBackend.ASYNCIO)
+    try:
+        calls: list[dict[str, Any]] = []
+
+        class _FakeLoop:
+            def __init__(self) -> None:
+                self._factory: Any = None
+
+            def set_task_factory(self, factory: Any) -> None:
+                if not supports_factory:
+                    raise NotImplementedError
+                self._factory = factory
+
+            def is_closed(self) -> bool:
+                return False
+
+            def get_task_factory(self) -> Any:
+                return self._factory
+
+            def create_task(self, coro: Any, **kwargs: Any) -> Any:
+                coro.close()
+                calls.append(dict(kwargs))
+                return SimpleNamespace(done=lambda: True)
+
+        fake_loop: Any = _FakeLoop()
+        pool._install_shard_task_naming(0, fake_loop)
+        if supports_factory:
+            fake_loop.set_task_factory(lambda _l, _c: None)
+
+        async def _noop() -> None:
+            return None
+
+        monkeypatch.setattr(loops_mod, "sys", SimpleNamespace(version_info=(3, 14, 0, "final", 0)))
+        fake_loop.create_task(_noop(), name="t-314", eager_start=True)
+        fake_loop.create_task(_noop(), name="t-314-none")
+        monkeypatch.setattr(loops_mod, "sys", SimpleNamespace(version_info=(3, 13, 0, "final", 0)))
+        fake_loop.create_task(_noop(), name="t-313", eager_start=True)
+
+        assert calls == [
+            {"name": "t-314", "eager_start": True},
+            {"name": "t-314-none"},
+            {"name": "t-313"},
+        ]
     finally:
         pool.stop()

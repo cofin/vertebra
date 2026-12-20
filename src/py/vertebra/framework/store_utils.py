@@ -1,5 +1,6 @@
 """Shared internal helpers for SQL-backed key-value store implementations."""
 
+import inspect
 import math
 import sys
 from datetime import UTC, datetime, timedelta
@@ -11,6 +12,7 @@ __all__ = (
     "calculate_expires_at",
     "coerce_bytes",
     "ensure_utc",
+    "maybe_await",
     "register_with_litestar_store",
     "validate_ttl_seconds",
     "value_to_bytes",
@@ -84,6 +86,11 @@ def ensure_utc(value: Any) -> datetime | None:
         text = f"{text[:-1]}+00:00"
     parsed = datetime.fromisoformat(text)
     return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+async def maybe_await(value: Any) -> Any:
+    """Await ``value`` if it is awaitable, otherwise return it directly."""
+    return await value if inspect.isawaitable(value) else value
 
 
 def register_with_litestar_store(store_cls: type[Any]) -> bool:

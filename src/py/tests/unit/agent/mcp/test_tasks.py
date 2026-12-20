@@ -609,3 +609,165 @@ async def test_cache_backed_core_completes_a_promoted_tool_and_closes_its_store(
         assert stored.status == "completed"
     finally:
         await core.aclose()
+
+
+async def test_core_task_transitions_notify_subscribers_without_tasks_binding() -> None:
+    """MCPTaskStore._emit_status transitions emit notifications/tasks/status when no TasksBinding is registered."""
+    core = MCPCore()
+    owner = ALICE.identity.owner_key()
+
+    @tool(name="ok_tool")
+    async def ok_tool() -> str:
+        return "done"
+
+    @tool(name="rpc_fail_tool")
+    async def rpc_fail_tool() -> str:
+        raise JSONRPCException(JSONRPCError(code=-32001, message="rpc-fail"))
+
+    @tool(name="boom_tool")
+    async def boom_tool() -> str:
+        raise RuntimeError("boom")
+
+    @tool(name="typed_tool")
+    async def typed_tool(count: int) -> int:
+        return count
+
+    stream: Any = None
+    try:
+        t_ok = await core.task_store.create("ok_tool", owner)
+        t_rpc = await core.task_store.create("rpc_fail_tool", owner)
+        t_arg = await core.task_store.create("typed_tool", owner)
+        t_boom = await core.task_store.create("boom_tool", owner)
+        t_update = await core.task_store.create("update_tool", owner)
+        t_cancel = await core.task_store.create("cancel_tool", owner)
+        t_missing = await core.task_store.create("missing_tool", owner)
+        task_ids = [t.task_id for t in (t_ok, t_rpc, t_arg, t_boom, t_update, t_cancel, t_missing)]
+
+        response = await core.handle(
+            MCPHttpRequest(
+                context=ALICE,
+                headers={
+                    "Accept": MCP_HTTP_ACCEPT,
+                    "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+                    "Mcp-Method": "subscriptions/listen",
+                },
+                body=encode_json_bytes(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "subscriptions/listen",
+                        "id": 99,
+                        "params": {
+                            "notifications": {"taskIds": task_ids},
+                            "_meta": stateless_request_meta(),
+                        },
+                    }
+                ),
+            )
+        )
+        assert response.status == 200 and response.stream is not None
+        stream = python_stream(response.stream)
+        ack_chunk = await asyncio.wait_for(anext(stream), timeout=5.0)
+        ack = decode_json(ack_chunk.removeprefix(b"data: ").strip())
+        assert ack["params"]["notifications"]["taskIds"] == task_ids
+
+        await core._run_task_tool(t_ok.task_id, ok_tool, {}, ALICE)
+        await core._run_task_tool(t_rpc.task_id, rpc_fail_tool, {}, ALICE)
+        await core._run_task_tool(t_arg.task_id, typed_tool, {"count": "not-int"}, ALICE)
+        await core._run_task_tool(t_boom.task_id, boom_tool, {}, ALICE)
+        boom_record = await core.task_store.get(t_boom.task_id, owner)
+        assert boom_record.result is not None
+        assert boom_record.result["isError"] is True
+
+        await core.task_store.require_input(t_update.task_id, {"q": {"message": "confirm"}})
+        await core._handle_tasks_update({"taskId": t_update.task_id, "inputs": {"q": "yes"}}, ALICE)
+        await core._handle_tasks_cancel({"taskId": t_cancel.task_id, "reason": "stop"}, ALICE)
+        await core._handle_tasks_cancel({"taskId": t_cancel.task_id, "reason": "repeat"}, ALICE)
+        await core.task_store.complete(t_cancel.task_id, {"content": []})
+        await core.task_store.fail(t_cancel.task_id, {"code": -32000, "message": "late"})
+        await core._execute_queued_tool_task(t_missing.task_id, "no_such_tool", {}, owner_id=owner)
+
+        events: list[tuple[str, str]] = []
+        for _ in range(8):
+            chunk = await asyncio.wait_for(anext(stream), timeout=5.0)
+            frame = decode_json(chunk.removeprefix(b"data: ").strip())
+            assert frame["method"] == "notifications/tasks/status"
+            events.append((frame["params"]["taskId"], frame["params"]["status"]))
+
+        assert events == [
+            (t_ok.task_id, "completed"),
+            (t_rpc.task_id, "failed"),
+            (t_arg.task_id, "failed"),
+            (t_boom.task_id, "completed"),
+            (t_update.task_id, "input_required"),
+            (t_update.task_id, "working"),
+            (t_cancel.task_id, "cancelled"),
+            (t_missing.task_id, "failed"),
+        ]
+    finally:
+        try:
+            if stream is not None:
+                await asyncio.wait_for(cast("Any", stream).aclose(), timeout=5.0)
+        finally:
+            await asyncio.wait_for(core.aclose(), timeout=5.0)
+
+
+async def test_caller_supplied_task_store_listener_lifecycle_and_error_isolation() -> None:
+    """Caller-supplied MCPTaskStore notifies MCPCore, isolates raising listeners, and detaches on aclose()."""
+    store = MCPTaskStore()
+    core = MCPCore(task_store=store)
+    owner = ALICE.identity.owner_key()
+    seen: list[tuple[str, str]] = []
+
+    def _raising_listener(_task: TaskRecord) -> None:
+        raise RuntimeError("listener failure")
+
+    def _recording_listener(task: TaskRecord) -> None:
+        seen.append((task.task_id, task.status))
+
+    store.add_status_listener(_raising_listener)
+    store.add_status_listener(_recording_listener)
+    stream: Any = None
+    try:
+        assert core._on_task_status_changed in store._status_listeners
+        created = await store.create("external_tool", owner)
+        response = await core.handle(
+            MCPHttpRequest(
+                context=ALICE,
+                headers={
+                    "Accept": MCP_HTTP_ACCEPT,
+                    "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+                    "Mcp-Method": "subscriptions/listen",
+                },
+                body=encode_json_bytes(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "subscriptions/listen",
+                        "id": 100,
+                        "params": {
+                            "notifications": {"taskIds": [created.task_id]},
+                            "_meta": stateless_request_meta(),
+                        },
+                    }
+                ),
+            )
+        )
+        assert response.status == 200 and response.stream is not None
+        stream = python_stream(response.stream)
+        await asyncio.wait_for(anext(stream), timeout=5.0)
+
+        completed = await store.complete(created.task_id, {"ok": True})
+        assert completed.status == "completed"
+        chunk = await asyncio.wait_for(anext(stream), timeout=5.0)
+        frame = decode_json(chunk.removeprefix(b"data: ").strip())
+        assert frame["method"] == "notifications/tasks/status"
+        assert (frame["params"]["taskId"], frame["params"]["status"]) == (created.task_id, "completed")
+        assert (created.task_id, "completed") in seen
+    finally:
+        try:
+            if stream is not None:
+                await asyncio.wait_for(cast("Any", stream).aclose(), timeout=5.0)
+        finally:
+            await asyncio.wait_for(core.aclose(), timeout=5.0)
+
+    assert core._on_task_status_changed not in store._status_listeners
+    assert store._status_listeners == (_raising_listener, _recording_listener)

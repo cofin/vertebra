@@ -1,6 +1,7 @@
 """Unit tests for the standalone Django Vertebra plugin, fastpath, MCP, mail, channels, and middleware."""
 
 import asyncio
+import contextlib
 import io
 import subprocess
 import sys
@@ -25,9 +26,12 @@ from django.http import HttpResponse, StreamingHttpResponse
 from django.template import Context, Engine
 from django.utils import deprecation as django_deprecation
 
+import vertebra.extensions.django.channels as django_channels_mod
 import vertebra.extensions.django.db.backends as django_backends
+import vertebra.extensions.django.fastpath as django_fp_mod
+import vertebra.extensions.django.router as django_router_mod
 from tests.unit.extensions.django._isolation import ensure_django_configured
-from vertebra._vertebra import AsgiProtocol, AsgiScope, Request, WsgiEnviron, run_wsgi_callable
+from vertebra._vertebra import AsgiProtocol, AsgiScope, Request, WsgiEnviron, WsgiInput, run_wsgi_callable
 from vertebra.agent.mcp.client import mcp_request_headers
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
 from vertebra.agent.mcp.models import MCPConfig as CanonicalMCPConfig
@@ -87,6 +91,7 @@ from vertebra.framework.security import JWKSVerifier as NeutralJWKSVerifier
 from vertebra.framework.storage import AsyncStorageRegistry as NeutralAsyncStorageRegistry
 from vertebra.framework.storage import SyncStorageRegistry as NeutralSyncStorageRegistry
 from vertebra.server.channels import ChannelBus
+from vertebra.server.routing.compiled import coerce_path_param as real_coerce_path_param
 from vertebra.storage import AsyncObjectStore, MemoryConfig, SyncObjectStore
 from vertebra.utils.concurrency import run_async
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -1589,18 +1594,14 @@ def test_django_compiled_router_static_dict_and_precedence() -> None:
 
 def test_django_fastpath_coerces_path_params_once_per_request(monkeypatch: pytest.MonkeyPatch) -> None:
     """Parameterized Django fastpath views run coerce_path_param once per request across router and fastpath."""
-    import vertebra.extensions.django.fastpath as fp_mod
-    import vertebra.extensions.django.router as router_mod
-    from vertebra.server.routing.compiled import coerce_path_param as real_coerce
-
     calls: list[tuple[str, str]] = []
 
     def _counting_coerce(value: str, converter: str) -> Any:
         calls.append((value, converter))
-        return real_coerce(value, converter)
+        return real_coerce_path_param(value, converter)
 
-    monkeypatch.setattr(router_mod, "coerce_path_param", _counting_coerce)
-    monkeypatch.setattr(fp_mod, "coerce_path_param", _counting_coerce)
+    monkeypatch.setattr(django_router_mod, "coerce_path_param", _counting_coerce)
+    monkeypatch.setattr(django_fp_mod, "coerce_path_param", _counting_coerce)
 
     @vertebra_view(methods=("GET",))
     def item_view(item_id: int, uid: Any) -> dict[str, Any]:
@@ -1619,12 +1620,6 @@ def test_django_fastpath_coerces_path_params_once_per_request(monkeypatch: pytes
 
 async def test_django_channel_layer_atomic_capacity_and_idle_slot_eviction() -> None:
     """ChannelLayer enforces capacity atomically under cross-loop bursts and prunes expired idle slots."""
-    import asyncio
-    import threading
-    import time
-
-    from vertebra.extensions.django.channels import ChannelFull, ChannelLayer
-
     layer = ChannelLayer(capacity=2, expiry=1)
     try:
         ch_active = await layer.new_channel("active")
@@ -1651,13 +1646,100 @@ async def test_django_channel_layer_atomic_capacity_and_idle_slot_eviction() -> 
         t.start()
         t.join(timeout=5.0)
         assert len(errors) == 1
-        await asyncio.sleep(0)
-        assert (await layer.receive(ch_active)) == {"thread_seq": 0}
-        assert (await layer.receive(ch_active)) == {"thread_seq": 1}
+        assert (await asyncio.wait_for(layer.receive(ch_active), timeout=5.0)) == {"thread_seq": 0}
+        assert (await asyncio.wait_for(layer.receive(ch_active), timeout=5.0)) == {"thread_seq": 1}
 
         layer._channels[ch_idle].last_active = time.monotonic() - 10.0
+        layer._channels.move_to_end(ch_idle, last=False)
         await layer.send(ch_active, {"trigger_prune": True})
         assert ch_idle not in layer._channels
         assert ch_active in layer._channels
     finally:
         await layer.aclose()
+
+
+async def test_django_channel_layer_preserves_idle_waiter_and_evicts_waiterless_slot_behind_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An active receive() waiter survives past expiry while an expired waiter-less slot behind it is evicted."""
+    now = [time.monotonic()]
+    monkeypatch.setattr(django_channels_mod, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    layer = ChannelLayer(capacity=4, expiry=5)
+    recv_task: asyncio.Task[dict[str, Any]] | None = None
+    try:
+        ch_waiter = await layer.new_channel("waiter")
+        now[0] += 1.0
+        ch_idle = await layer.new_channel("idle")
+
+        recv_task = asyncio.create_task(layer.receive(ch_waiter))
+        for _ in range(100):
+            if recv_task.done() or layer._channels[ch_waiter].waiters > 0:
+                break
+            await asyncio.sleep(0)
+        assert not recv_task.done()
+        assert layer._channels[ch_waiter].waiters == 1
+
+        now[0] += 1.0
+        layer._channels[ch_idle].last_active = now[0]
+        layer._channels.move_to_end(ch_idle)
+        assert list(layer._channels.keys()) == [ch_waiter, ch_idle]
+
+        now[0] += 10.0
+        ch_probe = await layer.new_channel("probe")
+        assert ch_waiter in layer._channels
+        assert ch_idle not in layer._channels
+        assert ch_probe in layer._channels
+
+        await layer.send(ch_waiter, {"hello": "still-here"})
+        assert await asyncio.wait_for(recv_task, timeout=2.0) == {"hello": "still-here"}
+    finally:
+        if recv_task is not None and not recv_task.done():
+            recv_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait_for(recv_task, timeout=2.0)
+        await layer.aclose()
+
+
+def test_django_fastpath_plain_wsgi_dict_with_wsgi_input_populates_request_and_body() -> None:
+    """Plain dict WSGI environ carrying WsgiInput populates both request.body and the decoded payload."""
+
+    class _Payload(msgspec.Struct, frozen=True):
+        name: str
+        count: int
+
+    @vertebra_view(methods=("POST",))
+    def _create_item(request: Request, payload: _Payload) -> dict[str, Any]:
+        return {
+            "raw": bytes(request.body or b"").decode("utf-8"),
+            "name": payload.name,
+            "count": payload.count,
+        }
+
+    dispatcher = DirectRouteDispatcher.from_app(
+        SimpleNamespace(urlpatterns=[_MockURLPattern("items/", _create_item, name="create_item")])
+    )
+    assert dispatcher is not None
+    raw = b'{"name":"widget","count":3}'
+    statuses: list[str] = []
+
+    def _start_response(status: str, _headers: list[tuple[str, str]]) -> None:
+        statuses.append(status)
+
+    chunks = dispatcher.dispatch_wsgi(
+        {
+            "REQUEST_METHOD": "POST",
+            "PATH_INFO": "/items/",
+            "CONTENT_TYPE": "application/json",
+            "CONTENT_LENGTH": str(len(raw)),
+            "wsgi.url_scheme": "http",
+            "wsgi.input": WsgiInput(raw),
+        },
+        _start_response,
+    )
+    assert chunks is not None
+    assert statuses == ["200 OK"]
+    assert decode_json(b"".join(chunks)) == {
+        "raw": raw.decode("utf-8"),
+        "name": "widget",
+        "count": 3,
+    }

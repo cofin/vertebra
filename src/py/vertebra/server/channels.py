@@ -4,6 +4,7 @@ import asyncio
 import base64
 import contextlib
 import inspect
+import threading
 import weakref
 from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Buffer, Callable, Iterable
@@ -71,6 +72,7 @@ class ChannelBus:
         "_closed_queues",
         "_history",
         "_listeners",
+        "_lock",
         "_max_history",
         "_maxsize",
         "_node_id",
@@ -123,6 +125,7 @@ class ChannelBus:
         self._queues: dict[asyncio.Queue[tuple[str, bytes] | None], asyncio.AbstractEventLoop | None] = {}
         self._closed_queues: weakref.WeakSet[asyncio.Queue[tuple[str, bytes] | None]] = weakref.WeakSet()
         self._listeners: list[Callable[[str, bytes], None]] = []
+        self._lock = threading.Lock()
         self._running = False
         if self._change_feed is not None:
             self._change_feed.add_listener(self._on_changefeed_event)
@@ -185,11 +188,15 @@ class ChannelBus:
         """Stop streams and detach active subscriber queues."""
         self._running = False
         running_loop = self._running_loop_or_none()
-        for queue in tuple(self._queues):
-            self._deliver_to_queue(queue, None, running_loop)
-            self._unregister_stream_queue(queue)
-        self._subscribers.clear()
-        self._subscribed_channels.clear()
+        with self._lock:
+            targets = list(self._queues.items())
+            for queue, _ in targets:
+                self._closed_queues.add(queue)
+            self._queues.clear()
+            self._subscribers.clear()
+            self._subscribed_channels.clear()
+        for queue, owner_loop in targets:
+            self._deliver_to_owner(queue, owner_loop, None, running_loop)
 
     async def aclose(self) -> None:
         """Stop streams, close notification sources, and detach active subscriber queues."""
@@ -241,26 +248,22 @@ class ChannelBus:
             await self._notification_source.subscribe(topics)
         elif self._sync_notification_source is not None:
             self._sync_notification_source.subscribe(topics)
-        for channel in topics:
-            self._subscribed_channels.add(channel)
-            self._subscribers.setdefault(channel, set()).update(self._queues)
+        with self._lock:
+            for channel in topics:
+                self._subscribed_channels.add(channel)
+                self._subscribers.setdefault(channel, set()).update(self._queues)
 
     def close_subscriber(self, queue: asyncio.Queue[tuple[str, bytes] | None]) -> None:
         """Mark a subscriber queue as closed, signal termination, and evict references."""
-        self._closed_queues.add(queue)
-        self._deliver_to_queue(queue, None, self._running_loop_or_none())
-        self._unregister_stream_queue(queue)
-
-    def _evict_closed_subscribers(self) -> None:
-        """Remove closed subscriber queues and empty topic buckets from internal registries."""
-        if self._closed_queues:
-            for closed in tuple(self._closed_queues):
-                self._queues.pop(closed, None)
-                for topic_queues in self._subscribers.values():
-                    topic_queues.discard(closed)
-        empty_topics = [topic for topic, topic_queues in self._subscribers.items() if not topic_queues]
-        for topic in empty_topics:
-            self._subscribers.pop(topic, None)
+        with self._lock:
+            self._closed_queues.add(queue)
+            was_registered = queue in self._queues
+            owner_loop = self._queues.pop(queue, None)
+            for queues in self._subscribers.values():
+                queues.discard(queue)
+            self._evict_closed_subscribers_locked()
+        if was_registered:
+            self._deliver_to_owner(queue, owner_loop, None, self._running_loop_or_none())
 
     async def subscribe_messages(self, channels: Iterable[str]) -> AsyncIterator[ChannelMessage]:
         """Subscribe to ``channels``, yield typed ``ChannelMessage`` items, and clean up on exit."""
@@ -299,10 +302,11 @@ class ChannelBus:
             await self._notification_source.unsubscribe(topics)
         elif self._sync_notification_source is not None:
             self._sync_notification_source.unsubscribe(topics)
-        for channel in topics:
-            self._subscribed_channels.discard(channel)
-            self._subscribers.pop(channel, None)
-        self._evict_closed_subscribers()
+        with self._lock:
+            for channel in topics:
+                self._subscribed_channels.discard(channel)
+                self._subscribers.pop(channel, None)
+            self._evict_closed_subscribers_locked()
 
     async def stream_events(self) -> AsyncGenerator[tuple[str, bytes], None]:
         """Yield publications until shutdown, releasing the queue on disconnect."""
@@ -389,18 +393,36 @@ class ChannelBus:
     def _register_stream_queue(self) -> asyncio.Queue[tuple[str, bytes] | None]:
         """Attach a stream queue to all subscribed topics with bounded backpressure."""
         queue: asyncio.Queue[tuple[str, bytes] | None] = asyncio.Queue(maxsize=self._maxsize)
-        self._queues[queue] = self._running_loop_or_none()
-        for channel in self._subscribed_channels:
-            self._subscribers.setdefault(channel, set()).add(queue)
+        owner_loop = self._running_loop_or_none()
+        with self._lock:
+            self._queues[queue] = owner_loop
+            for channel in self._subscribed_channels:
+                self._subscribers.setdefault(channel, set()).add(queue)
         return queue
 
     def _unregister_stream_queue(self, queue: asyncio.Queue[tuple[str, bytes] | None]) -> None:
         """Detach a stream queue from every topic."""
-        self._closed_queues.add(queue)
-        self._queues.pop(queue, None)
-        for queues in self._subscribers.values():
-            queues.discard(queue)
-        self._evict_closed_subscribers()
+        with self._lock:
+            self._closed_queues.add(queue)
+            self._queues.pop(queue, None)
+            for queues in self._subscribers.values():
+                queues.discard(queue)
+            self._evict_closed_subscribers_locked()
+
+    def _evict_closed_subscribers(self) -> None:
+        """Remove closed subscriber queues and empty topic buckets from internal registries."""
+        with self._lock:
+            self._evict_closed_subscribers_locked()
+
+    def _evict_closed_subscribers_locked(self) -> None:
+        if self._closed_queues:
+            for closed in tuple(self._closed_queues):
+                self._queues.pop(closed, None)
+                for topic_queues in self._subscribers.values():
+                    topic_queues.discard(closed)
+        empty_topics = [topic for topic, topic_queues in self._subscribers.items() if not topic_queues]
+        for topic in empty_topics:
+            self._subscribers.pop(topic, None)
 
     @staticmethod
     def _running_loop_or_none() -> asyncio.AbstractEventLoop | None:
@@ -428,7 +450,19 @@ class ChannelBus:
         item: tuple[str, bytes] | None,
         running_loop: asyncio.AbstractEventLoop | None,
     ) -> None:
-        owner_loop = self._queues.get(queue)
+        with self._lock:
+            if queue not in self._queues:
+                return
+            owner_loop = self._queues[queue]
+        self._deliver_to_owner(queue, owner_loop, item, running_loop)
+
+    def _deliver_to_owner(
+        self,
+        queue: asyncio.Queue[tuple[str, bytes] | None],
+        owner_loop: asyncio.AbstractEventLoop | None,
+        item: tuple[str, bytes] | None,
+        running_loop: asyncio.AbstractEventLoop | None,
+    ) -> None:
         if owner_loop is not None and owner_loop is not running_loop:
             if not owner_loop.is_closed():
                 with contextlib.suppress(RuntimeError):
@@ -456,10 +490,14 @@ class ChannelBus:
         for listener in tuple(self._listeners):
             with contextlib.suppress(Exception):
                 listener(channel, payload)
-        subscribers = self._subscribers.get(channel)
-        if not subscribers:
+        with self._lock:
+            subscribers = self._subscribers.get(channel)
+            if not subscribers:
+                return
+            targets = [(queue, self._queues[queue]) for queue in subscribers if queue in self._queues]
+        if not targets:
             return
         running_loop = self._running_loop_or_none()
         item = (channel, payload)
-        for queue in tuple(subscribers):
-            self._deliver_to_queue(queue, item, running_loop)
+        for queue, owner_loop in targets:
+            self._deliver_to_owner(queue, owner_loop, item, running_loop)

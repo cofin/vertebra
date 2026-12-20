@@ -1330,6 +1330,19 @@ async def test_resp_stream_queue_backend_branches() -> None:
     assert await backend.ack(claimed_final[0]) is True
     assert await backend.ack(claimed_final[0]) is False
 
+    zero_env = _make_envelope(task_id="resp-zero", lane="io", max_retries=2)
+    await backend.enqueue(zero_env)
+    claimed_zero = await backend.dequeue(["io"], batch_size=1)
+    assert len(claimed_zero) == 1 and claimed_zero[0].task_id == "resp-zero"
+    assert await backend.nack(claimed_zero[0], error="retry-now", delay_seconds=0.0) is None
+    assert await backend.promote_scheduled(now=time.time() + 5.0) == 0
+    reclaimed_zero = await backend.dequeue(["io"], batch_size=1)
+    assert len(reclaimed_zero) == 1
+    assert reclaimed_zero[0].task_id == "resp-zero"
+    assert reclaimed_zero[0].attempt == claimed_zero[0].attempt + 1
+    assert reclaimed_zero[0].scheduled_at is None
+    assert await backend.ack(reclaimed_zero[0]) is True
+
     lease = await backend.acquire_lease("cron:r", "w1", 10.0, slot="s1")
     assert lease is not None
     assert await backend.acquire_lease("cron:r", "w2", 10.0) is None

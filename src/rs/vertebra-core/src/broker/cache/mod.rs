@@ -982,6 +982,7 @@ impl SharedCache {
             seq
         };
         slot.seq.store(odd_seq, Ordering::Release);
+        std::sync::atomic::fence(Ordering::Release);
         slot.expiry_ns.store(expiry_ns, Ordering::Relaxed);
         Self::unlock_slot(slot, odd_seq);
     }
@@ -1012,8 +1013,11 @@ impl SharedCache {
         slot.seq.load(Ordering::Relaxed) == seq1
     }
 
+    /// # Safety
+    /// When `klen <= SHM_CACHE_MAX_KEY_BYTES`, the caller must have initialized the first
+    /// `klen.div_ceil(8)` words of `key_words`.
     #[inline]
-    pub(super) fn uninit_key_words_eq(
+    pub(super) unsafe fn uninit_key_words_eq(
         key_words: &[std::mem::MaybeUninit<u64>; 16],
         klen: usize,
         expected: &[u8],
@@ -1021,23 +1025,35 @@ impl SharedCache {
         if klen != expected.len() || klen > SHM_CACHE_MAX_KEY_BYTES {
             return false;
         }
-        // SAFETY: Callers initialize the first `klen.div_ceil(8)` words (`>= klen` bytes)
+        // SAFETY: Caller initialized the first `klen.div_ceil(8)` words (`>= klen` bytes)
         // of `key_words` and `klen <= SHM_CACHE_MAX_KEY_BYTES` (128) == `size_of_val(key_words)`.
         let key_bytes =
             unsafe { std::slice::from_raw_parts(key_words.as_ptr().cast::<u8>(), klen) };
         key_bytes == expected
     }
 
+    #[inline]
     fn read_slot_snapshot(&self, slot: &ShmCacheSlot) -> CacheSlotSnapshot {
+        self.read_slot_snapshot_inner(slot, true)
+    }
+
+    fn read_slot_snapshot_inner(
+        &self,
+        slot: &ShmCacheSlot,
+        spin_on_odd: bool,
+    ) -> CacheSlotSnapshot {
+        const MAX_NONBLOCKING_RETRIES: u32 = 4;
         let mut last_odd_seq = 0u64;
         let mut stuck_spins = 0u32;
+        let mut retries = 0u32;
         loop {
             let seq1 = slot.seq.load(Ordering::Acquire);
             if seq1 == 0 {
                 return CacheSlotSnapshot::Empty;
             }
             if (seq1 & 1) != 0 {
-                if !Self::backoff_odd_seq(seq1, &mut last_odd_seq, &mut stuck_spins) {
+                if !spin_on_odd || !Self::backoff_odd_seq(seq1, &mut last_odd_seq, &mut stuck_spins)
+                {
                     return CacheSlotSnapshot::Busy;
                 }
                 continue;
@@ -1047,12 +1063,20 @@ impl SharedCache {
                 if Self::seqlock_unchanged(slot, seq1) {
                     return CacheSlotSnapshot::Tombstone { seq: seq1 };
                 }
+                retries = retries.saturating_add(1);
+                if !spin_on_odd && retries >= MAX_NONBLOCKING_RETRIES {
+                    return CacheSlotSnapshot::Busy;
+                }
                 std::hint::spin_loop();
                 continue;
             }
             if klen > SHM_CACHE_MAX_KEY_BYTES {
                 if Self::seqlock_unchanged(slot, seq1) {
                     return CacheSlotSnapshot::Unreadable;
+                }
+                retries = retries.saturating_add(1);
+                if !spin_on_odd && retries >= MAX_NONBLOCKING_RETRIES {
+                    return CacheSlotSnapshot::Busy;
                 }
                 std::hint::spin_loop();
                 continue;
@@ -1070,6 +1094,10 @@ impl SharedCache {
             if vlen > max_allowed_vlen || (is_arena && vlen <= SHM_CACHE_MAX_VALUE_BYTES) {
                 if Self::seqlock_unchanged(slot, seq1) {
                     return CacheSlotSnapshot::Unreadable;
+                }
+                retries = retries.saturating_add(1);
+                if !spin_on_odd && retries >= MAX_NONBLOCKING_RETRIES {
+                    return CacheSlotSnapshot::Busy;
                 }
                 std::hint::spin_loop();
                 continue;
@@ -1095,6 +1123,10 @@ impl SharedCache {
                     arena_ticket,
                     clock_and_flags: flags,
                 };
+            }
+            retries = retries.saturating_add(1);
+            if !spin_on_odd && retries >= MAX_NONBLOCKING_RETRIES {
+                return CacheSlotSnapshot::Busy;
             }
             std::hint::spin_loop();
         }

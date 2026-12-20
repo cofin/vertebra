@@ -110,10 +110,10 @@ class BuildEntryConfig(msgspec.Struct, frozen=True, gc=False):
     def resolved_output(self) -> str:
         """Return the normalized relative POSIX output filename for this entry."""
         if self.output is not None:
-            normalized = _normalize_relative_posix(self.output, field_name="entry output")
+            normalized = _normalize_relative_path(self.output, field_name="entry output")
             path = PurePosixPath(normalized)
             return normalized if path.suffix else f"{normalized}.js"
-        normalized_src = _normalize_relative_posix(self.src, field_name="entry src")
+        normalized_src = _normalize_relative_path(self.src, field_name="entry src")
         stem = PurePosixPath(normalized_src).stem or "bundle"
         return f"{stem}.js"
 
@@ -329,7 +329,7 @@ class BuildConfig(msgspec.Struct, frozen=True, gc=False):
         Raises:
             ValueError: If *relative_path* is invalid, traverses symbolic links, or escapes the allowed root.
         """
-        rel = _normalize_relative_posix(relative_path, field_name=field_name)
+        rel = _normalize_relative_path(relative_path, field_name=field_name)
         root = Path(project_dir).resolve()
         fe_root = self.resolve_frontend_root(root)
         _reject_symlink_segments(fe_root, rel, field_name=field_name)
@@ -399,16 +399,14 @@ class BuildConfig(msgspec.Struct, frozen=True, gc=False):
 
         dev_port_raw = vertebra_cfg.get("dev-port") or vertebra_cfg.get("dev_port")
         dev_port: int | None = int(dev_port_raw) if dev_port_raw is not None else None
-        codegen_targets = (
-            _read_conflicting_option(
-                vertebra_cfg,
-                ("codegen_targets", "codegen-targets"),
-                field_name="codegen_targets",
-                parser=lambda raw, _key: normalize_codegen_targets(raw),
-            )
-            or DEFAULT_CODEGEN_TARGETS
+        raw_codegen_targets = _read_conflicting_option(
+            vertebra_cfg,
+            ("codegen_targets", "codegen-targets"),
+            field_name="codegen_targets",
+            parser=lambda raw, _key: normalize_codegen_targets(raw),
         )
-        codegen_enables: dict[str, Any] = {
+        codegen_targets = DEFAULT_CODEGEN_TARGETS if raw_codegen_targets is None else raw_codegen_targets
+        codegen_enables: dict[str, bool | None] = {
             field: _read_conflicting_option(
                 vertebra_cfg,
                 (field, field.replace("_", "-")),
@@ -435,7 +433,7 @@ class BuildConfig(msgspec.Struct, frozen=True, gc=False):
             )
             or ()
         )
-        string_specs: tuple[tuple[str, tuple[str, ...], str | None, Callable[[str], str] | None], ...] = (
+        string_specs: tuple[tuple[str, tuple[str, ...], str, Callable[[str], str] | None], ...] = (
             (
                 "codegen_output",
                 ("codegen_output", "codegen-output"),
@@ -486,17 +484,17 @@ class BuildConfig(msgspec.Struct, frozen=True, gc=False):
             ),
             ("title", ("title",), "Vertebra", None),
             ("root_id", ("root_id", "root-id"), "app", None),
-            (
-                "html_template",
-                ("html_template", "html-template"),
-                None,
-                lambda v: _normalize_relative_path(v, field_name="html_template"),
-            ),
         )
-        string_values: dict[str, Any] = {}
+        string_values: dict[str, str] = {}
         for field_name, keys, default, normalizer in string_specs:
             val = _read_conflicting_string(vertebra_cfg, keys, field_name=field_name, normalizer=normalizer)
             string_values[field_name] = val if val is not None else default
+        html_template = _read_conflicting_string(
+            vertebra_cfg,
+            ("html_template", "html-template"),
+            field_name="html_template",
+            normalizer=lambda v: _normalize_relative_path(v, field_name="html_template"),
+        )
 
         js_section_raw: object = vertebra_cfg.get("js", {})
         if not isinstance(js_section_raw, dict):
@@ -533,10 +531,30 @@ class BuildConfig(msgspec.Struct, frozen=True, gc=False):
             precompress=precompress,
             codegen_targets=codegen_targets,
             entry_configs=entry_configs,
+            codegen_output=string_values["codegen_output"],
+            frontend_root=string_values["frontend_root"],
+            title=string_values["title"],
+            root_id=string_values["root_id"],
+            html_template=html_template,
+            codegen_enable_typescript=codegen_enables["codegen_enable_typescript"],
+            codegen_enable_routes=codegen_enables["codegen_enable_routes"],
+            codegen_enable_manifest=codegen_enables["codegen_enable_manifest"],
+            codegen_enable_procedures=codegen_enables["codegen_enable_procedures"],
+            codegen_enable_inertia_types=codegen_enables["codegen_enable_inertia_types"],
+            codegen_enable_asyncapi=codegen_enables["codegen_enable_asyncapi"],
+            codegen_enable_channels=codegen_enables["codegen_enable_channels"],
+            codegen_enable_zod=codegen_enables["codegen_enable_zod"],
+            codegen_enable_valibot=codegen_enables["codegen_enable_valibot"],
+            codegen_enable_openapi=codegen_enables["codegen_enable_openapi"],
+            codegen_enable_protobuf=codegen_enables["codegen_enable_protobuf"],
             codegen_only_routes=codegen_only_routes,
             codegen_exclude_routes=codegen_exclude_routes,
-            **codegen_enables,
-            **string_values,
+            codegen_openapi_title=string_values["codegen_openapi_title"],
+            codegen_openapi_version=string_values["codegen_openapi_version"],
+            codegen_protobuf_package=string_values["codegen_protobuf_package"],
+            codegen_protobuf_service=string_values["codegen_protobuf_service"],
+            codegen_csrf_cookie_name=string_values["codegen_csrf_cookie_name"],
+            codegen_csrf_header_name=string_values["codegen_csrf_header_name"],
         )
         _ = config.resolved_entries
         return config
@@ -676,21 +694,16 @@ def _normalize_relative_path(raw: str, *, field_name: str, allow_dot: bool = Fal
     return "/".join(parts)
 
 
-def _normalize_relative_posix(raw: str, *, field_name: str) -> str:
-    """Validate and normalize a relative POSIX file path, rejecting traversal and absolute paths."""
-    return _normalize_relative_path(raw, field_name=field_name, allow_dot=False)
-
-
 def _validate_entry_config(entry: BuildEntryConfig) -> BuildEntryConfig:
     """Validate a BuildEntryConfig and return a normalized instance."""
-    normalized_src = _normalize_relative_posix(entry.src, field_name="entry src")
+    normalized_src = _normalize_relative_path(entry.src, field_name="entry src")
     if entry.target not in _VALID_ENTRY_TARGETS:
         valid = ", ".join(sorted(_VALID_ENTRY_TARGETS))
         msg = f"Invalid build entry target {entry.target!r}; expected one of: {valid}"
         raise ValueError(msg)
     normalized_output: str | None = None
     if entry.output is not None:
-        normalized_output = _normalize_relative_posix(entry.output, field_name="entry output")
+        normalized_output = _normalize_relative_path(entry.output, field_name="entry output")
     return BuildEntryConfig(
         src=normalized_src,
         target=entry.target,

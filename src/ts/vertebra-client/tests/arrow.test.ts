@@ -3,6 +3,7 @@ import { ARROW_FILE_MAGIC, ARROW_FILE_MIME, ARROW_STREAM_MIME, ArrowStreamClient
 
 describe("ArrowStreamClient", () => {
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -220,18 +221,47 @@ describe("ArrowStreamClient", () => {
     await expect(client.fetchBytes()).rejects.toThrow("Unexpected Arrow IPC content-type: text/plain");
     expect(wrongMimeCancel).toHaveBeenCalledTimes(1);
 
-    const slowFetch: typeof fetch = vi.fn(
-      (_input, init) =>
-        new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")));
-        }),
-    );
-    const timeoutClient = new ArrowStreamClient({
-      endpoint: "/api/slow",
-      fetchImpl: slowFetch,
-      timeoutMs: 10,
-      retry: false,
+    vi.useFakeTimers();
+    try {
+      const slowFetch: typeof fetch = vi.fn(
+        (_input, init) =>
+          new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")));
+          }),
+      );
+      const timeoutClient = new ArrowStreamClient({
+        endpoint: "/api/slow",
+        fetchImpl: slowFetch,
+        timeoutMs: 10,
+        retry: false,
+      });
+      const pending = expect(timeoutClient.fetchBytes()).rejects.toThrow(/timed out/i);
+      await vi.advanceTimersByTimeAsync(10);
+      await pending;
+      expect(slowFetch).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("validates timeoutMs and retry options and allows zero retries", async () => {
+    for (const timeoutMs of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => new ArrowStreamClient({ endpoint: "/api/arrow", timeoutMs })).toThrow(TypeError);
+    }
+    for (const maxAttempts of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(() => new ArrowStreamClient({ endpoint: "/api/arrow", retry: { maxAttempts } })).toThrow(TypeError);
+    }
+    for (const initialDelay of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => new ArrowStreamClient({ endpoint: "/api/arrow", retry: { initialDelay } })).toThrow(TypeError);
+    }
+
+    const fetchMock: typeof fetch = vi.fn(async () => new Response("unavailable", { status: 503 }));
+    const noRetry = new ArrowStreamClient({
+      endpoint: "/api/arrow",
+      fetchImpl: fetchMock,
+      retry: { maxAttempts: 0, initialDelay: 0 },
     });
-    await expect(timeoutClient.fetchBytes()).rejects.toThrow(/timed out|aborted/i);
+    await expect(noRetry.fetchBytes()).rejects.toThrow("Failed to fetch Arrow IPC stream: HTTP 503");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

@@ -893,7 +893,9 @@ pub(super) fn execute_single_wsgi_item(
 ) -> Option<FlushedProtocolResponse> {
     let error_snapshot = Arc::clone(&snapshot);
     let result = (|| -> PyResult<WsgiRunOutcome> {
-        let environ = Py::new(py, WsgiEnviron::with_config(snapshot, index, config))?;
+        let environ =
+            crate::request::new_gc_tracked(py, WsgiEnviron::with_config(snapshot, index, config))?
+                .unbind();
         let start_resp = Py::new(py, WsgiStartResponse::default())?;
         execute_wsgi_into_raw(py, app, environ, &start_resp, request_id, true)
     })();

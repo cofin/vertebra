@@ -18,6 +18,7 @@ from vertebra.agent.mcp.skills import (
     FilesystemSkillSource,
     MCPSkillsConfig,
     Skill,
+    SkillAccessError,
     SkillCatalog,
     parse_skill_frontmatter,
 )
@@ -480,3 +481,45 @@ def test_skill_catalog_generation_and_listener_shapes(tmp_path: Path) -> None:
     assert catalog.refresh() is True
     assert catalog.generation == 3
     assert calls == ["bare", "skills"] * 3
+
+
+async def test_skills_binding_read_resource_uses_rooted_file_after_noop_refresh_and_rejects_symlink_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SkillsBinding.read_resource routes static filesystem reads via _read_rooted_file and rejects symlinked roots."""
+    skills_root = tmp_path / "skills"
+    skill_dir = skills_root / "alpha"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("---\nname: alpha\ndescription: First\n---\n\nBody\n", encoding="utf-8")
+    (skill_dir / "notes.md").write_text("alpha notes", encoding="utf-8")
+
+    source = FilesystemSkillSource((skills_root,))
+    catalog = SkillCatalog(sources=(source,))
+    binding = SkillsBinding(catalog)
+    context = AgentContext()
+    calls: list[str] = []
+    orig_read_rooted = source._read_rooted_file
+
+    def _spy_read_rooted(real_path: str, size_bytes: int) -> bytes:
+        calls.append(real_path)
+        return orig_read_rooted(real_path, size_bytes)
+
+    monkeypatch.setattr(source, "_read_rooted_file", _spy_read_rooted)
+    first = await binding.read_resource({"uri": "skill://alpha/notes.md"}, context)
+    assert first["contents"][0]["text"] == "alpha notes"
+    assert len(calls) == 1
+
+    assert catalog.refresh() is False
+    second = await binding.read_resource({"uri": "skill://alpha/notes.md"}, context)
+    assert second["contents"][0]["text"] == "alpha notes"
+    assert len(calls) == 2
+
+    moved_root = tmp_path / "moved_skills"
+    skills_root.rename(moved_root)
+    skills_root.symlink_to(moved_root, target_is_directory=True)
+
+    with pytest.raises(JSONRPCException, match="Skill resource is unavailable") as exc_info:
+        await binding.read_resource({"uri": "skill://alpha/notes.md"}, context)
+    assert exc_info.value.error.code == INVALID_PARAMS
+    assert isinstance(exc_info.value.__cause__, SkillAccessError)

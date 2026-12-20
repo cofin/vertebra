@@ -227,6 +227,40 @@ class Resp3FakeServer:
             self._expiries[seq_key] = deadline
         return seq
 
+    def _incr_existing_script(self, keys: list[bytes], args: list[bytes]) -> object:
+        """Run the atomic cache increment-if-existing script against a single key."""
+        if not keys or not args:
+            return _ErrorReply("ERR wrong number of arguments for script")
+        key = keys[0]
+        is_wrong_type = key in self._lists or key in self._hashes
+        raw = self._values.get(key)
+        if not is_wrong_type and raw is None:
+            return None
+        delta = _parse_redis_int(args[0])
+        if delta is None:
+            return _ErrorReply("ERR value is not an integer or out of range")
+        if is_wrong_type:
+            return _ErrorReply("WRONGTYPE Operation against a key holding the wrong kind of value")
+        assert raw is not None
+        current = _parse_redis_int(raw)
+        if current is None:
+            return _ErrorReply("ERR value is not an integer or out of range")
+        updated = current + delta
+        if updated < -(1 << 63) or updated > (1 << 63) - 1:
+            return _ErrorReply("ERR increment or decrement would overflow")
+        self._values[key] = str(updated).encode("ascii")
+        exp = self._expiries.get(key)
+        pttl = -1 if exp is None else max(1, int((exp - self.clock()) * 1000))
+        return [updated, pttl]
+
+    def _run_script(self, script: str, keys: list[bytes], args: list[bytes]) -> object:
+        """Dispatch a supported cache Lua script or fall back to the generic stub."""
+        if "RPUSH" in script or "LRANGE" in script:
+            return self._capped_script(script, keys, args)
+        if "INCRBY" in script and "EXISTS" in script and "PTTL" in script:
+            return self._incr_existing_script(keys, args)
+        return _script_result(script, keys, args, self._values)
+
     def _extract_hash_fields(self, args: list[bytes], start_idx: int) -> list[bytes]:
         """Extract hash field names, skipping conditions and FIELDS count if present."""
         for idx in range(start_idx, len(args)):
@@ -432,9 +466,7 @@ class Resp3FakeServer:
                 script_args = args[3 + numkeys :]
                 for key in keys:
                     self._purge_expired(key)
-                if "RPUSH" in script or "LRANGE" in script:
-                    return _encode(self._capped_script(script, keys, script_args))
-                return _encode(_script_result(script, keys, script_args, self._values))
+                return _encode(self._run_script(script, keys, script_args))
             case "EVAL":
                 script = args[1].decode("utf-8")
                 sha = hashlib.sha1(args[1]).hexdigest()
@@ -444,9 +476,7 @@ class Resp3FakeServer:
                 script_args = args[3 + numkeys :]
                 for key in keys:
                     self._purge_expired(key)
-                if "RPUSH" in script or "LRANGE" in script:
-                    return _encode(self._capped_script(script, keys, script_args))
-                return _encode(_script_result(script, keys, script_args, self._values))
+                return _encode(self._run_script(script, keys, script_args))
             case "SCRIPT":
                 subcmd = args[1].decode("ascii", errors="replace").upper() if len(args) > 1 else ""
                 if subcmd == "LOAD":
@@ -599,6 +629,23 @@ def _encode(value: object) -> bytes:
 def _encode_push(items: Sequence[bytes | int | None]) -> bytes:
     """Encode a RESP3 push frame (>N) over bulk strings, integers, and nulls."""
     return f">{len(items)}\r\n".encode("ascii") + b"".join(_encode(item) for item in items)
+
+
+def _parse_redis_int(raw: bytes) -> int | None:
+    """Parse a strict signed 64-bit ASCII integer matching Redis INCRBY rules."""
+    if not raw:
+        return None
+    digits = raw[1:] if raw.startswith(b"-") else raw
+    if not digits or len(digits) > 19 or not digits.isascii() or not digits.isdigit():
+        return None
+    if len(digits) > 1 and digits.startswith(b"0"):
+        return None
+    if raw == b"-0":
+        return None
+    value = int(raw)
+    if value < -(1 << 63) or value > (1 << 63) - 1:
+        return None
+    return value
 
 
 def _script_result(

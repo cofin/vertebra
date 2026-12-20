@@ -2,12 +2,13 @@
 
 import asyncio
 import contextlib
+import os
 import re
 import threading
 import time
 from collections import deque
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final, Literal, Self, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Self
 from weakref import WeakKeyDictionary, WeakSet
 
 import msgspec
@@ -73,8 +74,10 @@ __all__ = (
     "SyncConnectionLease",
 )
 
-_TRANSPORT_REGISTRY_LOCK = threading.Lock()
-_ACTIVE_TRANSPORTS: WeakSet["_BaseBrokerTransport"] = WeakSet()
+type _SegmentKey = tuple[str, int] | tuple[str, str] | tuple[str, int, int]
+
+_TRANSPORT_REGISTRY_LOCK = threading.RLock()
+_ACTIVE_TRANSPORTS: dict[_SegmentKey, WeakSet["_BaseBrokerTransport"]] = {}
 
 
 class _PoolRoute(msgspec.Struct, frozen=True, kw_only=True):
@@ -151,9 +154,11 @@ class _BaseBrokerTransport:
         self._stmt_cache = (
             colocated_cache if colocated_cache is not None else StatementCache(raw_cfg.statement_cache_capacity)
         )
-        self._l1_stmt_cache: dict[tuple[int, str], StatementPlan] = {}
-        self._l1_stmt_capacity: int = max(256, raw_cfg.statement_cache_capacity)
+        self._l1_stmt_cache: dict[tuple[int, str], tuple[int, StatementPlan]] = {}
+        self._l1_stmt_capacity: int = raw_cfg.statement_cache_capacity
         self._l1_stmt_hits: int = 0
+        self._l1_lock = threading.Lock()
+        self._segment_key: _SegmentKey = self._compute_segment_key(raw_cfg, colocated=colocated_cache is not None)
         self._active_leases: dict[str, _BaseConnectionLease] = {}
         self._pinned_sessions: dict[str, _BaseConnectionLease] = {}
         self._tx_routes: dict[str, tuple[int, int]] = {}
@@ -170,7 +175,13 @@ class _BaseBrokerTransport:
         self._closed = False
         self._lock = threading.Lock()
         with _TRANSPORT_REGISTRY_LOCK:
-            _ACTIVE_TRANSPORTS.add(self)
+            for key in [k for k, existing in _ACTIVE_TRANSPORTS.items() if not existing and k != self._segment_key]:
+                del _ACTIVE_TRANSPORTS[key]
+            bucket = _ACTIVE_TRANSPORTS.get(self._segment_key)
+            if bucket is None:
+                bucket = WeakSet()
+                _ACTIVE_TRANSPORTS[self._segment_key] = bucket
+            bucket.add(self)
 
     @property
     def config(self) -> BrokerConfig:
@@ -210,9 +221,6 @@ class _BaseBrokerTransport:
     @property
     def active_lease_count(self) -> int:
         """Return live active lease count without constructing a ``BrokerMetrics`` snapshot."""
-        fast_count = cast("Callable[[], int] | None", getattr(self._native, "active_leases_count", None))
-        if callable(fast_count):
-            return int(fast_count())
         return int(self._native.stats().active_leases)
 
     @classmethod
@@ -338,7 +346,8 @@ class _BaseBrokerTransport:
             raw_bytes = raw_sql.encode("utf-8") if raw_sql is not None else None
             self._stmt_cache.invalidate(dialect_tag, raw_bytes)
         with _TRANSPORT_REGISTRY_LOCK:
-            transports = list(_ACTIVE_TRANSPORTS)
+            bucket = _ACTIVE_TRANSPORTS.get(self._segment_key)
+            transports = list(bucket) if bucket is not None else ()
         for transport in transports:
             transport._invalidate_l1(dialect_tag, raw_sql)
 
@@ -354,22 +363,28 @@ class _BaseBrokerTransport:
             raise ValueError(f"unsupported broker statement dialect: {dialect!r}")
 
         l1_key = (dialect_tag, raw_sql)
-        with self._lock:
-            l1_plan = self._l1_stmt_cache.get(l1_key)
-            if l1_plan is not None:
-                self._l1_stmt_hits += 1
-                if l1_plan.dialect == dialect:
-                    return l1_plan
-                return StatementPlan(
-                    sql_hash=l1_plan.sql_hash,
-                    dialect=dialect,
-                    compiled_sql=l1_plan.compiled_sql,
-                    param_names=l1_plan.param_names,
-                )
+        if self._l1_stmt_capacity > 0:
+            with self._l1_lock:
+                entry = self._l1_stmt_cache.get(l1_key)
+                if entry is not None:
+                    entry_epoch, l1_plan = entry
+                    if self._stmt_cache.invalidation_epoch == entry_epoch:
+                        self._l1_stmt_hits += 1
+                        if l1_plan.dialect == dialect:
+                            return l1_plan
+                        return StatementPlan(
+                            sql_hash=l1_plan.sql_hash,
+                            dialect=dialect,
+                            compiled_sql=l1_plan.compiled_sql,
+                            param_names=l1_plan.param_names,
+                        )
+                    del self._l1_stmt_cache[l1_key]
 
         raw_bytes = raw_sql.encode("utf-8")
+        epoch_before = self._stmt_cache.invalidation_epoch
         cached = self._stmt_cache.lookup(dialect_tag, raw_bytes)
         if cached is not None:
+            epoch_after = self._stmt_cache.invalidation_epoch
             param_names = tuple(decode_msgpack(cached.param_plan)) if cached.param_plan else ()
             plan = StatementPlan(
                 sql_hash=cached.sql_hash,
@@ -377,12 +392,14 @@ class _BaseBrokerTransport:
                 compiled_sql=cached.compiled_sql.decode("utf-8"),
                 param_names=param_names,
             )
-            self._store_l1(l1_key, plan)
+            if epoch_before == epoch_after:
+                self._store_l1(l1_key, plan, epoch_after)
             return plan
 
         compiled_sql, param_names = compiler(raw_sql)
         compiled_bytes = compiled_sql.encode("utf-8")
         param_bytes = encode_msgpack_bytes(list(param_names)) if param_names else b""
+        insert_epoch_before = self._stmt_cache.invalidation_epoch
         self._stmt_cache.insert(
             dialect_tag=dialect_tag,
             raw_sql=raw_bytes,
@@ -390,21 +407,24 @@ class _BaseBrokerTransport:
             compiled_sql=compiled_bytes,
             param_plan=param_bytes,
         )
+        insert_epoch_after = self._stmt_cache.invalidation_epoch
         plan = StatementPlan(
             sql_hash=stable_hash64(bytes((dialect_tag,)) + raw_bytes),
             dialect=dialect,
             compiled_sql=compiled_sql,
             param_names=param_names,
         )
-        self._store_l1(l1_key, plan)
+        if insert_epoch_before == insert_epoch_after:
+            self._store_l1(l1_key, plan, insert_epoch_after)
         return plan
 
     def metrics(self) -> BrokerMetrics:
-        """Return live metrics snapshot across processes."""
+        """Return live metrics snapshot across processes, keeping transport-local L1 hits separate."""
         stats = self._native.stats()
         stmt_stats = self._stmt_cache.stats()
-        with self._lock:
+        with self._l1_lock:
             l1_hits = self._l1_stmt_hits
+        with self._lock:
             partition_items = [
                 (pool_name, pool_id, dict(self._pool_counters.get(pool_name, self._empty_pool_counters())))
                 for pool_name, pool_id in self._partitions.items()
@@ -439,20 +459,40 @@ class _BaseBrokerTransport:
             total_reclaimed=stats.total_reclaimed,
             total_quarantined=stats.total_quarantined,
             total_disposed=stats.total_disposed,
-            statement_cache_hits=stmt_stats.hits + l1_hits,
+            statement_cache_hits=stmt_stats.hits,
+            statement_cache_l1_hits=l1_hits,
             statement_cache_misses=stmt_stats.misses,
             statement_cache_evictions=stmt_stats.evictions,
             pools=pools,
         )
 
-    def _store_l1(self, key: tuple[int, str], plan: StatementPlan) -> None:
-        with self._lock:
+    def _compute_segment_key(self, raw_cfg: BrokerConfig, *, colocated: bool) -> _SegmentKey:
+        if not colocated:
+            return ("local", id(self._stmt_cache))
+        shm_fd = self._native.shm_fd
+        if shm_fd is not None:
+            with contextlib.suppress(OSError):
+                st = os.fstat(shm_fd)
+                if st.st_ino != 0:
+                    return ("fd", st.st_dev, st.st_ino)
+        if raw_cfg.shm_name:
+            return ("name", raw_cfg.shm_name)
+        if raw_cfg.socket_path:
+            return ("socket", raw_cfg.socket_path)
+        return ("native", id(self._native))
+
+    def _store_l1(self, key: tuple[int, str], plan: StatementPlan, epoch: int) -> None:
+        if self._l1_stmt_capacity <= 0:
+            return
+        with self._l1_lock:
+            if self._closed or self._stmt_cache.invalidation_epoch != epoch:
+                return
             if key not in self._l1_stmt_cache and len(self._l1_stmt_cache) >= self._l1_stmt_capacity:
                 del self._l1_stmt_cache[next(iter(self._l1_stmt_cache))]
-            self._l1_stmt_cache[key] = plan
+            self._l1_stmt_cache[key] = (epoch, plan)
 
     def _invalidate_l1(self, dialect_tag: int | None, raw_sql: str | None) -> None:
-        with self._lock:
+        with self._l1_lock:
             if dialect_tag is None:
                 self._l1_stmt_cache.clear()
             elif raw_sql is not None:
@@ -694,8 +734,9 @@ class _BaseBrokerTransport:
                 self._tx_routes.pop(lease_id, None)
                 slot_idx, gen = self._parse_lease_id(lease_id)
 
-            released = self._native.release(slot_idx, gen)
-            if released:
+        released = self._native.release(slot_idx, gen)
+        if released:
+            with self._lock:
                 pool_name = self._lease_partitions.pop((slot_idx, gen), None)
                 partition_id = self._lease_partition_ids.pop((slot_idx, gen), None)
                 if pool_name and pool_name in self._pool_counters:
@@ -706,8 +747,6 @@ class _BaseBrokerTransport:
                 freed_partition = (
                     self._partitions[pool_name] if pool_name and pool_name in self._partitions else partition_id
                 )
-
-        if released:
             self._on_slot_freed(freed_partition)
         return released
 
@@ -818,8 +857,10 @@ class _BaseBrokerTransport:
         lease_cls: type[TLease],
         label: str,
     ) -> TLease:
-        if not isinstance(session_or_lease, str):
+        if isinstance(session_or_lease, lease_cls):
             return session_or_lease
+        if not isinstance(session_or_lease, str):
+            raise TypeError(f"expected {lease_cls.__name__} or str, got {type(session_or_lease).__name__}")
         with self._lock:
             pinned = self._pinned_sessions.get(session_or_lease)
         if isinstance(pinned, lease_cls):
@@ -959,8 +1000,15 @@ class _BaseBrokerTransport:
             self._active_leases.clear()
             self._pinned_sessions.clear()
             self._tx_routes.clear()
+        with self._l1_lock:
             self._l1_stmt_cache.clear()
-            return True
+        with _TRANSPORT_REGISTRY_LOCK:
+            bucket = _ACTIVE_TRANSPORTS.get(self._segment_key)
+            if bucket is not None:
+                bucket.discard(self)
+                if not bucket:
+                    _ACTIVE_TRANSPORTS.pop(self._segment_key, None)
+        return True
 
     def _close_common(self) -> None:
         if not self._mark_closed_locked():

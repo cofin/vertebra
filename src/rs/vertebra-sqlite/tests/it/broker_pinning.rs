@@ -537,9 +537,16 @@ fn sqlite_same_gen_begin_vs_rollback_race_never_leaves_zombie_pin() {
 
 #[test]
 fn sqlite_per_lease_cancel_isolates_pinned_slot_and_fences_stale_generation() {
-    let (s, _) = SqliteSession::open_wal(4);
-    s.ok(Op::Begin, 0, 2);
-    s.ok(Op::Begin, 1, 1);
+    let (s, dsn) = SqliteSession::open_wal(4);
+    s.exec(0, 0, "CREATE TABLE cancel_probe (v INTEGER)");
+    assert_eq!(
+        decode_response_status(&s.raw_req(Op::Begin, s.req(), 0, 2, Some("BEGIN DEFERRED"), None)),
+        (0, None)
+    );
+    assert_eq!(
+        decode_response_status(&s.raw_req(Op::Begin, s.req(), 1, 1, Some("BEGIN DEFERRED"), None)),
+        (0, None)
+    );
 
     let stale = decode_response(&s.raw_req(Op::Cancel, s.req(), 0, 1, None, None));
     assert_eq!(
@@ -554,32 +561,95 @@ fn sqlite_per_lease_cancel_isolates_pinned_slot_and_fences_stale_generation() {
             .contains("stale lease generation")
     );
 
+    let probe = rusqlite::Connection::open(&dsn).expect("open probe conn");
+    probe
+        .busy_timeout(Duration::ZERO)
+        .expect("zero busy timeout");
+
     let done = AtomicBool::new(false);
+    let slow_req = s.req();
+    let wrong_req = s.req();
     let q_res = std::thread::scope(|scope| {
         let (s_ref, done_q) = (&s, &done);
         let h = scope.spawn(move || {
-            let slow = Some("WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 100000000) SELECT SUM(x), 'done' FROM cnt");
-            let res = s_ref.st(Op::Execute, 0, 2, slow);
+            let slow = Some(
+                "INSERT INTO cancel_probe SELECT SUM(x) FROM (WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 100000000) SELECT x FROM cnt)",
+            );
+            let res = decode_response_status(&s_ref.raw_req(Op::Execute, slow_req, 0, 2, slow, None));
             done_q.store(true, Ordering::Release);
             res
         });
+        // Wait until slow_req acquires the WAL write lock so it is registered and executing.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut entered = false;
+        while std::time::Instant::now() < deadline && !done.load(Ordering::Acquire) {
+            match probe.execute_batch("BEGIN IMMEDIATE") {
+                Ok(()) => {
+                    probe.execute_batch("ROLLBACK").expect("rollback probe");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(rusqlite::Error::SqliteFailure(err, _))
+                    if err.code == rusqlite::ErrorCode::DatabaseBusy =>
+                {
+                    entered = true;
+                    break;
+                }
+                Err(err) => panic!("unexpected probe error: {err}"),
+            }
+        }
+        assert!(entered, "slow_req did not enter SQLite execution in time");
+
+        // Mismatched request_id and unleased generation=0 must not interrupt slow_req.
+        s.ok_req(Op::Cancel, wrong_req, 0, 2);
+        s.ok_req(Op::Cancel, slow_req, 0, 0);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !done.load(Ordering::Acquire),
+            "mismatched request_id or generation=0 must not interrupt dedicated pinned query"
+        );
         for _ in 0..100 {
             if done.load(Ordering::Acquire) {
                 break;
             }
+            s.ok_req(Op::Cancel, slow_req, 0, 2);
             std::thread::sleep(Duration::from_millis(5));
-            s.ok(Op::Cancel, 0, 2);
         }
+        assert!(
+            done.load(Ordering::Acquire),
+            "timed out waiting for matching Cancel to interrupt slow_req"
+        );
         h.join().unwrap()
     });
+    drop(probe);
     assert_ne!(
         q_res.0, 0,
         "per-lease Cancel must interrupt dedicated pinned connection"
+    );
+    assert!(
+        q_res
+            .1
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("interrupt"),
+        "expected interrupt error, got: {:?}",
+        q_res.1
     );
     assert_eq!(
         s.rows(1, 1, "SELECT 42, 'sibling_ok'"),
         vec![(42, "sibling_ok".into())]
     );
     s.ok(Op::Commit, 1, 1);
+    // SQLite auto-rolls back the enclosing transaction when sqlite3_interrupt stops an INSERT;
+    // issuing Rollback releases the pinned slot on (0, 2).
+    let rb = decode_response_status(&s.raw_req(Op::Rollback, s.req(), 0, 2, None, None));
+    assert!(
+        rb == (0, None) || rb.1.as_deref() == Some("cannot rollback - no transaction is active"),
+        "unexpected rollback status after interrupted INSERT: {rb:?}"
+    );
     s.ok(Op::Rollback, 0, 2);
+    assert_eq!(
+        s.rows(0, 0, "SELECT COUNT(*), 'empty' FROM cancel_probe"),
+        vec![(0, "empty".into())]
+    );
 }

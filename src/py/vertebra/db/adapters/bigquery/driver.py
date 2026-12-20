@@ -15,9 +15,6 @@ from vertebra._vertebra import (
     LeaseBroker,
     NotFoundError,
 )
-from vertebra._vertebra import (
-    StatementCache as _RustStatementCache,
-)
 from vertebra.db.adapters.bigquery.config import (
     BIGQUERY_DIALECT_TAG,
     BigQueryConfig,
@@ -56,39 +53,6 @@ __all__ = (
 )
 
 
-@lru_cache(maxsize=128)
-def _callable_supports_create_session(target: Any) -> bool:
-    """Return whether ``target`` accepts ``create_session`` or ``**kwargs``."""
-    try:
-        sig = inspect.signature(target)
-    except (TypeError, ValueError):
-        return True
-    return "create_session" in sig.parameters or any(
-        param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
-    )
-
-
-def _client_supports_create_session(client: Any) -> bool:
-    """Return whether ``client.cursor`` accepts ``create_session`` using a class-keyed cache."""
-    cursor_fn = getattr(client, "cursor", None)
-    if not callable(cursor_fn):
-        return True
-    key = getattr(cursor_fn, "__func__", None)
-    if key is None:
-        cls_attr = getattr(type(client), "cursor", None)
-        key = cls_attr if cls_attr is not None else cursor_fn
-    try:
-        return _callable_supports_create_session(key)
-    except TypeError:
-        try:
-            sig = inspect.signature(cursor_fn)
-        except (TypeError, ValueError):
-            return True
-        return "create_session" in sig.parameters or any(
-            param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
-        )
-
-
 class _BigQueryDriverBase[ClientT](CommonDriverMixin[BigQueryConfig]):
     """Shared configuration, state accessors, and query preparation helpers for BigQuery drivers."""
 
@@ -102,14 +66,12 @@ class _BigQueryDriverBase[ClientT](CommonDriverMixin[BigQueryConfig]):
     _last_query_metadata: dict[str, Any]
     _propagator: SqlTracePropagator
     _session_id: str | None
-    _statement_cache: _RustStatementCache | None
 
     def __init__(
         self,
         config: BigQueryConfig | str | None = None,
         *,
         broker: LeaseBroker | None = None,
-        statement_cache: _RustStatementCache | None = None,
         propagator: SqlTracePropagator | None = None,
         client: ClientT | None = None,
         **overrides: Any,
@@ -128,13 +90,6 @@ class _BigQueryDriverBase[ClientT](CommonDriverMixin[BigQueryConfig]):
 
         resolved_broker = broker or resolved.broker or LeaseBroker(max(1, resolved.pool_size * 4))
         super().__init__(resolved, broker=resolved_broker)
-        object.__setattr__(
-            self,
-            "_statement_cache",
-            statement_cache
-            if statement_cache is not None
-            else (_RustStatementCache(max(16, resolved.statement_cache_capacity)) if resolved.use_shm_cache else None),
-        )
         object.__setattr__(self, "_propagator", propagator or SqlTracePropagator())
         object.__setattr__(self, "_client", client)
         object.__setattr__(self, "_session_id", None)
@@ -414,7 +369,6 @@ class SyncBigQueryDriver(_BigQueryDriverBase[SyncBigQueryClientProtocol], SyncDa
         "_last_query_metadata",
         "_propagator",
         "_session_id",
-        "_statement_cache",
     )
 
     def connect(self) -> Self:
@@ -1107,7 +1061,6 @@ class AsyncBigQueryDriver(_BigQueryDriverBase[AsyncBigQueryClientProtocol], Asyn
         "_last_query_metadata",
         "_propagator",
         "_session_id",
-        "_statement_cache",
     )
 
     async def connect(self) -> Self:
@@ -1660,3 +1613,36 @@ class AsyncBigQueryDriver(_BigQueryDriverBase[AsyncBigQueryClientProtocol], Asyn
             return 0
         sql, rows = prepared
         return await self.execute_many(sql, rows)
+
+
+@lru_cache(maxsize=128)
+def _callable_supports_create_session(target: Any) -> bool:
+    """Return whether ``target`` accepts ``create_session`` or ``**kwargs``."""
+    try:
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        return True
+    return "create_session" in sig.parameters or any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+    )
+
+
+def _client_supports_create_session(client: Any) -> bool:
+    """Return whether ``client.cursor`` accepts ``create_session`` using a class-keyed cache."""
+    cursor_fn = getattr(client, "cursor", None)
+    if not callable(cursor_fn):
+        return True
+    key = getattr(cursor_fn, "__func__", None)
+    if key is None:
+        cls_attr = getattr(type(client), "cursor", None)
+        key = cls_attr if cls_attr is not None else cursor_fn
+    try:
+        return _callable_supports_create_session(key)
+    except TypeError:
+        try:
+            sig = inspect.signature(cursor_fn)
+        except (TypeError, ValueError):
+            return True
+        return "create_session" in sig.parameters or any(
+            param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+        )

@@ -14,6 +14,9 @@ generated:
   at: "2026-12-01T22:25:00Z"
 verified:
   - by: agent:executor
+    at: "2026-12-20T20:55:00Z"
+    commit: "712f80c60"
+  - by: agent:executor
     at: "2026-12-19T18:35:00Z"
     commit: 48cc1425
   - by: agent:bb-executor
@@ -141,6 +144,7 @@ sources:
 
 - **Static fallback scope**: the [`StaticFilesPlugin` and `SPAPlugin`](../../../../../src/py/vertebra/framework/frontend/static.py)[^src-framework-static-py] Python fallback, which in-process test clients and apps without Rust offload use, streams single-range `bytes=` requests (`206 Partial Content`, `416 Range Not Satisfiable`) through worker middleware and ignores multi-range or non-`bytes` headers per RFC 9110 §14.1.2 (answering with `200`). Python sends HTML as `text/html; charset=utf-8` and Rust as `text/html`, because cross-origin isolation compares the MIME string exactly. Extensions outside the [static extension table](routing-and-app.md#static-extension-table) are `application/octet-stream` in both runtimes, including `.csv` and `.zip`.
 - **Root-mount route shadowing**: protected names (build metadata files, `.vertebra/`, and Windows device names such as `lpt1` or `aux`, with any extension) return `404` before routing in both runtimes. Under a static or SPA plugin mounted at `/`, a native route with such a segment, such as `/api/printers/lpt1`, never runs. List route prefixes such as `/api` in `exclude_prefixes`.
+- **Sync DI resolution, MFA eviction, and queue event shutdown**: In `src/py/vertebra/framework/di/_context.py`, single-request `_resolve_plan_sync` does not hold `owner._lock` across `_instantiate_sync` because the lock is non-reentrant and avoids per-request lock allocation. It rejects `_InFlightFuture` with `DIScopeError` and publishes resolved values through `setdefault`. In `src/py/vertebra/framework/auth/mfa.py`, the store keeps earliest-expiring live-entry eviction at `max_size`. In `src/py/vertebra/framework/queues/events.py`, `QueueEventLog.close()` stays synchronous, so async callers call `aclose()` (wired into `QueueService.close()`).
 
 Current plugin capabilities live in [Framework Subdomains](subdomains.md).
 

@@ -146,14 +146,29 @@ class MemoryACPSessionIndex:
 class KVACPSessionIndex:
     """Key-value store backed ``ACPSessionIndex`` compatible with Litestar/Vertebra KV stores."""
 
-    def __init__(self, store: Any, *, prefix: str = "vertebra:acp:meta:", ttl_seconds: int = 86_400) -> None:
+    def __init__(
+        self,
+        store: Any,
+        *,
+        prefix: str = "vertebra:acp:meta:",
+        ttl_seconds: int = 86_400,
+        max_sessions: int = 4096,
+    ) -> None:
         self._store = store
         self._prefix = prefix
         self._ttl_seconds = require_positive_int(ttl_seconds, "ttl_seconds")
+        self._max_sessions = require_positive_int(max_sessions, "max_sessions")
         self._lock = asyncio.Lock()
 
     async def put(self, metadata: ACPSessionMetadata) -> None:
-        """Persist session metadata and append to the owner index in O(1)."""
+        """Persist session metadata and update the bounded owner index.
+
+        Rewrites the owner's ID list without scanning individual entry keys
+        while the list stays within ``max_sessions``. When a new insert pushes
+        the list past ``max_sessions``, oldest entries are probed up to a
+        bounded budget until enough missing entries are removed, and any
+        remaining overflow drops the oldest IDs.
+        """
         async with self._lock:
             await self._store.set(
                 self._entry_key(metadata.owner, metadata.session_id),
@@ -161,8 +176,13 @@ class KVACPSessionIndex:
                 expires_in=self._ttl_seconds,
             )
             ids = await self._load_owner_ids(metadata.owner)
-            if metadata.session_id not in ids:
-                ids.append(metadata.session_id)
+            if metadata.session_id in ids:
+                ids = [sid for sid in ids if sid != metadata.session_id]
+            ids.append(metadata.session_id)
+            if len(ids) > self._max_sessions:
+                ids = await self._prune_owner_ids(metadata.owner, ids, keep_id=metadata.session_id)
+                if len(ids) > self._max_sessions:
+                    ids = ids[-self._max_sessions :]
             await self._store.set(
                 self._owner_key(metadata.owner),
                 encode_json_bytes(ids),
@@ -247,9 +267,37 @@ class KVACPSessionIndex:
             return [str(item) for item in decoded]
         return []
 
+    async def _prune_owner_ids(self, owner: str, ids: list[str], *, keep_id: str) -> list[str]:
+        unique_ids = list(dict.fromkeys(ids))
+        overflow = len(unique_ids) - self._max_sessions
+        if overflow <= 0:
+            return unique_ids
+        probe_budget = min(len(unique_ids), max(_MIN_PRUNE_PROBES, overflow * _PRUNE_PROBES_PER_OVERFLOW))
+        live_ids: list[str] = []
+        dropped = 0
+        probed = 0
+        for idx, sid in enumerate(unique_ids):
+            if dropped >= overflow or probed >= probe_budget:
+                live_ids.extend(unique_ids[idx:])
+                break
+            if sid == keep_id:
+                live_ids.append(sid)
+                continue
+            probed += 1
+            if await self._store.get(self._entry_key(owner, sid)) is not None:
+                live_ids.append(sid)
+            else:
+                dropped += 1
+        return live_ids
+
 
 class SQLSpecACPSessionIndex:
-    """SQLSpec-backed ``ACPSessionIndex`` storing metadata rows in a validated table."""
+    """SQLSpec-backed ``ACPSessionIndex`` storing metadata rows in a validated table.
+
+    Uses ``TEXT`` primary keys, ``CREATE INDEX IF NOT EXISTS ... DESC``, and
+    ``INSERT ... ON CONFLICT ... DO UPDATE SET ... = EXCLUDED....``. Supported
+    dialects are SQLite, PostgreSQL, DuckDB, CockroachDB, and Spanner PostgreSQL.
+    """
 
     def __init__(self, driver: "AsyncDriverAdapterBase", *, table_name: str = "vertebra_acp_sessions") -> None:
         self._driver = driver
@@ -295,14 +343,6 @@ class SQLSpecACPSessionIndex:
         if self._initialized:
             return
         await self._ensure_table_locked()
-
-    async def _ensure_table_locked(self) -> None:
-        async with self._init_lock:
-            if self._initialized:
-                return
-            await self._driver.execute(self._create_table_sql)
-            await self._driver.execute(self._create_index_sql)
-            self._initialized = True
 
     async def put(self, metadata: ACPSessionMetadata) -> None:
         """Atomically insert or update a session metadata row."""
@@ -366,10 +406,22 @@ class SQLSpecACPSessionIndex:
         next_cursor = _encode_offset_cursor(offset + page_limit) if has_more else None
         return ACPSessionPage(sessions=tuple(selected), next_cursor=next_cursor)
 
+    async def _ensure_table_locked(self) -> None:
+        async with self._init_lock:
+            if self._initialized:
+                return
+            await self._driver.execute(self._create_table_sql)
+            await self._driver.execute(self._create_index_sql)
+            self._initialized = True
+
 
 def now_iso() -> str:
     """Return the current UTC timestamp in ISO-8601 format."""
     return datetime.now(tz=UTC).isoformat()
+
+
+_MIN_PRUNE_PROBES = 64
+_PRUNE_PROBES_PER_OVERFLOW = 8
 
 
 def _encode_offset_cursor(offset: int) -> str:

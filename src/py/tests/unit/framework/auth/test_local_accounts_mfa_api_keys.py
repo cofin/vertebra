@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from tests.async_helpers import wait_all_tasks_blocked
 from vertebra._vertebra import Request
 from vertebra.framework.auth.accounts import (
     InvalidInvitation,
@@ -1526,3 +1527,89 @@ async def test_buffered_api_key_usage_flush_concurrency_failure_and_observe_race
     assert await usage.flush(force=True) == 1
     assert recorded == [("k-newer", t0), ("k-newer", t1)]
     assert usage.pending_count == 0
+
+
+def test_buffered_api_key_usage_serializes_cross_loop_flush() -> None:
+    """BufferedAPIKeyUsage serializes concurrent flush() calls running on separate event loops."""
+    t0 = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    recorded: list[tuple[str, datetime]] = []
+    entered = threading.Event()
+    release = threading.Event()
+    second_started = threading.Event()
+
+    class _CrossLoopSink:
+        async def record(self, *, key_id: str, used_at: datetime) -> None:
+            entered.set()
+            await asyncio.to_thread(release.wait, 5.0)
+            recorded.append((key_id, used_at))
+
+    usage = BufferedAPIKeyUsage(_CrossLoopSink(), interval=timedelta(minutes=1), capacity=16)
+    usage.observe("k-cross", t0)
+    results: dict[str, int] = {}
+
+    def _run_first() -> None:
+        results["first"] = asyncio.run(usage.flush(force=True))
+
+    def _run_second() -> None:
+        async def _wait_and_flush() -> int:
+            task = asyncio.create_task(usage.flush(force=True))
+            await wait_all_tasks_blocked()
+            second_started.set()
+            return await task
+
+        results["second"] = asyncio.run(_wait_and_flush())
+
+    th1 = threading.Thread(target=_run_first)
+    th2 = threading.Thread(target=_run_second)
+    th2_started = False
+    th1.start()
+    try:
+        assert entered.wait(timeout=5.0)
+        th2.start()
+        th2_started = True
+        assert second_started.wait(timeout=5.0)
+    finally:
+        release.set()
+        th1.join(timeout=5.0)
+        if th2_started:
+            th2.join(timeout=5.0)
+    assert not th1.is_alive()
+    assert not th2.is_alive()
+    assert results == {"first": 1, "second": 0}
+    assert recorded == [("k-cross", t0)]
+    assert usage.pending_count == 0
+
+
+async def test_memory_mfa_login_challenge_store_compacts_expiry_heap_under_churn() -> None:
+    """MemoryMFALoginChallengeStore bounds its expiry heap as live challenges are repeatedly consumed."""
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    store = MemoryMFALoginChallengeStore(max_challenges=1000)
+    anchor_digest = hashlib.sha256(b"anchor").digest()
+    await store.put(
+        MFALoginChallenge(
+            challenge_digest=anchor_digest,
+            account_id="acct-1",
+            security_epoch=0,
+            client_key=None,
+            issued_at=now,
+            expires_at=now + timedelta(minutes=10),
+        )
+    )
+    for idx in range(300):
+        digest = hashlib.sha256(f"c-{idx}".encode()).digest()
+        await store.put(
+            MFALoginChallenge(
+                challenge_digest=digest,
+                account_id="acct-1",
+                security_epoch=0,
+                client_key=None,
+                issued_at=now,
+                expires_at=now + timedelta(minutes=1, seconds=idx),
+            )
+        )
+        consumed = await store.consume(digest, account_id="acct-1", security_epoch=0, now=now)
+        assert consumed is not None
+        assert len(store._expiry_heap) <= 2 * len(store._challenges) + 64
+
+    assert await store.consume(anchor_digest, account_id="acct-1", security_epoch=0, now=now) is not None
+    assert store._expiry_heap == []

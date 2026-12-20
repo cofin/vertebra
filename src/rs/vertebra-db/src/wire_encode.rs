@@ -50,29 +50,6 @@ impl WireResult {
     }
 }
 
-/// Encode a query result either as a row array (`JsonBytes` / `MsgPackBytes`) or a single raw JSON
-/// value extracted via `extract_json_value`.
-pub fn encode_rows_or_json<E, F>(
-    encoder: &E,
-    query: WireQuery,
-    row_count: u64,
-    extract_json_value: F,
-) -> WireResult
-where
-    E: RowWireEncoder,
-    F: FnOnce(&E) -> Result<Option<Vec<u8>>, String>,
-{
-    let (format, payload) = match query {
-        WireQuery::Rows(format) => (format, encode_rows(encoder, format).map(Some)),
-        WireQuery::JsonValue => (WireOutputFormat::JsonBytes, extract_json_value(encoder)),
-    };
-    WireResult {
-        payload,
-        format,
-        row_count,
-    }
-}
-
 /// A single database value, borrowed only for the duration of a write.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum WireCell<'a> {
@@ -948,35 +925,5 @@ mod tests {
 
         let obj_mp = packed(WireCell::RawJson(obj_json.as_bytes()));
         assert_eq!(&obj_mp[..3], &[0xde, 0, 20]);
-    }
-
-    #[test]
-    fn wire_query_encode_rows_or_json_dispatches_all_modes() {
-        let data = rows(&[WireCell::I64(7), WireCell::Str("ok")]);
-
-        let json_res = encode_rows_or_json(
-            &data,
-            WireQuery::Rows(WireOutputFormat::JsonBytes),
-            1,
-            |_| unreachable!(),
-        );
-        assert_eq!(json_res.format, WireOutputFormat::JsonBytes);
-        assert_eq!(json_res.row_count, 1);
-        assert_eq!(json_res.payload.unwrap().unwrap(), br#"[{"0":7,"1":"ok"}]"#);
-
-        let mp_res = encode_rows_or_json(
-            &data,
-            WireQuery::Rows(WireOutputFormat::MsgPackBytes),
-            1,
-            |_| unreachable!(),
-        );
-        assert_eq!(mp_res.format, WireOutputFormat::MsgPackBytes);
-        assert!(mp_res.payload.unwrap().is_some());
-
-        let raw_res = encode_rows_or_json(&data, WireQuery::JsonValue, 1, |_| {
-            Ok(Some(b"{\"raw\":true}".to_vec()))
-        });
-        assert_eq!(raw_res.format, WireOutputFormat::JsonBytes);
-        assert_eq!(raw_res.payload.unwrap().unwrap(), b"{\"raw\":true}");
     }
 }

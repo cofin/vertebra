@@ -24,6 +24,7 @@ import pytest
 from click.testing import CliRunner
 
 import vertebra.server.platform as platform_module
+from vertebra._vertebra import Request
 from vertebra.cli.run import run
 from vertebra.framework import Vertebra
 from vertebra.server.dispatch.batch import _MOUNT_HANDLER_MASK, _ZPAGES_HANDLER_ID
@@ -1155,10 +1156,6 @@ def test_run_worker_only_cli_wires_health_probe_options(
 
 def test_zpages_sharded_rpc_counters_and_observation_tracker_under_concurrency() -> None:
     """Sharded ZPagesRegistry.record_rpc aggregates exact counts across threads and tracker supports on_direct_submit."""
-    from concurrent.futures import ThreadPoolExecutor
-
-    from vertebra._vertebra import Request
-
     zpages = ZPagesRegistry("rpcz-stress")
     workers = 8
     per_worker = 250
@@ -1204,3 +1201,19 @@ def test_zpages_sharded_rpc_counters_and_observation_tracker_under_concurrency()
     plugin_rpcz = decode_json(plugin_raw)
     assert plugin_rpcz["GET /ping"] == {"count": 2, "errors": 1}
     assert plugin_rpcz["unmatched"] == {"count": 1, "errors": 0}
+
+
+def test_zpages_record_rpc_spreads_page_aligned_thread_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ZPagesRegistry.record_rpc distributes 8 MiB-aligned glibc-like thread IDs across multiple shards."""
+    zpages = ZPagesRegistry("rpcz-spread")
+    current_ident = [0]
+    monkeypatch.setattr(threading, "get_ident", lambda: current_ident[0])
+
+    for idx in range(32):
+        current_ident[0] = 0x7F00_0000_0000 + idx * 0x80_0000
+        zpages.record_rpc("GET /aligned", ok=True)
+
+    populated = sum(1 for _lock, stats in zpages._rpc_shards if stats)
+    assert populated >= 8
+    _, raw = zpages.handle_zpage("/rpcz")
+    assert decode_json(raw)["GET /aligned"] == {"count": 32, "errors": 0}

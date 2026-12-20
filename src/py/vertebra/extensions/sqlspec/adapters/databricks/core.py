@@ -35,10 +35,8 @@ from vertebra.db.driver import (
     QueryCancelledError,
     SerializationFailure,
 )
-from vertebra.extensions.sqlspec.driver._helpers import (
-    build_adapter_statement_config,
-    ensure_utc,
-)
+from vertebra.extensions.sqlspec.driver._helpers import ensure_utc
+from vertebra.extensions.sqlspec.statement import build_cached_statement_config
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -108,7 +106,7 @@ def build_statement_config(
     json_deserializer: Callable[[str], Any] | None = None,
 ) -> StatementConfig:
     """Build a ``databricks`` statement configuration with optional JSON codecs."""
-    return build_adapter_statement_config(
+    return build_cached_statement_config(
         "databricks",
         driver_profile,
         json_serializer=json_serializer,

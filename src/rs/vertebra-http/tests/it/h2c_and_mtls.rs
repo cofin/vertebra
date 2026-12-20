@@ -6,8 +6,8 @@ use tokio::net::{TcpListener, TcpStream};
 
 use vertebra_http::h2c::{CleartextProtocol, H2C_PREFACE, detect_cleartext_protocol};
 use vertebra_http::tls::{
-    ClientAuthMode, IpCidr, MtlsConfig, TrustedProxyConfig, extract_client_identity_from_der,
-    normalize_trusted_proxy_headers,
+    ClientAuthMode, IpCidr, MtlsConfig, TrustedProxyConfig, apply_ingress_proxy_headers,
+    extract_client_identity_from_der,
 };
 
 #[tokio::test]
@@ -123,29 +123,31 @@ fn test_trusted_proxy_header_normalization_strips_untrusted_peers() {
     );
 
     let trusted_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 24, 1, 9)), 44321);
-    let auth_from_trusted = normalize_trusted_proxy_headers(&mut headers, trusted_peer, &proxy_cfg);
+    let trusted_outcome =
+        apply_ingress_proxy_headers(&mut headers, trusted_peer, true, &proxy_cfg, None);
+    assert_eq!(trusted_outcome.effective_peer, trusted_peer);
+    assert!(trusted_outcome.effective_secure);
     assert_eq!(
-        auth_from_trusted.iap_jwt_assertion.as_deref(),
-        Some("eyJhbGciOiJFUzI1NiJ9.payload.sig")
+        headers["x-goog-iap-jwt-assertion"],
+        "eyJhbGciOiJFUzI1NiJ9.payload.sig"
     );
+    assert_eq!(headers["x-vertebra-mtls-subject"], "CN=mesh-caller");
     assert_eq!(
-        auth_from_trusted.xfcc_subject.as_deref(),
-        Some("CN=mesh-caller")
+        headers["x-client-ssl-san-uri"],
+        "spiffe://mesh/ns/default/sa/caller"
     );
-    assert_eq!(
-        auth_from_trusted.xfcc_uri.as_deref(),
-        Some("spiffe://mesh/ns/default/sa/caller")
-    );
-    assert_eq!(
-        auth_from_trusted.bearer_token.as_deref(),
-        Some("token-xyz-987")
-    );
+    assert_eq!(headers["x-vertebra-mtls-sha256"], "abc123def");
+    assert_eq!(headers["authorization"], "Bearer token-xyz-987");
 
     let untrusted_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)), 51234);
-    let auth_from_untrusted =
-        normalize_trusted_proxy_headers(&mut headers, untrusted_peer, &proxy_cfg);
-    assert!(auth_from_untrusted.iap_jwt_assertion.is_none());
-    assert!(auth_from_untrusted.xfcc_subject.is_none());
+    let untrusted_outcome =
+        apply_ingress_proxy_headers(&mut headers, untrusted_peer, false, &proxy_cfg, None);
+    assert_eq!(untrusted_outcome.effective_peer, untrusted_peer);
+    assert!(!untrusted_outcome.effective_secure);
     assert!(!headers.contains_key("x-goog-iap-jwt-assertion"));
     assert!(!headers.contains_key("x-forwarded-client-cert"));
+    assert!(!headers.contains_key("x-vertebra-mtls-subject"));
+    assert!(!headers.contains_key("x-client-ssl-san-uri"));
+    assert!(!headers.contains_key("x-vertebra-mtls-sha256"));
+    assert_eq!(headers["authorization"], "Bearer token-xyz-987");
 }
