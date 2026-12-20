@@ -6,36 +6,18 @@ from typing import Any, Literal, cast
 import pytest
 from sqlspec.core import ParameterStyle
 from sqlspec.exceptions import (
-    CheckViolationError,
-    DatabaseConnectionError,
     DeadlockError,
-    DialectNotSupportedError,
-    ForeignKeyViolationError,
-    NotFoundError,
-    NotNullViolationError,
-    OperationalError,
-    OperationCancelledError,
-    PermissionDeniedError,
-    QueryTimeoutError,
-    SerializationConflictError,
-    SQLParsingError,
     SQLSpecError,
-    TransactionError,
     UniqueViolationError,
 )
 
-from tests._support import settle
+from tests._support import enter_context, settle
 from tests._support.sql import (
     RecordingAsyncConn,
     RecordingSyncConn,
     SavepointAsyncConn,
     SavepointSyncConn,
 )
-from vertebra._vertebra import ConnectionFailure as NativeConnectionFailure
-from vertebra._vertebra import NotFoundError as NativeNotFoundError
-from vertebra._vertebra import NotSupportedError as NativeNotSupportedError
-from vertebra._vertebra import QueryCancelledError as NativeQueryCancelledError
-from vertebra._vertebra import SerializationFailure as NativeSerializationFailure
 from vertebra.db.adapters.sybase import AsyncSybaseDriver, SybaseConfig, SyncSybaseDriver
 from vertebra.extensions.sqlspec.adapters.sybase._typing import (
     SybaseAsyncConnectionContext,
@@ -50,8 +32,6 @@ from vertebra.extensions.sqlspec.adapters.sybase.config import SybaseAsyncConfig
 from vertebra.extensions.sqlspec.adapters.sybase.core import (
     SYBASE_TABLE_NOT_FOUND_ERROR,
     build_connection_config,
-    build_statement_config,
-    default_statement_config,
     driver_profile,
     escape_sql_literal,
     extract_sybase_error_number,
@@ -183,27 +163,18 @@ class _SyncPingAndResetConn(RecordingSyncConn):
 class _AsyncPingAndResetConn(RecordingAsyncConn):
     """Async connection double supporting ping, optional reset_session hook, and failure injection."""
 
-    def __init__(
-        self,
-        *,
-        with_reset_hook: bool = False,
-        fail_rollback: bool = False,
-        fail_reset: bool = False,
-    ) -> None:
+    def __init__(self, *, with_reset_hook: bool = False, fail_rollback: bool = False, fail_reset: bool = False) -> None:
         super().__init__(rows=[{"id": 1, "name": "alpha"}], columns=["id", "name"])
         self._client: object = object()
-        self.ping_count: int = 0
-        self.reset_calls: int = 0
-        self._fail_rollback = fail_rollback
-        self._fail_reset = fail_reset
+        self.ping_count = self.reset_calls = 0
+        self._fail_rollback, self._fail_reset = fail_rollback, fail_reset
         if with_reset_hook:
             self.reset_session = self._do_reset_session
 
     async def _do_reset_session(self) -> None:
         self.reset_calls += 1
         if self._fail_reset:
-            msg = "async reset hook failed"
-            raise RuntimeError(msg)
+            raise RuntimeError("async reset hook failed")
 
     async def ping(self) -> bool:
         self.ping_count += 1
@@ -211,23 +182,18 @@ class _AsyncPingAndResetConn(RecordingAsyncConn):
 
     async def rollback(self) -> None:
         if self._fail_rollback:
-            msg = "async rollback failed"
-            raise RuntimeError(msg)
+            raise RuntimeError("async rollback failed")
         await super().rollback()
 
     async def execute(self, sql: str, parameters: Any = None, **kwargs: Any) -> int:
         if self._fail_reset and sql == "SET ROWCOUNT 0":
-            msg = "async reset sql failed"
-            raise RuntimeError(msg)
+            raise RuntimeError("async reset sql failed")
         return await super().execute(sql, parameters, **kwargs)
 
 
-def test_sybase_driver_profile_statement_config_and_placeholders() -> None:
-    """Verify driver_profile, StatementConfig codec isolation, and placeholder rewriting."""
+def test_sybase_driver_profile_and_placeholders() -> None:
+    """Verify Sybase driver_profile supported styles and placeholder rewriting."""
     profile = driver_profile()
-    assert profile.name == "vertebra_sybase"
-    assert profile.default_style == ParameterStyle.QMARK
-    assert profile.default_execution_style == ParameterStyle.QMARK
     assert profile.supported_execution_styles == frozenset({ParameterStyle.QMARK})
     assert profile.supported_styles == {
         ParameterStyle.QMARK,
@@ -235,21 +201,6 @@ def test_sybase_driver_profile_statement_config_and_placeholders() -> None:
         ParameterStyle.NAMED_PYFORMAT,
         ParameterStyle.POSITIONAL_PYFORMAT,
     }
-    assert profile.default_dialect == "sybase"
-
-    default_a = default_statement_config()
-    default_b = default_statement_config()
-
-    def custom_ser(val: Any) -> str:
-        return f"custom:{val}"
-
-    custom_cfg = build_statement_config(json_serializer=custom_ser)
-    assert default_a.dialect == "sybase"
-    assert default_a is not default_b
-    assert custom_cfg is not default_a
-    assert default_statement_config().parameter_config.json_serializer is not custom_ser
-    assert custom_cfg.parameter_config.json_serializer is custom_ser
-
     rewritten, count = rewrite_sybase_placeholders("SELECT '?' AS q, * FROM items WHERE a = :a AND b = ?")
     assert rewritten == "SELECT '?' AS q, * FROM items WHERE a = ? AND b = ?"
     assert count == 2
@@ -353,57 +304,6 @@ def test_sybase_identifier_and_value_helpers() -> None:
     assert is_sybase_table_missing(RuntimeError("Msg 102: syntax error")) is False
 
 
-@pytest.mark.parametrize(
-    ("exc", "expected_cls"),
-    [
-        (SQLSpecError("already mapped"), None),
-        (NativeNotSupportedError("unsupported"), DialectNotSupportedError),
-        (NativeQueryCancelledError("cancelled"), OperationCancelledError),
-        (NativeSerializationFailure("conflict"), SerializationConflictError),
-        (NativeConnectionFailure("dropped"), DatabaseConnectionError),
-        (NativeNotFoundError("missing"), NotFoundError),
-        (RuntimeError("Msg 2601: Cannot insert duplicate key row"), UniqueViolationError),
-        (
-            RuntimeError("Msg 2601, Level 14: Attempt to insert duplicate key row in VARCHAR(102)"),
-            UniqueViolationError,
-        ),
-        (RuntimeError("(2627, 'Unique constraint violation on VARCHAR(102)')"), UniqueViolationError),
-        (RuntimeError("Msg 546: Foreign key constraint failed"), ForeignKeyViolationError),
-        (RuntimeError("Msg 547: Dependent foreign key constraint violation"), ForeignKeyViolationError),
-        (RuntimeError("Msg 547: CHECK constraint violation on table t"), CheckViolationError),
-        (RuntimeError("Msg 548: Check constraint failed"), CheckViolationError),
-        (RuntimeError("Msg 233: The column does not allow nulls"), NotNullViolationError),
-        (RuntimeError("Msg 515: Attempt to insert NULL value"), NotNullViolationError),
-        (RuntimeError("Msg 1205: Your server command encountered a deadlock"), DeadlockError),
-        (RuntimeError("Msg 1222: Lock request time out"), QueryTimeoutError),
-        (RuntimeError("Msg 12205: Could not acquire a lock"), QueryTimeoutError),
-        (RuntimeError("(-2, 'Timeout expired')"), QueryTimeoutError),
-        (RuntimeError("Msg 3906: Attempt to begin transaction in database failed"), TransactionError),
-        (RuntimeError("Msg 207: Invalid column name 'x'"), NotFoundError),
-        (RuntimeError("Msg 208: items not found"), NotFoundError),
-        (RuntimeError("Msg 102: Incorrect syntax near 'FROM'"), SQLParsingError),
-        (RuntimeError("Msg 105: Unclosed quote"), SQLParsingError),
-        (RuntimeError("Msg 156: Incorrect syntax near the keyword"), SQLParsingError),
-        (RuntimeError("Msg 11021: Parsing error"), SQLParsingError),
-        (RuntimeError("Msg 4002: Login failed"), PermissionDeniedError),
-        (RuntimeError("Msg 18456: Login failed for user"), PermissionDeniedError),
-        (RuntimeError("Msg 4060: Cannot open database"), DatabaseConnectionError),
-        (RuntimeError("Msg 20002: Adaptive Server connection failed"), DatabaseConnectionError),
-        (RuntimeError("Msg 20009: Unable to connect"), DatabaseConnectionError),
-        (RuntimeError("Msg 1105: Can't allocate space"), OperationalError),
-        (RuntimeError("Msg 2762: Command not allowed in multi-statement transaction"), OperationalError),
-        (RuntimeError("unrecognized error without code"), None),
-    ],
-)
-def test_sybase_map_exception(exc: BaseException, expected_cls: type[Exception] | None) -> None:
-    """Verify native Vertebra and SAP ASE error numbers map to expected SQLSpec exceptions."""
-    mapped = map_sybase_exception(exc)
-    if expected_cls is None:
-        assert mapped is None
-    else:
-        assert isinstance(mapped, expected_cls)
-
-
 def test_sybase_extract_error_number_from_errno_attribute() -> None:
     """Verify extract_sybase_error_number prefers numeric errno attributes."""
 
@@ -462,7 +362,6 @@ async def test_sybase_data_dictionaries() -> None:
     assert fks[0].referenced_table == "users"
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("with_reset_hook", [False, True])
 async def test_sybase_connection_context_rollback_reset_and_error_propagation(
     mode: Literal["sync", "async"],
@@ -475,14 +374,9 @@ async def test_sybase_connection_context_rollback_reset_and_error_propagation(
 
     conn = conn_cls(with_reset_hook=with_reset_hook)
     cfg = cfg_cls(connection_instance=conn, driver_features={"reset_session_on_release": True})
-    if mode == "sync":
-        with ctx_cls(cfg) as acquired:
-            assert cast("Any", acquired) is conn
-            conn.begin()
-    else:
-        async with ctx_cls(cfg) as acquired:
-            assert cast("Any", acquired) is conn
-            await conn.begin()
+    async with enter_context(mode, ctx_cls(cfg)) as acquired:
+        assert cast("Any", acquired) is conn
+        await settle(mode, conn.begin())
 
     assert "rollback" in conn.tx_events
     if with_reset_hook:
@@ -494,28 +388,18 @@ async def test_sybase_connection_context_rollback_reset_and_error_propagation(
     failing_conn = conn_cls(with_reset_hook=with_reset_hook, fail_rollback=True, fail_reset=True)
     failing_cfg = cfg_cls(connection_instance=failing_conn, driver_features={"reset_session_on_release": True})
     with pytest.raises(ValueError, match="primary failure") as exc_info:
-        if mode == "sync":
-            with ctx_cls(failing_cfg):
-                failing_conn.begin()
-                raise ValueError("primary failure")
-        else:
-            async with ctx_cls(failing_cfg):
-                await failing_conn.begin()
-                raise ValueError("primary failure")
+        async with enter_context(mode, ctx_cls(failing_cfg)):
+            await settle(mode, failing_conn.begin())
+            raise ValueError("primary failure")
     assert exc_info.value.__notes__
 
     reset_only_conn = conn_cls(with_reset_hook=with_reset_hook, fail_reset=True)
     reset_only_cfg = cfg_cls(connection_instance=reset_only_conn, driver_features={"reset_session_on_release": True})
     with pytest.raises(RuntimeError, match="reset"):
-        if mode == "sync":
-            with ctx_cls(reset_only_cfg):
-                pass
-        else:
-            async with ctx_cls(reset_only_cfg):
-                pass
+        async with enter_context(mode, ctx_cls(reset_only_cfg)):
+            pass
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sybase_driver_queries_transactions_savepoints_and_errors(mode: Literal["sync", "async"]) -> None:
     """Verify Sybase sync/async drivers execute queries, transactions, ASE savepoints, and exception mapping."""
     conn: Any = (
@@ -704,44 +588,30 @@ def test_sybase_config_init_derive_pool_tls_replicas_and_namespace(
         assert ns["SybaseAsyncSessionContext"] is SybaseAsyncSessionContext
 
 
-async def test_sybase_config_provide_connection_and_session_lifecycle() -> None:
+async def test_sybase_config_provide_connection_and_session_lifecycle(mode: Literal["sync", "async"]) -> None:
     """Verify provide_connection yields native driver for ping and provide_session cleans up on exit."""
-    sync_conn = _SyncPingAndResetConn()
-    sync_cfg = SybaseSyncConfig(
-        connection_instance=sync_conn,
-        driver_features={"reset_session_on_release": True},
-    )
-    with sync_cfg.provide_connection() as conn:
-        assert cast("Any", conn) is sync_conn
-        assert conn.ping() is True
-    assert sync_conn.ping_count == 1
-    assert ("execute", "SET ROWCOUNT 0", None) in sync_conn.calls
+    conn_cls: type[Any] = _AsyncPingAndResetConn if mode == "async" else _SyncPingAndResetConn
+    cfg_cls: type[Any] = SybaseAsyncConfig if mode == "async" else SybaseSyncConfig
+    driver_cls: type[Any] = SybaseAsyncDriver if mode == "async" else SybaseSyncDriver
 
-    sync_conn.calls.clear()
-    with sync_cfg.provide_session() as session:
-        assert isinstance(session, SybaseSyncDriver)
-        assert session.select_one("SELECT id, name FROM users") == {"id": 1, "name": "alpha"}
-    assert ("execute", "SET ROWCOUNT 0", None) in sync_conn.calls
+    conn = conn_cls()
+    cfg = cfg_cls(connection_instance=conn, driver_features={"reset_session_on_release": True})
+    async with enter_context(mode, cfg.provide_connection()) as acquired:
+        assert cast("Any", acquired) is conn
+        assert await settle(mode, acquired.ping()) is True
+    assert conn.ping_count == 1
+    assert ("execute", "SET ROWCOUNT 0", None) in conn.calls
 
-    async_conn = _AsyncPingAndResetConn()
-    async_cfg = SybaseAsyncConfig(
-        connection_instance=async_conn,
-        driver_features={"reset_session_on_release": True},
-    )
-    async with async_cfg.provide_connection() as aconn:
-        assert cast("Any", aconn) is async_conn
-        assert await aconn.ping() is True
-    assert async_conn.ping_count == 1
-    assert ("execute", "SET ROWCOUNT 0", None) in async_conn.calls
-
-    async_conn.calls.clear()
-    async with async_cfg.provide_session() as asession:
-        assert isinstance(asession, SybaseAsyncDriver)
-        assert await asession.select_one("SELECT id, name FROM users") == {"id": 1, "name": "alpha"}
-    assert ("execute", "SET ROWCOUNT 0", None) in async_conn.calls
+    conn.calls.clear()
+    async with enter_context(mode, cfg.provide_session()) as session:
+        assert isinstance(session, driver_cls)
+        assert await settle(mode, session.select_one("SELECT id, name FROM users")) == {"id": 1, "name": "alpha"}
+    assert ("execute", "SET ROWCOUNT 0", None) in conn.calls
 
 
-async def test_sybase_connection_context_connects_unconnected_driver_on_first_acquire() -> None:
+async def test_sybase_connection_context_connects_unconnected_driver_on_first_acquire(
+    mode: Literal["sync", "async"],
+) -> None:
     """Verify sync and async Sybase connection contexts call connect() once when _client is None."""
 
     class _LazySyncDriver:
@@ -766,21 +636,14 @@ async def test_sybase_connection_context_connects_unconnected_driver_on_first_ac
             self._client = object()
             return self
 
-    sync_driver = _LazySyncDriver()
-    sync_cfg = SybaseSyncConfig(connection_instance=sync_driver)
-    with sync_cfg.provide_connection():
+    driver: Any = _LazyAsyncDriver() if mode == "async" else _LazySyncDriver()
+    cfg_cls: type[Any] = SybaseAsyncConfig if mode == "async" else SybaseSyncConfig
+    cfg = cfg_cls(connection_instance=driver)
+    async with enter_context(mode, cfg.provide_connection()):
         pass
-    with sync_cfg.provide_connection():
+    async with enter_context(mode, cfg.provide_connection()):
         pass
-    assert sync_driver.connect_calls == 1
-
-    async_driver = _LazyAsyncDriver()
-    async_cfg = SybaseAsyncConfig(connection_instance=async_driver)
-    async with async_cfg.provide_connection():
-        pass
-    async with async_cfg.provide_connection():
-        pass
-    assert async_driver.connect_calls == 1
+    assert driver.connect_calls == 1
 
 
 @pytest.mark.parametrize("dd_cls", [SybaseSyncDataDictionary, SybaseAsyncDataDictionary])

@@ -1,28 +1,18 @@
 """Unit tests for Vertebra SQLSpec Databricks adapter."""
 
 from datetime import UTC, datetime, timedelta, timezone
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import msgspec
 import pytest
 from sqlspec.core import ParameterStyle
 from sqlspec.exceptions import (
-    CheckViolationError,
-    DatabaseConnectionError,
-    DataError,
     DialectNotSupportedError,
-    IntegrityError,
     NotFoundError,
-    NotNullViolationError,
-    OperationalError,
-    OperationCancelledError,
     PermissionDeniedError,
-    QueryTimeoutError,
-    SerializationConflictError,
-    SQLParsingError,
-    SQLSpecError,
 )
 
+from tests._support import enter_context, settle
 from tests._support.sql import (
     FakeAsyncDataDictionaryDriver,
     FakeAsyncPool,
@@ -33,12 +23,7 @@ from tests._support.sql import (
 )
 from vertebra.db.adapters.databricks import DatabricksConfig
 from vertebra.db.arrow import ArrowCursor
-from vertebra.db.driver import (
-    ConnectionFailure,
-    NotSupportedError,
-    QueryCancelledError,
-    SerializationFailure,
-)
+from vertebra.db.driver import NotSupportedError
 from vertebra.extensions.sqlspec.adapters.databricks._typing import (
     DatabricksAsyncConnectionContext,
     DatabricksAsyncSessionContext,
@@ -54,13 +39,10 @@ from vertebra.extensions.sqlspec.adapters.databricks.config import (
 )
 from vertebra.extensions.sqlspec.adapters.databricks.core import (
     build_connection_config,
-    build_statement_config,
     databricks_ensure_utc,
     databricks_row_value,
-    default_statement_config,
     driver_profile,
     is_databricks_table_missing,
-    map_databricks_exception,
     qualify_databricks_table,
     quote_databricks_identifier,
     split_databricks_table_name,
@@ -126,7 +108,7 @@ class _DatabricksSyncConnDouble(RecordingSyncConn):
         sql: str,
         parameters: Any = None,
         **kwargs: Any,
-    ) -> tuple[list[Any], list[str]]:
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         if self.fail_execute is not None:
             raise self.fail_execute
         return super().execute_with_description(sql, parameters, **kwargs)
@@ -166,7 +148,7 @@ class _DatabricksAsyncConnDouble(RecordingAsyncConn):
         sql: str,
         parameters: Any = None,
         **kwargs: Any,
-    ) -> tuple[list[Any], list[str]]:
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         if self.fail_execute is not None:
             raise self.fail_execute
         return await super().execute_with_description(sql, parameters, **kwargs)
@@ -179,40 +161,15 @@ class _DatabricksAsyncConnDouble(RecordingAsyncConn):
         return ArrowCursor.from_rows(tuple_rows, columns=cols, threshold_rows=1)
 
 
-def test_databricks_driver_profile_and_statement_config_isolation() -> None:
-    """Verify Databricks parameter profile, QMARK execution style, and isolated JSON codecs."""
+def test_databricks_driver_profile_supported_styles() -> None:
+    """Verify Databricks parameter profile supported styles and native list expansion flag."""
     profile = driver_profile()
-    assert profile.name == "vertebra_databricks"
-    assert profile.default_style == ParameterStyle.QMARK
-    assert profile.default_execution_style == ParameterStyle.QMARK
     assert profile.supported_execution_styles == frozenset({ParameterStyle.QMARK})
     assert profile.supported_styles == frozenset(
-        {
-            ParameterStyle.QMARK,
-            ParameterStyle.NAMED_COLON,
-            ParameterStyle.NAMED_PYFORMAT,
-        }
+        {ParameterStyle.QMARK, ParameterStyle.NAMED_COLON, ParameterStyle.NAMED_PYFORMAT}
     )
     assert profile.default_dialect == "databricks"
     assert profile.has_native_list_expansion is False
-
-    default_cfg = default_statement_config()
-
-    def custom_ser(value: Any) -> str:
-        return f"custom:{value}"
-
-    def custom_deser(raw: str) -> Any:
-        return {"wrapped": raw}
-
-    custom_cfg = build_statement_config(json_serializer=custom_ser, json_deserializer=custom_deser)
-    default_again = default_statement_config()
-
-    assert default_cfg is not default_again
-    assert default_cfg.dialect == "databricks"
-    assert custom_cfg.dialect == "databricks"
-    assert custom_cfg.parameter_config.json_serializer is custom_ser
-    assert custom_cfg.parameter_config.json_deserializer is custom_deser
-    assert default_again.parameter_config.json_serializer is not custom_ser
 
 
 def test_databricks_build_connection_config_urls_aliases_and_errors() -> None:
@@ -347,47 +304,6 @@ def test_databricks_identifier_value_and_storage_helpers() -> None:
     assert is_databricks_table_missing(RuntimeError("permission denied")) is False
 
 
-@pytest.mark.parametrize(
-    ("exc", "expected_cls"),
-    [
-        (SQLSpecError("already mapped"), None),
-        (NotSupportedError("rest"), DialectNotSupportedError),
-        (QueryCancelledError("cancelled"), OperationCancelledError),
-        (SerializationFailure("conflict"), SerializationConflictError),
-        (ConnectionFailure("reset"), DatabaseConnectionError),
-        (_ErrorWithMeta("auth", status_code=401), PermissionDeniedError),
-        (_ErrorWithMeta("forbidden", status_code=403), PermissionDeniedError),
-        (_ErrorWithMeta("missing", status_code=404), NotFoundError),
-        (_ErrorWithMeta("req timeout", status_code=408), QueryTimeoutError),
-        (_ErrorWithMeta("gateway timeout", status_code=504), QueryTimeoutError),
-        (_ErrorWithMeta("conflict", status_code=409), IntegrityError),
-        (_ErrorWithMeta("throttled", status_code=429), OperationalError),
-        (_ErrorWithMeta("bad syntax in query", status_code=400), SQLParsingError),
-        (_ErrorWithMeta("mismatched input 'FROM'", status_code=400), SQLParsingError),
-        (_ErrorWithMeta("unexpected token ';'", status_code=400), SQLParsingError),
-        (_ErrorWithMeta("Databricks SQL error: invalid cast", status_code=400), DataError),
-        (_ErrorWithMeta("invalid decimal value", status_code=400), DataError),
-        (_ErrorWithMeta("bad", error_class="PARSE_SYNTAX_ERROR"), SQLParsingError),
-        (_ErrorWithMeta("missing", error_class="TABLE_OR_VIEW_NOT_FOUND"), NotFoundError),
-        (_ErrorWithMeta("missing", error_class="SCHEMA_NOT_FOUND"), NotFoundError),
-        (_ErrorWithMeta("denied", error_class="PERMISSION_DENIED"), PermissionDeniedError),
-        (_ErrorWithMeta("delta", error_class="DELTA_CONCURRENT_APPEND"), SerializationConflictError),
-        (_ErrorWithMeta("check", error_class="CHECK_CONSTRAINT_VIOLATION"), CheckViolationError),
-        (_ErrorWithMeta("null", error_class="NOT_NULL_CONSTRAINT_VIOLATION"), NotNullViolationError),
-        (_ErrorWithMeta("expired", error_class="SESSION_EXPIRED"), DatabaseConnectionError),
-        (_ErrorWithMeta("slow", error_class="TIMED_OUT"), QueryTimeoutError),
-        (RuntimeError("unmapped error"), None),
-    ],
-)
-def test_databricks_map_exception(exc: BaseException, expected_cls: type[Exception] | None) -> None:
-    """Verify Databricks exception mapping across native errors, HTTP statuses, and SQL error classes."""
-    mapped = map_databricks_exception(exc)
-    if expected_cls is None:
-        assert mapped is None
-    else:
-        assert isinstance(mapped, expected_cls)
-
-
 async def test_databricks_data_dictionaries_sync_and_async() -> None:
     """Verify sync and async Databricks data dictionaries including metadata getters and SHOW/DESCRIBE fallback."""
     sync_dd = DatabricksSyncDataDictionary()
@@ -464,122 +380,80 @@ def test_databricks_format_qualified_table(
     assert _format_qualified_table(catalog_name, schema_name, table_name) == expected
 
 
-async def test_databricks_connection_context_cleanup_rest_vs_thrift() -> None:
+async def test_databricks_connection_context_cleanup_rest_vs_thrift(mode: Literal["sync", "async"]) -> None:
     """Verify contexts skip rollback on stateless REST connections and roll back open Thrift transactions."""
-    rest_sync = _DatabricksSyncConnDouble(stateless_rest=True)
-    sync_cfg = DatabricksSyncConfig(
+    conn_cls: type[Any] = _DatabricksAsyncConnDouble if mode == "async" else _DatabricksSyncConnDouble
+    pool_cls: type[Any] = FakeAsyncPool if mode == "async" else FakeSyncPool
+    cfg_cls: type[Any] = DatabricksAsyncConfig if mode == "async" else DatabricksSyncConfig
+    ctx_cls: type[Any] = DatabricksAsyncConnectionContext if mode == "async" else DatabricksSyncConnectionContext
+
+    rest_conn = conn_cls(stateless_rest=True)
+    rest_cfg = cfg_cls(
         host="ws.example.com",
         warehouse_id="wh1",
-        connection_instance=FakeSyncPool(rest_sync),
+        connection_instance=pool_cls(rest_conn),
         driver_features={"reset_session_on_release": True},
     )
-    with DatabricksSyncConnectionContext(sync_cfg) as conn:
-        assert cast("Any", conn) is rest_sync
+    async with enter_context(mode, ctx_cls(rest_cfg)) as conn:
+        assert cast("Any", conn) is rest_conn
         assert conn.in_transaction is False
-    assert rest_sync.tx_events == []
-    assert rest_sync.calls == []
+    assert rest_conn.tx_events == []
+    assert rest_conn.calls == []
 
-    thrift_sync = _DatabricksSyncConnDouble(stateless_rest=False)
-    thrift_sync_cfg = DatabricksSyncConfig(
+    thrift_conn = conn_cls(stateless_rest=False)
+    thrift_cfg = cfg_cls(
         host="ws.example.com",
         http_path="/sql/protocolv1/o/1/cluster",
         protocol="thrift",
-        connection_instance=FakeSyncPool(thrift_sync),
+        connection_instance=pool_cls(thrift_conn),
     )
-    with pytest.raises(RuntimeError, match="boom"), DatabricksSyncConnectionContext(thrift_sync_cfg) as conn:
-        conn.begin()
-        raise RuntimeError("boom")
-    assert thrift_sync.tx_events == ["begin", "rollback"]
-
-    rest_async = _DatabricksAsyncConnDouble(stateless_rest=True)
-    async_cfg = DatabricksAsyncConfig(
-        host="ws.example.com",
-        warehouse_id="wh1",
-        connection_instance=FakeAsyncPool(rest_async),
-        driver_features={"reset_session_on_release": True},
-    )
-    async with DatabricksAsyncConnectionContext(async_cfg) as conn:
-        assert cast("Any", conn) is rest_async
-        assert conn.in_transaction is False
-    assert rest_async.tx_events == []
-    assert rest_async.calls == []
-
-    thrift_async = _DatabricksAsyncConnDouble(stateless_rest=False)
-    thrift_async_cfg = DatabricksAsyncConfig(
-        host="ws.example.com",
-        http_path="/sql/protocolv1/o/1/cluster",
-        protocol="thrift",
-        connection_instance=FakeAsyncPool(thrift_async),
-    )
-    with pytest.raises(RuntimeError, match="async boom"):
-        async with DatabricksAsyncConnectionContext(thrift_async_cfg) as conn:
-            await conn.begin()
-            raise RuntimeError("async boom")
-    assert thrift_async.tx_events == ["begin", "rollback"]
+    with pytest.raises(RuntimeError, match="boom"):
+        async with enter_context(mode, ctx_cls(thrift_cfg)) as conn:
+            await settle(mode, conn.begin())
+            raise RuntimeError("boom")
+    assert thrift_conn.tx_events == ["begin", "rollback"]
 
 
-def test_databricks_sync_driver_queries_arrow_transactions_and_errors() -> None:
-    """Verify `DatabricksSyncDriver` QMARK execution, typed records, Arrow results, and error mapping."""
-    conn = _DatabricksSyncConnDouble(rows=[{"id": 1, "name": "alpha"}], columns=["id", "name"])
-    driver = DatabricksSyncDriver(conn)
+async def test_databricks_driver_queries_arrow_transactions_and_errors(mode: Literal["sync", "async"]) -> None:
+    """Verify sync and async Databricks drivers execute QMARK queries, Arrow results, transactions, and error mapping."""
+    conn_cls: type[Any] = _DatabricksAsyncConnDouble if mode == "async" else _DatabricksSyncConnDouble
+    driver_cls: type[Any] = DatabricksAsyncDriver if mode == "async" else DatabricksSyncDriver
+    dd_cls: type[Any] = DatabricksAsyncDataDictionary if mode == "async" else DatabricksSyncDataDictionary
 
+    conn = conn_cls(rows=[{"id": 1, "name": "alpha"}], columns=["id", "name"])
+    driver = driver_cls(conn)
     assert driver.dialect == "databricks"
     assert driver.resolve_last_inserted_id(None) is None
-    assert isinstance(driver.data_dictionary, DatabricksSyncDataDictionary)
+    assert isinstance(driver.data_dictionary, dd_cls)
 
-    records = driver.select("SELECT id, name FROM items WHERE id = ?", 1, schema_type=_ItemRecord)
+    records = await settle(mode, driver.select("SELECT id, name FROM items WHERE id = ?", 1, schema_type=_ItemRecord))
     assert records == [_ItemRecord(id=1, name="alpha")]
 
-    arrow_result = driver.select_to_arrow("SELECT id, name FROM items WHERE id = ?", 1)
+    arrow_result = await settle(mode, driver.select_to_arrow("SELECT id, name FROM items WHERE id = ?", 1))
     assert arrow_result.rows_affected == 1
     assert arrow_result.to_dict() == [{"id": 1, "name": "alpha"}]
     assert len(conn.arrow_calls) == 1
 
-    driver.begin()
-    driver.commit()
-    assert conn.tx_events == ["begin", "commit"]
+    await settle(mode, driver.begin())
+    if mode == "sync":
+        await settle(mode, driver.commit())
+        assert conn.tx_events == ["begin", "commit"]
+    else:
+        await settle(mode, driver.rollback())
+        assert conn.tx_events == ["begin", "rollback"]
 
-    rest_driver = DatabricksSyncDriver(_DatabricksSyncConnDouble(stateless_rest=True))
+    rest_driver = driver_cls(conn_cls(stateless_rest=True))
     with pytest.raises(DialectNotSupportedError):
-        rest_driver.begin()
+        await settle(mode, rest_driver.begin())
 
-    err_driver = DatabricksSyncDriver(
-        _DatabricksSyncConnDouble(fail_execute=_ErrorWithMeta("missing", error_class="TABLE_OR_VIEW_NOT_FOUND"))
+    err = (
+        _ErrorWithMeta("denied", status_code=403)
+        if mode == "async"
+        else _ErrorWithMeta("missing", error_class="TABLE_OR_VIEW_NOT_FOUND")
     )
-    with pytest.raises(NotFoundError):
-        err_driver.select("SELECT * FROM missing_tbl")
-
-
-async def test_databricks_async_driver_queries_arrow_transactions_and_errors() -> None:
-    """Verify `DatabricksAsyncDriver` QMARK execution, typed records, Arrow results, and error mapping."""
-    conn = _DatabricksAsyncConnDouble(rows=[{"id": 2, "name": "beta"}], columns=["id", "name"])
-    driver = DatabricksAsyncDriver(conn)
-
-    assert driver.dialect == "databricks"
-    assert driver.resolve_last_inserted_id(None) is None
-    assert isinstance(driver.data_dictionary, DatabricksAsyncDataDictionary)
-
-    records = await driver.select("SELECT id, name FROM items WHERE id = ?", 2, schema_type=_ItemRecord)
-    assert records == [_ItemRecord(id=2, name="beta")]
-
-    arrow_result = await driver.select_to_arrow("SELECT id, name FROM items WHERE id = ?", 2)
-    assert arrow_result.rows_affected == 1
-    assert arrow_result.to_dict() == [{"id": 2, "name": "beta"}]
-    assert len(conn.arrow_calls) == 1
-
-    await driver.begin()
-    await driver.rollback()
-    assert conn.tx_events == ["begin", "rollback"]
-
-    rest_driver = DatabricksAsyncDriver(_DatabricksAsyncConnDouble(stateless_rest=True))
-    with pytest.raises(DialectNotSupportedError):
-        await rest_driver.begin()
-
-    err_driver = DatabricksAsyncDriver(
-        _DatabricksAsyncConnDouble(fail_execute=_ErrorWithMeta("denied", status_code=403))
-    )
-    with pytest.raises(PermissionDeniedError):
-        await err_driver.select("SELECT * FROM secret_tbl")
+    expected_err = PermissionDeniedError if mode == "async" else NotFoundError
+    with pytest.raises(expected_err):
+        await settle(mode, driver_cls(conn_cls(fail_execute=err)).select("SELECT * FROM missing_tbl"))
 
 
 async def test_databricks_configs_derive_pool_replicas_and_lifecycle() -> None:

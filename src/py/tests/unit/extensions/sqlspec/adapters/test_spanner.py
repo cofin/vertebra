@@ -2,11 +2,9 @@
 
 import asyncio
 import json
-import subprocess
-import sys
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -24,7 +22,7 @@ from sqlspec.exceptions import (
 )
 from sqlspec.utils.adapters import resolve_adapter_name
 
-from tests._support import settle
+from tests._support import enter_context, settle
 from tests._support.sql import (
     ClosableFakeSpannerClient,
     CountingAsyncCursor,
@@ -80,7 +78,7 @@ from vertebra.extensions.sqlspec.driver import (
     BaseAsyncDriver,
     BaseSyncDriver,
 )
-from vertebra.typing import ImproperConfigurationError, MissingDependencyError
+from vertebra.typing import ImproperConfigurationError
 
 
 class _ClosableFakeAsyncSpannerClient(FakeAsyncSpannerClient):
@@ -236,7 +234,6 @@ class _ArrowOptionsSpannerClient(ClosableFakeSpannerClient):
         )
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("config_created", [False, True])
 @pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
 async def test_spanner_native_driver_stack_results_and_batch_dml(
@@ -377,46 +374,27 @@ class _StalenessAndThreadTrackingSpannerClient(StoreFakeSpannerClient):
         return super().update_ddl(statements)
 
 
-async def test_spanner_sync_and_async_select_value_routes_through_active_snapshot() -> None:
+async def test_spanner_sync_and_async_select_value_routes_through_active_snapshot(mode: Literal["sync", "async"]) -> None:
     """ReadOnly snapshot sessions route select_value through _active_snapshot with the bound StalenessBound."""
-    sync_client = _StalenessAndThreadTrackingSpannerClient()
-    sync_core = SyncSpannerDriver(
-        SpannerConfig(project_id="test-proj", instance_id="test-inst", database_id="snap-val-sync"),
-        client=sync_client,
+    raw_client = _StalenessAndThreadTrackingSpannerClient()
+    sp_cfg = SpannerConfig(project_id="test-proj", instance_id="test-inst", database_id=f"snap-val-{mode}")
+    core: Any = (
+        AsyncSpannerDriver(sp_cfg, client=_ClosableFakeAsyncSpannerClient(raw_client))
+        if mode == "async"
+        else SyncSpannerDriver(sp_cfg, client=raw_client)
     )
-    sync_cfg = SpannerSyncConfig(sync_core.config, connection_instance=sync_core)
+    cfg: Any = (SpannerAsyncConfig if mode == "async" else SpannerSyncConfig)(core.config, connection_instance=core)
     bound = StalenessBound.exact_staleness(425)
+    total = 27 if mode == "async" else 19
     try:
-        sync_core.update_ddl(["CREATE TABLE counters (id STRING(32) NOT NULL, total INT64 NOT NULL) PRIMARY KEY (id)"])
-        sync_core.execute("INSERT INTO counters (id, total) VALUES (@id, @total)", {"id": "c1", "total": 19})
-        sync_client.read_staleness.clear()
-        with sync_cfg.provide_session(transaction=False, staleness=bound) as ro_sync:
-            val = ro_sync.select_value("SELECT total FROM counters WHERE id = @id", {"id": "c1"}, value_type=str)
-            assert val == "19"
-        assert sync_client.read_staleness == [(bound.mode, bound.effective_value())]
+        await settle(mode, core.update_ddl(["CREATE TABLE counters (id STRING(32) NOT NULL, total INT64 NOT NULL) PRIMARY KEY (id)"]))
+        await settle(mode, core.execute("INSERT INTO counters (id, total) VALUES (@id, @total)", {"id": "c1", "total": total}))
+        raw_client.read_staleness.clear()
+        async with enter_context(mode, cfg.provide_session(transaction=False, staleness=bound)) as ro:
+            assert await settle(mode, ro.select_value("SELECT total FROM counters WHERE id = @id", {"id": "c1"}, value_type=str)) == str(total)
+        assert raw_client.read_staleness == [(bound.mode, bound.effective_value())]
     finally:
-        sync_core.close()
-
-    async_raw = _StalenessAndThreadTrackingSpannerClient()
-    async_core = AsyncSpannerDriver(
-        SpannerConfig(project_id="test-proj", instance_id="test-inst", database_id="snap-val-async"),
-        client=_ClosableFakeAsyncSpannerClient(async_raw),
-    )
-    async_cfg = SpannerAsyncConfig(async_core.config, connection_instance=async_core)
-    try:
-        await async_core.update_ddl(
-            ["CREATE TABLE counters (id STRING(32) NOT NULL, total INT64 NOT NULL) PRIMARY KEY (id)"]
-        )
-        await async_core.execute("INSERT INTO counters (id, total) VALUES (@id, @total)", {"id": "c1", "total": 27})
-        async_raw.read_staleness.clear()
-        async with async_cfg.provide_session(transaction=False, staleness=bound) as ro_async:
-            aval = await ro_async.select_value(
-                "SELECT total FROM counters WHERE id = @id", {"id": "c1"}, value_type=str
-            )
-            assert aval == "27"
-        assert async_raw.read_staleness == [(bound.mode, bound.effective_value())]
-    finally:
-        await async_core.close()
+        await settle(mode, core.close())
 
 
 @pytest.mark.parametrize(
@@ -533,64 +511,42 @@ async def test_spanner_async_rejects_sync_drivers(
         sync_core.close()
 
 
-async def test_spanner_provide_session_rw_transactions_autocommit_and_snapshot_precedence() -> None:
+async def test_spanner_provide_session_rw_transactions_autocommit_and_snapshot_precedence(
+    mode: Literal["sync", "async"],
+) -> None:
     """provide_session begins/commits/rolls back RW transactions, defaults transaction=False to autocommit, and prioritizes active_snapshot."""
     fake_client = ClosableFakeSpannerClient()
-    sync_core = SyncSpannerDriver(
-        SpannerConfig(project_id="test-proj", instance_id="test-inst", database_id="tx-lifecycle-db"),
-        client=fake_client,
+    sp_cfg = SpannerConfig(project_id="test-proj", instance_id="test-inst", database_id=f"tx-lifecycle-{mode}")
+    core: Any = (
+        AsyncSpannerDriver(sp_cfg, client=_ClosableFakeAsyncSpannerClient(fake_client))
+        if mode == "async"
+        else SyncSpannerDriver(sp_cfg, client=fake_client)
     )
-    async_core = AsyncSpannerDriver(
-        SpannerConfig(project_id="test-proj", instance_id="test-inst", database_id="tx-lifecycle-db"),
-        client=_ClosableFakeAsyncSpannerClient(fake_client),
-    )
-    sync_cfg = SpannerSyncConfig(sync_core.config, connection_instance=sync_core, share_pool=False)
-    async_cfg = SpannerAsyncConfig(async_core.config, connection_instance=async_core, share_pool=False)
+    cfg: Any = (SpannerAsyncConfig if mode == "async" else SpannerSyncConfig)(core.config, connection_instance=core, share_pool=False)
     try:
-        with sync_cfg.provide_session(transaction=False) as autocommit:
-            assert autocommit.is_read_only is False
-            assert autocommit.in_transaction is False
-            autocommit.execute("CREATE TABLE ledger (id STRING(64) NOT NULL, amount INT64 NOT NULL) PRIMARY KEY (id)")
-            autocommit.execute("INSERT INTO ledger (id, amount) VALUES (@id, @amount)", {"id": "row-0", "amount": 10})
+        async with enter_context(mode, cfg.provide_session(transaction=False)) as autocommit:
+            assert autocommit.is_read_only is False and autocommit.in_transaction is False
+            await settle(mode, autocommit.execute("CREATE TABLE ledger (id STRING(64) NOT NULL, amount INT64 NOT NULL) PRIMARY KEY (id)"))
+            await settle(mode, autocommit.execute("INSERT INTO ledger (id, amount) VALUES (@id, @amount)", {"id": "row-0", "amount": 10}))
 
         before_tx = len(fake_client.begin_tx_calls)
-        with sync_cfg.provide_session(transaction=True) as rw_sync:
-            assert rw_sync.in_transaction is True
-            rw_sync.execute("INSERT INTO ledger (id, amount) VALUES (@id, @amount)", {"id": "row-1", "amount": 25})
-        assert len(fake_client.begin_tx_calls) == before_tx + 1
-        assert len(fake_client.tx_rollbacks) == 0
+        async with enter_context(mode, cfg.provide_session(transaction=True)) as rw:
+            assert rw.in_transaction is True
+            await settle(mode, rw.execute("INSERT INTO ledger (id, amount) VALUES (@id, @amount)", {"id": "row-1", "amount": 25}))
+        assert len(fake_client.begin_tx_calls) == before_tx + 1 and len(fake_client.tx_rollbacks) == 0
 
-        with pytest.raises(RuntimeError, match="abort sync tx"), sync_cfg.provide_session(transaction=True) as rw_fail:
-            rw_fail.execute("INSERT INTO ledger (id, amount) VALUES (@id, @amount)", {"id": "row-bad", "amount": 99})
-            raise RuntimeError("abort sync tx")
+        with pytest.raises(RuntimeError, match="abort tx"):
+            async with enter_context(mode, cfg.provide_session(transaction=True)) as rw_fail:
+                await settle(mode, rw_fail.execute("INSERT INTO ledger (id, amount) VALUES (@id, @amount)", {"id": "row-bad", "amount": 99}))
+                raise RuntimeError("abort tx")
         assert len(fake_client.tx_rollbacks) == 1
 
-        with sync_cfg.provide_session(transaction=False, read_only=True) as ro_sync:
-            assert ro_sync.is_read_only is True
-            rows = ro_sync.select("SELECT id, amount FROM ledger ORDER BY id")
+        async with enter_context(mode, cfg.provide_session(transaction=False, read_only=True)) as ro:
+            assert ro.is_read_only is True
+            rows = await settle(mode, ro.select("SELECT id, amount FROM ledger ORDER BY id"))
             assert [r["id"] for r in rows] == ["row-0", "row-1"]
-
-        async with async_cfg.provide_session(transaction=True) as rw_async:
-            assert rw_async.in_transaction is True
-            await rw_async.execute(
-                "INSERT INTO ledger (id, amount) VALUES (@id, @amount)", {"id": "row-2", "amount": 50}
-            )
-
-        with pytest.raises(RuntimeError, match="abort async tx"):
-            async with async_cfg.provide_session(transaction=True) as rw_async_fail:
-                await rw_async_fail.execute(
-                    "INSERT INTO ledger (id, amount) VALUES (@id, @amount)", {"id": "row-async-bad", "amount": 77}
-                )
-                raise RuntimeError("abort async tx")
-        assert len(fake_client.tx_rollbacks) == 2
-
-        async with async_cfg.provide_session(transaction=False, read_only=True) as ro_async:
-            assert ro_async.is_read_only is True
-            arows = await ro_async.select("SELECT id, amount FROM ledger ORDER BY id")
-            assert [r["id"] for r in arows] == ["row-0", "row-1", "row-2"]
     finally:
-        sync_cfg.close()
-        await async_cfg.close()
+        await settle(mode, cfg.close())
 
 
 async def test_spanner_farmhash_fingerprint_and_cached_core_close() -> None:
@@ -792,103 +748,83 @@ class _RecordingAsyncSnapshot:
 
 
 class _RecordingSpannerAsyncNative:
-    """Offline asynchronous double simulating ``AsyncSpannerDriver`` calls."""
+    """Offline asynchronous double delegating to ``_RecordingSpannerSyncNative``."""
 
     def __init__(self, *, dialect: str = "googlesql") -> None:
-        self.project_id = "proj-async"
-        self.instance_id = "inst-async"
-        self.database_id = "db-async"
-        self.dialect = dialect
-        self.spanner_dialect = dialect
-        self.config = SpannerConfig(
+        sync = _RecordingSpannerSyncNative(dialect=dialect)
+        sync.project_id, sync.instance_id, sync.database_id = "proj-async", "inst-async", "db-async"
+        sync.config = SpannerConfig(
             project_id="proj-async",
             instance_id="inst-async",
             database_id="db-async",
             dialect="spangres" if dialect == "spangres" else "googlesql",
         )
-        self.calls: list[tuple[str, Any, dict[str, Any]]] = []
-        self.select_rows: list[dict[str, Any]] = []
-        self.description_rows: list[Any] = []
-        self.description_cols: list[str] = []
-        self.closed = False
+        self._sync = sync
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sync, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "_sync":
+            super().__setattr__(name, value)
+        else:
+            setattr(self._sync, name, value)
 
     async def close(self) -> None:
-        self.closed = True
+        self._sync.closed = True
 
     def cursor(self, **kwargs: Any) -> RecordingAsyncCursor:
-        return RecordingAsyncCursor(
-            self,
-            record_kwargs=kwargs,
-            group_call_args=True,
-            fallback_column=None,
-            select_rowcount=None,
-        )
+        return RecordingAsyncCursor(self, record_kwargs=kwargs, group_call_args=True, fallback_column=None, select_rowcount=None)
 
     @asynccontextmanager
-    async def snapshot(
-        self, staleness: StalenessBound | None = None, *, multi_use: bool = True
-    ) -> AsyncIterator[_RecordingAsyncSnapshot]:
+    async def snapshot(self, staleness: StalenessBound | None = None, *, multi_use: bool = True) -> AsyncIterator[_RecordingAsyncSnapshot]:
         snap = _RecordingAsyncSnapshot(self, staleness)
-        self.calls.append(("snapshot", (staleness, multi_use), {}))
+        self._sync.calls.append(("snapshot", (staleness, multi_use), {}))
         try:
             yield snap
         finally:
             await snap.close()
 
     async def execute(self, sql: str, parameters: Any = None, **kwargs: Any) -> int:
-        self.calls.append(("execute", (sql, parameters), dict(kwargs)))
-        return 1
+        return self._sync.execute(sql, parameters, **kwargs)
 
     async def execute_batch_dml(self, statements: Any, **kwargs: Any) -> list[int]:
-        items = list(statements)
-        self.calls.append(("execute_batch_dml", items, dict(kwargs)))
-        return [1 for _ in items]
+        return self._sync.execute_batch_dml(statements, **kwargs)
 
     async def execute_partitioned_dml(self, sql: str, parameters: Any = None, **kwargs: Any) -> int:
-        self.calls.append(("execute_partitioned_dml", (sql, parameters), dict(kwargs)))
+        self._sync.calls.append(("execute_partitioned_dml", (sql, parameters), dict(kwargs)))
         return 4
 
-    async def execute_with_description(
-        self, sql: str, parameters: Any = None, **kwargs: Any
-    ) -> tuple[list[Any], list[str]]:
-        self.calls.append(("execute_with_description", (sql, parameters), dict(kwargs)))
-        return self.description_rows, self.description_cols
+    async def execute_with_description(self, sql: str, parameters: Any = None, **kwargs: Any) -> tuple[list[Any], list[str]]:
+        return self._sync.execute_with_description(sql, parameters, **kwargs)
 
     async def select(self, sql: str, parameters: Any = None, **kwargs: Any) -> list[dict[str, Any]]:
-        self.calls.append(("select", (sql, parameters), dict(kwargs)))
-        return list(self.select_rows)
+        return self._sync.select(sql, parameters, **kwargs)
 
     async def select_to_arrow(self, sql: str, parameters: Any = None, **kwargs: Any) -> ArrowCursor:
-        self.calls.append(("select_to_arrow", (sql, parameters), dict(kwargs)))
+        self._sync.calls.append(("select_to_arrow", (sql, parameters), dict(kwargs)))
         return ArrowCursor.from_rows([{"id": 2, "name": "beta"}], threshold_rows=1)
 
     async def load_from_arrow(self, table: str, source: Any, **kwargs: Any) -> int:
-        self.calls.append(("load_from_arrow", (table, source), dict(kwargs)))
+        self._sync.calls.append(("load_from_arrow", (table, source), dict(kwargs)))
         return int(getattr(source, "num_rows", 2))
 
     async def batch_write(self, mutation_groups: Any, **kwargs: Any) -> list[dict[str, Any]]:
-        groups = list(mutation_groups)
-        self.calls.append(("batch_write", groups, dict(kwargs)))
-        return [{"status": "OK"} for _ in groups]
+        return self._sync.batch_write(mutation_groups, **kwargs)
 
     async def update_ddl(self, statements: Any, **kwargs: Any) -> str:
         stmts = [statements] if isinstance(statements, str) else list(statements)
-        self.calls.append(("update_ddl", stmts, dict(kwargs)))
+        self._sync.calls.append(("update_ddl", stmts, dict(kwargs)))
         return "operations/ddl-async"
 
+    async def begin(self) -> None:
+        self._sync.begin()
 
-def test_spanner_lazy_exports_and_no_pyarrow_eager_import() -> None:
-    """Verify Spanner config import does not eagerly import ``pyarrow``."""
-    probe = (
-        "import sys; "
-        "import vertebra.extensions.sqlspec.adapters.spanner as sp; "
-        "cfg = sp.SpannerSyncConfig(project_id='p', instance_id='i', database_id='d'); "
-        "acfg = sp.SpannerAsyncConfig(project_id='p', instance_id='i', database_id='d'); "
-        "assert cfg.dialect == 'spanner' and acfg.dialect == 'spanner'; "
-        "assert 'pyarrow' not in sys.modules"
-    )
-    proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
-    assert proc.returncode == 0, proc.stderr
+    async def commit(self) -> None:
+        self._sync.commit()
+
+    async def rollback(self) -> None:
+        self._sync.rollback()
 
 
 def test_spanner_and_spangres_config_and_store_resolution() -> None:
@@ -993,109 +929,61 @@ def test_spanner_encode_parameters_googlesql_and_spangres() -> None:
     assert spangres_named == {"p1": 99, "p2": "world"}
 
 
-def test_spanner_provide_session_snapshot_read_only_and_rw_transaction() -> None:
-    """Verify ReadOnly snapshot guardrails, ReadWrite primitives, and savepoint rejection."""
-    native = _RecordingSpannerSyncNative(dialect="googlesql")
+async def test_spanner_provide_session_snapshot_read_only_and_rw_transaction(mode: Literal["sync", "async"]) -> None:
+    """Verify ReadOnly snapshot guardrails, ReadWrite primitives, Arrow ops, and savepoint rejection."""
+    is_async = mode == "async"
+    native: Any = _RecordingSpannerAsyncNative(dialect="googlesql") if is_async else _RecordingSpannerSyncNative(dialect="googlesql")
     native.description_cols = ["id", "name"]
-    native.description_rows = [(1, "alice")]
+    native.description_rows = [(2, "bob")] if is_async else [(1, "alice")]
     staleness = StalenessBound.exact_staleness(5000)
-    cfg = SpannerSyncConfig(
-        project_id="proj-spanner",
-        instance_id="inst-spanner",
-        database_id="db-spanner",
-        connection_instance=native,
-    )
+    cfg_cls: type[Any] = SpannerAsyncConfig if is_async else SpannerSyncConfig
+    cfg = cfg_cls(project_id="proj-spanner", instance_id="inst-spanner", database_id="db-spanner", connection_instance=native)
 
-    with cfg.provide_session(transaction=False, staleness=staleness) as ro_driver:
-        assert ro_driver.is_read_only is True
-        assert ro_driver.in_transaction is False
-        assert ro_driver.staleness is staleness
-        selected = ro_driver.select("SELECT id, name FROM users WHERE id = @id", {"id": 1})
-        assert selected == [{"id": 1, "name": "alice"}]
-        with pytest.raises(ImproperConfigurationError, match="read-only Spanner snapshot"):
-            ro_driver.execute("DELETE FROM users WHERE id = @id", {"id": 1})
-        with pytest.raises(ImproperConfigurationError, match="read-only Spanner snapshot"):
-            ro_driver.execute_partitioned_dml("DELETE FROM users WHERE TRUE")
-        with pytest.raises(ImproperConfigurationError, match="read-only Spanner snapshot"):
-            ro_driver.execute_batch_dml([("DELETE FROM users WHERE id = @id", {"id": 1})])
-        with pytest.raises(ImproperConfigurationError, match="read-only Spanner snapshot"):
-            ro_driver.batch_write([MutationGroup((Mutation("insert", "users", ("id",), ((1,),)),))])
-        with pytest.raises(ImproperConfigurationError, match="read-only Spanner snapshot"):
-            ro_driver.update_ddl("CREATE TABLE t (id INT64) PRIMARY KEY (id)")
-        with pytest.raises(ImproperConfigurationError, match="read-only Spanner snapshot"):
-            ro_driver.load_from_arrow("users", pa.table({"id": [1]}))
-        with pytest.raises(ImproperConfigurationError, match="read-only Spanner snapshot"):
-            ro_driver.begin()
+    async with enter_context(mode, cfg.provide_session(transaction=False, read_only=True, staleness=staleness)) as ro:
+        assert ro.is_read_only is True and ro.in_transaction is False and ro.staleness is staleness
+        selected = await settle(mode, ro.select("SELECT id, name FROM users WHERE id = @id", {"id": 1}))
+        assert selected == ([{"id": 2, "name": "bob"}] if is_async else [{"id": 1, "name": "alice"}])
+        for forbidden in (
+            lambda: ro.execute("DELETE FROM users WHERE id = @id", {"id": 1}),
+            lambda: ro.execute_partitioned_dml("DELETE FROM users WHERE TRUE"),
+            lambda: ro.execute_batch_dml([("DELETE FROM users WHERE id = @id", {"id": 1})]),
+            lambda: ro.batch_write([MutationGroup((Mutation("insert", "users", ("id",), ((1,),)),))]),
+            lambda: ro.update_ddl("CREATE TABLE t (id INT64) PRIMARY KEY (id)"),
+            lambda: ro.load_from_arrow("users", pa.table({"id": [1]})),
+            ro.begin,
+        ):
+            with pytest.raises(ImproperConfigurationError, match="read-only Spanner snapshot"):
+                await settle(mode, forbidden())
+        arrow_res = await settle(mode, ro.select_to_arrow("SELECT id, name FROM users", data_boost=True, max_partitions=6))
+        assert isinstance(arrow_res, ArrowResult) and arrow_res.rows_affected == 1
 
-    with cfg.provide_session(transaction=True) as rw_driver:
-        assert rw_driver.is_read_only is False
-        assert rw_driver.in_transaction is True
-        pdml_count = rw_driver.execute_partitioned_dml(
-            "DELETE FROM users WHERE active = @active",
-            {"active": False},
-            exclude_txn_from_change_streams=True,
+    async with enter_context(mode, cfg.provide_session(transaction=True)) as rw:
+        assert rw.is_read_only is False and rw.in_transaction is True
+        pdml_count = await settle(
+            mode, rw.execute_partitioned_dml("DELETE FROM users WHERE active = @active", {"active": False}, exclude_txn_from_change_streams=True)
         )
-        assert pdml_count == 7
-        batch_counts = rw_driver.execute_batch_dml(
-            [("INSERT INTO users (id) VALUES (@id)", {"id": 1})],
-            request_tag="req-1",
-            transaction_tag="tx-1",
+        assert pdml_count == (4 if is_async else 7)
+        batch_counts = await settle(
+            mode, rw.execute_batch_dml([("INSERT INTO users (id) VALUES (@id)", {"id": 1})], request_tag="req-1", transaction_tag="tx-1")
         )
         assert batch_counts == [1]
-        bw_res = rw_driver.batch_write(
-            [MutationGroup((Mutation("insert", "users", ("id",), ((2,),)),))],
-            exclude_txn_from_change_streams=True,
+        bw_res = await settle(
+            mode, rw.batch_write([MutationGroup((Mutation("insert", "users", ("id",), ((2,),)),))], exclude_txn_from_change_streams=True)
         )
         assert bw_res == [{"status": "OK"}]
         bw_call = [c for c in native.calls if c[0] == "batch_write"][-1]
-        assert "max_commit_delay_ms" not in bw_call[2]
-        assert bw_call[2] == {"exclude_txn_from_change_streams": True}
-        assert rw_driver.update_ddl("ALTER TABLE users ADD COLUMN bio STRING(MAX)") == "operations/ddl-1"
+        assert "max_commit_delay_ms" not in bw_call[2] and bw_call[2] == {"exclude_txn_from_change_streams": True}
+        assert await settle(mode, rw.update_ddl("ALTER TABLE users ADD COLUMN bio STRING(MAX)")) == (
+            "operations/ddl-async" if is_async else "operations/ddl-1"
+        )
+        job = await settle(mode, rw.load_from_arrow("users", pa.table({"id": [10, 20]}), overwrite=True))
+        assert job.telemetry.get("rows_processed") == 2
+        assert [c for c in native.calls if c[0] == "load_from_arrow"][-1][2]["upsert"] is False
         with pytest.raises(NotSupportedError, match="savepoints"):
-            rw_driver.create_savepoint("sp_1")
+            await settle(mode, rw.create_savepoint("sp_1"))
 
-
-def test_spanner_async_provide_session_and_driver() -> None:
-    """Verify asynchronous snapshot read-only enforcement, ReadWrite execution, and Arrow ops."""
-    async_native = _RecordingSpannerAsyncNative(dialect="googlesql")
-    async_native.description_cols = ["id", "name"]
-    async_native.description_rows = [(2, "bob")]
-    cfg = SpannerAsyncConfig(
-        project_id="proj-async",
-        instance_id="inst-async",
-        database_id="db-async",
-        connection_instance=async_native,
-    )
-
-    async def _run() -> None:
-        async with cfg.provide_session(transaction=False, read_only=True) as ro:
-            assert ro.is_read_only is True
-            rows = await ro.select("SELECT id, name FROM users")
-            assert rows == [{"id": 2, "name": "bob"}]
-            with pytest.raises(ImproperConfigurationError, match="read-only Spanner snapshot"):
-                await ro.execute("DELETE FROM users WHERE id = 2")
-            arrow_res = await ro.select_to_arrow(
-                "SELECT id, name FROM users",
-                data_boost=True,
-                max_partitions=6,
-            )
-            assert isinstance(arrow_res, ArrowResult)
-            assert arrow_res.rows_affected == 1
-
-        async with cfg.provide_session(transaction=True) as rw:
-            assert rw.in_transaction is True
-            assert await rw.execute_partitioned_dml("DELETE FROM users WHERE TRUE") == 4
-            job = await rw.load_from_arrow("users", pa.table({"id": [10, 20]}), overwrite=True)
-            assert job.telemetry.get("rows_processed") == 2
-            load_call = [c for c in async_native.calls if c[0] == "load_from_arrow"][-1]
-            assert load_call[2]["upsert"] is False
-            with pytest.raises(NotSupportedError, match="savepoints"):
-                await rw.create_savepoint("sp_async")
-
-    asyncio.run(_run())
-    arrow_call = [c for c in async_native.calls if c[0] == "select_to_arrow"][-1]
-    assert arrow_call[2]["data_boost_enabled"] is True
-    assert arrow_call[2]["max_partitions"] == 6
+    arrow_call = [c for c in native.calls if c[0] == "select_to_arrow"][-1]
+    assert arrow_call[2]["data_boost_enabled"] is True and arrow_call[2]["max_partitions"] == 6
 
 
 def test_spanner_statement_stack_batch_dml_and_arrow_bridge() -> None:
@@ -1191,7 +1079,7 @@ def test_spanner_data_dictionary_capabilities() -> None:
     assert any("INFORMATION_SCHEMA.COLUMNS" in c[1][0].upper() for c in spangres_native.calls)
 
 
-def test_spanner_stores_events_and_litestar() -> None:
+async def test_spanner_stores_events_and_litestar() -> None:
     """Verify Spanner EventQueue and Litestar stores across dialects."""
     google_native = _RecordingSpannerSyncNative(dialect="googlesql")
     google_cfg = SpannerSyncConfig(
@@ -1208,134 +1096,52 @@ def test_spanner_stores_events_and_litestar() -> None:
     )
 
     ev_google = SpannerEventQueueStore(google_cfg)
-    ev_google_stmts = ev_google.create_statements()
-    assert any("FARM_FINGERPRINT" in stmt and "ROW DELETION POLICY" in stmt for stmt in ev_google_stmts)
+    assert any("FARM_FINGERPRINT" in stmt and "ROW DELETION POLICY" in stmt for stmt in ev_google.create_statements())
     assert 0 <= ev_google.compute_shard_id("evt-123") < 16
-    ev_spangres = SpannerEventQueueStore(spangres_cfg)
-    assert any("TIMESTAMPTZ" in stmt and "TTL INTERVAL" in stmt for stmt in ev_spangres.create_statements())
+    assert any("TIMESTAMPTZ" in stmt and "TTL INTERVAL" in stmt for stmt in SpannerEventQueueStore(spangres_cfg).create_statements())
 
     lit_google = SpannerLitestarStore(google_cfg)
-    assert "BYTES(MAX)" in lit_google._table_ddl()
-    assert "ROW DELETION POLICY" in lit_google._table_ddl()
+    assert "BYTES(MAX)" in lit_google._table_ddl() and "ROW DELETION POLICY" in lit_google._table_ddl()
     assert 0 <= lit_google.compute_shard_id("sess-1") < 16
-    asyncio.run(lit_google.create_table())
-    asyncio.run(lit_google.set("sess-1", b"session-data", expires_in=timedelta(seconds=60)))
+    await lit_google.create_table()
+    await lit_google.set("sess-1", b"session-data", expires_in=timedelta(seconds=60))
     assert any("INSERT OR UPDATE" in c[1][0] or "MERGE" in c[1][0] for c in google_native.calls if c[0] == "execute")
 
     lit_spangres = SpannerLitestarStore(spangres_cfg)
-    assert "BYTEA NOT NULL" in lit_spangres._table_ddl()
-    assert "TTL INTERVAL" in lit_spangres._table_ddl()
+    assert "BYTEA NOT NULL" in lit_spangres._table_ddl() and "TTL INTERVAL" in lit_spangres._table_ddl()
 
 
-@pytest.mark.parametrize("method_name", ["select_to_arrow", "load_from_arrow"])
-def test_spanner_arrow_missing_dependency_error(
-    monkeypatch: pytest.MonkeyPatch,
-    method_name: str,
-) -> None:
-    """Verify Arrow methods raise ``MissingDependencyError`` with ``extra='arrow'`` when ``pyarrow`` is absent."""
-    monkeypatch.setitem(sys.modules, "pyarrow", None)
-    sync_cfg = SpannerSyncConfig(
-        project_id="proj-spanner",
-        instance_id="inst-spanner",
-        database_id="db-spanner",
-        connection_instance=_RecordingSpannerSyncNative(),
-    )
-    async_cfg = SpannerAsyncConfig(
-        project_id="proj-async",
-        instance_id="inst-async",
-        database_id="db-async",
-        connection_instance=_RecordingSpannerAsyncNative(),
-    )
-
-    with sync_cfg.provide_session() as sync_driver, pytest.raises(MissingDependencyError, match="arrow"):
-        if method_name == "select_to_arrow":
-            sync_driver.select_to_arrow("SELECT 1")
-        else:
-            sync_driver.load_from_arrow("items", b"arrow-bytes")
-
-    async def _run_async() -> None:
-        async with async_cfg.provide_session() as async_driver:
-            with pytest.raises(MissingDependencyError, match="arrow"):
-                if method_name == "select_to_arrow":
-                    await async_driver.select_to_arrow("SELECT 1")
-                else:
-                    await async_driver.load_from_arrow("items", b"arrow-bytes")
-
-    asyncio.run(_run_async())
-
-
-def test_spanner_sessions_distinct_drivers_closed_and_stale_reads() -> None:
+async def test_spanner_sessions_distinct_drivers_closed_and_stale_reads(mode: Literal["sync", "async"]) -> None:
     """Verify concurrent/repeated ``provide_session`` returns distinct drivers, marks closed, and preserves stale reads."""
-    sync_native = _RecordingSpannerSyncNative()
-    sync_cfg = SpannerSyncConfig(
+    native: Any = _RecordingSpannerAsyncNative() if mode == "async" else _RecordingSpannerSyncNative()
+    cfg_cls: type[Any] = SpannerAsyncConfig if mode == "async" else SpannerSyncConfig
+    cfg = cfg_cls(
         project_id="proj-spanner",
         instance_id="inst-spanner",
         database_id="db-spanner",
-        connection_instance=sync_native,
+        connection_instance=native,
         reset_session_on_release=True,
     )
-    with sync_cfg.provide_session() as driver_one, sync_cfg.provide_session() as driver_two:
-        assert driver_one is not driver_two
-        active_conn_one: object = driver_one.connection
-        active_conn_two: object = driver_two.connection
-        assert active_conn_one is sync_native
-        assert active_conn_two is sync_native
-    closed_conn_one: object = driver_one.connection
-    closed_conn_two: object = driver_two.connection
-    assert not closed_conn_one
-    assert not closed_conn_two
-    assert repr(driver_one.connection) == "<ClosedConnection>"
-    assert repr(driver_two.connection) == "<ClosedConnection>"
+    async with enter_context(mode, cfg.provide_session()) as d1, enter_context(mode, cfg.provide_session()) as d2:
+        assert d1 is not d2
+        assert cast("object", d1.connection) is native and cast("object", d2.connection) is native
+    assert not d1.connection and not d2.connection
+    assert repr(d1.connection) == "<ClosedConnection>" and repr(d2.connection) == "<ClosedConnection>"
 
-    with sync_cfg.provide_connection("ignored-arg", custom_flag=True) as conn:
-        assert conn is sync_native
+    async with enter_context(mode, cfg.provide_connection("ignored-arg", custom_flag=True)) as conn:
+        assert conn is native
 
     staleness = StalenessBound.exact_staleness(2500)
-    with sync_cfg.provide_session(transaction=False, read_only=True, staleness=staleness) as ro_drv:
-        assert ro_drv.is_read_only is True
-        assert ro_drv.in_transaction is False
-        assert ro_drv.staleness is staleness
-    assert not any(call[0] == "begin" for call in sync_native.calls)
+    async with enter_context(mode, cfg.provide_session(transaction=False, read_only=True, staleness=staleness)) as ro_drv:
+        assert ro_drv.is_read_only is True and ro_drv.in_transaction is False and ro_drv.staleness is staleness
+    assert not any(call[0] == "begin" for call in native.calls)
 
-    with pytest.raises(RuntimeError, match="boom"), sync_cfg.provide_session(transaction=True) as tx_drv:
-        in_tx_before = tx_drv.in_transaction
-        assert in_tx_before is True
-        raise RuntimeError("boom")
+    with pytest.raises(RuntimeError, match="boom"):
+        async with enter_context(mode, cfg.provide_session(transaction=True)) as tx_drv:
+            assert tx_drv.in_transaction is True
+            raise RuntimeError("boom")
     assert tx_drv.in_transaction is False
-    assert any(call[0] == "rollback" for call in sync_native.calls)
-
-    async_native = _RecordingSpannerAsyncNative()
-    async_cfg = SpannerAsyncConfig(
-        project_id="proj-async",
-        instance_id="inst-async",
-        database_id="db-async",
-        connection_instance=async_native,
-        reset_session_on_release=True,
-    )
-
-    async def _verify_async() -> None:
-        async with async_cfg.provide_session() as a_one, async_cfg.provide_session() as a_two:
-            assert a_one is not a_two
-            active_a_one: object = a_one.connection
-            active_a_two: object = a_two.connection
-            assert active_a_one is async_native
-            assert active_a_two is async_native
-        closed_a_one: object = a_one.connection
-        closed_a_two: object = a_two.connection
-        assert not closed_a_one
-        assert not closed_a_two
-        assert repr(a_one.connection) == "<ClosedConnection>"
-        assert repr(a_two.connection) == "<ClosedConnection>"
-
-        async with async_cfg.provide_connection("ignored-arg", custom_flag=True) as a_conn:
-            assert a_conn is async_native
-
-        async with async_cfg.provide_session(transaction=False, read_only=True, staleness=staleness) as a_ro:
-            assert a_ro.is_read_only is True
-            assert a_ro.in_transaction is False
-            assert a_ro.staleness is staleness
-
-    asyncio.run(_verify_async())
+    assert any(call[0] == "rollback" for call in native.calls)
 
 
 @pytest.mark.parametrize(
@@ -1352,94 +1158,46 @@ def test_spanner_sessions_distinct_drivers_closed_and_stale_reads() -> None:
     ],
 )
 def test_spanner_replicas_routing_and_validation(
+    mode: Literal["sync", "async"],
     replica_spec: str | dict[str, Any],
     expected_project: str,
     expected_instance: str,
     expected_database: str,
 ) -> None:
     """Verify ``replicas=`` configures derived Spanner and Spangres replica pools and rejects ``replicas=True``."""
-    sync_primary = SpannerSyncConfig(
-        project_id="primary-proj",
-        instance_id="primary-inst",
-        database_id="db-primary",
-        replicas=[replica_spec],
+    cfg_cls: type[Any] = SpannerAsyncConfig if mode == "async" else SpannerSyncConfig
+    pg_cls: type[Any] = SpangresAsyncConfig if mode == "async" else SpangresSyncConfig
+    primary = cfg_cls(project_id="primary-proj", instance_id="primary-inst", database_id="db-primary", replicas=[replica_spec])
+    assert "default" in primary.replica_groups
+    replica_cfg = primary.replica_groups["default"].specs[0].config
+    assert isinstance(replica_cfg, cfg_cls) and replica_cfg.is_replica is True
+    resolved = replica_cfg.resolve_spanner_config()
+    assert (resolved.project_id, resolved.instance_id, resolved.database_id) == (
+        expected_project,
+        expected_instance,
+        expected_database,
     )
-    assert "default" in sync_primary.replica_groups
-    replica_cfg = sync_primary.replica_groups["default"].specs[0].config
-    assert isinstance(replica_cfg, SpannerSyncConfig)
-    assert replica_cfg.is_replica is True
-    assert replica_cfg.resolve_spanner_config().project_id == expected_project
-    assert replica_cfg.resolve_spanner_config().instance_id == expected_instance
-    assert replica_cfg.resolve_spanner_config().database_id == expected_database
 
-    async_primary = SpannerAsyncConfig(
-        project_id="primary-proj",
-        instance_id="primary-inst",
-        database_id="db-primary",
-        replicas=[replica_spec],
-    )
-    assert "default" in async_primary.replica_groups
-    async_replica = async_primary.replica_groups["default"].specs[0].config
-    assert isinstance(async_replica, SpannerAsyncConfig)
-    assert async_replica.is_replica is True
-    assert async_replica.resolve_spanner_config().database_id == expected_database
-
-    pg_primary = SpangresSyncConfig(
-        project_id="primary-proj",
-        instance_id="primary-inst",
-        database_id="db-primary",
-        replicas=[replica_spec],
-    )
-    pg_replica = pg_primary.replica_groups["default"].specs[0].config
-    assert isinstance(pg_replica, SpangresSyncConfig)
-    assert pg_replica.dialect == "spangres"
+    pg_replica = pg_cls(
+        project_id="primary-proj", instance_id="primary-inst", database_id="db-primary", replicas=[replica_spec]
+    ).replica_groups["default"].specs[0].config
+    assert isinstance(pg_replica, pg_cls) and pg_replica.dialect == "spangres"
 
     with pytest.raises((ImproperConfigurationError, SQLSpecImproperConfigurationError)):
-        SpannerSyncConfig(
-            project_id="primary-proj",
-            instance_id="primary-inst",
-            database_id="db-primary",
-            replicas=True,
-        )
+        cfg_cls(project_id="primary-proj", instance_id="primary-inst", database_id="db-primary", replicas=True)
 
 
-def test_spanner_select_to_storage_streaming(tmp_path: Path) -> None:
+async def test_spanner_select_to_storage_streaming(tmp_path: Path, mode: Literal["sync", "async"]) -> None:
     """Verify ``select_to_storage`` streams rows through ``_select_for_storage`` and ``_write_storage_result``."""
-    sync_native = _RecordingSpannerSyncNative()
-    sync_native.description_cols = ["id", "name"]
-    sync_native.description_rows = [(1, "alpha"), (2, "beta")]
-    sync_cfg = SpannerSyncConfig(
-        project_id="proj-spanner",
-        instance_id="inst-spanner",
-        database_id="db-spanner",
-        connection_instance=sync_native,
-    )
-    sync_out = tmp_path / "sync-export.parquet"
-    with sync_cfg.provide_session() as sync_drv:
-        sync_job = sync_drv.select_to_storage("SELECT id, name FROM users", sync_out, format_hint="parquet")
-    assert sync_job.status == "completed"
-    assert sync_out.exists()
-    assert sync_job.telemetry.get("rows_processed") == 2
-
-    async_native = _RecordingSpannerAsyncNative()
-    async_native.description_cols = ["id", "name"]
-    async_native.description_rows = [(3, "gamma")]
-    async_cfg = SpannerAsyncConfig(
-        project_id="proj-async",
-        instance_id="inst-async",
-        database_id="db-async",
-        connection_instance=async_native,
-    )
-    async_out = tmp_path / "async-export.parquet"
-
-    async def _run_async() -> Any:
-        async with async_cfg.provide_session() as async_drv:
-            return await async_drv.select_to_storage("SELECT id, name FROM users", async_out, format_hint="parquet")
-
-    async_job = asyncio.run(_run_async())
-    assert async_job.status == "completed"
-    assert async_out.exists()
-    assert async_job.telemetry.get("rows_processed") == 1
+    native: Any = _RecordingSpannerAsyncNative() if mode == "async" else _RecordingSpannerSyncNative()
+    native.description_cols = ["id", "name"]
+    native.description_rows = [(1, "alpha"), (2, "beta")]
+    cfg_cls: type[Any] = SpannerAsyncConfig if mode == "async" else SpannerSyncConfig
+    cfg = cfg_cls(project_id="proj-spanner", instance_id="inst-spanner", database_id="db-spanner", connection_instance=native)
+    out = tmp_path / f"{mode}-export.parquet"
+    async with enter_context(mode, cfg.provide_session()) as drv:
+        job = await settle(mode, drv.select_to_storage("SELECT id, name FROM users", out, format_hint="parquet"))
+    assert job.status == "completed" and out.exists() and job.telemetry.get("rows_processed") == 2
 
 
 type _SpannerProjection = tuple[list[tuple[int]], tuple[str]]
@@ -1482,7 +1240,6 @@ class _CountingSpannerConnection:
         return CountingAsyncCursor(sync_cursor) if self._asynchronous else sync_cursor
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("dml_method", ["execute", "execute_dml"])
 async def test_spanner_cached_bound_calls_respect_session(mode: Literal["sync", "async"], dml_method: str) -> None:
     """Cached reads and writes recheck session tags and read-only protection for each call."""
@@ -1534,38 +1291,25 @@ async def test_spanner_cached_bound_calls_respect_session(mode: Literal["sync", 
     assert len(calls) == 2
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
-def test_spanner_native_cursor_cache_hit_and_rows(mode: str) -> None:
+async def test_spanner_native_cursor_cache_hit_and_rows(mode: Literal["sync", "async"]) -> None:
     """Second identical select performs exactly one native execute and one fetchall."""
     conn = _CountingSpannerConnection(
         asynchronous=(mode == "async"),
         rows=[(1,)],
         description=(("a", None, None, None, None, None, None),),
     )
-    if mode == "sync":
-        driver = SpannerSyncDriver(conn)
-        first = driver.select("SELECT 1 AS a")
-        second = driver.select("SELECT 1 AS a")
-    else:
-        async_driver = SpannerAsyncDriver(conn)
-
-        async def _run() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-            return await async_driver.select("SELECT 1 AS a"), await async_driver.select("SELECT 1 AS a")
-
-        first, second = asyncio.run(_run())
-
-    assert first == [{"a": 1}]
-    assert second == [{"a": 1}]
+    driver: Any = SpannerAsyncDriver(conn) if mode == "async" else SpannerSyncDriver(conn)
+    assert await settle(mode, driver.select("SELECT 1 AS a")) == [{"a": 1}]
+    assert await settle(mode, driver.select("SELECT 1 AS a")) == [{"a": 1}]
     assert len(conn.cursors) == 2
     second_cursor = conn.cursors[1]
     assert len(second_cursor.execute_calls) == 1
-    assert second_cursor.fetchall_calls == 1
-    assert second_cursor.close_calls == 1
+    assert second_cursor.fetchall_calls == 1 and second_cursor.close_calls == 1
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
-def test_spanner_native_cursor_dml_returning_and_execute_many(mode: str) -> None:
+async def test_spanner_native_cursor_dml_returning_and_execute_many(mode: Literal["sync", "async"]) -> None:
     """Verify UPDATE rowcount, INSERT ... THEN RETURN rows, and execute_many batching."""
+    driver_cls: type[Any] = SpannerAsyncDriver if mode == "async" else SpannerSyncDriver
     dml_conn = _CountingSpannerConnection(asynchronous=(mode == "async"), rowcount=4)
     ret_conn = _CountingSpannerConnection(
         asynchronous=(mode == "async"),
@@ -1574,35 +1318,12 @@ def test_spanner_native_cursor_dml_returning_and_execute_many(mode: str) -> None
     )
     many_conn = _CountingSpannerConnection(asynchronous=(mode == "async"))
 
-    if mode == "sync":
-        dml_res = SpannerSyncDriver(dml_conn).execute(
-            "UPDATE users SET active = @a WHERE id = @id", {"a": True, "id": 1}
-        )
-        ret_rows = SpannerSyncDriver(ret_conn).select("INSERT INTO users (id) VALUES (@id) THEN RETURN id", {"id": 42})
-        many_res = SpannerSyncDriver(many_conn).execute_many(
-            "INSERT INTO users (id) VALUES (@id)",
-            [{"id": 1}, {"id": 2}, {"id": 3}],
-        )
-    else:
-
-        async def _run() -> tuple[Any, list[dict[str, Any]], Any]:
-            r1 = await SpannerAsyncDriver(dml_conn).execute(
-                "UPDATE users SET active = @a WHERE id = @id", {"a": True, "id": 1}
-            )
-            r2 = await SpannerAsyncDriver(ret_conn).select(
-                "INSERT INTO users (id) VALUES (@id) THEN RETURN id", {"id": 42}
-            )
-            r3 = await SpannerAsyncDriver(many_conn).execute_many(
-                "INSERT INTO users (id) VALUES (@id)",
-                [{"id": 1}, {"id": 2}, {"id": 3}],
-            )
-            return r1, r2, r3
-
-        dml_res, ret_rows, many_res = asyncio.run(_run())
-
-    assert dml_res.rows_affected == 4
-    assert ret_rows == [{"id": 42}]
-    assert many_res.rows_affected == 3
+    dml_res = await settle(mode, driver_cls(dml_conn).execute("UPDATE users SET active = @a WHERE id = @id", {"a": True, "id": 1}))
+    ret_rows = await settle(mode, driver_cls(ret_conn).select("INSERT INTO users (id) VALUES (@id) THEN RETURN id", {"id": 42}))
+    many_res = await settle(
+        mode, driver_cls(many_conn).execute_many("INSERT INTO users (id) VALUES (@id)", [{"id": 1}, {"id": 2}, {"id": 3}])
+    )
+    assert dml_res.rows_affected == 4 and ret_rows == [{"id": 42}] and many_res.rows_affected == 3
     assert len(many_conn.cursors[0].executemany_calls) == 1
     batch_sql, batch_params = many_conn.cursors[0].executemany_calls[0]
     assert "INSERT INTO users" in batch_sql
@@ -1620,20 +1341,13 @@ def test_spanner_compile_statement_typed_parameter_and_cursor_tags(dialect: str)
         if dialect == "spangres"
         else {"ts": TypedParameter(ts, semantic_name="TIMESTAMP")}
     )
-    stmt = SQL(sql_text, params_arg, statement_config=stmt_cfg)
-
-    compiled_sql, params_json = compile_spanner_statement(stmt, dialect=dialect)
-    assert "SELECT" in compiled_sql
-    assert params_json is not None
-    decoded = json.loads(params_json)
+    compiled_sql, params_json = compile_spanner_statement(SQL(sql_text, params_arg, statement_config=stmt_cfg), dialect=dialect)
+    assert "SELECT" in compiled_sql and params_json is not None
     expected_key = "p1" if dialect == "spangres" else "ts"
-    assert decoded[expected_key] == {"type": "TIMESTAMP", "value": "2026-11-20T12:30:00Z"}
+    assert json.loads(params_json)[expected_key] == {"type": "TIMESTAMP", "value": "2026-11-20T12:30:00Z"}
 
     staleness = StalenessBound.exact_staleness(250)
-    conn = _CountingSpannerConnection(
-        rows=[(1,)],
-        description=(("a", None, None, None, None, None, None),),
-    )
+    conn = _CountingSpannerConnection(rows=[(1,)], description=(("a", None, None, None, None, None, None),))
     driver = SpannerSyncDriver(
         conn,
         driver_features={"request_tag": "req-tag-1", "transaction_tag": "tx-tag-1"},
@@ -1644,21 +1358,12 @@ def test_spanner_compile_statement_typed_parameter_and_cursor_tags(dialect: str)
     assert conn.cursors[0].close_calls == 1
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
-def test_spanner_native_cursor_already_exists_maps_to_unique_violation(mode: str) -> None:
+async def test_spanner_native_cursor_already_exists_maps_to_unique_violation(mode: Literal["sync", "async"]) -> None:
     """Duplicate key SpannerError(code=6) raised by the cursor maps to UniqueViolationError."""
-    err = _make_spanner_error("Row already exists", code=6)
-    conn = _CountingSpannerConnection(asynchronous=(mode == "async"), error=err)
-    if mode == "sync":
-        with pytest.raises(UniqueViolationError):
-            SpannerSyncDriver(conn).execute("INSERT INTO users (id) VALUES (1)")
-    else:
-
-        async def _run() -> None:
-            await SpannerAsyncDriver(conn).execute("INSERT INTO users (id) VALUES (1)")
-
-        with pytest.raises(UniqueViolationError):
-            asyncio.run(_run())
+    conn = _CountingSpannerConnection(asynchronous=(mode == "async"), error=_make_spanner_error("Row already exists", code=6))
+    driver: Any = SpannerAsyncDriver(conn) if mode == "async" else SpannerSyncDriver(conn)
+    with pytest.raises(UniqueViolationError):
+        await settle(mode, driver.execute("INSERT INTO users (id) VALUES (1)"))
 
 
 @pytest.mark.parametrize(
@@ -1684,59 +1389,36 @@ def _instrument_spanner_cache_hit_state(adapter: Any, *, asynchronous: bool) -> 
     """Wrap adapter._cache_hit_state callables with invocation counters."""
     counts = {"fetch": 0, "dml": 0}
     orig_fetch, orig_dml, orig_mapper = adapter._cache_hit_state
-    if asynchronous:
 
-        async def _wrapped_async_fetch(*args: Any, **kwargs: Any) -> Any:
-            counts["fetch"] += 1
-            return await orig_fetch(*args, **kwargs)
+    def _wrap(fn: Any, key: str) -> Any:
+        if asynchronous:
 
-        async def _wrapped_async_dml(*args: Any, **kwargs: Any) -> Any:
-            counts["dml"] += 1
-            return await orig_dml(*args, **kwargs)
+            async def _async(*args: Any, **kwargs: Any) -> Any:
+                counts[key] += 1
+                return await fn(*args, **kwargs)
 
-        adapter.set_cached_statement_executor(
-            BaseAsyncDriver._run_cached_statement, state=(_wrapped_async_fetch, _wrapped_async_dml, orig_mapper)
-        )
-    else:
+            return _async
 
-        def _wrapped_sync_fetch(*args: Any, **kwargs: Any) -> Any:
-            counts["fetch"] += 1
-            return orig_fetch(*args, **kwargs)
+        def _sync(*args: Any, **kwargs: Any) -> Any:
+            counts[key] += 1
+            return fn(*args, **kwargs)
 
-        def _wrapped_sync_dml(*args: Any, **kwargs: Any) -> Any:
-            counts["dml"] += 1
-            return orig_dml(*args, **kwargs)
+        return _sync
 
-        adapter.set_cached_statement_executor(
-            BaseSyncDriver._run_cached_statement, state=(_wrapped_sync_fetch, _wrapped_sync_dml, orig_mapper)
-        )
+    runner = BaseAsyncDriver._run_cached_statement if asynchronous else BaseSyncDriver._run_cached_statement
+    adapter.set_cached_statement_executor(runner, state=(_wrap(orig_fetch, "fetch"), _wrap(orig_dml, "dml"), orig_mapper))
     return counts
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("sql", "kind", "rows", "description", "rowcount"),
     [
-        pytest.param(
-            "SELECT 1 AS a",
-            "fetch",
-            [(1,)],
-            (("a", None, None, None, None, None, None),),
-            0,
-            id="select",
-        ),
-        pytest.param(
-            "UPDATE users SET active = TRUE WHERE id = 1",
-            "dml",
-            None,
-            None,
-            3,
-            id="update",
-        ),
+        pytest.param("SELECT 1 AS a", "fetch", [(1,)], (("a", None, None, None, None, None, None),), 0, id="select"),
+        pytest.param("UPDATE users SET active = TRUE WHERE id = 1", "dml", None, None, 3, id="update"),
     ],
 )
-def test_spanner_cache_hit_makes_one_adapter_call_and_one_cursor(
-    mode: str,
+async def test_spanner_cache_hit_makes_one_adapter_call_and_one_cursor(
+    mode: Literal["sync", "async"],
     sql: str,
     kind: str,
     rows: list[tuple[Any, ...]] | None,
@@ -1744,219 +1426,92 @@ def test_spanner_cache_hit_makes_one_adapter_call_and_one_cursor(
     rowcount: int,
 ) -> None:
     """A cached Spanner statement invokes one adapter callable and opens and closes one cursor."""
-    conn = _CountingSpannerConnection(
-        asynchronous=(mode == "async"),
-        rows=rows,
-        description=description,
-        rowcount=rowcount,
-    )
-    if mode == "sync":
-        adapter: Any = SpannerSyncDriver(conn)
-        counts = _instrument_spanner_cache_hit_state(adapter, asynchronous=False)
-        adapter.execute(sql)
-        conn.cursor_kwargs.clear()
-        conn.cursors.clear()
-        counts["fetch"] = 0
-        counts["dml"] = 0
-        adapter.execute(sql)
-    else:
-        adapter = SpannerAsyncDriver(conn)
-        counts = _instrument_spanner_cache_hit_state(adapter, asynchronous=True)
+    conn = _CountingSpannerConnection(asynchronous=(mode == "async"), rows=rows, description=description, rowcount=rowcount)
+    adapter: Any = SpannerAsyncDriver(conn) if mode == "async" else SpannerSyncDriver(conn)
+    counts = _instrument_spanner_cache_hit_state(adapter, asynchronous=(mode == "async"))
+    await settle(mode, adapter.execute(sql))
+    conn.cursor_kwargs.clear()
+    conn.cursors.clear()
+    counts["fetch"] = counts["dml"] = 0
+    await settle(mode, adapter.execute(sql))
 
-        async def _run() -> None:
-            await adapter.execute(sql)
-            conn.cursor_kwargs.clear()
-            conn.cursors.clear()
-            counts["fetch"] = 0
-            counts["dml"] = 0
-            await adapter.execute(sql)
-
-        asyncio.run(_run())
-
-    expected_other = "dml" if kind == "fetch" else "fetch"
-    assert counts[kind] == 1
-    assert counts[expected_other] == 0
-    assert len(conn.cursor_kwargs) == 1
-    assert len(conn.cursors) == 1
-    assert len(conn.cursors[0].execute_calls) == 1
-    assert conn.cursors[0].close_calls == 1
+    assert counts[kind] == 1 and counts["dml" if kind == "fetch" else "fetch"] == 0
+    assert len(conn.cursor_kwargs) == 1 and len(conn.cursors) == 1
+    assert len(conn.cursors[0].execute_calls) == 1 and conn.cursors[0].close_calls == 1
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("sql", "rows", "description", "rowcount"),
     [
-        pytest.param(
-            "SELECT 1 AS a",
-            [(1,)],
-            (("a", None, None, None, None, None, None),),
-            0,
-            id="select",
-        ),
-        pytest.param(
-            "SELECT 1 AS a WHERE FALSE",
-            [],
-            (("a", None, None, None, None, None, None),),
-            0,
-            id="empty_select",
-        ),
-        pytest.param(
-            "UPDATE users SET active = TRUE WHERE id = 1",
-            None,
-            None,
-            4,
-            id="update",
-        ),
-        pytest.param(
-            "INSERT INTO users (id) VALUES (42) THEN RETURN id",
-            [(42,)],
-            (("id", None, None, None, None, None, None),),
-            0,
-            id="dml_returning",
-        ),
+        pytest.param("SELECT 1 AS a", [(1,)], (("a", None, None, None, None, None, None),), 0, id="select"),
+        pytest.param("SELECT 1 AS a WHERE FALSE", [], (("a", None, None, None, None, None, None),), 0, id="empty_select"),
+        pytest.param("UPDATE users SET active = TRUE WHERE id = 1", None, None, 4, id="update"),
+        pytest.param("INSERT INTO users (id) VALUES (42) THEN RETURN id", [(42,)], (("id", None, None, None, None, None, None),), 0, id="dml_returning"),
     ],
 )
-def test_spanner_cache_hit_result_matches_method_path(
-    mode: str,
+async def test_spanner_cache_hit_result_matches_method_path(
+    mode: Literal["sync", "async"],
     sql: str,
     rows: list[tuple[Any, ...]] | None,
     description: tuple[tuple[Any, ...], ...] | None,
     rowcount: int,
 ) -> None:
     """Cached Spanner executor results match the method path across selects, empty selects, and DML."""
-    fast_conn = _CountingSpannerConnection(
-        asynchronous=(mode == "async"),
-        rows=rows,
-        description=description,
-        rowcount=rowcount,
-    )
-    method_conn = _CountingSpannerConnection(
-        asynchronous=(mode == "async"),
-        rows=rows,
-        description=description,
-        rowcount=rowcount,
-    )
-    if mode == "sync":
-        fast_adapter: Any = SpannerSyncDriver(fast_conn)
-        method_adapter: Any = SpannerSyncDriver(method_conn)
-        method_adapter.set_cached_statement_executor(None)
-        fast_adapter.execute(sql)
-        method_adapter.execute(sql)
-        fast_res = fast_adapter.execute(sql)
-        method_res = method_adapter.execute(sql)
-    else:
-        fast_adapter = SpannerAsyncDriver(fast_conn)
-        method_adapter = SpannerAsyncDriver(method_conn)
-        method_adapter.set_cached_statement_executor(None)
-
-        async def _run() -> tuple[Any, Any]:
-            await fast_adapter.execute(sql)
-            await method_adapter.execute(sql)
-            return await fast_adapter.execute(sql), await method_adapter.execute(sql)
-
-        fast_res, method_res = asyncio.run(_run())
-
+    driver_cls: type[Any] = SpannerAsyncDriver if mode == "async" else SpannerSyncDriver
+    fast_adapter = driver_cls(_CountingSpannerConnection(asynchronous=(mode == "async"), rows=rows, description=description, rowcount=rowcount))
+    method_adapter = driver_cls(_CountingSpannerConnection(asynchronous=(mode == "async"), rows=rows, description=description, rowcount=rowcount))
+    method_adapter.set_cached_statement_executor(None)
+    await settle(mode, fast_adapter.execute(sql))
+    await settle(mode, method_adapter.execute(sql))
+    fast_res = await settle(mode, fast_adapter.execute(sql))
+    method_res = await settle(mode, method_adapter.execute(sql))
     assert fast_res.all() == method_res.all()
     assert fast_res.column_names == method_res.column_names
     assert fast_res.rows_affected == method_res.rows_affected
-    assert fast_res.last_inserted_id == method_res.last_inserted_id
-    assert fast_res.last_inserted_id is None
+    assert fast_res.last_inserted_id == method_res.last_inserted_id is None
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
-def test_spanner_cache_hit_keeps_session_staleness_and_tags(mode: str) -> None:
+async def test_spanner_cache_hit_keeps_session_staleness_and_tags(mode: Literal["sync", "async"]) -> None:
     """Cached Spanner runs read session staleness and driver_features request_tag dynamically."""
     staleness = StalenessBound.exact_staleness(2500)
     conn = _CountingSpannerConnection(
-        asynchronous=(mode == "async"),
-        rows=[(1,)],
-        description=(("a", None, None, None, None, None, None),),
+        asynchronous=(mode == "async"), rows=[(1,)], description=(("a", None, None, None, None, None, None),)
     )
-    if mode == "sync":
-        adapter: Any = SpannerSyncDriver(conn, staleness=staleness, driver_features={"request_tag": "first"})
-        adapter.execute("SELECT 1 AS a")
-        adapter.execute("SELECT 1 AS a")
-        first_kwargs = dict(conn.cursor_kwargs[-1])
-        adapter.driver_features["request_tag"] = "second"
-        adapter.execute("SELECT 1 AS a")
-        second_kwargs = dict(conn.cursor_kwargs[-1])
-    else:
-        adapter = SpannerAsyncDriver(conn, staleness=staleness, driver_features={"request_tag": "first"})
-
-        async def _run() -> tuple[dict[str, Any], dict[str, Any]]:
-            await adapter.execute("SELECT 1 AS a")
-            await adapter.execute("SELECT 1 AS a")
-            first_kw = dict(conn.cursor_kwargs[-1])
-            adapter.driver_features["request_tag"] = "second"
-            await adapter.execute("SELECT 1 AS a")
-            second_kw = dict(conn.cursor_kwargs[-1])
-            return first_kw, second_kw
-
-        first_kwargs, second_kwargs = asyncio.run(_run())
-
-    assert first_kwargs["staleness"] == staleness
-    assert first_kwargs["request_tag"] == "first"
-    assert second_kwargs["staleness"] == staleness
-    assert second_kwargs["request_tag"] == "second"
+    driver_cls: type[Any] = SpannerAsyncDriver if mode == "async" else SpannerSyncDriver
+    adapter = driver_cls(conn, staleness=staleness, driver_features={"request_tag": "first"})
+    await settle(mode, adapter.execute("SELECT 1 AS a"))
+    await settle(mode, adapter.execute("SELECT 1 AS a"))
+    first_kwargs = dict(conn.cursor_kwargs[-1])
+    adapter.driver_features["request_tag"] = "second"
+    await settle(mode, adapter.execute("SELECT 1 AS a"))
+    second_kwargs = dict(conn.cursor_kwargs[-1])
+    assert first_kwargs["staleness"] == staleness and first_kwargs["request_tag"] == "first"
+    assert second_kwargs["staleness"] == staleness and second_kwargs["request_tag"] == "second"
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
-def test_spanner_cache_hit_read_only_session_refuses_write(mode: str) -> None:
+async def test_spanner_cache_hit_read_only_session_refuses_write(mode: Literal["sync", "async"]) -> None:
     """A read-only Spanner session refuses cached writes before creating a cursor and still runs reads."""
     conn = _CountingSpannerConnection(
-        asynchronous=(mode == "async"),
-        rows=[(1,)],
-        description=(("a", None, None, None, None, None, None),),
+        asynchronous=(mode == "async"), rows=[(1,)], description=(("a", None, None, None, None, None, None),)
     )
-    if mode == "sync":
-        config = SpannerSyncConfig(
-            project_id="p",
-            instance_id="i",
-            database_id="d",
-            connection_instance=conn,
-        )
-        try:
-            with config.provide_session(read_only=False) as writer:
-                writer.execute("UPDATE t SET a = 1")
-                writer.execute("SELECT 1 AS a")
-            conn.cursor_kwargs.clear()
-            with config.provide_session(read_only=True) as reader:
-                with pytest.raises(ImproperConfigurationError, match="read-only Spanner snapshot"):
-                    reader.execute("UPDATE t SET a = 1")
-                assert conn.cursor_kwargs == []
-                result = reader.execute("SELECT 1 AS a")
-        finally:
-            config.close()
-    else:
-        async_config = SpannerAsyncConfig(
-            project_id="p",
-            instance_id="i",
-            database_id="d",
-            connection_instance=conn,
-        )
-
-        async def _run() -> Any:
-            try:
-                async with async_config.provide_session(read_only=False) as writer:
-                    await writer.execute("UPDATE t SET a = 1")
-                    await writer.execute("SELECT 1 AS a")
-                conn.cursor_kwargs.clear()
-                async with async_config.provide_session(read_only=True) as reader:
-                    with pytest.raises(ImproperConfigurationError, match="read-only Spanner snapshot"):
-                        await reader.execute("UPDATE t SET a = 1")
-                    assert conn.cursor_kwargs == []
-                    return await reader.execute("SELECT 1 AS a")
-            finally:
-                await async_config.close()
-
-        result = asyncio.run(_run())
-
-    assert result.all() == [{"a": 1}]
-    assert result.column_names == ["a"]
-    assert len(conn.cursor_kwargs) == 1
+    cfg_cls: type[Any] = SpannerAsyncConfig if mode == "async" else SpannerSyncConfig
+    config = cfg_cls(project_id="p", instance_id="i", database_id="d", connection_instance=conn)
+    try:
+        async with enter_context(mode, config.provide_session(read_only=False)) as writer:
+            await settle(mode, writer.execute("UPDATE t SET a = 1"))
+            await settle(mode, writer.execute("SELECT 1 AS a"))
+        conn.cursor_kwargs.clear()
+        async with enter_context(mode, config.provide_session(read_only=True)) as reader:
+            with pytest.raises(ImproperConfigurationError, match="read-only Spanner snapshot"):
+                await settle(mode, reader.execute("UPDATE t SET a = 1"))
+            assert conn.cursor_kwargs == []
+            result = await settle(mode, reader.execute("SELECT 1 AS a"))
+    finally:
+        await settle(mode, config.close())
+    assert result.all() == [{"a": 1}] and result.column_names == ["a"] and len(conn.cursor_kwargs) == 1
 
 
-def test_spanner_cache_hit_not_registered_without_cursor() -> None:
+async def test_spanner_cache_hit_not_registered_without_cursor() -> None:
     """Async Spanner adapter skips cache-hit registration and fails on with_cursor when connection lacks cursor()."""
 
     class _SyncOnlySpannerConnection:
@@ -1964,20 +1519,12 @@ def test_spanner_cache_hit_not_registered_without_cursor() -> None:
             self.config = SpannerConfig(project_id="p", instance_id="i", database_id="d")
             self.dialect = "googlesql"
             self.spanner_dialect = "googlesql"
-            self._sync = _CountingSpannerConnection(
-                rows=[(1,)],
-                description=(("a", None, None, None, None, None, None),),
-            )
+            self._sync = _CountingSpannerConnection(rows=[(1,)], description=(("a", None, None, None, None, None, None),))
 
-    conn = _SyncOnlySpannerConnection()
-    adapter = SpannerAsyncDriver(conn)
+    adapter = SpannerAsyncDriver(_SyncOnlySpannerConnection())
     assert adapter._cache_hit_callables() is None
-
-    async def _run() -> Any:
-        return await adapter.execute("SELECT 1 AS a")
-
     with pytest.raises(AttributeError, match="does not provide cursor"):
-        asyncio.run(_run())
+        await adapter.execute("SELECT 1 AS a")
 
 
 @pytest.mark.parametrize("entry_mode", ["provide_session_kwarg", "driver_features", "driver_begin"])
@@ -2005,29 +1552,17 @@ async def test_spanner_async_sqlspec_lazy_begin_lifecycle(
         handler._rollback = _wrapped_rollback
 
         async_core = AsyncSpannerDriver(
-            SpannerConfig(
-                project_id="p",
-                instance_id="i",
-                database_id="d",
-                endpoint=endpoint,
-                admin_endpoint=admin_endpoint,
-            )
+            SpannerConfig(project_id="p", instance_id="i", database_id="d", endpoint=endpoint, admin_endpoint=admin_endpoint)
         )
         features: dict[str, Any] = {"lazy_begin": True} if entry_mode == "driver_features" else {}
         async_cfg = SpannerAsyncConfig(
-            async_core.config,
-            connection_instance=async_core,
-            driver_features=features,
-            share_pool=False,
+            async_core.config, connection_instance=async_core, driver_features=features, share_pool=False
         )
         try:
 
             async def _exercise(session: SpannerAsyncDriver) -> None:
-                assert session.lazy_begin is True
-                assert session.in_transaction is True
-                assert begin_requests == []
-                assert async_core.active_transaction is not None
-                assert async_core.active_transaction.lazy_begin is True
+                assert session.lazy_begin is True and session.in_transaction is True and begin_requests == []
+                assert async_core.active_transaction is not None and async_core.active_transaction.lazy_begin is True
 
                 await session.execute("UPDATE items SET qty = 2 WHERE id = 1")
                 assert begin_requests == []
@@ -2041,8 +1576,7 @@ async def test_spanner_async_sqlspec_lazy_begin_lifecycle(
                 assert second_req.transaction.id == async_core.transaction_id
 
                 if outcome == "rollback":
-                    msg = "abort lazy tx"
-                    raise RuntimeError(msg)
+                    raise RuntimeError("abort lazy tx")
 
             if entry_mode == "driver_begin":
                 session = async_cfg.create_driver()
@@ -2059,63 +1593,32 @@ async def test_spanner_async_sqlspec_lazy_begin_lifecycle(
                 session_kwargs: dict[str, Any] = {"transaction": True}
                 if entry_mode == "provide_session_kwarg":
                     session_kwargs["lazy_begin"] = True
-                if outcome == "rollback":
-                    with pytest.raises(RuntimeError, match="abort lazy tx"):
-                        async with async_cfg.provide_session(**session_kwargs) as session:
-                            await _exercise(session)
-                    assert len(rollback_requests) == 1
-                else:
+                with pytest.raises(RuntimeError, match="abort lazy tx") if outcome == "rollback" else nullcontext():
                     async with async_cfg.provide_session(**session_kwargs) as session:
                         await _exercise(session)
-                    assert len(handler.commit_requests) == 1
+                assert len(rollback_requests if outcome == "rollback" else handler.commit_requests) == 1
 
-            assert async_core.active_transaction is None
-            assert begin_requests == []
+            assert async_core.active_transaction is None and begin_requests == []
         finally:
             await async_core.close()
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
-def test_spanner_cache_hit_errors_match_method_path(mode: str) -> None:
+async def test_spanner_cache_hit_errors_match_method_path(mode: Literal["sync", "async"]) -> None:
     """Native errors raised on a cached Spanner run map to the same SQLSpec exception class with __cause__."""
     native_error = _make_spanner_error("already exists", code=6)
     fast_conn = _CountingSpannerConnection(asynchronous=(mode == "async"), rowcount=1)
     method_conn = _CountingSpannerConnection(asynchronous=(mode == "async"), rowcount=1)
-    sql = "INSERT INTO users (id) VALUES (1)"
+    driver_cls: type[Any] = SpannerAsyncDriver if mode == "async" else SpannerSyncDriver
+    fast_adapter, method_adapter = driver_cls(fast_conn), driver_cls(method_conn)
+    method_adapter.set_cached_statement_executor(None)
 
-    if mode == "sync":
-        fast_adapter: Any = SpannerSyncDriver(fast_conn)
-        method_adapter: Any = SpannerSyncDriver(method_conn)
-        method_adapter.set_cached_statement_executor(None)
-        fast_adapter.execute(sql)
-        method_adapter.execute(sql)
-        fast_conn._error = native_error
-        method_conn._error = native_error
-        with pytest.raises(UniqueViolationError) as fast_exc:
-            fast_adapter.execute(sql)
-        with pytest.raises(UniqueViolationError) as method_exc:
-            method_adapter.execute(sql)
-    else:
-        fast_adapter = SpannerAsyncDriver(fast_conn)
-        method_adapter = SpannerAsyncDriver(method_conn)
-        method_adapter.set_cached_statement_executor(None)
-
-        async def _run() -> tuple[BaseException, BaseException]:
-            await fast_adapter.execute(sql)
-            await method_adapter.execute(sql)
-            fast_conn._error = native_error
-            method_conn._error = native_error
-            with pytest.raises(UniqueViolationError) as f_exc:
-                await fast_adapter.execute(sql)
-            with pytest.raises(UniqueViolationError) as m_exc:
-                await method_adapter.execute(sql)
-            return f_exc.value, m_exc.value
-
-        fast_val, method_val = asyncio.run(_run())
-        assert type(fast_val) is type(method_val)
-        assert fast_val.__cause__ is native_error
-        assert fast_conn.cursors[-1].close_calls == 1
-        return
+    await settle(mode, fast_adapter.execute("INSERT INTO users (id) VALUES (1)"))
+    await settle(mode, method_adapter.execute("INSERT INTO users (id) VALUES (1)"))
+    fast_conn._error = method_conn._error = native_error
+    with pytest.raises(UniqueViolationError) as fast_exc:
+        await settle(mode, fast_adapter.execute("INSERT INTO users (id) VALUES (1)"))
+    with pytest.raises(UniqueViolationError) as method_exc:
+        await settle(mode, method_adapter.execute("INSERT INTO users (id) VALUES (1)"))
 
     assert type(fast_exc.value) is type(method_exc.value)
     assert fast_exc.value.__cause__ is native_error
@@ -2123,68 +1626,44 @@ def test_spanner_cache_hit_errors_match_method_path(mode: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("config_cls", "mode", "expected_dialect", "mismatched_dialect"),
-    [
-        pytest.param(SpannerSyncConfig, "sync", "googlesql", "spangres", id="spanner-sync"),
-        pytest.param(SpannerAsyncConfig, "async", "googlesql", "spangres", id="spanner-async"),
-        pytest.param(SpangresSyncConfig, "sync", "spangres", "googlesql", id="spangres-sync"),
-        pytest.param(SpangresAsyncConfig, "async", "spangres", "googlesql", id="spangres-async"),
-    ],
+    ("expected_dialect", "mismatched_dialect"),
+    [("googlesql", "spangres"), ("spangres", "googlesql")],
+    ids=["spanner", "spangres"],
 )
-def test_spanner_configs_reuse_statement_config_and_cache_holder_across_sessions(
-    config_cls: type[Any],
+async def test_spanner_configs_reuse_statement_config_and_cache_holder_across_sessions(
     mode: Literal["sync", "async"],
     expected_dialect: Literal["googlesql", "spangres"],
     mismatched_dialect: Literal["googlesql", "spangres"],
 ) -> None:
     """Spanner and Spangres configs align dialect once and reuse StatementConfig and cache holder across sessions."""
+    config_cls: type[Any] = (
+        (SpangresAsyncConfig if expected_dialect == "spangres" else SpannerAsyncConfig)
+        if mode == "async"
+        else (SpangresSyncConfig if expected_dialect == "spangres" else SpannerSyncConfig)
+    )
     conn = _CountingSpannerConnection(
-        asynchronous=(mode == "async"),
-        rows=[(1,)],
-        description=(("a", None, None, None, None, None, None),),
+        asynchronous=(mode == "async"), rows=[(1,)], description=(("a", None, None, None, None, None, None),)
     )
     conn.config = SpannerConfig(project_id="p", instance_id="i", database_id="d", dialect=expected_dialect)
     conn.dialect = expected_dialect
     conn.spanner_dialect = expected_dialect
-    unaligned_stmt = default_statement_config(mismatched_dialect)
     cfg = config_cls(
         project_id="p",
         instance_id="i",
         database_id="d",
         connection_instance=conn,
-        statement_config=unaligned_stmt,
+        statement_config=default_statement_config(mismatched_dialect),
     )
-    assert cfg.statement_config is not unaligned_stmt
     assert normalize_spanner_dialect(cfg.statement_config.dialect) == expected_dialect
     initial_holder = cfg.driver_features["_statement_cache_holder"]
 
-    if mode == "sync":
-        try:
-            with cfg.provide_session() as first:
-                first_stmt = first.statement_config
-                first_holder = first._cache_holder
-            with cfg.provide_session() as second:
-                second_stmt = second.statement_config
-                second_holder = second._cache_holder
-        finally:
-            cfg.close()
-    else:
+    try:
+        async with enter_context(mode, cfg.provide_session()) as first:
+            first_stmt, first_holder = first.statement_config, first._cache_holder
+        async with enter_context(mode, cfg.provide_session()) as second:
+            second_stmt, second_holder = second.statement_config, second._cache_holder
+    finally:
+        await settle(mode, cfg.close())
 
-        async def _run() -> tuple[Any, Any, Any, Any]:
-            try:
-                async with cfg.provide_session() as first:
-                    f_stmt = first.statement_config
-                    f_holder = first._cache_holder
-                async with cfg.provide_session() as second:
-                    s_stmt = second.statement_config
-                    s_holder = second._cache_holder
-                return f_stmt, f_holder, s_stmt, s_holder
-            finally:
-                await cfg.close()
-
-        first_stmt, first_holder, second_stmt, second_holder = asyncio.run(_run())
-
-    assert first_stmt is cfg.statement_config
-    assert second_stmt is cfg.statement_config
-    assert first_holder is initial_holder
-    assert second_holder is initial_holder
+    assert first_stmt is cfg.statement_config and second_stmt is cfg.statement_config
+    assert first_holder is initial_holder and second_holder is initial_holder

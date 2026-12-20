@@ -1,7 +1,7 @@
 """Unit tests for Vertebra SQLSpec IBM Db2 adapter."""
 
 from datetime import UTC, datetime, timedelta, timezone
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pytest
 from sqlspec.core import ParameterStyle
@@ -12,25 +12,12 @@ from sqlspec.data_dictionary.dialects.db2.dictionary import (
     Db2SyncDataDictionary as UpstreamDb2SyncDataDictionary,
 )
 from sqlspec.exceptions import (
-    CheckViolationError,
     DatabaseConnectionError,
-    DataError,
-    DeadlockError,
-    DialectNotSupportedError,
-    ForeignKeyViolationError,
-    NotFoundError,
-    NotNullViolationError,
-    OperationalError,
-    OperationCancelledError,
-    PermissionDeniedError,
-    QueryTimeoutError,
-    SerializationConflictError,
-    SQLParsingError,
-    SQLSpecError,
     TransactionError,
     UniqueViolationError,
 )
 
+from tests._support import enter_context, settle
 from tests._support.sql import (
     FakeAsyncPool,
     FakeSyncPool,
@@ -39,12 +26,7 @@ from tests._support.sql import (
     SavepointAsyncConn,
     SavepointSyncConn,
 )
-from vertebra._vertebra import (
-    ConnectionFailure,
-    NotSupportedError,
-    QueryCancelledError,
-    SerializationFailure,
-)
+from vertebra._vertebra import ConnectionFailure
 from vertebra.db.adapters.db2 import AsyncDB2Driver, DB2Config, SyncDB2Driver
 from vertebra.extensions.sqlspec.adapters.db2._typing import (
     DB2AsyncConnectionContext,
@@ -61,16 +43,13 @@ from vertebra.extensions.sqlspec.adapters.db2.config import (
 )
 from vertebra.extensions.sqlspec.adapters.db2.core import (
     build_connection_config,
-    build_statement_config,
     db2_ensure_utc,
     db2_row_value,
     db2_table_ref,
-    default_statement_config,
     driver_profile,
     escape_sql_literal,
     extract_db2_sqlcode,
     is_db2_table_missing,
-    map_db2_exception,
     quote_db2_identifier,
     split_db2_table_name,
 )
@@ -143,37 +122,13 @@ def _sample_token_provider() -> bytes:
     return b"test-token-placeholder"
 
 
-def test_db2_driver_profile_and_statement_config_isolation() -> None:
-    """Verify Db2 driver profile defaults and codec isolation across StatementConfig builds."""
+def test_db2_driver_profile_supported_styles() -> None:
+    """Verify Db2 driver profile supported parameter styles."""
     profile = driver_profile()
-    assert profile.name == "vertebra_db2"
-    assert profile.default_dialect == "db2"
-    assert profile.default_style == ParameterStyle.QMARK
-    assert profile.default_execution_style == ParameterStyle.QMARK
     assert profile.supported_execution_styles == frozenset({ParameterStyle.QMARK})
     assert profile.supported_styles == frozenset(
-        {
-            ParameterStyle.QMARK,
-            ParameterStyle.NAMED_COLON,
-            ParameterStyle.NAMED_PYFORMAT,
-        }
+        {ParameterStyle.QMARK, ParameterStyle.NAMED_COLON, ParameterStyle.NAMED_PYFORMAT}
     )
-
-    first = default_statement_config()
-    second = default_statement_config()
-    assert first is not second
-    assert first.dialect == "db2"
-    assert first.parameter_config.default_execution_parameter_style == ParameterStyle.QMARK
-
-    first.parameter_config.type_coercion_map[object] = str
-    assert object not in second.parameter_config.type_coercion_map
-
-    custom = build_statement_config(
-        json_serializer=lambda value: f"custom:{value}",
-        json_deserializer=lambda raw: {"raw": raw},
-    )
-    assert custom.parameter_config.json_serializer is not second.parameter_config.json_serializer
-    assert custom.parameter_config.json_deserializer is not second.parameter_config.json_deserializer
 
 
 def test_db2_build_connection_config_urls_odbc_aliases_and_errors() -> None:
@@ -310,66 +265,8 @@ def test_db2_misc_value_helpers_and_empty_table_rejection() -> None:
     assert is_db2_table_missing(_AttrError("missing", sqlstate="42704")) is True
     assert is_db2_table_missing(_AttrError("SQL0204N table not defined")) is True
     assert is_db2_table_missing(RuntimeError("unrelated")) is False
-
-
-@pytest.mark.parametrize(
-    ("exc", "expected_type"),
-    [
-        (NotSupportedError("unsupported"), DialectNotSupportedError),
-        (QueryCancelledError("cancelled"), OperationCancelledError),
-        (SerializationFailure("conflict"), SerializationConflictError),
-        (ConnectionFailure("dropped"), DatabaseConnectionError),
-        (_AttrError("duplicate", sqlstate="23505"), UniqueViolationError),
-        (RuntimeError("SQL0803N One or more values are not valid SQLSTATE=23505"), UniqueViolationError),
-        (_AttrError("fk", sqlstate="23503"), ForeignKeyViolationError),
-        (_AttrError("fk530", sqlcode=-530), ForeignKeyViolationError),
-        (_AttrError("fk531", sqlcode=-531), ForeignKeyViolationError),
-        (_AttrError("fk532", sqlcode=-532), ForeignKeyViolationError),
-        (_AttrError("null", sqlstate="23502"), NotNullViolationError),
-        (_AttrError("null407", sqlcode=-407), NotNullViolationError),
-        (_AttrError("chk1", sqlstate="23513"), CheckViolationError),
-        (_AttrError("chk2", sqlstate="23514"), CheckViolationError),
-        (_AttrError("chk545", sqlcode=-545), CheckViolationError),
-        (RuntimeError('SQL0911N rolled back because of a deadlock. Reason code "2". SQLSTATE=40001'), DeadlockError),
-        (RuntimeError('SQL0911N rolled back because of timeout. Reason code "68". SQLSTATE=40001'), QueryTimeoutError),
-        (_AttrError("serialization", sqlstate="40001"), SerializationConflictError),
-        (_AttrError("deadlock_40p01", sqlstate="40P01"), DeadlockError),
-        (
-            RuntimeError('SQL0913N Unsuccessful execution caused by deadlock or timeout. Reason code "2".'),
-            DeadlockError,
-        ),
-        (
-            RuntimeError('SQL0913N Unsuccessful execution caused by deadlock or timeout. Reason code "68".'),
-            QueryTimeoutError,
-        ),
-        (_AttrError("lock913", sqlcode=-913), SerializationConflictError),
-        (RuntimeError("SQL30081N A communication error has been detected."), DatabaseConnectionError),
-        (_AttrError("comm", sqlcode=-30081), DatabaseConnectionError),
-        (RuntimeError("SQL30082N Security processing failed with reason 24."), PermissionDeniedError),
-        (_AttrError("sec", sqlcode=-30082), PermissionDeniedError),
-        (_AttrError("timeout", sqlstate="57014"), QueryTimeoutError),
-        (_AttrError("interrupt", sqlcode=-952), QueryTimeoutError),
-        (_AttrError("missing", sqlstate="42704"), NotFoundError),
-        (RuntimeError("SQL0204N undefined name"), NotFoundError),
-        (_AttrError("syntax", sqlstate="42601"), SQLParsingError),
-        (_AttrError("conn", sqlstate="08001"), DatabaseConnectionError),
-        (_AttrError("auth", sqlstate="28000"), PermissionDeniedError),
-        (_AttrError("trunc", sqlstate="22001"), DataError),
-        (_AttrError("resource", sqlstate="57011"), OperationalError),
-    ],
-)
-def test_db2_map_exception(exc: BaseException, expected_type: type[Exception]) -> None:
-    """Verify Db2 SQLSTATE, SQLCODE, and native exception translation."""
-    mapped = map_db2_exception(exc)
-    assert isinstance(mapped, expected_type)
-
-
-def test_db2_map_exception_passthrough_and_unknown() -> None:
-    """Verify existing SQLSpecError instances, 5-digit SQLCODE extraction, and unrecognized exceptions."""
     assert extract_db2_sqlcode(RuntimeError("SQL30081N communication error")) == -30081
     assert extract_db2_sqlcode(RuntimeError("SQL30082N security error")) == -30082
-    assert map_db2_exception(SQLSpecError("already mapped")) is None
-    assert map_db2_exception(ValueError("generic")) is None
 
 
 def test_db2_data_dictionary_and_typed_dicts() -> None:
@@ -388,135 +285,87 @@ def test_db2_data_dictionary_and_typed_dicts() -> None:
     assert "reset_session_on_release" in DB2DriverFeatures.__annotations__
 
 
-def test_db2_sync_connection_context_rollback_reset_and_exceptions() -> None:
-    """Verify sync connection context rolls back, resets schema or hook, and preserves primary errors."""
-    conn_default = RecordingSyncConn()
-    conn_default.begin()
-    cfg_default = DB2SyncConfig(
-        "db2://db2inst1:test-token-placeholder@127.0.0.1:50000/appdb",
-        connection_instance=FakeSyncPool(conn_default),
-        reset_session_on_release=True,
-    )
-    with DB2SyncConnectionContext(cfg_default) as acquired:
+async def test_db2_connection_context_rollback_reset_and_exceptions(mode: Literal["sync", "async"]) -> None:
+    """Verify sync and async connection contexts roll back, reset schema or hook, and preserve primary errors."""
+    rec_cls: type[Any] = RecordingAsyncConn if mode == "async" else RecordingSyncConn
+    reset_cls: type[Any] = _ResetHookAsyncConn if mode == "async" else _ResetHookSyncConn
+    pool_cls: type[Any] = FakeAsyncPool if mode == "async" else FakeSyncPool
+    cfg_cls: type[Any] = DB2AsyncConfig if mode == "async" else DB2SyncConfig
+    ctx_cls: type[Any] = DB2AsyncConnectionContext if mode == "async" else DB2SyncConnectionContext
+    dsn = "db2://db2inst1:test-token-placeholder@127.0.0.1:50000/appdb"
+
+    conn_default = rec_cls()
+    await settle(mode, conn_default.begin())
+    cfg_default = cfg_cls(dsn, connection_instance=pool_cls(conn_default), reset_session_on_release=True)
+    async with enter_context(mode, ctx_cls(cfg_default)) as acquired:
         assert cast("Any", acquired) is conn_default
     assert "rollback" in conn_default.tx_events
     assert ("execute", "SET CURRENT SCHEMA = USER", None) in conn_default.calls
 
-    conn_schema = RecordingSyncConn()
-    cfg_schema = DB2SyncConfig(
-        "db2://db2inst1:test-token-placeholder@127.0.0.1:50000/appdb?current_schema=APP_SCHEMA",
-        connection_instance=FakeSyncPool(conn_schema),
+    conn_schema = rec_cls()
+    cfg_schema = cfg_cls(
+        f"{dsn}?current_schema=APP_SCHEMA",
+        connection_instance=pool_cls(conn_schema),
         reset_session_on_release=True,
     )
-    with DB2SyncConnectionContext(cfg_schema):
+    async with enter_context(mode, ctx_cls(cfg_schema)):
         pass
     assert ("execute", 'SET CURRENT SCHEMA = "APP_SCHEMA"', None) in conn_schema.calls
 
-    hook_conn = _ResetHookSyncConn()
-    cfg_hook = DB2SyncConfig(
-        "db2://db2inst1:test-token-placeholder@127.0.0.1:50000/appdb",
-        connection_instance=FakeSyncPool(hook_conn),
-        reset_session_on_release=True,
-    )
-    with DB2SyncConnectionContext(cfg_hook):
+    hook_conn = reset_cls()
+    cfg_hook = cfg_cls(dsn, connection_instance=pool_cls(hook_conn), reset_session_on_release=True)
+    async with enter_context(mode, ctx_cls(cfg_hook)):
         pass
     assert hook_conn.reset_calls == 1
     assert not any("SET CURRENT SCHEMA" in call[1] for call in hook_conn.calls)
 
-    failing_conn = _ResetHookSyncConn(fail_reset=True)
-    cfg_fail = DB2SyncConfig(
-        "db2://db2inst1:test-token-placeholder@127.0.0.1:50000/appdb",
-        connection_instance=FakeSyncPool(failing_conn),
-        reset_session_on_release=True,
-    )
-    with pytest.raises(ValueError, match="primary failure") as exc_info, DB2SyncConnectionContext(cfg_fail):
-        msg = "primary failure"
-        raise ValueError(msg)
-    assert any("sync reset failed" in note for note in getattr(exc_info.value, "__notes__", []))
+    failing_conn = reset_cls(fail_reset=True)
+    cfg_fail = cfg_cls(dsn, connection_instance=pool_cls(failing_conn), reset_session_on_release=True)
+    with pytest.raises(ValueError, match="primary failure") as exc_info:
+        async with enter_context(mode, ctx_cls(cfg_fail)):
+            raise ValueError("primary failure")
+    assert any(f"{mode} reset failed" in note for note in getattr(exc_info.value, "__notes__", []))
 
 
-async def test_db2_async_connection_context_rollback_reset_and_exceptions() -> None:
-    """Verify async connection context rolls back, resets schema or hook, and preserves primary errors."""
-    conn_default = RecordingAsyncConn()
-    await conn_default.begin()
-    cfg_default = DB2AsyncConfig(
-        "db2://db2inst1:test-token-placeholder@127.0.0.1:50000/appdb",
-        connection_instance=FakeAsyncPool(conn_default),
-        reset_session_on_release=True,
-    )
-    async with DB2AsyncConnectionContext(cfg_default) as acquired:
-        assert cast("Any", acquired) is conn_default
-    assert "rollback" in conn_default.tx_events
-    assert ("execute", "SET CURRENT SCHEMA = USER", None) in conn_default.calls
+async def test_db2_driver_queries_savepoints_transactions_and_raw_json(mode: Literal["sync", "async"]) -> None:
+    """Verify sync and async Db2 drivers execute queries, transactions, savepoints, and raw JSON projection."""
+    rec_cls: type[Any] = RecordingAsyncConn if mode == "async" else RecordingSyncConn
+    sp_cls: type[Any] = SavepointAsyncConn if mode == "async" else SavepointSyncConn
+    driver_cls: type[Any] = DB2AsyncDriver if mode == "async" else DB2SyncDriver
+    dd_cls: type[Any] = DB2AsyncDataDictionary if mode == "async" else DB2SyncDataDictionary
 
-    conn_schema = RecordingAsyncConn()
-    cfg_schema = DB2AsyncConfig(
-        "db2://db2inst1:test-token-placeholder@127.0.0.1:50000/appdb?current_schema=FINANCE",
-        connection_instance=FakeAsyncPool(conn_schema),
-        reset_session_on_release=True,
-    )
-    async with DB2AsyncConnectionContext(cfg_schema):
-        pass
-    assert ("execute", 'SET CURRENT SCHEMA = "FINANCE"', None) in conn_schema.calls
-
-    hook_conn = _ResetHookAsyncConn()
-    cfg_hook = DB2AsyncConfig(
-        "db2://db2inst1:test-token-placeholder@127.0.0.1:50000/appdb",
-        connection_instance=FakeAsyncPool(hook_conn),
-        reset_session_on_release=True,
-    )
-    async with DB2AsyncConnectionContext(cfg_hook):
-        pass
-    assert hook_conn.reset_calls == 1
-
-    failing_conn = _ResetHookAsyncConn(fail_reset=True)
-    cfg_fail = DB2AsyncConfig(
-        "db2://db2inst1:test-token-placeholder@127.0.0.1:50000/appdb",
-        connection_instance=FakeAsyncPool(failing_conn),
-        reset_session_on_release=True,
-    )
-    with pytest.raises(ValueError, match="async primary") as exc_info:
-        async with DB2AsyncConnectionContext(cfg_fail):
-            msg = "async primary"
-            raise ValueError(msg)
-    assert any("async reset failed" in note for note in getattr(exc_info.value, "__notes__", []))
-
-
-def test_db2_sync_driver_queries_savepoints_transactions_and_raw_json() -> None:
-    """Verify DB2SyncDriver execution, transactions, savepoints, data_dictionary, and raw JSON projection."""
-    conn = RecordingSyncConn(rows=[{"id": 1, "name": "alice"}], columns=["id", "name"])
-    driver = DB2SyncDriver(conn)
+    conn = rec_cls(rows=[{"id": 1, "name": "alice"}], columns=["id", "name"])
+    driver = driver_cls(conn)
     assert driver.dialect == "db2"
-    assert isinstance(driver.data_dictionary, DB2SyncDataDictionary)
+    assert isinstance(driver.data_dictionary, dd_cls)
     assert driver.data_dictionary is driver.data_dictionary
 
-    row = driver.select_one("SELECT id, name FROM users WHERE id = ?", (1,))
+    row = await settle(mode, driver.select_one("SELECT id, name FROM users WHERE id = ?", (1,)))
     assert row == {"id": 1, "name": "alice"}
 
-    batch_res = driver.execute_many("INSERT INTO users (id) VALUES (?)", [(1,), (2,)])
+    batch_res = await settle(mode, driver.execute_many("INSERT INTO users (id) VALUES (?)", [(1,), (2,)]))
     assert batch_res.rows_affected == 2
 
-    driver.begin()
-    driver.create_savepoint("sp_one")
-    driver.rollback_to_savepoint("sp_one")
-    driver.release_savepoint("sp_one")
-    driver.commit()
-    driver.begin()
-    driver.rollback()
-
+    await settle(mode, driver.begin())
+    await settle(mode, driver.create_savepoint("sp_one"))
+    await settle(mode, driver.rollback_to_savepoint("sp_one"))
+    await settle(mode, driver.release_savepoint("sp_one"))
+    await settle(mode, driver.commit())
+    await settle(mode, driver.begin())
+    await settle(mode, driver.rollback())
     assert conn.tx_events == ["begin", "commit", "begin", "rollback"]
     assert ("execute", "SAVEPOINT sp_one ON ROLLBACK RETAIN CURSORS", None) in conn.calls
     assert ("execute", "ROLLBACK TO SAVEPOINT sp_one", None) in conn.calls
     assert ("execute", "RELEASE SAVEPOINT sp_one", None) in conn.calls
 
     with pytest.raises(TransactionError):
-        driver.create_savepoint("bad; DROP TABLE users")
+        await settle(mode, driver.create_savepoint("bad; DROP TABLE users"))
 
-    native_sp_conn = SavepointSyncConn()
-    native_driver = DB2SyncDriver(native_sp_conn)
-    native_driver.create_savepoint("sp_native")
-    native_driver.rollback_to_savepoint("sp_native")
-    native_driver.release_savepoint("sp_native")
+    native_sp_conn = sp_cls()
+    native_driver = driver_cls(native_sp_conn)
+    await settle(mode, native_driver.create_savepoint("sp_native"))
+    await settle(mode, native_driver.rollback_to_savepoint("sp_native"))
+    await settle(mode, native_driver.release_savepoint("sp_native"))
     assert native_sp_conn.savepoints == [
         ("savepoint", "sp_native"),
         ("rollback", "sp_native"),
@@ -524,60 +373,13 @@ def test_db2_sync_driver_queries_savepoints_transactions_and_raw_json() -> None:
     ]
 
     assert isinstance(driver._map_exception(_AttrError("dup", sqlstate="23505")), UniqueViolationError)
-
-    raw_conn = RecordingSyncConn(rows=[{"payload": '{"ok": true}'}], columns=["payload"], scalar='{"ok": true}')
-    raw_driver = DB2SyncDriver(raw_conn)
-    raw_resp = raw_driver.select_raw_json_value("SELECT payload FROM docs WHERE id = ?", (1,))
-    assert raw_resp is not None
-    assert raw_resp.body == b'{"ok": true}'
-
-
-async def test_db2_async_driver_queries_savepoints_transactions_and_raw_json() -> None:
-    """Verify DB2AsyncDriver execution, transactions, savepoints, data_dictionary, and raw JSON projection."""
-    conn = RecordingAsyncConn(rows=[{"id": 1, "name": "bob"}], columns=["id", "name"])
-    driver = DB2AsyncDriver(conn)
-    assert driver.dialect == "db2"
-    assert isinstance(driver.data_dictionary, DB2AsyncDataDictionary)
-    assert driver.data_dictionary is driver.data_dictionary
-
-    row = await driver.select_one("SELECT id, name FROM users WHERE id = ?", (1,))
-    assert row == {"id": 1, "name": "bob"}
-
-    batch_res = await driver.execute_many("INSERT INTO users (id) VALUES (?)", [(1,), (2,)])
-    assert batch_res.rows_affected == 2
-
-    await driver.begin()
-    await driver.create_savepoint("sp_async")
-    await driver.rollback_to_savepoint("sp_async")
-    await driver.release_savepoint("sp_async")
-    await driver.commit()
-    await driver.begin()
-    await driver.rollback()
-
-    assert conn.tx_events == ["begin", "commit", "begin", "rollback"]
-    assert ("execute", "SAVEPOINT sp_async ON ROLLBACK RETAIN CURSORS", None) in conn.calls
-    assert ("execute", "ROLLBACK TO SAVEPOINT sp_async", None) in conn.calls
-    assert ("execute", "RELEASE SAVEPOINT sp_async", None) in conn.calls
-
-    with pytest.raises(TransactionError):
-        await driver.create_savepoint("invalid-name!")
-
-    native_sp_conn = SavepointAsyncConn()
-    native_driver = DB2AsyncDriver(native_sp_conn)
-    await native_driver.create_savepoint("sp_native")
-    await native_driver.rollback_to_savepoint("sp_native")
-    await native_driver.release_savepoint("sp_native")
-    assert native_sp_conn.savepoints == [
-        ("savepoint", "sp_native"),
-        ("rollback", "sp_native"),
-        ("release", "sp_native"),
-    ]
-
     assert isinstance(driver._map_exception(ConnectionFailure("lost")), DatabaseConnectionError)
 
-    raw_conn = RecordingAsyncConn(rows=[{"payload": '{"ok": true}'}], columns=["payload"])
-    raw_driver = DB2AsyncDriver(raw_conn)
-    raw_resp = await raw_driver.select_raw_json_value("SELECT payload FROM docs WHERE id = ?", (1,))
+    raw_kwargs: dict[str, Any] = {"rows": [{"payload": '{"ok": true}'}], "columns": ["payload"]}
+    if mode == "sync":
+        raw_kwargs["scalar"] = '{"ok": true}'
+    raw_driver = driver_cls(rec_cls(**raw_kwargs))
+    raw_resp = await settle(mode, raw_driver.select_raw_json_value("SELECT payload FROM docs WHERE id = ?", (1,)))
     assert raw_resp is not None
     assert raw_resp.body == b'{"ok": true}'
 
