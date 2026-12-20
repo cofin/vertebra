@@ -626,7 +626,7 @@ async def test_alchemy_storage_save_object_async_offloads_path_and_sync_reader_i
 
     main_tid = threading.get_ident()
     offloaded_tids: list[int] = []
-    orig_run_sync = storage_mod.run_sync
+    orig_run_sync = cast("Any", storage_mod).run_sync
 
     async def _tracking_run_sync(fn: Any, *args: Any) -> Any:
         def _wrapped(*inner_args: Any) -> Any:

@@ -2971,7 +2971,7 @@ async def test_fastapi_cors_single_injection_and_gated_when_rust_offload_active(
     monkeypatch.setattr(fastapi_plugin_mod, "is_rust_offload_active", lambda: rust_active)
 
     eval_calls = 0
-    orig_eval = fastapi_plugin_mod.evaluate_cors_response_headers
+    orig_eval = cast("Any", fastapi_plugin_mod).evaluate_cors_response_headers
 
     def _counting_eval(*args: Any, **kwargs: Any) -> Any:
         nonlocal eval_calls

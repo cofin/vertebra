@@ -6,7 +6,7 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pytest
 from sqlspec.core import DriverParameterProfile, ParameterStyle
@@ -41,8 +41,18 @@ class _StubSyncBroker(SyncBrokerTransport):
         self.acquired: list[tuple[str, int]] = []
         self.quarantined: list[Any] = []
 
-    def acquire(self, bind_key: str = "default", worker_id: int = 0) -> Any:
-        self.acquired.append((bind_key, worker_id))
+    def acquire(
+        self,
+        worker_id: int | None = None,
+        timeout_ms: int | None = None,
+        bind_key: str | None = None,
+        timeout: float | None = None,
+        partition: int | None = None,
+        role: Literal["primary", "read"] | None = None,
+        replica_name: str | None = None,
+    ) -> Any:
+        _ = (timeout_ms, timeout, partition, role, replica_name)
+        self.acquired.append((bind_key or "default", 0 if worker_id is None else worker_id))
         return (3, 7)
 
     def quarantine(self, lease: Any) -> None:

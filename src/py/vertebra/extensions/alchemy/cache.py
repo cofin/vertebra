@@ -249,6 +249,44 @@ class SchemaServiceMixin:
     def to_schema(
         self,
         data: "ModelOrRowMappingT",
+        *,
+        schema_type: None = None,
+        format: Literal["msgpack", "json"] = "msgpack",
+    ) -> "ModelOrRowMappingT": ...
+
+    @overload
+    def to_schema(
+        self,
+        data: "ModelProtocol | RowMapping | Row[*tuple[Any, ...]] | Mapping[str, object]",
+        *,
+        schema_type: "type[ModelDTOT]",
+        format: Literal["msgpack", "json"] = "msgpack",
+    ) -> "ModelDTOT": ...
+
+    @overload
+    def to_schema(
+        self,
+        data: "ModelOrRowMappingT",
+        total: int | None = None,
+        *,
+        schema_type: None = None,
+        format: Literal["msgpack", "json"] = "msgpack",
+    ) -> "ModelOrRowMappingT": ...
+
+    @overload
+    def to_schema(
+        self,
+        data: "ModelProtocol | RowMapping | Row[*tuple[Any, ...]] | Mapping[str, object]",
+        total: int | None = None,
+        *,
+        schema_type: "type[ModelDTOT]",
+        format: Literal["msgpack", "json"] = "msgpack",
+    ) -> "ModelDTOT": ...
+
+    @overload
+    def to_schema(
+        self,
+        data: "ModelOrRowMappingT",
         total: int | None = None,
         filters: "Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None" = None,
         *,
@@ -280,11 +318,28 @@ class SchemaServiceMixin:
     def to_schema(
         self,
         data: "Sequence[ModelOrRowMappingT]",
+        *,
+        schema_type: None = None,
+        format: Literal["msgpack", "json"] = "msgpack",
+    ) -> "OffsetPagination[ModelOrRowMappingT]": ...
+
+    @overload
+    def to_schema(
+        self,
+        data: "Sequence[ModelProtocol] | Sequence[RowMapping] | Sequence[Row[*tuple[Any, ...]]] | Sequence[Mapping[str, object]]",
+        *,
+        schema_type: "type[ModelDTOT]",
+        format: Literal["msgpack", "json"] = "msgpack",
+    ) -> "OffsetPagination[ModelDTOT]": ...
+
+    @overload
+    def to_schema(
+        self,
+        data: "Sequence[ModelOrRowMappingT]",
         total: int | None = None,
         filters: "Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None" = None,
         *,
         schema_type: None = None,
-        pagination_type: Literal["limit_offset"] | None = None,
         format: Literal["msgpack", "json"] = "msgpack",
     ) -> "OffsetPagination[ModelOrRowMappingT]": ...
 
@@ -296,7 +351,6 @@ class SchemaServiceMixin:
         filters: "Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None" = None,
         *,
         schema_type: "type[ModelDTOT]",
-        pagination_type: Literal["limit_offset"] | None = None,
         format: Literal["msgpack", "json"] = "msgpack",
     ) -> "OffsetPagination[ModelDTOT]": ...
 
@@ -323,6 +377,30 @@ class SchemaServiceMixin:
         pagination_type: Literal["cursor"],
         format: Literal["msgpack", "json"] = "msgpack",
     ) -> "CursorPagination[ModelDTOT]": ...
+
+    @overload
+    def to_schema(
+        self,
+        data: "Sequence[ModelOrRowMappingT]",
+        total: int | None = None,
+        filters: "Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None" = None,
+        *,
+        schema_type: None = None,
+        pagination_type: Literal["limit_offset"],
+        format: Literal["msgpack", "json"] = "msgpack",
+    ) -> "OffsetPagination[ModelOrRowMappingT]": ...
+
+    @overload
+    def to_schema(
+        self,
+        data: "Sequence[ModelProtocol] | Sequence[RowMapping] | Sequence[Row[*tuple[Any, ...]]] | Sequence[Mapping[str, object]]",
+        total: int | None = None,
+        filters: "Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None" = None,
+        *,
+        schema_type: "type[ModelDTOT]",
+        pagination_type: Literal["limit_offset"],
+        format: Literal["msgpack", "json"] = "msgpack",
+    ) -> "OffsetPagination[ModelDTOT]": ...
 
     @overload
     def to_schema(

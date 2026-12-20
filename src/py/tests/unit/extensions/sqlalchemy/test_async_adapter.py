@@ -643,5 +643,5 @@ async def test_async_cursor_close_outside_greenlet_uses_sync_fallback() -> None:
             warnings.simplefilter("always", RuntimeWarning)
             cur.close()
         assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
-        assert cur._cursor is None
+        assert cast("object", cur._cursor) is None
         assert events[-1] == expected_event

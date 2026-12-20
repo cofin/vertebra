@@ -2156,7 +2156,7 @@ async def test_litestar_sync_to_thread_caches_concurrency_import(monkeypatch: py
     from vertebra.server.routing.compiled import CompiledHandlerPlan
 
     calls = 0
-    real_import_optional = direct_plan_mod.import_optional
+    real_import_optional = cast("Any", direct_plan_mod).import_optional
 
     def _counting_import(name: str) -> Any:
         nonlocal calls
@@ -2217,7 +2217,7 @@ async def test_litestar_direct_plan_plain_json_bypasses_special_result_scan(monk
     import vertebra.extensions.litestar._direct_plan as direct_plan_mod
 
     special_calls = 0
-    real_special = direct_plan_mod.serialize_fastpath_special_result
+    real_special = cast("Any", direct_plan_mod).serialize_fastpath_special_result
 
     def _spy_special(out: Any, *, default_status: int = 200) -> Any:
         nonlocal special_calls
@@ -2303,7 +2303,7 @@ async def test_dispatch_handler_direct_skips_exit_stack_and_upload_cleanup_when_
         return real_exit_stack()
 
     cleanup_calls = 0
-    real_cleanup = fastpath_mod.close_scope_upload_files
+    real_cleanup = cast("Any", fastpath_mod).close_scope_upload_files
 
     async def _spy_cleanup(scope: Any) -> None:
         nonlocal cleanup_calls

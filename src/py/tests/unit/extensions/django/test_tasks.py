@@ -329,7 +329,7 @@ async def test_django_tasks_cached_module_load_and_shared_sync_bridge(monkeypatc
     import vertebra.extensions.django.tasks as tasks_mod
 
     monkeypatch.setattr(tasks_mod, "_DJANGO_TASKS_MODULES", None)
-    real_ensure = tasks_mod.ensure_module
+    real_ensure = cast("Any", tasks_mod).ensure_module
     ensure_calls: list[str] = []
 
     def _counting_ensure(name: str, *, package: str | None = None) -> Any:

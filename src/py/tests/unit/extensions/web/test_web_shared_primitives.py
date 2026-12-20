@@ -439,7 +439,8 @@ async def test_tracked_asgi_send_single_pass_cors_and_lifespan_wrapping() -> Non
             ("Vary", "Origin"),
         ],
     )
-    assert tracked.started is False
+    started_before: bool = tracked.started
+    assert started_before is False
     assert is_asgi_send_started(tracked, _raw_send) is False
 
     await tracked(

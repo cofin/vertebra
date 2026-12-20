@@ -53,6 +53,7 @@ from vertebra.extensions.broker import (
     LeaseQuarantinedError,
     PoolMetrics,
     SyncBrokerTransport,
+    SyncConnectionLease,
 )
 from vertebra.extensions.broker import _stream as broker_stream_mod
 from vertebra.extensions.broker import transport as broker_transport_mod
@@ -2149,7 +2150,7 @@ def test_sync_pin_session_concurrent_race_releases_loser() -> None:
     """Verify concurrent sync pin_session callers share one pinned lease and release the losing slot."""
     transport = SyncBrokerTransport(BrokerConfig(pool_size=4, max_overflow=0, acquire_timeout_ms=500))
     barrier = threading.Barrier(4)
-    results: list[Any] = []
+    results: list[SyncConnectionLease] = []
     errors: list[BaseException] = []
 
     def _worker() -> None:

@@ -9,7 +9,7 @@ import importlib.util
 import time
 import uuid
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 
 import attrs
 import msgspec
@@ -1219,7 +1219,7 @@ def test_msgspec_model_deserializer_reuses_cached_model_columns_and_primitive_fa
 ) -> None:
     """Verify primitive fast-path roundtrips identically and deserialization avoids repeat sa_inspect calls."""
     inspect_calls = 0
-    orig_sa_inspect = alchemy_cache_mod.sa_inspect
+    orig_sa_inspect = cast("Any", alchemy_cache_mod).sa_inspect
 
     def _counting_inspect(subject: Any, raiseerr: bool = True) -> Any:
         nonlocal inspect_calls

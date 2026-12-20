@@ -1842,7 +1842,7 @@ def test_flask_fastpath_accepts_request_with_plain_wsgi_dict() -> None:
         return {
             "item_id": item_id,
             "method": request.method,
-            "body": request.body.decode("utf-8"),
+            "body": (request.body or b"").decode("utf-8"),
         }
 
     dispatcher = DirectRouteDispatcher.from_app(app)

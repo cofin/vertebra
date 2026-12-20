@@ -1352,12 +1352,12 @@ def test_all_twelve_litestar_stores_preformat_sql_without_per_call_table_ref(mon
             self.extension_config = {"litestar": {"session_table": "app_sessions"}}
 
     pg_calls = 0
-    real_pg_table_ref = pg_litestar.pg_table_ref
+    real_pg_table_ref = cast("Any", pg_litestar).pg_table_ref
 
     def _counting_pg_table_ref(name: str) -> str:
         nonlocal pg_calls
         pg_calls += 1
-        return real_pg_table_ref(name)
+        return cast("str", real_pg_table_ref(name))
 
     monkeypatch.setattr(pg_litestar, "pg_table_ref", _counting_pg_table_ref)
 
