@@ -4,9 +4,7 @@ from typing import Any
 
 import pytest
 
-from tests.unit.agent.mcp._doubles import (
-    _registry_tool,
-)
+from tests._support.http import registry_tool
 from vertebra.agent.core.guards import (
     GuardProtocol,
     PermissionDeniedError,
@@ -88,11 +86,11 @@ def test_registry_listings_are_stored_and_returned_as_new_lists() -> None:
     """Listings reuse one sorted view; callers may mutate the returned list; registrations refresh it."""
     reg = ToolRegistry()
     for name in ("charlie", "alpha"):
-        reg.register_tool(_registry_tool(name))
+        reg.register_tool(registry_tool(name))
     first = reg.list_specs(exposure="mcp")
     first.clear()
     assert [spec.name for spec in reg.list_specs(exposure="mcp")] == ["alpha", "charlie"]
-    reg.register_tool(_registry_tool("bravo"))
+    reg.register_tool(registry_tool("bravo"))
     assert [spec.name for spec in reg.list_specs(exposure="mcp")] == ["alpha", "bravo", "charlie"]
     assert [item.name for item in reg.list_tools()] == ["alpha", "bravo", "charlie"]
 
@@ -100,11 +98,11 @@ def test_registry_listings_are_stored_and_returned_as_new_lists() -> None:
 def test_registry_projection_is_reused_until_the_tool_is_registered_again() -> None:
     """``project_mcp_tool`` returns the stored mapping for one spec and rebuilds after re-registration."""
     reg = ToolRegistry()
-    reg.register_tool(_registry_tool("alpha", "First"))
+    reg.register_tool(registry_tool("alpha", "First"))
     spec = reg.get_spec("alpha")
     assert spec is not None
     assert reg.project_mcp_tool(spec, apps_enabled=False) is reg.project_mcp_tool(spec, apps_enabled=False)
-    reg.register_tool(_registry_tool("alpha", "Second"))
+    reg.register_tool(registry_tool("alpha", "Second"))
     replaced = reg.get_spec("alpha")
     assert replaced is not None
     assert reg.project_mcp_tool(replaced, apps_enabled=False)["description"] == "Second"
@@ -146,7 +144,7 @@ def test_registry_generation_completion_shape_and_listeners() -> None:
 
     reg.add_listener(bare)
     reg.add_listener(with_kind)
-    reg.register_tool(_registry_tool("alpha"))
+    reg.register_tool(registry_tool("alpha"))
     reg.register_resource(ResourceEntry(uri="data://r", name="r"))
     reg.register_resource_template(ResourceTemplateEntry(uriTemplate="data://{x}", name="x"))
     reg.register_prompt(PromptEntry(name="p", description="Prompt"))

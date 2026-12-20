@@ -6,8 +6,8 @@ from typing import Any
 import jwt as pyjwt
 import pytest
 
+from tests._support.http import rsa_key_pair
 from tests.unit._wire import StubRequester
-from tests.unit.framework.security._security_doubles import _rsa_pair
 from vertebra._vertebra import HttpResponse, Request
 from vertebra.framework.exceptions import NotAuthorizedException, ServiceUnavailableException
 from vertebra.framework.security import OidcInvokerGuard, PermissionDeniedError
@@ -29,7 +29,7 @@ from vertebra.utils.serializers import encode_json_bytes
 )
 async def test_oidc_invoker_guard(scenario: str, expected_status: int) -> None:
     """OidcInvokerGuard returns 401, 403, or 503 according to token, issuer, email, and JWKS state."""
-    priv, jwk = _rsa_pair("oidc-1")
+    priv, jwk = rsa_key_pair("oidc-1")
     now = int(time.time())
     if scenario == "jwks_down":
         client = StubRequester(lambda *_: HttpResponse(503))

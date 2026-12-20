@@ -14,7 +14,7 @@ import msgspec
 import pytest
 from click.testing import CliRunner
 
-from tests.unit.framework.security._security_doubles import _cleared_cookie_names
+from tests._support.http import cleared_cookie_names
 from vertebra._vertebra import Request, Response
 from vertebra.cli import cli
 from vertebra.framework import NotAuthorizedException, Vertebra, get, post
@@ -1612,7 +1612,7 @@ async def test_e2e_builtin_token_endpoints_browser_native_logout_and_cli(
         logout_res = await browser.post("/auth/logout", headers=csrf_headers)
         assert logout_res.status_code == 204
         assert logout_res.headers["cache-control"] == "no-store"
-        assert _cleared_cookie_names(logout_res.get_headers("set-cookie")) == {"vtb_access", "vtb_refresh"}
+        assert cleared_cookie_names(logout_res.get_headers("set-cookie")) == {"vtb_access", "vtb_refresh"}
         assert (await api.get("/api/me", headers={"authorization": f"Bearer {browser_access}"})).status_code == 401
         assert (await api.post("/auth/refresh", json={"refresh_token": browser_refresh})).status_code == 401
 

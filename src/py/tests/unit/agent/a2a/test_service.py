@@ -7,9 +7,9 @@ from typing import Any, cast
 
 import pytest
 
+from tests._support.http import a2a_caller, a2a_message, sample_a2a_card
 from tests.async_helpers import sleep_forever
 from tests.unit.agent._sse import FakeSharedStore, HubCapture, reset_shared_relay
-from tests.unit.agent.a2a._doubles import _sample_card, caller, message
 from vertebra.agent.a2a import (
     A2AHttpHandler,
     DisallowedAction,
@@ -63,7 +63,7 @@ async def test_v03_foreign_continuation_cannot_write_or_execute() -> None:
     service = A2AService(executor=execute)
     first = await service.handle_message_send(
         {"message": {"messageId": "a", "role": "user", "parts": [{"kind": "text", "text": "first"}]}},
-        caller("alice"),
+        a2a_caller("alice"),
     )
     with pytest.raises(JSONRPCException) as error:
         await service.handle_message_send(
@@ -71,7 +71,7 @@ async def test_v03_foreign_continuation_cannot_write_or_execute() -> None:
                 "taskId": first["taskId"],
                 "message": {"messageId": "b", "role": "user", "parts": [{"kind": "text", "text": "foreign"}]},
             },
-            caller("bob"),
+            a2a_caller("bob"),
         )
     assert error.value.error.code == TASK_NOT_FOUND
     assert calls == 1
@@ -91,9 +91,9 @@ async def test_standalone_response_reuses_the_verified_context_without_creating_
         return Message(message_id="reply", role="agent", parts=(TextPart(text="hello"),))
 
     service = A2AService(message_responder=respond)
-    who = caller("alice", "platform")
+    who = a2a_caller("alice", "platform")
     reply = await service.respond_direct(
-        message("direct", context_id="conversation"),
+        a2a_message("direct", context_id="conversation"),
         who,
         tenant="workspace",
         options=A2ASendOptions(accepted_output_modes=("text/plain",), metadata={"scope": "direct"}),
@@ -110,12 +110,12 @@ async def test_standalone_response_reuses_the_verified_context_without_creating_
     assert AgentContext.current() is None
     assert service.list_tasks(who, tenant="workspace").tasks == ()
 
-    generated = await service.respond_direct(message("generate"), who)
+    generated = await service.respond_direct(a2a_message("generate"), who)
     assert generated is not None and generated.context_id
     with pytest.raises(JSONRPCException, match="response context differs"):
-        await service.respond_direct(message("invalid-reply", context_id="conversation"), who)
+        await service.respond_direct(a2a_message("invalid-reply", context_id="conversation"), who)
     assert AgentContext.current() is None
-    declined = message("fallback")
+    declined = a2a_message("fallback")
     assert await service.respond_direct(declined, who) is None
     assert (await service.send_message(declined, who)).status.state == "completed"
 
@@ -128,13 +128,15 @@ async def test_standalone_response_defers_all_task_bound_requests() -> None:
         raise AssertionError(msg)
 
     service = A2AService(message_responder=respond)
-    who = caller("alice")
-    assert await service.respond_direct(message("continuation", task_id="existing"), who) is None
-    assert await service.respond_direct(message("async"), who, options=A2ASendOptions(return_immediately=True)) is None
+    who = a2a_caller("alice")
+    assert await service.respond_direct(a2a_message("continuation", task_id="existing"), who) is None
+    assert (
+        await service.respond_direct(a2a_message("async"), who, options=A2ASendOptions(return_immediately=True)) is None
+    )
     notification = PushNotificationConfig(url="https://example.com/webhook")
     assert (
         await service.respond_direct(
-            message("notify"), who, options=A2ASendOptions(push_notification_config=notification)
+            a2a_message("notify"), who, options=A2ASendOptions(push_notification_config=notification)
         )
         is None
     )
@@ -160,8 +162,8 @@ async def test_duplicate_send_and_cancel_share_the_persisted_outcome() -> None:
         return TaskStatus(state="completed"), ()
 
     service = A2AService(executor=execute)
-    who = caller("alice")
-    request = message("retry")
+    who = a2a_caller("alice")
+    request = a2a_message("retry")
     replies: list[Task] = []
     task_id = ""
     canceled: Task | None = None
@@ -184,7 +186,7 @@ async def test_duplicate_send_and_cancel_share_the_persisted_outcome() -> None:
     assert service.get_task(task_id, who) == canceled
     assert await service.send_message(request, who) == canceled
     with pytest.raises(JSONRPCException) as error:
-        await service.send_message(message("retry", "other payload"), who)
+        await service.send_message(a2a_message("retry", "other payload"), who)
     assert error.value.error.code == INVALID_PARAMS
 
 
@@ -199,8 +201,8 @@ async def test_detaching_one_stream_does_not_cancel_or_close_the_other() -> None
         return TaskStatus(state="completed"), ()
 
     service = A2AService(executor=execute)
-    who = caller("alice")
-    starter = service.send_streaming_message(message("stream"), who)
+    who = a2a_caller("alice")
+    starter = service.send_streaming_message(a2a_message("stream"), who)
     snapshot = await anext(starter)
     assert isinstance(snapshot, Task)
     subscriber = service.subscribe_to_task(snapshot.task_id, who)
@@ -233,8 +235,8 @@ async def test_two_service_handles_share_atomic_reservations_and_cancellation() 
     store = A2ATaskStore()
     one = A2AService(task_store=store, executor=execute)
     two = A2AService(task_store=store, executor=execute)
-    who = caller("alice")
-    request = message("shared")
+    who = a2a_caller("alice")
+    request = a2a_message("shared")
     snapshot = await one.send_message(request, who, options=A2ASendOptions(return_immediately=True))
     async with asyncio.timeout(3):
         await started.wait()
@@ -263,21 +265,21 @@ async def test_history_context_and_authorized_tenant_are_scoped() -> None:
         return TaskStatus(state=state, message=reply), ()
 
     service = A2AService(executor=execute)
-    who = caller("alice")
-    first = await service.send_message(message("start"), who, tenant="work-a")
-    second = await service.send_message(message("start"), who, tenant="work-b")
+    who = a2a_caller("alice")
+    first = await service.send_message(a2a_message("start"), who, tenant="work-a")
+    second = await service.send_message(a2a_message("start"), who, tenant="work-b")
     assert first.task_id != second.task_id
     assert first.context_id and second.context_id and first.context_id != second.context_id
     assert first.owner_id is None
     with pytest.raises(JSONRPCException) as foreign:
-        await service.send_message(message("continue", task_id=first.task_id), who, tenant="work-b")
+        await service.send_message(a2a_message("continue", task_id=first.task_id), who, tenant="work-b")
     assert foreign.value.error.code == TASK_NOT_FOUND
     with pytest.raises(JSONRPCException) as mismatch:
         await service.send_message(
-            message("continue", task_id=first.task_id, context_id=second.context_id), who, tenant="work-a"
+            a2a_message("continue", task_id=first.task_id, context_id=second.context_id), who, tenant="work-a"
         )
     assert mismatch.value.error.code == INVALID_PARAMS
-    finished = await service.send_message(message("continue", task_id=first.task_id), who, tenant="work-a")
+    finished = await service.send_message(a2a_message("continue", task_id=first.task_id), who, tenant="work-a")
     assert finished.context_id == first.context_id
     assert [part.message_id for part in finished.history] == ["start", "reply-start", "continue", "reply-continue"]
     assert service.get_task(first.task_id, who, tenant="work-a", history_length=1).history == finished.history[-1:]
@@ -285,26 +287,26 @@ async def test_history_context_and_authorized_tenant_are_scoped() -> None:
     assert [item.task_id for item in service.list_tasks(who, tenant="work-b").tasks] == [second.task_id]
     assert seen_tenants == ["work-a", "work-b", "work-a"]
     with pytest.raises(JSONRPCException) as terminal:
-        await service.send_message(message("new", task_id=first.task_id), who, tenant="work-a")
+        await service.send_message(a2a_message("new", task_id=first.task_id), who, tenant="work-a")
     assert terminal.value.error.code == UNSUPPORTED_OPERATION
 
 
 async def test_task_cursor_remains_ordered_when_a_newer_task_is_created() -> None:
     """Page by the prior timestamp boundary without repeating an existing task."""
     service = A2AService()
-    who = caller("alice")
-    older = await service.send_message(message("older", context_id="known"), who)
-    newer = await service.send_message(message("newer", context_id="known"), who)
+    who = a2a_caller("alice")
+    older = await service.send_message(a2a_message("older", context_id="known"), who)
+    newer = await service.send_message(a2a_message("newer", context_id="known"), who)
     first = service.list_tasks(who, context_id="known", page_size=1)
     assert first.tasks == (newer,)
     assert first.next_page_token
-    await service.send_message(message("newest", context_id="known"), who)
+    await service.send_message(a2a_message("newest", context_id="known"), who)
     second = service.list_tasks(who, context_id="known", page_size=1, page_token=first.next_page_token)
     assert second.tasks == (older,)
     assert second.total_size == 3
     assert second.next_page_token is None
     with pytest.raises(JSONRPCException) as error:
-        service.list_tasks(caller("bob"), context_id="known", page_size=1, page_token=first.next_page_token)
+        service.list_tasks(a2a_caller("bob"), context_id="known", page_size=1, page_token=first.next_page_token)
     assert error.value.error.code == INVALID_PARAMS
 
 
@@ -321,8 +323,8 @@ async def test_executor_exception_settles_as_a_failed_task() -> None:
         raise RuntimeError(msg)
 
     service = A2AService(executor=execute)
-    request = message("failed")
-    who = caller("alice")
+    request = a2a_message("failed")
+    who = a2a_caller("alice")
     failed = await service.send_message(request, who)
     assert failed.status.state == "failed"
     assert await service.send_message(request, who) == failed
@@ -340,8 +342,8 @@ async def test_slow_stream_recovers_retained_artifacts_or_reports_a_gap(replay_c
         return TaskStatus(state="completed"), artifacts
 
     service = A2AService(executor=execute, stream_broker=SseStreamBroker(replay_capacity=replay_capacity))
-    who = caller("alice")
-    stream = service.send_streaming_message(message("burst"), who)
+    who = a2a_caller("alice")
+    stream = service.send_streaming_message(a2a_message("burst"), who)
     snapshot = await anext(stream)
     assert isinstance(snapshot, Task)
     async with asyncio.timeout(2):
@@ -382,8 +384,8 @@ async def test_cancel_on_another_handle_notifies_stream_and_executor() -> None:
     reader = A2AService(task_store=store, executor=execute)
     writer = A2AService(task_store=store)
     observer = A2AService(task_store=store)
-    who = caller("alice")
-    stream = reader.send_streaming_message(message("cancel"), who)
+    who = a2a_caller("alice")
+    stream = reader.send_streaming_message(a2a_message("cancel"), who)
     snapshot = await anext(stream)
     assert isinstance(snapshot, Task)
     separate_stream = observer.subscribe_to_task(snapshot.task_id, who)
@@ -410,17 +412,17 @@ async def test_cancel_on_another_handle_notifies_stream_and_executor() -> None:
 async def test_v1_owners_are_structured_and_distinct_from_v03_records() -> None:
     """Isolate colon-containing principals and tag anonymous access separately."""
     service = A2AService()
-    one = caller("c", "a:b")
-    two = caller("b:c", "a")
-    first = await service.send_message(message("same"), one)
-    second = await service.send_message(message("same"), two)
-    anonymous = await service.send_message(message("same"))
-    authenticated = await service.send_message(message("same"), caller("anonymous", "default"))
+    one = a2a_caller("c", "a:b")
+    two = a2a_caller("b:c", "a")
+    first = await service.send_message(a2a_message("same"), one)
+    second = await service.send_message(a2a_message("same"), two)
+    anonymous = await service.send_message(a2a_message("same"))
+    authenticated = await service.send_message(a2a_message("same"), a2a_caller("anonymous", "default"))
     assert len({first.task_id, second.task_id, anonymous.task_id, authenticated.task_id}) == 4
     with pytest.raises(JSONRPCException) as error:
         service.get_task(first.task_id, two)
     assert error.value.error.code == TASK_NOT_FOUND
-    colliding_v03_owner = caller('b","c"]', '["a2a","authenticated","a')
+    colliding_v03_owner = a2a_caller('b","c"]', '["a2a","authenticated","a')
     with pytest.raises(JSONRPCException) as v03_read:
         await service.handle_tasks_get({"taskId": first.task_id}, colliding_v03_owner)
     assert v03_read.value.error.code == TASK_NOT_FOUND
@@ -468,7 +470,7 @@ async def test_local_stream_delivers_events_without_timer_wakeups(monkeypatch: p
 
     _forbid_timers(monkeypatch)
     service = A2AService(executor=execute)
-    stream = service.send_streaming_message(message("timerless"), caller("alice"))
+    stream = service.send_streaming_message(a2a_message("timerless"), a2a_caller("alice"))
     snapshot = await anext(stream)
     pending = asyncio.ensure_future(anext(stream))
     await _assert_parked(pending)
@@ -495,8 +497,8 @@ async def test_subscriber_on_second_handle_ends_on_settlement(monkeypatch: pytes
     store = A2ATaskStore()
     one = A2AService(task_store=store, executor=execute)
     two = A2AService(task_store=store)
-    who = caller("alice")
-    snapshot = await one.send_message(message("shared"), who, options=A2ASendOptions(return_immediately=True))
+    who = a2a_caller("alice")
+    snapshot = await one.send_message(a2a_message("shared"), who, options=A2ASendOptions(return_immediately=True))
     _forbid_timers(monkeypatch)
     subscriber = two.subscribe_to_task(snapshot.task_id, who)
     assert (await anext(subscriber)).task_id == snapshot.task_id
@@ -525,12 +527,12 @@ async def test_subscribe_with_empty_replay_skips_frames_of_earlier_messages() ->
         return TaskStatus(state="completed"), (Artifact(artifact_id="late", parts=(TextPart(text="b"),)),)
 
     service = A2AService(executor=execute)
-    who = caller("alice")
-    first = await service.send_message(message("first"), who)
+    who = a2a_caller("alice")
+    first = await service.send_message(a2a_message("first"), who)
     assert first.status.state == "input-required"
     service.stream_broker.close_session(first.task_id)
     await service.send_message(
-        message("second", task_id=first.task_id), who, options=A2ASendOptions(return_immediately=True)
+        a2a_message("second", task_id=first.task_id), who, options=A2ASendOptions(return_immediately=True)
     )
     subscriber = service.subscribe_to_task(first.task_id, who)
     snapshot = await anext(subscriber)
@@ -557,8 +559,8 @@ async def test_duplicate_send_on_another_loop_waits_for_settlement(monkeypatch: 
         return TaskStatus(state="completed"), ()
 
     service = A2AService(executor=execute)
-    who = caller("alice")
-    request = message("cross-loop")
+    who = a2a_caller("alice")
+    request = a2a_message("cross-loop")
     results: list[Task] = []
     worker = threading.Thread(target=lambda: results.append(asyncio.run(service.send_message(request, who))))
     worker.start()
@@ -591,8 +593,8 @@ async def test_evicted_task_closes_its_replay_buffer(monkeypatch: pytest.MonkeyP
     clock = [1_000_000.0]
     monkeypatch.setattr("vertebra.agent.a2a.tasks.time.time", lambda: clock[0])
     service = A2AService(task_store=A2ATaskStore(ttl_seconds=60))
-    who = caller("alice")
-    task = await service.send_message(message("expiring"), who)
+    who = a2a_caller("alice")
+    task = await service.send_message(a2a_message("expiring"), who)
     assert service.stream_broker.replay_after_checked(task.task_id, "evt-1") is not None
     assert service.stream_broker.replay_after(task.task_id, "")
 
@@ -607,8 +609,8 @@ async def test_service_close_releases_all_stream_buffers() -> None:
     """Release the replay buffer of every task the service published to when it closes."""
     broker = SseStreamBroker()
     service = A2AService(stream_broker=broker)
-    who = caller("alice")
-    tasks = [await service.send_message(message(f"m{index}"), who) for index in range(3)]
+    who = a2a_caller("alice")
+    tasks = [await service.send_message(a2a_message(f"m{index}"), who) for index in range(3)]
     assert all(broker.replay_after(task.task_id, "") for task in tasks)
 
     await service.aclose()
@@ -643,7 +645,9 @@ async def test_stream_event_is_encoded_once_per_publish(monkeypatch: pytest.Monk
 
     service = A2AService(executor=execute)
     async with asyncio.timeout(2):
-        updates = [event async for event in service.send_streaming_message(message("once"), caller("alice"))][1:]
+        updates = [event async for event in service.send_streaming_message(a2a_message("once"), a2a_caller("alice"))][
+            1:
+        ]
 
     assert len(updates) == 4
     assert len(encoded) == 5
@@ -655,12 +659,12 @@ async def test_stream_event_is_encoded_once_per_publish(monkeypatch: pytest.Monk
 async def test_duplicate_detection_ignores_metadata_key_order() -> None:
     """Treat a resend whose metadata keys arrive in another order as the same message."""
     service = A2AService()
-    who = caller("alice")
+    who = a2a_caller("alice")
     first = await service.send_message(
-        message("ordered"), who, options=A2ASendOptions(metadata={"a": 1, "b": {"x": 1, "y": 2}})
+        a2a_message("ordered"), who, options=A2ASendOptions(metadata={"a": 1, "b": {"x": 1, "y": 2}})
     )
     second = await service.send_message(
-        message("ordered"), who, options=A2ASendOptions(metadata={"b": {"y": 2, "x": 1}, "a": 1})
+        a2a_message("ordered"), who, options=A2ASendOptions(metadata={"b": {"y": 2, "x": 1}, "a": 1})
     )
     assert second == first
     assert len(service.list_tasks(who).tasks) == 1
@@ -676,8 +680,8 @@ async def _settle_at_one_instant(
 async def test_list_tasks_pages_through_equal_timestamps_without_loss() -> None:
     """Walk tasks sharing one status timestamp page by page, ordered by task id, with none repeated."""
     service = A2AService(executor=_settle_at_one_instant)
-    who = caller("alice")
-    created = [(await service.send_message(message(f"same-{index}"), who)).task_id for index in range(7)]
+    who = a2a_caller("alice")
+    created = [(await service.send_message(a2a_message(f"same-{index}"), who)).task_id for index in range(7)]
     seen: list[str] = []
     token: str | None = None
     for _ in range(4):
@@ -696,9 +700,9 @@ async def test_list_tasks_pages_through_equal_timestamps_without_loss() -> None:
 async def test_list_tasks_total_counts_filtered_tasks(context_id: str | None, expected: int) -> None:
     """Report the number of tasks passing the filter, not the number on the page."""
     service = A2AService()
-    who = caller("alice")
+    who = a2a_caller("alice")
     for index, context in enumerate(("ctx-a", "ctx-a", "ctx-a", "ctx-b", "ctx-b")):
-        await service.send_message(message(f"m{index}", context_id=context), who)
+        await service.send_message(a2a_message(f"m{index}", context_id=context), who)
     page = service.list_tasks(who, context_id=context_id, page_size=1)
     assert len(page.tasks) == 1
     assert page.total_size == expected
@@ -758,7 +762,7 @@ async def test_v03_message_stream_on_hub_publishes_each_event_once_with_hub_ids(
     service = A2AService(executor=execute)
     service.mark_native_mount()
     body = await service.stream_message_hub(
-        {"message": {"messageId": "m1", "role": "user", "parts": [{"kind": "text", "text": "go"}]}}, caller("alice")
+        {"message": {"messageId": "m1", "role": "user", "parts": [{"kind": "text", "text": "go"}]}}, a2a_caller("alice")
     )
     assert type(body) is TopicSubscription
     assert body.topic.startswith("a2a:") and ":0.3:" in body.topic
@@ -817,7 +821,7 @@ async def test_send_message_completes_under_an_eager_task_factory() -> None:
     try:
         service = A2AService(executor=execute)
         async with asyncio.timeout(5):
-            task = await service.send_message(message("eager-1"), caller("alice"))
+            task = await service.send_message(a2a_message("eager-1"), a2a_caller("alice"))
     finally:
         loop.set_task_factory(previous)
     assert task.status.state == "completed"
@@ -825,7 +829,7 @@ async def test_send_message_completes_under_an_eager_task_factory() -> None:
 
 async def test_a2a_message_send_get_list_and_owner_scoped_cancel() -> None:
     """Verify message/send, tasks/get, tasks/list, and owner isolation on cancellation."""
-    card = _sample_card()
+    card = sample_a2a_card()
     service = A2AService(config=A2AConfig(agent_card=card))
 
     ctx_alice = AgentContext(identity=CallerIdentity(tenant_id="tenant-a", user_id="alice"))
@@ -913,7 +917,7 @@ async def test_a2a_message_send_get_list_and_owner_scoped_cancel() -> None:
 
 async def test_a2a_message_stream_and_tasks_resubscribe_sse_replay() -> None:
     """Verify SSE streaming for message/stream and Last-Event-ID event replay via tasks/resubscribe."""
-    card = _sample_card()
+    card = sample_a2a_card()
 
     async def _stepped_executor(
         msg: Message,
@@ -1028,7 +1032,7 @@ async def test_a2a_stream_cleanup_releases_broker_subscriptions_on_abort(
     abort_mode: str,
 ) -> None:
     """Verify interrupted stream_message and stream_resubscribe release broker state in finally."""
-    card = _sample_card()
+    card = sample_a2a_card()
     released_gate = asyncio.Event()
 
     async def _slow_executor(
@@ -1206,7 +1210,7 @@ async def test_a2a_service_and_wire_enforce_file_uri_policy(
         )
 
     service = A2AService(config=A2AConfig(file_uri_policy=policy), executor=execute)
-    who = caller("alice")
+    who = a2a_caller("alice")
     blocked_req = Message(
         message_id="req-1",
         role="user",
@@ -1267,13 +1271,13 @@ async def test_respond_direct_sanitizes_egress_file_uri_policy(
         )
 
     service = A2AService(config=A2AConfig(file_uri_policy=policy), message_responder=respond)
-    who = caller("alice")
+    who = a2a_caller("alice")
     try:
         if expect_error:
             with pytest.raises(FileUriPolicyError):
-                await service.respond_direct(message("direct"), who)
+                await service.respond_direct(a2a_message("direct"), who)
         else:
-            reply = await service.respond_direct(message("direct"), who)
+            reply = await service.respond_direct(a2a_message("direct"), who)
             assert reply is not None
             if action == DisallowedAction.PLACEHOLDER:
                 assert reply.parts[1] == TextPart(text="[File URI blocked by policy]")

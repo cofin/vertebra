@@ -17,17 +17,17 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from jwt.algorithms import ECAlgorithm
 
 import vertebra.framework.security.config as security_config_mod
-from tests.unit._wire import StubRequester
-from tests.unit.framework.security._security_doubles import (
-    _CSRF_SECRET,
-    _JWT_CLAIMS,
-    _JWT_FORGING_SECRET,
-    _JWT_ISSUER,
-    _JWT_SECRET,
-    _hs256_token,
-    _rsa_pair,
-    _status_route,
+from tests._support.http import (
+    CSRF_SECRET,
+    JWT_CLAIMS,
+    JWT_FORGING_SECRET,
+    JWT_ISSUER,
+    JWT_SECRET,
+    hs256_token,
+    rsa_key_pair,
+    status_route,
 )
+from tests.unit._wire import StubRequester
 from vertebra._vertebra import HttpResponse, Request
 from vertebra.agent.core.context import CallerIdentity, LoweredHeaders
 from vertebra.agent.core.identity import IAP_ISSUER, IdentityRequest
@@ -218,31 +218,31 @@ async def test_security_plugin_enforces_csrf_rate_limit_and_procedure_calls() ->
 @pytest.mark.parametrize(
     ("claims", "exp_delta", "signing_secret"),
     [
-        pytest.param(_JWT_CLAIMS, -3600, _JWT_SECRET, id="expired"),
-        pytest.param({**_JWT_CLAIMS, "nbf": 4_102_444_800}, 300, _JWT_SECRET, id="not-yet-valid"),
-        pytest.param({**_JWT_CLAIMS, "iss": "https://evil.example.test"}, 300, _JWT_SECRET, id="wrong-issuer"),
-        pytest.param({"sub": "alice", "aud": "orders-api"}, 300, _JWT_SECRET, id="missing-issuer"),
-        pytest.param({**_JWT_CLAIMS, "aud": "other-api"}, 300, _JWT_SECRET, id="wrong-audience"),
+        pytest.param(JWT_CLAIMS, -3600, JWT_SECRET, id="expired"),
+        pytest.param({**JWT_CLAIMS, "nbf": 4_102_444_800}, 300, JWT_SECRET, id="not-yet-valid"),
+        pytest.param({**JWT_CLAIMS, "iss": "https://evil.example.test"}, 300, JWT_SECRET, id="wrong-issuer"),
+        pytest.param({"sub": "alice", "aud": "orders-api"}, 300, JWT_SECRET, id="missing-issuer"),
+        pytest.param({**JWT_CLAIMS, "aud": "other-api"}, 300, JWT_SECRET, id="wrong-audience"),
         pytest.param(
-            {**_JWT_CLAIMS, "aud": ["other-api", "third-api"]}, 300, _JWT_SECRET, id="audience-list-without-match"
+            {**JWT_CLAIMS, "aud": ["other-api", "third-api"]}, 300, JWT_SECRET, id="audience-list-without-match"
         ),
-        pytest.param({"sub": "alice", "iss": _JWT_ISSUER}, 300, _JWT_SECRET, id="missing-audience"),
-        pytest.param({**_JWT_CLAIMS, "aud": {"orders-api": True}}, 300, _JWT_SECRET, id="audience-of-another-type"),
-        pytest.param(_JWT_CLAIMS, 300, _JWT_FORGING_SECRET, id="forged-signature"),
+        pytest.param({"sub": "alice", "iss": JWT_ISSUER}, 300, JWT_SECRET, id="missing-audience"),
+        pytest.param({**JWT_CLAIMS, "aud": {"orders-api": True}}, 300, JWT_SECRET, id="audience-of-another-type"),
+        pytest.param(JWT_CLAIMS, 300, JWT_FORGING_SECRET, id="forged-signature"),
     ],
 )
 def test_security_plugin_jwt_auth_rejects_invalid_token_with_bearer_challenge(
     claims: dict[str, Any], exp_delta: int, signing_secret: str
 ) -> None:
     """Expired, mis-issued, mis-addressed, and forged HMAC tokens get a 401 with a Bearer challenge."""
-    cfg = SecurityConfig(jwt_issuer=_JWT_ISSUER, jwt_audience="orders-api")
-    app = Vertebra(plugins=[SecurityPlugin(cfg, jwt_auth=JWTAuthGuard(secret=_JWT_SECRET))])
+    cfg = SecurityConfig(jwt_issuer=JWT_ISSUER, jwt_audience="orders-api")
+    app = Vertebra(plugins=[SecurityPlugin(cfg, jwt_auth=JWTAuthGuard(secret=JWT_SECRET))])
 
     @app.get("/whoami")
     def whoami(sec_ctx: TypeDependency[SecurityContext]) -> dict[str, bool]:
         return {"authenticated": sec_ctx.is_authenticated}
 
-    token = _hs256_token(claims, signing_secret, exp_delta=exp_delta)
+    token = hs256_token(claims, signing_secret, exp_delta=exp_delta)
     spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/whoami")])
     with pytest.raises(NotAuthorizedException) as exc_info:
         spec.invoker(Request.from_parts("GET", "/whoami", b"", headers=[("authorization", f"Bearer {token}")]))
@@ -258,20 +258,20 @@ _ANONYMOUS_IDENTITY: dict[str, Any] = {"subject": None, "roles": [], "scopes": [
     [
         pytest.param(
             "/whoami",
-            _JWT_SECRET,
+            JWT_SECRET,
             {"subject": "alice", "roles": ["admin"], "scopes": ["orders:read"], "tenant": "acme"},
             id="valid-token-maps-claims",
         ),
         pytest.param("/whoami", None, _ANONYMOUS_IDENTITY, id="no-token-is-anonymous"),
-        pytest.param("/health", _JWT_FORGING_SECRET, _ANONYMOUS_IDENTITY, id="forged-token-on-excluded-path"),
+        pytest.param("/health", JWT_FORGING_SECRET, _ANONYMOUS_IDENTITY, id="forged-token-on-excluded-path"),
     ],
 )
 def test_security_plugin_jwt_auth_maps_claims_and_downgrades_on_excluded_path(
     path: str, signing_secret: str | None, expected: dict[str, Any]
 ) -> None:
     """Verified claims populate Principal; a missing token or a bad token on an excluded path is anonymous."""
-    cfg = SecurityConfig(jwt_issuer=_JWT_ISSUER, jwt_audience="orders-api", exclude_paths=("/health",))
-    app = Vertebra(plugins=[SecurityPlugin(cfg, jwt_auth=JWTAuthGuard(secret=_JWT_SECRET))])
+    cfg = SecurityConfig(jwt_issuer=JWT_ISSUER, jwt_audience="orders-api", exclude_paths=("/health",))
+    app = Vertebra(plugins=[SecurityPlugin(cfg, jwt_auth=JWTAuthGuard(secret=JWT_SECRET))])
 
     @app.get(path)
     def whoami(principal: TypeDependency[Principal | None]) -> dict[str, Any]:
@@ -282,15 +282,15 @@ def test_security_plugin_jwt_auth_maps_claims_and_downgrades_on_excluded_path(
             "tenant": principal.tenant_id if principal is not None else None,
         }
 
-    claims = {**_JWT_CLAIMS, "roles": ["admin"], "scope": "orders:read", "tenant_id": "acme"}
-    headers = [("authorization", f"Bearer {_hs256_token(claims, signing_secret)}")] if signing_secret else []
+    claims = {**JWT_CLAIMS, "roles": ["admin"], "scope": "orders:read", "tenant_id": "acme"}
+    headers = [("authorization", f"Bearer {hs256_token(claims, signing_secret)}")] if signing_secret else []
     spec = compile_handler_spec(app._handlers[_make_handler_id("GET", path)])
     assert spec.invoker(Request.from_parts("GET", path, b"", headers=headers)) == expected
 
 
 async def test_security_plugin_jwks_and_non_shadowing_user_principal_provider() -> None:
     """SecurityPlugin verifies async JWKS tokens and composes a user-registered Principal provider."""
-    rsa_priv, jwk_doc = _rsa_pair("sec-rsa-1")
+    rsa_priv, jwk_doc = rsa_key_pair("sec-rsa-1")
 
     requester = StubRequester(lambda *_: HttpResponse(200, content=encode_json_bytes({"keys": [jwk_doc]})))
     verifier = JWKSVerifier(
@@ -368,9 +368,9 @@ async def test_security_plugin_jwt_auth_accepts_token_for_the_expected_audience(
     """SecurityConfig.jwt_audience is the expected audience unless the JWTAuthGuard carries its own."""
     plugin = SecurityPlugin(
         SecurityConfig(jwt_audience=config_audience),
-        jwt_auth=JWTAuthGuard(_JWT_SECRET, audience=guard_audience),
+        jwt_auth=JWTAuthGuard(JWT_SECRET, audience=guard_audience),
     )
-    token = _hs256_token({"sub": "alice", **token_claims})
+    token = hs256_token({"sub": "alice", **token_claims})
     request = Request.from_parts("GET", "/whoami", b"", headers=[("authorization", f"Bearer {token}")])
     assert await _subject_route(plugin).invoker(request) == {"subject": "alice"}
 
@@ -390,9 +390,9 @@ async def test_security_plugin_jwt_auth_rejects_token_for_another_audience(
     """A token addressed to another audience, or to any audience when none is expected, gets a 401."""
     plugin = SecurityPlugin(
         SecurityConfig(jwt_audience=config_audience),
-        jwt_auth=JWTAuthGuard(_JWT_SECRET, audience=guard_audience),
+        jwt_auth=JWTAuthGuard(JWT_SECRET, audience=guard_audience),
     )
-    token = _hs256_token({"sub": "mallory", **token_claims})
+    token = hs256_token({"sub": "mallory", **token_claims})
     request = Request.from_parts("GET", "/whoami", b"", headers=[("authorization", f"Bearer {token}")])
     with pytest.raises(NotAuthorizedException) as exc_info:
         await _subject_route(plugin).invoker(request)
@@ -404,7 +404,7 @@ _JWKS_KEY_ID = "sec-ec-1"
 
 
 def _es256_jwks_verifier(
-    issuer: str | None = _JWT_ISSUER, audience: str | None = "orders-api"
+    issuer: str | None = JWT_ISSUER, audience: str | None = "orders-api"
 ) -> tuple[JWKSVerifier, ec.EllipticCurvePrivateKey]:
     """Return a JWKSVerifier answering from an in-process key set, with the matching ES256 private key."""
     private_key = ec.generate_private_key(ec.SECP256R1())
@@ -426,23 +426,23 @@ def _es256_token(claims: dict[str, Any], private_key: ec.EllipticCurvePrivateKey
 
 
 def _hmac_token_for_alice(_jwks_key: ec.EllipticCurvePrivateKey) -> str:
-    return _hs256_token(_JWT_CLAIMS)
+    return hs256_token(JWT_CLAIMS)
 
 
 def _jwks_token_for_alice(jwks_key: ec.EllipticCurvePrivateKey) -> str:
-    return _es256_token(_JWT_CLAIMS, jwks_key)
+    return _es256_token(JWT_CLAIMS, jwks_key)
 
 
 def _hmac_token_under_another_secret(_jwks_key: ec.EllipticCurvePrivateKey) -> str:
-    return _hs256_token(_JWT_CLAIMS, _JWT_FORGING_SECRET)
+    return hs256_token(JWT_CLAIMS, JWT_FORGING_SECRET)
 
 
 def _jwks_token_under_another_key(_jwks_key: ec.EllipticCurvePrivateKey) -> str:
-    return _es256_token(_JWT_CLAIMS, ec.generate_private_key(ec.SECP256R1()))
+    return _es256_token(JWT_CLAIMS, ec.generate_private_key(ec.SECP256R1()))
 
 
 def _jwks_token_for_another_audience(jwks_key: ec.EllipticCurvePrivateKey) -> str:
-    return _es256_token({**_JWT_CLAIMS, "aud": "billing-api"}, jwks_key)
+    return _es256_token({**JWT_CLAIMS, "aud": "billing-api"}, jwks_key)
 
 
 def _jwks_and_hmac_plugin(
@@ -450,8 +450,8 @@ def _jwks_and_hmac_plugin(
 ) -> tuple[SecurityPlugin, ec.EllipticCurvePrivateKey]:
     """Return a SecurityPlugin verifying both JWKS and HMAC bearer tokens, with the JWKS private key."""
     verifier, jwks_key = _es256_jwks_verifier()
-    config = SecurityConfig(jwt_issuer=_JWT_ISSUER, jwt_audience="orders-api", exclude_paths=exclude_paths)
-    hmac_guard = JWTAuthGuard(_JWT_SECRET, scheme=hmac_scheme)
+    config = SecurityConfig(jwt_issuer=JWT_ISSUER, jwt_audience="orders-api", exclude_paths=exclude_paths)
+    hmac_guard = JWTAuthGuard(JWT_SECRET, scheme=hmac_scheme)
     return SecurityPlugin(config, jwks=verifier, jwt_auth=hmac_guard), jwks_key
 
 
@@ -511,8 +511,8 @@ async def test_security_plugin_jwks_with_hmac_guard_is_anonymous_for_bad_token_o
 @pytest.mark.parametrize(
     "claims",
     [
-        pytest.param(_JWT_CLAIMS, id="configured-issuer-and-audience"),
-        pytest.param({**_JWT_CLAIMS, "aud": ["reports-api", "orders-api"]}, id="audience-list-with-match"),
+        pytest.param(JWT_CLAIMS, id="configured-issuer-and-audience"),
+        pytest.param({**JWT_CLAIMS, "aud": ["reports-api", "orders-api"]}, id="audience-list-with-match"),
     ],
 )
 async def test_security_plugin_applies_config_issuer_and_audience_to_caller_supplied_jwks_verifier(
@@ -520,7 +520,7 @@ async def test_security_plugin_applies_config_issuer_and_audience_to_caller_supp
 ) -> None:
     """SecurityConfig issuer and audience admit matching tokens from a JWKS verifier that checks neither itself."""
     verifier, jwks_key = _es256_jwks_verifier(issuer=None, audience=None)
-    plugin = SecurityPlugin(SecurityConfig(jwt_issuer=_JWT_ISSUER, jwt_audience="orders-api"), jwks=verifier)
+    plugin = SecurityPlugin(SecurityConfig(jwt_issuer=JWT_ISSUER, jwt_audience="orders-api"), jwks=verifier)
     headers = [("authorization", f"Bearer {_es256_token(claims, jwks_key)}")]
     request = Request.from_parts("GET", "/whoami", b"", headers=headers)
     assert await _subject_route(plugin).invoker(request) == {"subject": "alice"}
@@ -529,16 +529,16 @@ async def test_security_plugin_applies_config_issuer_and_audience_to_caller_supp
 @pytest.mark.parametrize(
     "claims",
     [
-        pytest.param({**_JWT_CLAIMS, "aud": "billing-api"}, id="another-audience"),
-        pytest.param({"sub": "alice", "iss": _JWT_ISSUER}, id="missing-audience"),
-        pytest.param({**_JWT_CLAIMS, "iss": "https://evil.example.test"}, id="another-issuer"),
+        pytest.param({**JWT_CLAIMS, "aud": "billing-api"}, id="another-audience"),
+        pytest.param({"sub": "alice", "iss": JWT_ISSUER}, id="missing-audience"),
+        pytest.param({**JWT_CLAIMS, "iss": "https://evil.example.test"}, id="another-issuer"),
         pytest.param({"sub": "alice", "aud": "orders-api"}, id="missing-issuer"),
     ],
 )
 async def test_security_plugin_rejects_jwks_token_outside_config_issuer_and_audience(claims: dict[str, Any]) -> None:
     """A validly signed JWKS token for another issuer or audience than SecurityConfig names gets a 401."""
     verifier, jwks_key = _es256_jwks_verifier(issuer=None, audience=None)
-    plugin = SecurityPlugin(SecurityConfig(jwt_issuer=_JWT_ISSUER, jwt_audience="orders-api"), jwks=verifier)
+    plugin = SecurityPlugin(SecurityConfig(jwt_issuer=JWT_ISSUER, jwt_audience="orders-api"), jwks=verifier)
     headers = [("authorization", f"Bearer {_es256_token(claims, jwks_key)}")]
     request = Request.from_parts("GET", "/whoami", b"", headers=headers)
     with pytest.raises(NotAuthorizedException) as exc_info:
@@ -613,8 +613,8 @@ def test_security_plugin_with_auth_source_puts_headers_and_trusted_client_addres
     rate_limit: RateLimitConfig | None, forwarded: list[str], expected_ip: str
 ) -> None:
     """With an authentication source the SecurityContext holds lowercase headers and the trusted forwarded hop."""
-    plugin = SecurityPlugin(SecurityConfig(rate_limit=rate_limit), jwt_auth=JWTAuthGuard(_JWT_SECRET))
-    authorization = f"Bearer {_hs256_token({'sub': 'alice'})}"
+    plugin = SecurityPlugin(SecurityConfig(rate_limit=rate_limit), jwt_auth=JWTAuthGuard(JWT_SECRET))
+    authorization = f"Bearer {hs256_token({'sub': 'alice'})}"
     headers = [("Authorization", authorization), *(("X-Forwarded-For", value) for value in forwarded)]
     payload = _context_route(plugin).invoker(Request.from_parts("GET", "/context", b"", headers=headers))
     assert payload["subject"] == "alice"
@@ -700,14 +700,14 @@ def test_security_plugin_instance_on_two_apps_enforces_one_limiter_and_csrf_midd
     """A SecurityPlugin registered on two apps exposes and enforces the same RateLimitGuard and CsrfMiddleware on both."""
     plugin = SecurityPlugin(
         SecurityConfig(
-            csrf=CsrfConfig(secret=_CSRF_SECRET),
+            csrf=CsrfConfig(secret=CSRF_SECRET),
             rate_limit=RateLimitConfig(requests_per_window=2, window_seconds=60),
         )
     )
     first_app = Vertebra(plugins=[plugin])
     second_app = Vertebra(plugins=[plugin])
-    first_spec = _status_route(first_app, "POST", "/submit")
-    second_spec = _status_route(second_app, "POST", "/submit")
+    first_spec = status_route(first_app, "POST", "/submit")
+    second_spec = status_route(second_app, "POST", "/submit")
 
     assert plugin.rate_limiter is not None
     assert plugin.csrf_middleware is not None
@@ -935,7 +935,7 @@ async def test_security_plugin_token_cookies_properties_di_and_lazy_config_impor
     )
     plugin = SecurityPlugin(
         SecurityConfig(token_cookies=token_cookies),
-        jwt_auth=JWTAuthGuard(_JWT_SECRET, issuer=_JWT_ISSUER, audience="orders-api"),
+        jwt_auth=JWTAuthGuard(JWT_SECRET, issuer=JWT_ISSUER, audience="orders-api"),
     )
     assert plugin.token_cookies is token_cookies
     assert isinstance(plugin.mechanisms, tuple)
@@ -1018,7 +1018,7 @@ def _token_pair_service(
     revocation_store: MemoryAccessTokenRevocationStore | None = None,
     epoch_store: MemorySecurityEpochStore | None = None,
 ) -> TokenPairService:
-    issuer = LocalAccessTokenIssuer(KeyRing(_JWT_SECRET.encode()), issuer=_JWT_ISSUER, audience="orders-api")
+    issuer = LocalAccessTokenIssuer(KeyRing(JWT_SECRET.encode()), issuer=JWT_ISSUER, audience="orders-api")
     refresh_service = RefreshTokenService(MemoryRefreshTokenStore(), epoch_store=epoch_store)
     return TokenPairService(issuer, refresh_service, cookie_config=cookie_config, revocation_store=revocation_store)
 
@@ -1026,7 +1026,7 @@ def _token_pair_service(
 async def test_security_plugin_token_pairs_registers_providers_without_routes() -> None:
     """token_pairs alone registers the service, refresh service, and store in DI and state on every app, without routes."""
     service = _token_pair_service()
-    plugin = SecurityPlugin(jwt_auth=JWTAuthGuard(_JWT_SECRET), token_pairs=service)
+    plugin = SecurityPlugin(jwt_auth=JWTAuthGuard(JWT_SECRET), token_pairs=service)
 
     apps = (Vertebra(plugins=[plugin]), Vertebra(plugins=[plugin]))
     expected = (service, service.refresh_service, service.refresh_service.store)
@@ -1050,7 +1050,7 @@ async def test_security_plugin_token_pairs_registers_providers_without_routes() 
     assert solved == expected
 
 
-_TOKEN_CSRF = CsrfConfig(secret=_CSRF_SECRET, secure=False, allow_insecure=True)
+_TOKEN_CSRF = CsrfConfig(secret=CSRF_SECRET, secure=False, allow_insecure=True)
 
 
 def _path_cookies(*, path: str = "/", refresh_path: str | None = None) -> TokenCookieConfig:
@@ -1115,7 +1115,7 @@ def _cookie_route_kwargs(
         pytest.param(
             {},
             {"revocation_store": MemoryAccessTokenRevocationStore()},
-            {"jwt_auth": JWTAuthGuard(_JWT_SECRET, revocation=MemoryAccessTokenRevocationStore())},
+            {"jwt_auth": JWTAuthGuard(JWT_SECRET, revocation=MemoryAccessTokenRevocationStore())},
             "revocation store mismatch",
             id="guard-store-differs",
         ),
@@ -1190,7 +1190,7 @@ def test_security_plugin_token_pairs_rejects_inconsistent_config(
         SecurityPlugin(
             SecurityConfig(**config_kwargs),
             **{
-                "jwt_auth": JWTAuthGuard(_JWT_SECRET),
+                "jwt_auth": JWTAuthGuard(JWT_SECRET),
                 "token_pairs": _token_pair_service(**service_kwargs),
                 **plugin_kwargs,
             },
@@ -1208,7 +1208,7 @@ def test_security_plugin_token_pairs_accepts_store_held_by_guard() -> None:
     )
     plugin = SecurityPlugin(
         SecurityConfig(token_cookies=_TOKEN_COOKIES, epoch_store=shared_epochs, csrf=_TOKEN_CSRF),
-        jwt_auth=JWTAuthGuard(_JWT_SECRET, revocation=shared_store),
+        jwt_auth=JWTAuthGuard(JWT_SECRET, revocation=shared_store),
         token_pairs=service,
         token_routes=TokenRouteConfig(),
     )
@@ -1235,7 +1235,7 @@ def test_security_plugin_token_routes_accept_cookie_paths_covering_endpoints(
     service = _token_pair_service(cookie_config=cookies)
     plugin = SecurityPlugin(
         SecurityConfig(token_cookies=cookies, csrf=_TOKEN_CSRF),
-        jwt_auth=JWTAuthGuard(_JWT_SECRET),
+        jwt_auth=JWTAuthGuard(JWT_SECRET),
         token_pairs=service,
         token_routes=routes,
     )
@@ -1271,7 +1271,7 @@ def test_cookie_jwt_sync_hmac_and_route_policies(
     )
     plugin = SecurityPlugin(
         SecurityConfig(token_cookies=token_cookies),
-        jwt_auth=JWTAuthGuard(_JWT_SECRET, issuer=_JWT_ISSUER, audience="orders-api"),
+        jwt_auth=JWTAuthGuard(JWT_SECRET, issuer=JWT_ISSUER, audience="orders-api"),
     )
 
     @get("/me", auth=required())
@@ -1304,8 +1304,8 @@ def test_cookie_jwt_sync_hmac_and_route_policies(
         }
 
     app = Vertebra(route_handlers=[get_me, post_action, cookie_only, bearer_only], plugins=[plugin])
-    valid_token = _hs256_token(_JWT_CLAIMS)
-    forged_token = _hs256_token(_JWT_CLAIMS, secret=_JWT_FORGING_SECRET)
+    valid_token = hs256_token(JWT_CLAIMS)
+    forged_token = hs256_token(JWT_CLAIMS, secret=JWT_FORGING_SECRET)
 
     headers: dict[str, str] = {}
     cookies: dict[str, str] = {}
@@ -1344,7 +1344,7 @@ async def test_cookie_jwt_async_revocation_and_jwks() -> None:
 
     hmac_plugin = SecurityPlugin(
         SecurityConfig(token_cookies=token_cookies, revocation_store=revocation_store),
-        jwt_auth=JWTAuthGuard(_JWT_SECRET, issuer=_JWT_ISSUER, audience="orders-api"),
+        jwt_auth=JWTAuthGuard(JWT_SECRET, issuer=JWT_ISSUER, audience="orders-api"),
     )
 
     @get("/me", auth=required())
@@ -1362,8 +1362,8 @@ async def test_cookie_jwt_async_revocation_and_jwks() -> None:
         }
 
     hmac_app = Vertebra(route_handlers=[hmac_get_me, hmac_post_me], plugins=[hmac_plugin])
-    active_token = _hs256_token({**_JWT_CLAIMS, "jti": "jti-active"})
-    revoked_token = _hs256_token({**_JWT_CLAIMS, "jti": "jti-revoked"})
+    active_token = hs256_token({**JWT_CLAIMS, "jti": "jti-active"})
+    revoked_token = hs256_token({**JWT_CLAIMS, "jti": "jti-revoked"})
 
     async with AsyncTestClient(hmac_app) as client:
         res_ok = await client.get("/me", cookies={"vtb_access": active_token})
@@ -1399,8 +1399,8 @@ async def test_cookie_jwt_async_revocation_and_jwks() -> None:
         }
 
     jwks_app = Vertebra(route_handlers=[jwks_get_me, jwks_post_me], plugins=[jwks_plugin])
-    es256_valid = _es256_token(_JWT_CLAIMS, private_key)
-    es256_other = _es256_token(_JWT_CLAIMS, ec.generate_private_key(ec.SECP256R1()))
+    es256_valid = _es256_token(JWT_CLAIMS, private_key)
+    es256_other = _es256_token(JWT_CLAIMS, ec.generate_private_key(ec.SECP256R1()))
 
     async with AsyncTestClient(jwks_app) as client:
         res_jwks_get = await client.get("/jwks-me", cookies={"vtb_access": es256_valid})
@@ -1418,7 +1418,7 @@ async def test_cookie_jwt_async_revocation_and_jwks() -> None:
     unavailable_verifier = JWKSVerifier(
         JWKSConfig(
             jwks_url="https://idp.example.test/.well-known/jwks.json",
-            issuer=_JWT_ISSUER,
+            issuer=JWT_ISSUER,
             audience="orders-api",
         ),
         async_client=failing_requester,
@@ -1446,10 +1446,10 @@ async def test_cookie_jwt_direct_security_context_resolution_without_route_plan(
         secure=False,
         allow_insecure=True,
     )
-    hmac_token = _hs256_token(_JWT_CLAIMS)
+    hmac_token = hs256_token(JWT_CLAIMS)
     sync_plugin = SecurityPlugin(
         SecurityConfig(token_cookies=token_cookies),
-        jwt_auth=JWTAuthGuard(_JWT_SECRET, issuer=_JWT_ISSUER, audience="orders-api"),
+        jwt_auth=JWTAuthGuard(JWT_SECRET, issuer=JWT_ISSUER, audience="orders-api"),
     )
     sync_provider = sync_plugin._make_sync_context_provider()
     sync_req = Request.from_parts(
@@ -1476,7 +1476,7 @@ async def test_cookie_jwt_direct_security_context_resolution_without_route_plan(
         sync_provider(bad_sync_req)
 
     verifier, private_key = _es256_jwks_verifier()
-    es256_token = _es256_token(_JWT_CLAIMS, private_key)
+    es256_token = _es256_token(JWT_CLAIMS, private_key)
     async_plugin = SecurityPlugin(
         SecurityConfig(token_cookies=token_cookies),
         jwks=verifier,
@@ -1528,7 +1528,7 @@ def test_cookie_jwt_csrf_enforcement_and_bearer_exemption(
             csrf_exempt_header_credentials=True,
             token_cookies=token_cookies,
         ),
-        jwt_auth=JWTAuthGuard(_JWT_SECRET, issuer=_JWT_ISSUER, audience="orders-api"),
+        jwt_auth=JWTAuthGuard(JWT_SECRET, issuer=JWT_ISSUER, audience="orders-api"),
     )
 
     @post("/mutate", auth=required())
@@ -1536,7 +1536,7 @@ def test_cookie_jwt_csrf_enforcement_and_bearer_exemption(
         return {"sub": ctx.principal.subject if ctx.principal is not None else None}
 
     app = Vertebra(route_handlers=[mutate], plugins=[plugin])
-    valid_token = _hs256_token(_JWT_CLAIMS)
+    valid_token = hs256_token(JWT_CLAIMS)
     assert plugin.csrf_middleware is not None
     csrf_token = plugin.csrf_middleware.generate_token()
 

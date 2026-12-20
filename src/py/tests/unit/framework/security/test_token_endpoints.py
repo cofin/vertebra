@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from tests.unit.framework.security._security_doubles import _cleared_cookie_names
+from tests._support.http import cleared_cookie_names
 from vertebra.framework import Vertebra, post
 from vertebra.framework.auth.local import LocalAccessTokenIssuer
 from vertebra.framework.security import (
@@ -287,7 +287,7 @@ async def test_refresh_endpoint_maps_every_failure(case_id: str, mode: str) -> N
     assert response.headers["cache-control"] == "no-store"
     assert response.headers.get("retry-after") == case.retry_after
     expected_cleared = {"vtb_access", "vtb_refresh"} if case.clears_cookies and mode == "cookie" else set()
-    assert _cleared_cookie_names(response.get_headers("set-cookie")) == expected_cleared
+    assert cleared_cookie_names(response.get_headers("set-cookie")) == expected_cleared
     if not expected_cleared:
         assert response.get_headers("set-cookie") == []
 

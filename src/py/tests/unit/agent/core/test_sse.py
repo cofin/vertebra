@@ -7,7 +7,7 @@ from typing import Any, cast
 
 import pytest
 
-from tests.unit.agent.core._sse_doubles import _drain, _run_threads, _take
+from tests._support.http import drain_stream, run_threads, take_stream
 from vertebra.agent.core.sse import (
     SseAttachStream,
     SseByteStream,
@@ -217,11 +217,11 @@ async def test_sse_follow_delivers_every_frame_to_a_slow_subscriber() -> None:
         published = [broker.publish("s", SseFrame(id=str(n), data=b"x")) for n in range(1000)]
         assert all(published)
 
-        frames = await _take(subscription, 1000)
+        frames = await take_stream(subscription, 1000)
         assert [f.id for f in frames] == [str(n) for n in range(1000)]
 
         broker.publish("s", SseFrame(id="1000", data=b"x"))
-        assert [f.id for f in await _take(subscription, 1)] == ["1000"]
+        assert [f.id for f in await take_stream(subscription, 1)] == ["1000"]
     assert broker.active_stream_ids() == ()
     assert broker.publish("s", SseFrame(id="1001", data=b"x")) is False
 
@@ -233,7 +233,7 @@ async def test_sse_follow_resumes_after_cursor_without_slot_limit() -> None:
         broker.publish("s", SseFrame(id=str(n), data=b"x"))
 
     async with broker.follow("s", "0") as subscription:
-        frames = await _take(subscription, 498)
+        frames = await take_stream(subscription, 498)
     assert [f.id for f in frames] == [str(n) for n in range(1, 499)]
 
 
@@ -246,7 +246,7 @@ async def test_sse_follow_raises_gap_for_unknown_and_evicted_cursor(cursor: str)
 
     subscription = broker.follow("s", cursor)
     with pytest.raises(SseReplayGapError) as exc_info:
-        await _take(subscription, 1)
+        await take_stream(subscription, 1)
     assert exc_info.value.session_id == "s"
     assert exc_info.value.last_event_id == cursor
     with pytest.raises(StopAsyncIteration):
@@ -260,13 +260,13 @@ async def test_sse_follow_raises_gap_when_subscriber_falls_behind() -> None:
     broker = SseStreamBroker(replay_capacity=4)
     subscription = broker.follow("s")
     broker.publish("s", SseFrame(id="first", data=b"x"))
-    assert [f.id for f in await _take(subscription, 1)] == ["first"]
+    assert [f.id for f in await take_stream(subscription, 1)] == ["first"]
 
     for n in range(10):
         broker.publish("s", SseFrame(id=str(n), data=b"x"))
 
     with pytest.raises(SseReplayGapError) as exc_info:
-        await _take(subscription, 1)
+        await take_stream(subscription, 1)
     assert (exc_info.value.session_id, exc_info.value.last_event_id) == ("s", "first")
     assert broker.active_stream_ids() == ()
 
@@ -281,13 +281,13 @@ async def test_sse_follow_live_only_when_cursor_is_none() -> None:
     from_start = broker.follow("s", "")
     broker.publish("s", SseFrame(id="3", data=b"x"))
 
-    assert [f.id for f in await _take(live, 1)] == ["3"]
-    assert [f.id for f in await _take(from_start, 4)] == ["0", "1", "2", "3"]
+    assert [f.id for f in await take_stream(live, 1)] == ["3"]
+    assert [f.id for f in await take_stream(from_start, 4)] == ["0", "1", "2", "3"]
     with pytest.raises(TimeoutError):
         async with asyncio.timeout(0.02):
             await anext(live)
     broker.publish("s", SseFrame(id="4", data=b"x"))
-    assert [f.id for f in await _take(live, 1)] == ["4"]
+    assert [f.id for f in await take_stream(live, 1)] == ["4"]
     await live.aclose()
     await from_start.aclose()
     await from_start.aclose()
@@ -303,7 +303,7 @@ async def test_sse_follow_ends_after_disconnect_and_close_session() -> None:
     broker.publish("s", SseFrame(id="2", data=b"x"))
     broker.disconnect("s")
     assert broker.active_stream_ids() == ()
-    assert [f.id for f in await _take(drained, 2)] == ["1", "2"]
+    assert [f.id for f in await take_stream(drained, 2)] == ["1", "2"]
     with pytest.raises(StopAsyncIteration):
         await anext(drained)
 
@@ -333,13 +333,13 @@ async def test_sse_open_stream_emits_resync_then_continues() -> None:
     resync = b'event: resync\ndata: {"reason":"replay_window_exceeded"}\n\n'
 
     stream = broker.open_stream("s", last_event_id="1", heartbeat_seconds=1.0)
-    chunks = await _take(stream, 5)
+    chunks = await take_stream(stream, 5)
     assert chunks[0] == resync
     assert chunks[1:] == [b"id: %d\ndata: x\n\n" % n for n in range(3, 7)]
 
     for n in range(7, 17):
         broker.publish("s", SseFrame(id=str(n), data=b"x"))
-    chunks = await _take(stream, 5)
+    chunks = await take_stream(stream, 5)
     assert chunks[0] == resync
     assert chunks[1:] == [b"id: %d\ndata: x\n\n" % n for n in range(13, 17)]
 
@@ -359,7 +359,7 @@ async def test_sse_open_stream_exposes_cursor_attributes() -> None:
     assert isinstance(stream, SseByteStream)
     assert (stream.session_id, stream.owner_id, stream.last_event_id) == ("s", "owner-a", "e1")
     assert broker.owner_stream_count("owner-a") == 1
-    assert await _take(stream, 1) == [b"id: e2\ndata: y\n\n"]
+    assert await take_stream(stream, 1) == [b"id: e2\ndata: y\n\n"]
 
     other = broker.open_stream("s", owner_id="owner-a", heartbeat_seconds=1.0)
     assert (other.session_id, other.owner_id, other.last_event_id) == ("s", "owner-a", None)
@@ -399,7 +399,7 @@ async def test_sse_follow_receives_frames_published_from_another_thread(monkeypa
         publisher.start()
         async with asyncio.timeout(5):
             first = await waiter
-        frames = [first, *await _take(subscription, 499)]
+        frames = [first, *await take_stream(subscription, 499)]
         publisher.join(5)
 
     assert [f.id for f in frames] == [str(n) for n in range(500)]
@@ -427,7 +427,7 @@ async def test_sse_follow_receives_frames_published_from_another_loop() -> None:
             published = asyncio.run_coroutine_threadsafe(publish_all(), other)
             async with asyncio.timeout(5):
                 first = await waiter
-            frames = [first, *await _take(subscription, 299)]
+            frames = [first, *await take_stream(subscription, 299)]
             await asyncio.wrap_future(published)
     finally:
         other.call_soon_threadsafe(other.stop)
@@ -476,7 +476,7 @@ def test_sse_publish_from_threads_keeps_every_frame() -> None:
         for n in range(500):
             broker.publish("s", SseFrame(id=f"{worker}-{n}", data=b"x"))
 
-    _run_threads(publish_batch, 8)
+    run_threads(publish_batch, 8)
 
     _, buffer = broker.subscribe("s")
     assert buffer.last_seq == 4000
@@ -500,7 +500,7 @@ def test_sse_owner_quota_is_atomic_across_threads() -> None:
         else:
             outcomes.append("opened")
 
-    _run_threads(open_one, 32)
+    run_threads(open_one, 32)
 
     assert (outcomes.count("opened"), outcomes.count("limited")) == (4, 28)
     assert broker.owner_stream_count("owner") == 4
@@ -551,7 +551,7 @@ def test_sse_event_ids_are_unique_under_threads() -> None:
         for _ in range(10_000):
             batch.append(sequence.next())
 
-    _run_threads(allocate, 8)
+    run_threads(allocate, 8)
 
     assert len({event_id for batch in batches for event_id in batch}) == 80_000
 
@@ -637,7 +637,7 @@ async def test_attach_yields_prelude_replay_then_live() -> None:
     broker.publish("s", SseFrame(id="1", data=b"old"))
     stream = _attach_stream(broker, "s", replay="retained", prelude=[SseFrame(data=b"hello")])
     broker.publish("s", SseFrame(id="2", data=b"new"))
-    assert await _take(stream, 3) == [b"data: hello\n\n", b"id: 1\ndata: old\n\n", b"id: 2\ndata: new\n\n"]
+    assert await take_stream(stream, 3) == [b"data: hello\n\n", b"id: 1\ndata: old\n\n", b"id: 2\ndata: new\n\n"]
     await stream.aclose()
 
 
@@ -649,7 +649,7 @@ async def test_attach_outside_window_yields_exceeded_frame_and_stops(replay: Any
         broker.publish("s", SseFrame(id=str(n), data=b"x"))
     exceeded = SseFrame(event="gone", data=b"{}")
     stream = _attach_stream(broker, "s", replay=replay, cursor=cursor, exceeded_frame=exceeded)
-    assert await _drain(stream) == [exceeded.encode()]
+    assert await drain_stream(stream) == [exceeded.encode()]
 
 
 async def test_attach_envelope_wraps_each_event() -> None:
@@ -658,7 +658,7 @@ async def test_attach_envelope_wraps_each_event() -> None:
     broker.publish("s", SseFrame(id="1", data=b'{"a":1}'))
     stream = _attach_stream(broker, "s", replay="retained", prelude=[SseFrame(data=b"p")], envelope=(b"[", b"]"))
     broker.publish("s", SseFrame(id="2", data=b"line1\nline2"))
-    assert await _take(stream, 3) == [
+    assert await take_stream(stream, 3) == [
         b"data: p\n\n",
         b'id: 1\ndata: [{"a":1}]\n\n',
         b"id: 2\ndata: [line1\ndata: line2]\n\n",
@@ -672,12 +672,12 @@ async def test_terminal_publish_ends_stream_and_keeps_replay() -> None:
     live = _attach_stream(broker, "s")
     broker.publish("s", SseFrame(id="1", data=b"a"))
     broker.publish("s", SseFrame(id="2", data=b"done"), terminal=True)
-    assert await _drain(live) == [b"id: 1\ndata: a\n\n", b"id: 2\ndata: done\n\n"]
-    assert await _drain(_attach_stream(broker, "s", replay="retained")) == [
+    assert await drain_stream(live) == [b"id: 1\ndata: a\n\n", b"id: 2\ndata: done\n\n"]
+    assert await drain_stream(_attach_stream(broker, "s", replay="retained")) == [
         b"id: 1\ndata: a\n\n",
         b"id: 2\ndata: done\n\n",
     ]
-    assert await _drain(_attach_stream(broker, "s", replay="cursor", cursor="2")) == []
+    assert await drain_stream(_attach_stream(broker, "s", replay="cursor", cursor="2")) == []
 
 
 async def test_pause_publish_ends_only_end_on_pause_iterators() -> None:
@@ -687,8 +687,8 @@ async def test_pause_publish_ends_only_end_on_pause_iterators() -> None:
     steady = _attach_stream(broker, "s")
     broker.publish("s", SseFrame(id="1", data=b"input-required"), pause=True)
     broker.publish("s", SseFrame(id="2", data=b"more"))
-    assert await _drain(pausing) == [b"id: 1\ndata: input-required\n\n"]
-    assert await _take(steady, 2) == [b"id: 1\ndata: input-required\n\n", b"id: 2\ndata: more\n\n"]
+    assert await drain_stream(pausing) == [b"id: 1\ndata: input-required\n\n"]
+    assert await take_stream(steady, 2) == [b"id: 1\ndata: input-required\n\n", b"id: 2\ndata: more\n\n"]
     await steady.aclose()
 
 
@@ -710,7 +710,7 @@ async def test_attach_on_detach_runs_once_and_evicts() -> None:
     detached: list[str] = []
     stream = _attach_stream(broker, "s", on_detach=detached.append, evict_on_detach=True)
     broker.publish("s", SseFrame(id="1", data=b"x"))
-    await _take(stream, 1)
+    await take_stream(stream, 1)
     await stream.aclose()
     await stream.aclose()
     assert detached == ["s"]

@@ -9,8 +9,8 @@ from typing import Any, cast
 
 import pytest
 
+from tests._support.http import CountingCacheStore, YieldingCacheStore
 from tests.async_helpers import sleep_forever
-from tests.unit.agent._cache_doubles import CountingCacheStore, YieldingCacheStore
 from tests.unit.agent._sse import python_stream
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.jsonrpc import JSONRPCError, JSONRPCException

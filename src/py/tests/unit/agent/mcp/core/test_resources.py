@@ -4,11 +4,7 @@ from typing import Any
 
 import pytest
 
-from tests.unit.agent.mcp._doubles import (
-    _no_signature_calls,
-    _post_mcp,
-    _rpc_payload,
-)
+from tests._support.http import forbid_signature_calls, post_mcp, rpc_payload
 from vertebra.agent.core.context import (
     AgentContext,
 )
@@ -49,17 +45,17 @@ async def test_mcp_service_resources_and_templates() -> None:
     service.registry.register_resource_template(tmpl)
 
     ctx = AgentContext()
-    list_res = (await _rpc_payload(service, "resources/list", context=ctx))["result"]
+    list_res = (await rpc_payload(service, "resources/list", context=ctx))["result"]
     assert len(list_res["resources"]) == 1
     assert list_res["resources"][0]["uri"] == "file:///config.json"
 
-    read_res = (await _rpc_payload(service, "resources/read", {"uri": "file:///config.json"}, context=ctx))["result"]
+    read_res = (await rpc_payload(service, "resources/read", {"uri": "file:///config.json"}, context=ctx))["result"]
     assert read_res["contents"][0]["text"] == '{"mode": "test"}'
 
-    tmpl_list = (await _rpc_payload(service, "resources/templates/list", context=ctx))["result"]
+    tmpl_list = (await rpc_payload(service, "resources/templates/list", context=ctx))["result"]
     assert len(tmpl_list["resourceTemplates"]) == 1
 
-    tmpl_read = (await _rpc_payload(service, "resources/read", {"uri": "file:///logs/2026-10-22"}, context=ctx))[
+    tmpl_read = (await rpc_payload(service, "resources/read", {"uri": "file:///logs/2026-10-22"}, context=ctx))[
         "result"
     ]
     assert tmpl_read["contents"][0]["text"] == "Logs for 2026-10-22"
@@ -78,12 +74,12 @@ async def test_mcp_service_prompts_list_and_get() -> None:
     service.registry.register_prompt(entry)
 
     ctx = AgentContext()
-    p_list = (await _rpc_payload(service, "prompts/list", context=ctx))["result"]
+    p_list = (await rpc_payload(service, "prompts/list", context=ctx))["result"]
     assert len(p_list["prompts"]) == 1
     assert p_list["prompts"][0]["name"] == "sql_review"
 
     p_get = (
-        await _rpc_payload(
+        await rpc_payload(
             service, "prompts/get", {"name": "sql_review", "arguments": {"query": "SELECT 1"}}, context=ctx
         )
     )["result"]
@@ -95,7 +91,7 @@ async def test_prompt_map_is_built_once_per_catalog_generation(monkeypatch: pyte
     """prompts/get and prompts/list reuse one prompt map until a catalog changes."""
     catalog = SkillCatalog((Skill.build("helper", "Helps", body="Skill body"),), expose_as_prompts=True)
     core = MCPCore(skill_catalog=catalog)
-    session = await _post_mcp(
+    session = await post_mcp(
         core,
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
         headers={"MCP-Protocol-Version": "2025-11-25"},
@@ -111,21 +107,21 @@ async def test_prompt_map_is_built_once_per_catalog_generation(monkeypatch: pyte
 
     monkeypatch.setattr(catalog, "list_skills", counting_list_skills)
     frame = {"jsonrpc": "2.0", "id": 2, "method": "prompts/get", "params": {"name": "helper"}}
-    first = decode_json((await _post_mcp(core, frame, headers=headers)).body)["result"]
+    first = decode_json((await post_mcp(core, frame, headers=headers)).body)["result"]
     assert list_builds == 1
-    second = decode_json((await _post_mcp(core, frame, headers=headers)).body)["result"]
+    second = decode_json((await post_mcp(core, frame, headers=headers)).body)["result"]
     assert first["messages"] == second["messages"]
     assert first["messages"][0]["content"]["text"] == "Skill body"
-    listed = (await _rpc_payload(core, "prompts/list"))["result"]
+    listed = (await rpc_payload(core, "prompts/list"))["result"]
     assert [entry["name"] for entry in listed["prompts"]] == ["helper"]
     assert list_builds == 1
     catalog.register_skill(Skill.build("other", "Other", body="Other body"))
-    listed_after = (await _rpc_payload(core, "prompts/list"))["result"]
+    listed_after = (await rpc_payload(core, "prompts/list"))["result"]
     assert [entry["name"] for entry in listed_after["prompts"]] == ["helper", "other"]
     assert list_builds == 2
     other = decode_json(
         (
-            await _post_mcp(
+            await post_mcp(
                 core,
                 {"jsonrpc": "2.0", "id": 3, "method": "prompts/get", "params": {"name": "other"}},
                 headers=headers,
@@ -168,8 +164,8 @@ async def test_completion_uses_the_registered_call_shape(
     """completion/complete calls each callback form from the shape stored at registration."""
     core = MCPCore()
     core.registry.register_completion("review", callback)
-    _no_signature_calls(monkeypatch)
-    response = await _post_mcp(
+    forbid_signature_calls(monkeypatch)
+    response = await post_mcp(
         core,
         {
             "jsonrpc": "2.0",

@@ -7,7 +7,7 @@ from typing import Any, cast
 
 import pytest
 
-from tests.unit.agent.mcp._doubles import _init_session, _rpc_payload, _stateless_request
+from tests._support.http import init_mcp_session, rpc_payload, stateless_mcp_request
 from vertebra.agent.core.guards import PermissionDeniedError
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS
 from vertebra.agent.core.schema import ToolAnnotations
@@ -74,7 +74,7 @@ async def test_registry_unregister_enable_disable_tags_etag_and_list_changed() -
     with pytest.raises(TypeError, match="collection of strings"):
         server.registry.register_tool(lambda: "x", tags=cast("Any", "bad-str"))
 
-    sid = await _init_session(server.core)
+    sid = await init_mcp_session(server.core)
     stream = await server.core.open_session_stream(sid, owner_id=None)
 
     etag_initial = server.registry.etag()
@@ -87,16 +87,16 @@ async def test_registry_unregister_enable_disable_tags_etag_and_list_changed() -
     assert etag_disabled_tool != etag_initial
     assert server.registry.is_enabled("tool", "wipe") is False
 
-    tools_list = await _rpc_payload(server.core, "tools/list")
+    tools_list = await rpc_payload(server.core, "tools/list")
     assert [t["name"] for t in tools_list["result"]["tools"]] == ["add"]
 
-    disabled_call = await _rpc_payload(server.core, "tools/call", {"name": "wipe", "arguments": {"target": "db"}})
+    disabled_call = await rpc_payload(server.core, "tools/call", {"name": "wipe", "arguments": {"target": "db"}})
     assert disabled_call["error"]["code"] == INVALID_PARAMS
 
     assert server.enable("tool", "wipe") is True
     assert server.registry.etag() == etag_initial
     assert events == ["tools", "tools"]
-    enabled_call = await _rpc_payload(server.core, "tools/call", {"name": "wipe", "arguments": {"target": "db"}})
+    enabled_call = await rpc_payload(server.core, "tools/call", {"name": "wipe", "arguments": {"target": "db"}})
     assert enabled_call["result"]["content"][0]["text"] == "wiped:db"
 
     events.clear()
@@ -104,20 +104,20 @@ async def test_registry_unregister_enable_disable_tags_etag_and_list_changed() -
     assert set(events) == {"tools", "resources", "prompts"}
     assert server.registry.etag() != etag_initial
 
-    assert [t["name"] for t in (await _rpc_payload(server.core, "tools/list"))["result"]["tools"]] == ["add"]
-    assert (await _rpc_payload(server.core, "resources/templates/list"))["result"]["resourceTemplates"] == []
-    assert (await _rpc_payload(server.core, "prompts/list"))["result"]["prompts"] == []
+    assert [t["name"] for t in (await rpc_payload(server.core, "tools/list"))["result"]["tools"]] == ["add"]
+    assert (await rpc_payload(server.core, "resources/templates/list"))["result"]["resourceTemplates"] == []
+    assert (await rpc_payload(server.core, "prompts/list"))["result"]["prompts"] == []
 
-    tmpl_read_err = await _rpc_payload(server.core, "resources/read", {"uri": "cfg://items/42"})
+    tmpl_read_err = await rpc_payload(server.core, "resources/read", {"uri": "cfg://items/42"})
     assert tmpl_read_err["error"]["code"] == INVALID_PARAMS
-    prompt_get_err = await _rpc_payload(server.core, "prompts/get", {"name": "audit", "arguments": {"scope": "all"}})
+    prompt_get_err = await rpc_payload(server.core, "prompts/get", {"name": "audit", "arguments": {"scope": "all"}})
     assert prompt_get_err["error"]["code"] == INVALID_PARAMS
 
     assert server.enable(tags={"admin"}) is True
     assert server.registry.etag() == etag_initial
-    tmpl_read_ok = await _rpc_payload(server.core, "resources/read", {"uri": "cfg://items/42"})
+    tmpl_read_ok = await rpc_payload(server.core, "resources/read", {"uri": "cfg://items/42"})
     assert tmpl_read_ok["result"]["contents"][0]["text"] == "secret:42"
-    prompt_get_ok = await _rpc_payload(server.core, "prompts/get", {"name": "audit", "arguments": {"scope": "all"}})
+    prompt_get_ok = await rpc_payload(server.core, "prompts/get", {"name": "audit", "arguments": {"scope": "all"}})
     assert prompt_get_ok["result"]["messages"][0]["content"]["text"] == "Audit all"
 
     events.clear()
@@ -131,9 +131,9 @@ async def test_registry_unregister_enable_disable_tags_etag_and_list_changed() -
     assert events == ["tools", "resources", "resources", "prompts"]
     assert server.registry.etag() != etag_initial
 
-    assert [t["name"] for t in (await _rpc_payload(server.core, "tools/list"))["result"]["tools"]] == ["add"]
-    assert (await _rpc_payload(server.core, "resources/list"))["result"]["resources"] == []
-    assert (await _rpc_payload(server.core, "prompts/list"))["result"]["prompts"] == []
+    assert [t["name"] for t in (await rpc_payload(server.core, "tools/list"))["result"]["tools"]] == ["add"]
+    assert (await rpc_payload(server.core, "resources/list"))["result"]["resources"] == []
+    assert (await rpc_payload(server.core, "prompts/list"))["result"]["prompts"] == []
 
     server.core.close_session_stream(sid)
     frames = [chunk.decode("utf-8") async for chunk in cast("AsyncIterator[bytes]", stream)]
@@ -168,12 +168,12 @@ async def test_registry_tag_filters_restrict_listing_and_invocation() -> None:
     server.registry.set_tag_filters(include_tags={"public"}, exclude_tags={"deprecated"})
     assert server.registry.etag() != etag_before
 
-    listed = await _rpc_payload(server.core, "tools/list")
+    listed = await rpc_payload(server.core, "tools/list")
     assert [t["name"] for t in listed["result"]["tools"]] == ["ping"]
 
-    blocked = await _rpc_payload(server.core, "tools/call", {"name": "reset", "arguments": {}})
+    blocked = await rpc_payload(server.core, "tools/call", {"name": "reset", "arguments": {}})
     assert blocked["error"]["code"] == INVALID_PARAMS
-    blocked_legacy = await _rpc_payload(server.core, "tools/call", {"name": "legacy", "arguments": {}})
+    blocked_legacy = await rpc_payload(server.core, "tools/call", {"name": "legacy", "arguments": {}})
     assert blocked_legacy["error"]["code"] == INVALID_PARAMS
 
 
@@ -216,7 +216,7 @@ async def test_tool_transform_rename_defaults_hidden_args_tags_and_result_transf
     assert server.registry.etag() != etag_before
     assert server.registry.get_tags("tool", "search_docs") == frozenset({"search", "v2"})
 
-    listed = await _rpc_payload(server.core, "tools/list")
+    listed = await rpc_payload(server.core, "tools/list")
     tools = listed["result"]["tools"]
     assert [item["name"] for item in tools] == ["search_docs"]
     schema = tools[0]["inputSchema"]
@@ -226,7 +226,7 @@ async def test_tool_transform_rename_defaults_hidden_args_tags_and_result_transf
     assert schema["properties"]["limit"]["default"] == 20
     assert schema["required"] == ["q"]
 
-    call_ok = await _rpc_payload(server.core, "tools/call", {"name": "search_docs", "arguments": {"q": "mcp"}})
+    call_ok = await rpc_payload(server.core, "tools/call", {"name": "search_docs", "arguments": {"q": "mcp"}})
     assert call_ok["result"]["structuredContent"] == {
         "q": "mcp",
         "tenant": "acme-prod",
@@ -234,7 +234,7 @@ async def test_tool_transform_rename_defaults_hidden_args_tags_and_result_transf
         "decorated": True,
     }
 
-    spoof_err = await _rpc_payload(
+    spoof_err = await rpc_payload(
         server.core,
         "tools/call",
         {"name": "search_docs", "arguments": {"q": "mcp", "tenant_id": "other-tenant"}},
@@ -242,7 +242,7 @@ async def test_tool_transform_rename_defaults_hidden_args_tags_and_result_transf
     assert spoof_err["error"]["code"] == INVALID_PARAMS
 
     assert server.remove_transform(t2) is True
-    listed_after = await _rpc_payload(server.core, "tools/list")
+    listed_after = await rpc_payload(server.core, "tools/list")
     assert [item["name"] for item in listed_after["result"]["tools"]] == ["debug_dump", "search_docs"]
 
 
@@ -287,19 +287,19 @@ async def test_namespace_transform_prefixes_all_families_and_rewrites_ui_links()
     server.add_transform(NamespaceTransform("billing", separator="."))
     server.core.validate()
 
-    tools = (await _rpc_payload(server.core, "tools/list"))["result"]["tools"]
+    tools = (await rpc_payload(server.core, "tools/list"))["result"]["tools"]
     assert [t["name"] for t in tools] == ["billing.show_widget"]
 
-    resources = (await _rpc_payload(server.core, "resources/list"))["result"]["resources"]
+    resources = (await rpc_payload(server.core, "resources/list"))["result"]["resources"]
     assert [r["uri"] for r in resources] == ["ui://billing/widget"]
 
-    templates = (await _rpc_payload(server.core, "resources/templates/list"))["result"]["resourceTemplates"]
+    templates = (await rpc_payload(server.core, "resources/templates/list"))["result"]["resourceTemplates"]
     assert [t["uriTemplate"] for t in templates] == ["data://billing/items/{item_id}"]
 
-    read_tmpl = await _rpc_payload(server.core, "resources/read", {"uri": "data://billing/items/sku-9"})
+    read_tmpl = await rpc_payload(server.core, "resources/read", {"uri": "data://billing/items/sku-9"})
     assert read_tmpl["result"]["contents"][0]["text"] == "item:sku-9"
 
-    prompts = (await _rpc_payload(server.core, "prompts/list"))["result"]["prompts"]
+    prompts = (await rpc_payload(server.core, "prompts/list"))["result"]["prompts"]
     assert [p["name"] for p in prompts] == ["billing.welcome"]
 
 
@@ -325,18 +325,18 @@ async def test_resources_as_tools_and_prompts_as_tools() -> None:
 
     server.add_transform(ResourcesAsTools(keep_resources=False)).add_transform(PromptsAsTools(keep_prompts=False))
 
-    assert (await _rpc_payload(server.core, "resources/list"))["result"]["resources"] == []
-    assert (await _rpc_payload(server.core, "prompts/list"))["result"]["prompts"] == []
+    assert (await rpc_payload(server.core, "resources/list"))["result"]["resources"] == []
+    assert (await rpc_payload(server.core, "prompts/list"))["result"]["prompts"] == []
 
-    tools = (await _rpc_payload(server.core, "tools/list"))["result"]["tools"]
+    tools = (await rpc_payload(server.core, "tools/list"))["result"]["tools"]
     assert sorted(t["name"] for t in tools) == ["get_prompt", "list_prompts", "list_resources", "read_resource"]
 
-    res_list = await _rpc_payload(server.core, "tools/call", {"name": "list_resources", "arguments": {}})
+    res_list = await rpc_payload(server.core, "tools/call", {"name": "list_resources", "arguments": {}})
     res_data = res_list["result"]["structuredContent"]
     assert [r["uri"] for r in res_data["resources"]] == ["doc://bytes", "doc://readme"]
     assert [t["uriTemplate"] for t in res_data["resourceTemplates"]] == ["doc://pages/{slug}"]
 
-    read_static = await _rpc_payload(
+    read_static = await rpc_payload(
         server.core, "tools/call", {"name": "read_resource", "arguments": {"uri": "doc://readme"}}
     )
     assert read_static["result"]["structuredContent"] == {
@@ -345,25 +345,25 @@ async def test_resources_as_tools_and_prompts_as_tools() -> None:
         "text": "# Hello",
     }
 
-    read_blob = await _rpc_payload(
+    read_blob = await rpc_payload(
         server.core, "tools/call", {"name": "read_resource", "arguments": {"uri": "doc://bytes"}}
     )
     assert read_blob["result"]["structuredContent"]["blob"] == "YWJj"
 
-    read_tmpl = await _rpc_payload(
+    read_tmpl = await rpc_payload(
         server.core, "tools/call", {"name": "read_resource", "arguments": {"uri": "doc://pages/intro"}}
     )
     assert read_tmpl["result"]["structuredContent"]["text"] == "page:intro"
 
-    missing_res = await _rpc_payload(
+    missing_res = await rpc_payload(
         server.core, "tools/call", {"name": "read_resource", "arguments": {"uri": "doc://missing"}}
     )
     assert missing_res["error"]["code"] == INVALID_PARAMS
 
-    prompt_list = await _rpc_payload(server.core, "tools/call", {"name": "list_prompts", "arguments": {}})
+    prompt_list = await rpc_payload(server.core, "tools/call", {"name": "list_prompts", "arguments": {}})
     assert [p["name"] for p in prompt_list["result"]["structuredContent"]["prompts"]] == ["greet"]
 
-    got_prompt = await _rpc_payload(
+    got_prompt = await rpc_payload(
         server.core,
         "tools/call",
         {"name": "get_prompt", "arguments": {"name": "greet", "arguments": {"name": "Ada"}}},
@@ -372,7 +372,7 @@ async def test_resources_as_tools_and_prompts_as_tools() -> None:
         {"role": "user", "content": {"type": "text", "text": "Hi Ada (authed=False)"}}
     ]
 
-    missing_prompt = await _rpc_payload(
+    missing_prompt = await rpc_payload(
         server.core,
         "tools/call",
         {"name": "get_prompt", "arguments": {"name": "missing"}},
@@ -443,24 +443,24 @@ async def test_mcp_server_mount_namespaced_nested_tag_filtered_and_lifespans() -
         root.mount(root)
 
     async with root:
-        tools = (await _rpc_payload(root.core, "tools/list"))["result"]["tools"]
+        tools = (await rpc_payload(root.core, "tools/list"))["result"]["tools"]
         assert [t["name"] for t in tools] == ["mid_leaf_leaf_token", "root_token"]
 
-        leaf_res = await _rpc_payload(root.core, "tools/call", {"name": "mid_leaf_leaf_token", "arguments": {}})
+        leaf_res = await rpc_payload(root.core, "tools/call", {"name": "mid_leaf_leaf_token", "arguments": {}})
         assert leaf_res["result"]["content"][0]["text"] == "leaf-secret"
 
-        root_res = await _rpc_payload(root.core, "tools/call", {"name": "root_token", "arguments": {}})
+        root_res = await rpc_payload(root.core, "tools/call", {"name": "root_token", "arguments": {}})
         assert root_res["result"]["content"][0]["text"] == "root-secret"
 
-        read_res = await _rpc_payload(root.core, "resources/read", {"uri": "store://mid/leaf/item/99"})
+        read_res = await rpc_payload(root.core, "resources/read", {"uri": "store://mid/leaf/item/99"})
         assert read_res["result"]["contents"][0]["text"] == "val:99"
 
-        prompt_res = await _rpc_payload(
+        prompt_res = await rpc_payload(
             root.core, "prompts/get", {"name": "mid_leaf_ask", "arguments": {"topic": "mcp"}}
         )
         assert prompt_res["result"]["messages"][0]["content"]["text"] == "Explain mcp"
 
-        comp_res = await _rpc_payload(
+        comp_res = await rpc_payload(
             root.core,
             "completion/complete",
             {
@@ -501,21 +501,21 @@ async def test_mcp_server_mount_as_proxy_runs_child_middleware_and_reflects_live
     assert host.registry.etag() != etag_before
     assert set(host_events) == {"tools", "resources", "prompts"}
 
-    first_list = await _rpc_payload(host.core, "tools/list")
+    first_list = await rpc_payload(host.core, "tools/list")
     assert [t["name"] for t in first_list["result"]["tools"]] == ["sub_echo"]
 
-    call_ok = await _rpc_payload(host.core, "tools/call", {"name": "sub_echo", "arguments": {"text": "hi"}})
+    call_ok = await rpc_payload(host.core, "tools/call", {"name": "sub_echo", "arguments": {"text": "hi"}})
     assert call_ok["result"]["content"][0]["text"] == "sub:hi"
     assert observed == ["echo"]
 
-    blocked = await _rpc_payload(host.core, "tools/call", {"name": "sub_secret_op", "arguments": {}})
+    blocked = await rpc_payload(host.core, "tools/call", {"name": "sub_secret_op", "arguments": {}})
     assert blocked["error"]["code"] == INVALID_PARAMS
 
     @sub.tool(tags={"exposed"})
     def added_later() -> str:
         return "live"
 
-    second_list = await _rpc_payload(host.core, "tools/list")
+    second_list = await rpc_payload(host.core, "tools/list")
     assert [t["name"] for t in second_list["result"]["tools"]] == ["sub_added_later", "sub_echo"]
 
 
@@ -545,50 +545,48 @@ async def test_mcp_server_as_proxy_forwards_server_core_client_and_url() -> None
     assert proxy.name == "upstream-proxy"
     assert proxy.namespace == "up"
 
-    tools_hdrs, tools_body = _stateless_request("tools/list")
+    tools_hdrs, tools_body = stateless_mcp_request("tools/list")
     tools_http = await proxy.core.handle(
         MCPHttpRequest(method="POST", path="/mcp", headers=tools_hdrs, body=tools_body)
     )
     assert tools_http.status == 200
     assert [t["name"] for t in decode_json(tools_http.body)["result"]["tools"]] == ["up_multiply"]
 
-    call_hdrs, call_body = _stateless_request(
+    call_hdrs, call_body = stateless_mcp_request(
         "tools/call", params={"name": "up_multiply", "arguments": {"a": 6, "b": 7}}
     )
     call_http = await proxy.core.handle(MCPHttpRequest(method="POST", path="/mcp", headers=call_hdrs, body=call_body))
     assert call_http.status == 200
     assert decode_json(call_http.body)["result"]["content"][0]["text"] == "42"
 
-    unprefixed = await _rpc_payload(proxy.core, "tools/call", {"name": "multiply", "arguments": {"a": 2, "b": 3}})
+    unprefixed = await rpc_payload(proxy.core, "tools/call", {"name": "multiply", "arguments": {"a": 2, "b": 3}})
     assert unprefixed["error"]["code"] == INVALID_PARAMS
 
-    res_list = await _rpc_payload(proxy.core, "resources/list")
+    res_list = await rpc_payload(proxy.core, "resources/list")
     assert [r["uri"] for r in res_list["result"]["resources"]] == ["data://up/status"]
 
-    read_static = await _rpc_payload(proxy.core, "resources/read", {"uri": "data://up/status"})
+    read_static = await rpc_payload(proxy.core, "resources/read", {"uri": "data://up/status"})
     assert read_static["result"]["contents"][0] == {
         "uri": "data://up/status",
         "mimeType": "text/plain",
         "text": "green",
     }
 
-    read_tmpl = await _rpc_payload(proxy.core, "resources/read", {"uri": "data://up/nodes/n1"})
+    read_tmpl = await rpc_payload(proxy.core, "resources/read", {"uri": "data://up/nodes/n1"})
     assert read_tmpl["result"]["contents"][0]["uri"] == "data://up/nodes/n1"
     assert read_tmpl["result"]["contents"][0]["text"] == "node:n1"
 
-    bad_uri = await _rpc_payload(proxy.core, "resources/read", {"uri": "data://status"})
+    bad_uri = await rpc_payload(proxy.core, "resources/read", {"uri": "data://status"})
     assert bad_uri["error"]["code"] == INVALID_PARAMS
 
-    prompt_list = await _rpc_payload(proxy.core, "prompts/list")
+    prompt_list = await rpc_payload(proxy.core, "prompts/list")
     assert [p["name"] for p in prompt_list["result"]["prompts"]] == ["up_summarize"]
 
-    prompt_get = await _rpc_payload(
-        proxy.core, "prompts/get", {"name": "up_summarize", "arguments": {"topic": "proxy"}}
-    )
+    prompt_get = await rpc_payload(proxy.core, "prompts/get", {"name": "up_summarize", "arguments": {"topic": "proxy"}})
     assert prompt_get["result"]["messages"][0]["content"]["text"] == "Summary of proxy"
 
     core_proxy = create_proxy_server(upstream.core)
-    core_call = await _rpc_payload(core_proxy.core, "tools/call", {"name": "multiply", "arguments": {"a": 3, "b": 5}})
+    core_call = await rpc_payload(core_proxy.core, "tools/call", {"name": "multiply", "arguments": {"a": 3, "b": 5}})
     assert core_call["result"]["content"][0]["text"] == "15"
 
     class _FakeUpstreamClient:
@@ -623,24 +621,24 @@ async def test_mcp_server_as_proxy_forwards_server_core_client_and_url() -> None
 
     fake_client = _FakeUpstreamClient()
     client_proxy = MCPServer.as_proxy(fake_client, name="offline-proxy", namespace="ext")
-    assert [t["name"] for t in (await _rpc_payload(client_proxy.core, "tools/list"))["result"]["tools"]] == [
+    assert [t["name"] for t in (await rpc_payload(client_proxy.core, "tools/list"))["result"]["tools"]] == [
         "ext_ping",
         "ext_pong",
     ]
-    client_call = await _rpc_payload(client_proxy.core, "tools/call", {"name": "ext_ping", "arguments": {"x": 1}})
+    client_call = await rpc_payload(client_proxy.core, "tools/call", {"name": "ext_ping", "arguments": {"x": 1}})
     assert client_call["result"]["content"][0]["text"] == "ok:ping"
     assert fake_client.calls == [("ping", {"x": 1})]
-    client_err = await _rpc_payload(client_proxy.core, "tools/call", {"name": "ext_boom", "arguments": {}})
+    client_err = await rpc_payload(client_proxy.core, "tools/call", {"name": "ext_boom", "arguments": {}})
     assert client_err["error"]["code"] == INVALID_PARAMS
     assert "upstream boom" in client_err["error"]["message"]
 
-    client_res = await _rpc_payload(client_proxy.core, "resources/read", {"uri": "mem://ext/a"})
+    client_res = await rpc_payload(client_proxy.core, "resources/read", {"uri": "mem://ext/a"})
     assert client_res["result"]["contents"][0] == {
         "uri": "mem://ext/a",
         "mimeType": "text/plain",
         "text": "body:mem://a",
     }
-    client_pr = await _rpc_payload(client_proxy.core, "prompts/get", {"name": "ext_hello", "arguments": {}})
+    client_pr = await rpc_payload(client_proxy.core, "prompts/get", {"name": "ext_hello", "arguments": {}})
     assert client_pr["result"]["messages"][0]["content"]["text"] == "hello"
 
     async def _in_memory_http_transport(
@@ -654,13 +652,13 @@ async def test_mcp_server_as_proxy_forwards_server_core_client_and_url() -> None
         transport=_in_memory_http_transport,
     )
     async with url_proxy:
-        url_call = await _rpc_payload(url_proxy.core, "tools/call", {"name": "multiply", "arguments": {"a": 8, "b": 9}})
+        url_call = await rpc_payload(url_proxy.core, "tools/call", {"name": "multiply", "arguments": {"a": 8, "b": 9}})
         assert url_call["result"]["content"][0]["text"] == "72"
 
     http_client_proxy = MCPServer.as_proxy(
         MCPStreamableHttpClient("https://remote.example.test/mcp", transport=_in_memory_http_transport)
     )
-    hc_call = await _rpc_payload(
+    hc_call = await rpc_payload(
         http_client_proxy.core, "tools/call", {"name": "multiply", "arguments": {"a": 4, "b": 5}}
     )
     assert hc_call["result"]["content"][0]["text"] == "20"
@@ -823,7 +821,7 @@ async def test_from_openapi_refs_params_body_annotations_and_filters() -> None:
     assert server.version == "2.0.0"
     assert server.instructions == "Manage pets."
 
-    tools = (await _rpc_payload(server.core, "tools/list"))["result"]["tools"]
+    tools = (await rpc_payload(server.core, "tools/list"))["result"]["tools"]
     by_name = {t["name"]: t for t in tools}
     assert set(by_name) == {"checkPet", "createPet", "deletePet", "listPets", "replacePet"}
     assert by_name["listPets"]["annotations"] == {
@@ -843,7 +841,7 @@ async def test_from_openapi_refs_params_body_annotations_and_filters() -> None:
     assert body_schema["properties"]["nickname"]["type"] == ["string", "null"]
     assert body_schema["properties"]["parent"]["properties"]["next"] == {"type": "object"}
 
-    list_res = await _rpc_payload(
+    list_res = await rpc_payload(
         server.core,
         "tools/call",
         {"name": "listPets", "arguments": {"limit": 10, "X-Trace-Id": "tr-1"}},
@@ -852,7 +850,7 @@ async def test_from_openapi_refs_params_body_annotations_and_filters() -> None:
     assert recorded[-1][2]["Authorization"] == "Bearer static-tok"
     assert recorded[-1][2]["X-Trace-Id"] == "tr-1"
 
-    create_res = await _rpc_payload(
+    create_res = await rpc_payload(
         server.core,
         "tools/call",
         {"name": "createPet", "arguments": {"body": {"name": "Mochi"}}},
@@ -860,18 +858,18 @@ async def test_from_openapi_refs_params_body_annotations_and_filters() -> None:
     assert create_res["result"]["structuredContent"]["received"] == {"name": "Mochi"}
     assert recorded[-1][2]["Content-Type"] == "application/json"
 
-    put_res = await _rpc_payload(
+    put_res = await rpc_payload(
         server.core,
         "tools/call",
         {"name": "replacePet", "arguments": {"pet_id": "../admin?x=1", "body": {"name": "Escaped"}}},
     )
     assert put_res["result"]["structuredContent"]["url"] == "https://api.example.com/v1/pets/..%2Fadmin%3Fx%3D1"
 
-    del_res = await _rpc_payload(server.core, "tools/call", {"name": "deletePet", "arguments": {"pet_id": "p-1"}})
+    del_res = await rpc_payload(server.core, "tools/call", {"name": "deletePet", "arguments": {"pet_id": "p-1"}})
     assert del_res["result"]["isError"] is True
     assert "HTTP 404" in del_res["result"]["content"][0]["text"]
 
-    crlf_err = await _rpc_payload(
+    crlf_err = await rpc_payload(
         server.core,
         "tools/call",
         {"name": "listPets", "arguments": {"X-Trace-Id": "bad\r\nInjected: 1"}},
@@ -956,7 +954,7 @@ async def test_from_openapi_blocks_outbound_request_before_transport_and_honors_
         allow_private_addresses=False,
         transport=_spy_transport,
     )
-    denied = await _rpc_payload(blocked_server.core, "tools/call", {"name": "ping", "arguments": {}})
+    denied = await rpc_payload(blocked_server.core, "tools/call", {"name": "ping", "arguments": {}})
     assert denied["error"]["code"] == PERMISSION_DENIED
     assert called == []
 
@@ -967,7 +965,7 @@ async def test_from_openapi_blocks_outbound_request_before_transport_and_honors_
         allow_private_addresses=True,
         transport=_spy_transport,
     )
-    ok_resp = await _rpc_payload(allowed_private.core, "tools/call", {"name": "ping", "arguments": {}})
+    ok_resp = await rpc_payload(allowed_private.core, "tools/call", {"name": "ping", "arguments": {}})
     assert ok_resp["result"]["structuredContent"] == {"ok": True}
     assert called == ["http://127.0.0.1:8080/ping"]
 
@@ -985,7 +983,7 @@ async def test_proxy_mount_composition_openapi_include_filters_and_guarded_resou
         return "hidden"
 
     remote.add_transform(ResourcesAsTools())
-    guarded_res = await _rpc_payload(
+    guarded_res = await rpc_payload(
         remote.core, "tools/call", {"name": "read_resource", "arguments": {"uri": "kv://secret"}}
     )
     assert guarded_res["error"]["code"] == PERMISSION_DENIED
@@ -994,9 +992,9 @@ async def test_proxy_mount_composition_openapi_include_filters_and_guarded_resou
     gateway = MCPServer("gateway")
     gateway.mount(proxy, namespace="gw")
 
-    gw_tools = (await _rpc_payload(gateway.core, "tools/list"))["result"]["tools"]
+    gw_tools = (await rpc_payload(gateway.core, "tools/list"))["result"]["tools"]
     assert "gw_rem_compute" in {t["name"] for t in gw_tools}
-    gw_call = await _rpc_payload(gateway.core, "tools/call", {"name": "gw_rem_compute", "arguments": {"n": 21}})
+    gw_call = await rpc_payload(gateway.core, "tools/call", {"name": "gw_rem_compute", "arguments": {"n": 21}})
     assert gw_call["result"]["content"][0]["text"] == "42"
 
     assert gateway.registry.enable_tool("missing") is False
@@ -1014,7 +1012,7 @@ async def test_proxy_mount_composition_openapi_include_filters_and_guarded_resou
         dns_resolver=lambda _h, _p: ["93.184.216.34"],
         transport=lambda _m, _u, _h, _b: (200, {"content-type": "application/json"}, b'{"items":[]}'),
     )
-    filtered_names = [t["name"] for t in (await _rpc_payload(filtered_openapi.core, "tools/list"))["result"]["tools"]]
+    filtered_names = [t["name"] for t in (await rpc_payload(filtered_openapi.core, "tools/list"))["result"]["tools"]]
     assert filtered_names == ["listPets"]
     assert filtered_openapi.registry.get_tags("tool", "listPets") == frozenset({"pets", "read"})
 
@@ -1051,7 +1049,7 @@ async def test_openapi_reads_content_attribute_from_native_http_response() -> No
         http_client=_FakeClient(),
         dns_resolver=lambda _h, _p: ["93.184.216.34"],
     )
-    res = await _rpc_payload(server.core, "tools/call", {"name": "getPet", "arguments": {}})
+    res = await rpc_payload(server.core, "tools/call", {"name": "getPet", "arguments": {}})
     assert res["result"]["structuredContent"] == {"pet": "fido"}
 
 
@@ -1072,13 +1070,13 @@ async def test_client_proxy_enforces_include_and_exclude_tags_on_direct_call() -
             return {"content": [{"type": "text", "text": f"called:{name}"}]}
 
     include_proxy = MCPServer.as_proxy(_TaggedRemoteClient(), include_tags={"public"})
-    ok_call = await _rpc_payload(include_proxy.core, "tools/call", {"name": "public_tool", "arguments": {}})
+    ok_call = await rpc_payload(include_proxy.core, "tools/call", {"name": "public_tool", "arguments": {}})
     assert ok_call["result"]["content"][0]["text"] == "called:public_tool"
-    denied_include = await _rpc_payload(include_proxy.core, "tools/call", {"name": "admin_tool", "arguments": {}})
+    denied_include = await rpc_payload(include_proxy.core, "tools/call", {"name": "admin_tool", "arguments": {}})
     assert "error" in denied_include
 
     exclude_proxy = MCPServer.as_proxy(_TaggedRemoteClient(), exclude_tags={"admin"})
-    denied_exclude = await _rpc_payload(exclude_proxy.core, "tools/call", {"name": "admin_tool", "arguments": {}})
+    denied_exclude = await rpc_payload(exclude_proxy.core, "tools/call", {"name": "admin_tool", "arguments": {}})
     assert "error" in denied_exclude
-    allowed_exclude = await _rpc_payload(exclude_proxy.core, "tools/call", {"name": "public_tool", "arguments": {}})
+    allowed_exclude = await rpc_payload(exclude_proxy.core, "tools/call", {"name": "public_tool", "arguments": {}})
     assert allowed_exclude["result"]["content"][0]["text"] == "called:public_tool"

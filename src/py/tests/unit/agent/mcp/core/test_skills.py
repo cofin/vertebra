@@ -4,9 +4,7 @@ from collections.abc import Sequence
 
 import pytest
 
-from tests.unit.agent.mcp._doubles import (
-    _rpc_payload,
-)
+from tests._support.http import rpc_payload
 from vertebra.agent.core.context import (
     AgentContext,
     CallerIdentity,
@@ -46,21 +44,21 @@ async def test_mcp_skills_catalog_and_integrity_error() -> None:
     service = MCPCore(skill_catalog=catalog)
 
     ctx = AgentContext()
-    skills_list = (await _rpc_payload(service, "skills/list", context=ctx))["result"]
+    skills_list = (await rpc_payload(service, "skills/list", context=ctx))["result"]
     assert len(skills_list["skills"]) == 1
     assert skills_list["skills"][0]["name"] == "oracle-expert"
 
-    skill_get = (await _rpc_payload(service, "skills/get", {"name": "oracle-expert"}, context=ctx))["result"]
+    skill_get = (await rpc_payload(service, "skills/get", {"name": "oracle-expert"}, context=ctx))["result"]
     assert skill_get["skill"]["name"] == "oracle-expert"
     assert "references/cheatsheet.txt" in skill_get["skill"]["files"]
 
-    dir_read = (await _rpc_payload(service, "resources/directory/read", {"uri": "skill://oracle-expert"}, context=ctx))[
+    dir_read = (await rpc_payload(service, "resources/directory/read", {"uri": "skill://oracle-expert"}, context=ctx))[
         "result"
     ]
     assert "SKILL.md" in dir_read["files"]
 
     file_read = (
-        await _rpc_payload(
+        await rpc_payload(
             service, "resources/read", {"uri": "skill://oracle-expert/references/cheatsheet.txt"}, context=ctx
         )
     )["result"]
@@ -102,15 +100,15 @@ async def test_mcp_skills_read_file_and_client_methods() -> None:
 
     ctx = AgentContext()
     res_by_name = (
-        await _rpc_payload(core, "skills/read_file", {"name": "deploy", "path": "notes/check.txt"}, context=ctx)
+        await rpc_payload(core, "skills/read_file", {"name": "deploy", "path": "notes/check.txt"}, context=ctx)
     )["result"]
     assert res_by_name["contents"][0]["text"] == "all good"
-    res_by_uri = (await _rpc_payload(core, "skills/read_file", {"uri": "skill://deploy/SKILL.md"}, context=ctx))[
+    res_by_uri = (await rpc_payload(core, "skills/read_file", {"uri": "skill://deploy/SKILL.md"}, context=ctx))[
         "result"
     ]
     assert "Run checks." in res_by_uri["contents"][0]["text"]
 
-    trav_res = await _rpc_payload(core, "skills/read_file", {"name": "deploy", "path": "../secret.txt"}, context=ctx)
+    trav_res = await rpc_payload(core, "skills/read_file", {"name": "deploy", "path": "../secret.txt"}, context=ctx)
     assert trav_res["error"]["code"] == INVALID_PARAMS
 
     client = MCPStreamableHttpClient("https://mcp.example.com/mcp", mode="session", transport=in_memory_transport)
@@ -171,13 +169,13 @@ async def test_mcp_core_dynamic_async_skill_source_per_request_isolation_and_wel
     acme_ctx = AgentContext(identity=CallerIdentity(user_id="u1", tenant_id="acme"))
     globex_ctx = AgentContext(identity=CallerIdentity(user_id="u2", tenant_id="globex"))
 
-    acme_list = (await _rpc_payload(core, "skills/list", context=acme_ctx))["result"]["skills"]
-    globex_list = (await _rpc_payload(core, "skills/list", context=globex_ctx))["result"]["skills"]
+    acme_list = (await rpc_payload(core, "skills/list", context=acme_ctx))["result"]["skills"]
+    globex_list = (await rpc_payload(core, "skills/list", context=globex_ctx))["result"]["skills"]
     assert [s["name"] for s in acme_list] == ["acme-runbook"]
     assert [s["name"] for s in globex_list] == ["globex-runbook"]
 
     acme_read = (
-        await _rpc_payload(
+        await rpc_payload(
             core,
             "skills/read_file",
             {"name": "acme-runbook", "path": "notes/ops.txt"},
@@ -186,16 +184,16 @@ async def test_mcp_core_dynamic_async_skill_source_per_request_isolation_and_wel
     )["result"]
     assert acme_read["contents"][0]["text"] == "acme-only"
 
-    cross_get = await _rpc_payload(core, "skills/get", {"name": "acme-runbook"}, context=globex_ctx)
+    cross_get = await rpc_payload(core, "skills/get", {"name": "acme-runbook"}, context=globex_ctx)
     assert cross_get["error"]["code"] == INVALID_PARAMS
 
-    acme_res = (await _rpc_payload(core, "resources/list", context=acme_ctx))["result"]["resources"]
+    acme_res = (await rpc_payload(core, "resources/list", context=acme_ctx))["result"]["resources"]
     assert any(r["uri"] == "skill://acme-runbook/notes/ops.txt" for r in acme_res)
     assert not any("globex-runbook" in r["uri"] for r in acme_res)
 
-    acme_dir = (
-        await _rpc_payload(core, "resources/directory/read", {"uri": "skill://acme-runbook"}, context=acme_ctx)
-    )["result"]["files"]
+    acme_dir = (await rpc_payload(core, "resources/directory/read", {"uri": "skill://acme-runbook"}, context=acme_ctx))[
+        "result"
+    ]["files"]
     assert "notes/ops.txt" in acme_dir
 
     binding = SkillsBinding(catalog)

@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 
-from tests.unit.server._server_doubles import _make_request
+from tests._support.http import make_request
 from vertebra._vertebra import Request, Response
 from vertebra.framework.app import Vertebra
 from vertebra.framework.di import Provider
@@ -129,7 +129,7 @@ def test_worker_process_batch_single_root_asgi_dispatches_via_fastpath_wrapper(
             return 1
 
         def __getitem__(self, _index: int) -> Request:
-            return _make_request(handler_id=0)
+            return make_request(handler_id=0)
 
     app = _RootAsgiApp()
     captured_apps: list[Any] = []
@@ -211,7 +211,7 @@ def test_asgi_mount_runner_times_out_and_cancels_task() -> None:
 
     try:
         runner = _AsgiMountRunner(never_responds, pool, batch_timeout=0.05)
-        responses = runner([_make_request(handler_id=99, request_id=7, path="/slow")])
+        responses = runner([make_request(handler_id=99, request_id=7, path="/slow")])
         assert [(r.status, r.body, r.request_id) for r in responses] == [(504, b"Gateway Timeout", 7)]
         assert cancelled.wait(timeout=2.0)
     finally:
@@ -243,7 +243,7 @@ def test_asgi_mount_runner_batch_timeout_cancels_scheduled_task_without_warnings
 
     try:
         runner = _AsgiMountRunner(slow_asgi, pool, batch_timeout=0.05)
-        responses = runner([_make_request(handler_id=101, request_id=19, path="/hang")])
+        responses = runner([make_request(handler_id=101, request_id=19, path="/hang")])
         assert [(r.status, r.body, r.request_id) for r in responses] == [(504, b"Gateway Timeout", 19)]
         assert len(scheduled_tasks) == 1
         task = scheduled_tasks[0]
@@ -520,7 +520,7 @@ def test_worker_process_batch_intercepts_zpages_before_all_sync_native(
     monkeypatch.setattr(
         worker.runner,
         "get_batch",
-        lambda _timeout: [_make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=41, path="/statusz")],
+        lambda _timeout: [make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=41, path="/statusz")],
     )
     monkeypatch.setattr(worker.runner, "submit_response_raw", fake_submit_response_raw)
     zpages = ZPagesRegistry("sync-native-zpages")
@@ -592,7 +592,7 @@ def test_worker_process_batch_intercepts_zpages_before_single_root_fastpaths(
         worker.runner,
         "get_batch",
         lambda _timeout: _FakeRequestBatch(
-            [_make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=42, path="/statusz")]
+            [make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=42, path="/statusz")]
         ),
     )
     monkeypatch.setattr(worker.runner, "drive_asgi_batch", fail_driver("asgi"))
@@ -645,7 +645,7 @@ def test_worker_single_websocket_op_bypasses_single_root_fastpaths(
     monkeypatch.setattr(
         worker.runner,
         "get_batch",
-        lambda _timeout: _FakeRequestBatch([_make_request(handler_id=_WEBSOCKET_HANDLER_ID, request_id=9, path="/ws")]),
+        lambda _timeout: _FakeRequestBatch([make_request(handler_id=_WEBSOCKET_HANDLER_ID, request_id=9, path="/ws")]),
     )
     for name in ("asgi", "rsgi", "wsgi"):
         monkeypatch.setattr(
@@ -680,7 +680,7 @@ def test_worker_handle_zpage_taskz_background_shard_pool_uses_async(
         stop_event.set()
 
     batches: list[list[Request]] = [
-        [_make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=55, path="/taskz")],
+        [make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=55, path="/taskz")],
     ]
 
     def fake_get_batch(_timeout: int) -> list[Request]:
@@ -834,7 +834,7 @@ def test_worker_handle_zpage_broken_broker_returns_500_json(
     monkeypatch.setattr(
         worker.runner,
         "get_batch",
-        lambda _timeout: [_make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=77, path="/brokerz")],
+        lambda _timeout: [make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=77, path="/brokerz")],
     )
     monkeypatch.setattr(worker.runner, "submit_response_raw", fake_submit_response_raw)
     zpages = ZPagesRegistry("broken-broker")
@@ -885,7 +885,7 @@ def test_worker_handle_zpage_heap_preserves_query_and_tracemalloc_opt_in(
             worker.runner,
             "get_batch",
             lambda _timeout: [
-                _make_request(
+                make_request(
                     handler_id=_ZPAGES_HANDLER_ID,
                     request_id=78,
                     path="/debug/pprof/heap",
@@ -959,8 +959,8 @@ def test_worker_process_batch_all_sync_native_notifies_before_send_on_direct_sub
         worker.runner,
         "get_batch",
         lambda _timeout: [
-            _make_request(handler_id=handler_id("GET", "/tuple"), request_id=501, path="/tuple"),
-            _make_request(handler_id=handler_id("GET", "/stream"), request_id=502, path="/stream"),
+            make_request(handler_id=handler_id("GET", "/tuple"), request_id=501, path="/tuple"),
+            make_request(handler_id=handler_id("GET", "/stream"), request_id=502, path="/stream"),
         ],
     )
     monkeypatch.setattr(worker.runner, "submit_response", submitted_responses.append)

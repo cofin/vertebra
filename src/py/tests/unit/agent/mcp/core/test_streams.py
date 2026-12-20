@@ -5,10 +5,8 @@ from typing import Any
 
 import pytest
 
+from tests._support.http import init_mcp_session
 from tests.unit.agent._sse import generator_stream, python_stream
-from tests.unit.agent.mcp._doubles import (
-    _init_session,
-)
 from vertebra.agent.core.context import (
     AgentContext,
     CallerIdentity,
@@ -285,7 +283,7 @@ async def test_mcp_get_sse_session_replay_keepalive_and_owner_limit() -> None:
     """Session GET /mcp streams events, replays after Last-Event-ID, emits keepalives, and bounds owner streams."""
     alice = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t1"))
     core = MCPCore(config=MCPConfig(sse_heartbeat_seconds=0.02, max_streams_per_owner=8))
-    sid = await _init_session(core, context=alice)
+    sid = await init_mcp_session(core, context=alice)
 
     core.stream_broker.publish(sid, SseFrame(id="ev-1", event="message", data='{"jsonrpc":"2.0","method":"n1"}'))
     core.stream_broker.publish(sid, SseFrame(id="ev-2", event="message", data='{"jsonrpc":"2.0","method":"n2"}'))
@@ -357,7 +355,7 @@ def _replayed_methods(core: MCPCore, stream_id: str) -> list[str]:
 async def test_list_changed_reaches_session_streams_only(cache_tasks: bool) -> None:
     """List-changed frames go to MCP session streams, never to other streams on the shared broker."""
     core = MCPCore(task_store=CacheMCPTaskStore() if cache_tasks else None)
-    sid = await _init_session(core)
+    sid = await init_mcp_session(core)
     session_stream = generator_stream(await core.open_session_stream(sid, owner_id=None))
     foreign = generator_stream(core.stream_broker.open_stream("a2a-task-1", owner_id=None))
     try:
@@ -382,9 +380,9 @@ async def test_log_visits_open_streams_only_and_honors_levels(monkeypatch: pytes
     """``log`` reads levels for open streams only, skips quieter sessions, and serves anonymous streams."""
     core = MCPCore()
     for _ in range(1000):
-        await _init_session(core)
-    loud = await _init_session(core)
-    quiet = await _init_session(core)
+        await init_mcp_session(core)
+    loud = await init_mcp_session(core)
+    quiet = await init_mcp_session(core)
     await core.session_store.update(quiet, None, log_level="error")
 
     async def forbidden() -> tuple[MCPSession, ...]:

@@ -15,7 +15,7 @@ from typing import Any
 import msgspec
 import pytest
 
-from tests.unit.agent._doubles import DummyMockModel
+from tests._support.http import DummyMockModel
 from vertebra.agent import (
     Agent,
     AgentContext,

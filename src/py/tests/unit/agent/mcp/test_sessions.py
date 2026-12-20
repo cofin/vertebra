@@ -8,10 +8,7 @@ from typing import Any, cast
 
 import pytest
 
-from tests.unit.agent._cache_doubles import CountingCacheStore, YieldingCacheStore
-from tests.unit.agent.mcp._doubles import (
-    _init_session,
-)
+from tests._support.http import CountingCacheStore, YieldingCacheStore, init_mcp_session
 from vertebra.agent.core.context import (
     AgentContext,
     CallerIdentity,
@@ -640,7 +637,7 @@ async def test_mcp_core_session_lifecycle_runs_on_either_session_store(session_s
     core = MCPCore(session_store=store)
     alice = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t1"))
     bob = AgentContext(identity=CallerIdentity(user_id="bob", tenant_id="t1"))
-    sid = await _init_session(core, context=alice)
+    sid = await init_mcp_session(core, context=alice)
 
     async def post(context: AgentContext, request_id: int, method: str, params: dict[str, Any]) -> MCPHttpResponse:
         return await core.handle(

@@ -7,9 +7,8 @@ from typing import Any, cast
 
 import pytest
 
+from tests._support.http import NativeRoutes, init_mcp_session, stateless_mcp_json
 from tests.unit.agent._sse import FakeSharedStore, HubCapture, reset_shared_relay
-from tests.unit.agent.mcp._doubles import _init_session
-from tests.unit.agent.mcp._native_doubles import NativeRoutes, stateless
 from vertebra.agent.core.context import AgentContext, CallerIdentity, enter_request_task
 from vertebra.agent.core.identity import IdentityRequest
 from vertebra.agent.core.schema import tool
@@ -53,7 +52,7 @@ async def test_native_mcp_dispatch_resolves_identity_and_preserves_protocol_gate
     plugin.mcp_registry.register_tool(who)
     routes = NativeRoutes(plugin)
     for path, user in (("/rpc/mcp", "alice"), ("/rpc/mcp/", "bob")):
-        headers, body = stateless(
+        headers, body = stateless_mcp_json(
             "tools/call",
             {"name": "who", "arguments": {}},
             **{
@@ -69,7 +68,9 @@ async def test_native_mcp_dispatch_resolves_identity_and_preserves_protocol_gate
 
     assert len(identity_source.peers) == 2
     assert "192.0.2.42" not in identity_source.peers
-    headers, body = stateless("tools/list", **{"X-Test-Identity": "alice", "Origin": "https://forbidden.example"})
+    headers, body = stateless_mcp_json(
+        "tools/list", **{"X-Test-Identity": "alice", "Origin": "https://forbidden.example"}
+    )
     assert (await routes.request("POST", "/rpc/mcp", headers, body))[0] == 403
     headers["Origin"] = "https://allowed.example"
     headers["Host"] = "allowed.example"
@@ -307,7 +308,7 @@ async def test_native_mount_rejects_early_without_entering_a_task(
     monkeypatch.setattr(routes_mod, "enter_request_task", counting_enter)
     routes = NativeRoutes(AgentPlugin(AgentPluginConfig(mcp=MCPConfig())))
     monkeypatch.setattr(AgentContext, "__init__", counting_init)
-    headers, body = stateless("tools/list", **extra)
+    headers, body = stateless_mcp_json("tools/list", **extra)
     status, response_headers, _ = await routes.request(method, "/mcp", headers, body if method == "POST" else b"")
     assert status == expected_status
     if expected_allow is not None:
@@ -345,7 +346,7 @@ async def test_native_mount_builds_one_context_per_tool_call(monkeypatch: pytest
 
     monkeypatch.setattr(routes_mod, "enter_request_task", counting_enter)
     monkeypatch.setattr(AgentContext, "__init__", counting_init)
-    headers, body = stateless(
+    headers, body = stateless_mcp_json(
         "tools/call", {"name": "who", "arguments": {}}, **{"Mcp-Name": "who", "X-Test-Identity": "carol"}
     )
     status, _, raw = await routes.request("POST", "/mcp", headers, body)
@@ -446,7 +447,7 @@ async def test_session_get_returns_marker_with_cursor_limit_and_rejection(hub: A
     from vertebra.agent.mcp.models import MCPHttpRequest
 
     core = _native_core(max_streams_per_owner=3)
-    session_id = await _init_session(core)
+    session_id = await init_mcp_session(core)
     response = await core.handle(
         MCPHttpRequest(
             method="GET",
@@ -548,8 +549,8 @@ async def test_post_progress_publishes_terminal_final_response(hub: Any) -> None
 async def test_log_reaches_every_live_session_on_the_hub(hub: Any) -> None:
     """On the hub, ``log`` targets sessions from the shared session store, not only streams this worker opened."""
     core = _native_core()
-    session_a = await _init_session(core)
-    session_b = await _init_session(core)
+    session_a = await init_mcp_session(core)
+    session_b = await init_mcp_session(core)
     hub.frames()
     assert await core.log("warning", "cross-worker") == 2
     published = sorted(f["topic"] for f in hub.frames() if f["op"] == "event")
@@ -570,7 +571,9 @@ async def test_vertebra_plugin_mount_discovers_mcp_tool_before_on_app_ready() ->
 
     assert "check_health" in decode_json(_published(routes)["/.well-known/mcp.json"].body)["tools"]
 
-    headers, body = stateless("tools/call", {"name": "check_health", "arguments": {}}, **{"Mcp-Name": "check_health"})
+    headers, body = stateless_mcp_json(
+        "tools/call", {"name": "check_health", "arguments": {}}, **{"Mcp-Name": "check_health"}
+    )
     status, _, raw = await routes.request("POST", "/mcp", headers, body)
     assert status == 200
     assert decode_json(raw)["result"]["content"][0]["text"] == "healthy"

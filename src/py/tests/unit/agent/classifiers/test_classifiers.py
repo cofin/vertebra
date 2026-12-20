@@ -4,8 +4,8 @@ from typing import Any, Literal, cast
 
 import pytest
 
+from tests._support.http import DummyMockModel
 from tests.unit._wire import StubRequester, WireRequest, WireResponse, WireServer
-from tests.unit.agent._doubles import DummyMockModel
 from vertebra._vertebra import (
     AsyncHttpClient,
     HttpAddressDeniedError,

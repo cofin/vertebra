@@ -4,7 +4,7 @@ from typing import Any, cast
 
 import pytest
 
-from tests.unit.agent.mcp._doubles import _init_session, _stateless_request
+from tests._support.http import init_mcp_session, stateless_mcp_request
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.guards import PermissionDeniedError
 from vertebra.agent.core.jsonrpc import JSONRPCError, JSONRPCException
@@ -87,11 +87,11 @@ async def test_middleware_runs_in_registration_order_across_hooks_and_protocol_e
         trace.append("handler:welcome")
         return f"Welcome {user}"
 
-    sid = await _init_session(mcp.core) if protocol == "2025-11-25" else None
+    sid = await init_mcp_session(mcp.core) if protocol == "2025-11-25" else None
 
     async def _send(method: str, params: dict[str, Any], req_id: int) -> dict[str, Any]:
         if protocol == "2026-07-28":
-            hdrs, body = _stateless_request(method, params=params, request_id=req_id)
+            hdrs, body = stateless_mcp_request(method, params=params, request_id=req_id)
         else:
             assert sid is not None
             hdrs = {"MCP-Protocol-Version": "2025-11-25", "Mcp-Session-Id": sid}
@@ -187,7 +187,7 @@ async def test_middleware_short_circuit_param_mutation_and_exact_error_mapping()
         return f"ran:{mode}"
 
     async def _invoke(mode: str, req_id: int) -> dict[str, Any]:
-        hdrs, body = _stateless_request(
+        hdrs, body = stateless_mcp_request(
             "tools/call", params={"name": "echo", "arguments": {"mode": mode}}, request_id=req_id
         )
         resp = await mcp.core.handle(MCPHttpRequest(method="POST", path="/mcp", headers=hdrs, body=body))
@@ -223,7 +223,7 @@ async def test_empty_middleware_skips_wrapper_allocation_fast_path(monkeypatch: 
         raise AssertionError("_dispatch_with_middleware should not be invoked when middleware is empty")
 
     monkeypatch.setattr(mcp.core, "_dispatch_with_middleware", _unexpected)
-    hdrs, body = _stateless_request("tools/call", params={"name": "ping", "arguments": {}})
+    hdrs, body = stateless_mcp_request("tools/call", params={"name": "ping", "arguments": {}})
     resp = await mcp.core.handle(MCPHttpRequest(method="POST", path="/mcp", headers=hdrs, body=body))
     assert resp.status == 200
     assert decode_json(resp.body)["result"]["content"][0]["text"] == "pong"
@@ -246,7 +246,7 @@ async def test_response_limiting_middleware_truncates_tool_and_resource_payloads
     def large_doc() -> str:
         return "line\n" * 500
 
-    sid = await _init_session(mcp.core)
+    sid = await init_mcp_session(mcp.core)
     base_headers = {"MCP-Protocol-Version": "2025-11-25", "Mcp-Session-Id": sid}
 
     small_resp = decode_json(
@@ -342,7 +342,7 @@ async def test_response_caching_middleware_enforces_ttl_and_strict_tenant_isolat
     bob_t1 = AgentContext(identity=CallerIdentity(user_id="bob", tenant_id="t1", roles=("viewer",)))
 
     async def _call_secret(ctx: AgentContext, req_id: int) -> dict[str, Any]:
-        hdrs, body = _stateless_request(
+        hdrs, body = stateless_mcp_request(
             "tools/call",
             params={"name": "tenant_secret", "arguments": {"key": "k1"}},
             request_id=req_id,
@@ -377,7 +377,7 @@ async def test_response_caching_middleware_enforces_ttl_and_strict_tenant_isolat
     assert r_recovered["isError"] is False
     assert r_recovered["structuredContent"]["call_number"] == 7
 
-    elicit_hdrs, elicit_body = _stateless_request(
+    elicit_hdrs, elicit_body = stateless_mcp_request(
         "tools/call",
         params={
             "name": "elicit_tool",

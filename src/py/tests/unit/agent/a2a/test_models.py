@@ -4,7 +4,7 @@ from typing import Any
 
 import pytest
 
-from tests.unit.agent.a2a._doubles import _sample_card
+from tests._support.http import sample_a2a_card
 from vertebra.agent.a2a import (
     A2AConfig,
     A2AHttpHandler,
@@ -72,7 +72,7 @@ def test_a2a_1_0_models_camel_case_wire_roundtrip_and_card_validation() -> None:
     assert isinstance(text_part, FrozenCamelizedStruct)
     assert "metadata" not in decode_json(encode_json_bytes(text_part))
 
-    valid_card = _sample_card("/a2a")
+    valid_card = sample_a2a_card("/a2a")
     valid_card.validate_for_path("/a2a")
     valid_card.validate_for_path("a2a")
 
@@ -117,7 +117,7 @@ def test_a2a_1_0_models_camel_case_wire_roundtrip_and_card_validation() -> None:
 
 def test_agent_card_jws_signing_and_tamper_rejection() -> None:
     """Verify RFC 7515 JWS HS256 signing and constant-time tamper rejection."""
-    card = _sample_card()
+    card = sample_a2a_card()
     secret = "test-secret-signing-key-12345"
 
     signed_card = AgentCardSigner.sign(card, secret)
@@ -148,7 +148,7 @@ def test_agent_card_jws_signing_and_tamper_rejection() -> None:
 
 def test_agent_card_signature_bytes_are_stable() -> None:
     """Verify a fixed card and secret produce the recorded JWS header, payload, and signature bytes."""
-    card = _sample_card()
+    card = sample_a2a_card()
     secret = "test-secret-signing-key-12345"
 
     assert AgentCardSigner.canonical_payload_bytes(card) == (
@@ -168,7 +168,7 @@ def test_agent_card_signature_bytes_are_stable() -> None:
 
 async def test_a2a_http_handler_agent_card_etag_304_and_rust_discovery() -> None:
     """Verify GET /.well-known/agent-card.json returns ETag, supports 304, and populates discovery cache."""
-    card = _sample_card()
+    card = sample_a2a_card()
     service = A2AService(config=A2AConfig(agent_card=card))
     handler = A2AHttpHandler(service)
 
@@ -297,7 +297,7 @@ async def test_a2a_skill_card_projects_from_toolspec_exposure() -> None:
     registry.register_tool(a2a_visible_tool)
     registry.register_tool(mcp_private_tool)
 
-    card = _sample_card()
+    card = sample_a2a_card()
     service = A2AService(config=A2AConfig(agent_card=card))
     handler = A2AHttpHandler(service, registry=registry)
 
@@ -342,7 +342,7 @@ class _CountingSigner:
 
 def _signed_card_handler(registry: ToolRegistry | None = None) -> tuple[A2AHttpHandler, _CountingSigner]:
     signer = _CountingSigner()
-    service = A2AService(A2AConfig(agent_card=_sample_card(), base_url="https://agent.test"), tool_registry=registry)
+    service = A2AService(A2AConfig(agent_card=sample_a2a_card(), base_url="https://agent.test"), tool_registry=registry)
     return A2AHttpHandler(service, registry=registry, bindings=A2ABindingsConfig(card_signer=signer)), signer
 
 
@@ -386,7 +386,7 @@ async def test_registry_change_refreshes_the_card() -> None:
 
 async def test_card_memo_is_bounded_by_origin(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep at most 64 origins, dropping the least recently used one."""
-    service = A2AService(A2AConfig(agent_card=_sample_card()))
+    service = A2AService(A2AConfig(agent_card=sample_a2a_card()))
     handler = A2AHttpHandler(service)
     builds: list[object] = []
     resolve = service.resolve_agent_card

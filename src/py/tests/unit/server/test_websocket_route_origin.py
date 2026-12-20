@@ -4,7 +4,7 @@ from collections.abc import Sequence
 
 import pytest
 
-from tests.unit.server._server_doubles import AsgiWebSocketPeer
+from tests._support.http import AsgiWebSocketPeer
 from vertebra.framework.app import Vertebra
 from vertebra.framework.middleware.config import ProxyHeadersConfig
 from vertebra.framework.routing.websocket import WebSocket

@@ -4,11 +4,8 @@ from typing import Any, cast
 
 import pytest
 
+from tests._support.http import forbid_signature_calls, post_mcp
 from tests.unit.agent._sse import python_stream
-from tests.unit.agent.mcp._doubles import (
-    _no_signature_calls,
-    _post_mcp,
-)
 from vertebra.agent.core.context import (
     AgentContext,
     CallerIdentity,
@@ -64,13 +61,13 @@ async def test_subscription_authorizer_uses_the_shape_stored_at_startup(
     _AUTHORIZER_CALLS.clear()
     core = MCPCore(config=MCPConfig(subscription_authorizer=authorizer))
     core.registry.register_resource(ResourceEntry(uri="doc://a", name="a"))
-    init = await _post_mcp(
+    init = await post_mcp(
         core,
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
         headers={"MCP-Protocol-Version": "2025-11-25"},
     )
-    _no_signature_calls(monkeypatch)
-    response = await _post_mcp(
+    forbid_signature_calls(monkeypatch)
+    response = await post_mcp(
         core,
         {"jsonrpc": "2.0", "id": 2, "method": "resources/subscribe", "params": {"uri": "doc://a"}},
         headers={"Mcp-Session-Id": init.headers["Mcp-Session-Id"], "MCP-Protocol-Version": "2025-11-25"},

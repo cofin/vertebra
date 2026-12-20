@@ -12,7 +12,7 @@ from typing import Any, cast
 
 import pytest
 
-from tests.unit.agent.core._sse_doubles import _drain, _run_threads, _take
+from tests._support.http import drain_stream, run_threads, take_stream
 from vertebra.agent.core.sse import (
     SseAttachStream,
     SseEventIdSequence,
@@ -151,7 +151,7 @@ def test_cache_sse_two_workers_keep_every_frame() -> None:
         for n in range(200):
             brokers[name].publish("s", SseFrame(id=f"{producer}{n}", data=b"x"))
 
-    _run_threads(publish_batch, 8)
+    run_threads(publish_batch, 8)
 
     ids = _shared_ids(CacheSseStreamBroker(store, replay_capacity=4096), "s", "")
     assert ids is not None
@@ -169,11 +169,11 @@ async def test_cache_sse_resume_across_workers_is_complete() -> None:
         writer.publish("s", SseFrame(id=str(n), data=b"x"))
 
     async with reader.follow("s", "0") as subscription:
-        frames = await _take(subscription, 498)
+        frames = await take_stream(subscription, 498)
     assert [f.id for f in frames] == [str(n) for n in range(1, 499)]
 
     stream = reader.open_stream("s", last_event_id="0", heartbeat_seconds=1.0)
-    chunks = await _take(stream, 498)
+    chunks = await take_stream(stream, 498)
     await stream.aclose()
     assert chunks == [b"id: %d\ndata: x\n\n" % n for n in range(1, 499)]
 
@@ -193,10 +193,10 @@ async def test_cache_sse_gap_when_cursor_evicted_or_unknown(cursor: str) -> None
     assert [f.id for f in replay] == ["7", "8", "9", "10"]
     subscription = reader.follow("s", cursor)
     with pytest.raises(SseReplayGapError):
-        await _take(subscription, 1)
+        await take_stream(subscription, 1)
 
     stream = reader.open_stream("s", last_event_id=cursor, heartbeat_seconds=1.0)
-    chunks = await _take(stream, 5)
+    chunks = await take_stream(stream, 5)
     await stream.aclose()
     assert chunks[0].startswith(b"event: resync\n")
     assert chunks[1:] == [b"id: %d\ndata: x\n\n" % n for n in range(7, 11)]
@@ -222,7 +222,7 @@ async def test_cache_sse_retained_attach_before_first_publish_has_no_gap() -> No
 
     async with broker.follow("fresh", "") as subscription:
         broker.publish("fresh", SseFrame(id="f1", data=b"x"))
-        frames = await _take(subscription, 1)
+        frames = await take_stream(subscription, 1)
     assert [f.id for f in frames] == ["f1"]
 
 
@@ -256,7 +256,7 @@ async def test_cache_sse_cursor_resolution_costs_bounded_store_calls(
     if expected is None:
         assert frames is None
         with pytest.raises(SseReplayGapError):
-            await _take(reader.follow("s", cursor), 1)
+            await take_stream(reader.follow("s", cursor), 1)
     else:
         assert frames is not None
         assert [f.id for f in frames] == [str(n) for n in range(1024 - expected, 1024)]
@@ -326,7 +326,7 @@ async def test_cache_sse_follow_merges_shared_prefix_and_local_frames() -> None:
     local.publish("s", SseFrame(id="local-1", data=b"x"))
     local.publish("s", SseFrame(id="local-2", data=b"x"))
 
-    frames = await _take(subscription, 4)
+    frames = await take_stream(subscription, 4)
     assert [f.id for f in frames] == ["remote-1", "remote-2", "local-1", "local-2"]
     with pytest.raises(TimeoutError):
         async with asyncio.timeout(0.05):
@@ -467,7 +467,7 @@ async def test_cache_sse_follow_resume_runs_shared_read_off_loop() -> None:
 
     reader = CacheSseStreamBroker(store)
     async with reader.follow("s", "0") as subscription:
-        frames = await _take(subscription, 29)
+        frames = await take_stream(subscription, 29)
 
     assert [f.id for f in frames] == [str(n) for n in range(1, 30)]
     assert store.threads
@@ -485,7 +485,7 @@ async def test_cache_sse_pending_limit_marks_gap() -> None:
     for n in range(10):
         broker.publish("s", SseFrame(id=str(n), data=b"x"))
 
-    frames = await _take(subscription, 10)
+    frames = await take_stream(subscription, 10)
     assert [f.id for f in frames] == [str(n) for n in range(10)]
     store.write_gate.set()
     assert broker.flush() is True
@@ -564,7 +564,7 @@ async def test_cache_broker_attach_resumes_frames_from_another_broker() -> None:
     writer.publish("s", SseFrame(id="3", data=b"c"), terminal=True)
     stream = reader.attach("s", replay="cursor", cursor="1")
     assert isinstance(stream, SseAttachStream)
-    assert await _drain(stream) == [
+    assert await drain_stream(stream) == [
         b"id: 2\ndata: b\n\n",
         b"id: 3\ndata: c\n\n",
     ]
@@ -579,7 +579,7 @@ def test_object_store_cache_broker_claims_each_slot_once(tmp_path: Any) -> None:
         for n in range(40):
             brokers[index % 2].publish("s", SseFrame(id=f"{index}-{n}", data=b"x"))
 
-    _run_threads(publish_batch, 4)
+    run_threads(publish_batch, 4)
     for broker in brokers:
         assert broker.flush()
     ids = _shared_ids(CacheSseStreamBroker(store, replay_capacity=4096), "s", "")
@@ -656,7 +656,7 @@ def test_object_store_add_contention_allows_single_writer(conflict_mode: str, tm
         with results_lock:
             results.append(won)
 
-    _run_threads(claim, 2)
+    run_threads(claim, 2)
 
     assert sorted(results) == [False, True]
     assert store.get("contested") in {b"writer-0", b"writer-1"}
@@ -698,7 +698,7 @@ def test_object_store_cache_broker_advances_past_contended_slots(conflict_mode: 
         for n in range(25):
             brokers[index].publish("s", SseFrame(id=f"b{index}-{n}", data=b"x"))
 
-    _run_threads(publish_batch, 2)
+    run_threads(publish_batch, 2)
     for broker in brokers:
         assert broker.flush()
 

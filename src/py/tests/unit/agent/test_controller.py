@@ -8,8 +8,8 @@ from typing import Any, Literal
 import msgspec
 import pytest
 
+from tests._support.http import DummyMockModel
 from tests.async_helpers import wait_all_tasks_blocked
-from tests.unit.agent._doubles import DummyMockModel
 from tests.unit.agent._sse import python_stream
 from vertebra.agent import (
     Agent,

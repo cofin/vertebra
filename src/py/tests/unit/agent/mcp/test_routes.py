@@ -21,11 +21,8 @@ from starlette.responses import StreamingResponse
 from starlette.testclient import TestClient as StarletteTestClient
 
 import vertebra.agent.mcp.service as mcp_service_mod
+from tests._support.http import init_mcp_session, stateless_mcp_request
 from tests.unit.agent._sse import generator_stream
-from tests.unit.agent.mcp._doubles import (
-    _init_session,
-    _stateless_request,
-)
 from vertebra._vertebra import Request as NativeRequest
 from vertebra.agent.core.context import (
     AgentContext,
@@ -228,7 +225,7 @@ def test_litestar_fallback_preserves_core_responses_and_context() -> None:
         assert notified.content == b""
         forbidden = client.post("/mcp", content=b"{}", headers={"Origin": "https://evil.example.com"})
         assert forbidden.status_code == 403
-        list_headers, list_body = _stateless_request("tools/list")
+        list_headers, list_body = stateless_mcp_request("tools/list")
         listed = client.post("/mcp", content=list_body, headers=list_headers)
         assert listed.status_code == 200
         assert listed.headers["mcp-protocol-version"] == "2026-07-28"
@@ -239,7 +236,7 @@ def test_litestar_fallback_preserves_core_responses_and_context() -> None:
         )
         assert cached.status_code == 304
         assert cached.content == b""
-        call_headers, call_body = _stateless_request("tools/call", params={"name": "whoami"}, request_id=2)
+        call_headers, call_body = stateless_mcp_request("tools/call", params={"name": "whoami"}, request_id=2)
         called = client.post("/mcp", content=call_body, headers={**call_headers, "x-user": "ana"})
         assert called.json()["result"]["content"][0]["text"] == "ana"
         refused_get = client.get("/mcp")
@@ -314,7 +311,7 @@ async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> No
         django_settings.configure()
 
     core = MCPCore(config=MCPConfig(sse_heartbeat_seconds=5.0))
-    sid = await _init_session(core)
+    sid = await init_mcp_session(core)
 
     def _wrap_tracking_stream(inner: SseByteStream) -> tuple[AsyncIterator[bytes], list[bool]]:
         closed_flag = [False]
@@ -487,7 +484,7 @@ async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> No
 
     django_reg = ToolRegistry()
     django_core = MCPCore(config=MCPConfig(server_name="dj-sse"), registry=django_reg)
-    dj_sid = await _init_session(django_core)
+    dj_sid = await init_mcp_session(django_core)
     django_reg._mcp_app = WsgiMCPApp(django_core)
     dj_inner = django_core.stream_broker.open_stream(dj_sid, owner_id=None, heartbeat_seconds=5.0)
     dj_tracking, django_stream_closed = _wrap_tracking_stream(dj_inner)
@@ -530,7 +527,7 @@ async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> No
     assert {("POST", "/mcp"), ("GET", "/mcp"), ("DELETE", "/mcp"), ("OPTIONS", "/mcp")}.issubset(native_routes)
 
     assert native_plugin.mcp_service is not None
-    native_sid = await _init_session(native_plugin.mcp_service)
+    native_sid = await init_mcp_session(native_plugin.mcp_service)
     native_status, native_hdrs, native_body = await compile_handler_spec(native_routes[("GET", "/mcp")]).invoker(
         NativeRequest.from_parts(
             "GET", "/mcp", headers=[("Accept", "text/event-stream"), ("Mcp-Session-Id", native_sid)]
@@ -556,7 +553,7 @@ async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> No
     litestar_app = Litestar(route_handlers=[], plugins=[litestar_plugin])
     ls_service = litestar_plugin.mcp_service
     assert ls_service is not None
-    ls_sid = await _init_session(ls_service)
+    ls_sid = await init_mcp_session(ls_service)
     ls_inner = ls_service.stream_broker.open_stream(ls_sid, owner_id=None, heartbeat_seconds=5.0)
     ls_tracking, ls_stream_closed = _wrap_tracking_stream(ls_inner)
 
@@ -811,8 +808,8 @@ async def test_http_post_notifications_cancelled_cancels_owned_inflight_request_
     bob_ctx = AgentContext(identity=CallerIdentity(user_id="bob", tenant_id="t1"))
 
     if mode == "stateful":
-        alice_sid = await _init_session(core, context=alice_ctx)
-        bob_sid = await _init_session(core, context=bob_ctx)
+        alice_sid = await init_mcp_session(core, context=alice_ctx)
+        bob_sid = await init_mcp_session(core, context=bob_ctx)
         call_headers = {"MCP-Protocol-Version": "2025-11-25", "Mcp-Session-Id": alice_sid}
         call_body = encode_json_bytes(
             {"jsonrpc": "2.0", "id": 77, "method": "tools/call", "params": {"name": "slow_op", "arguments": {}}}
@@ -830,16 +827,16 @@ async def test_http_post_notifications_cancelled_cancels_owned_inflight_request_
             }
         )
     else:
-        call_headers, call_body = _stateless_request(
+        call_headers, call_body = stateless_mcp_request(
             "tools/call", params={"name": "slow_op", "arguments": {}}, request_id=77
         )
-        bob_cancel_headers, matching_cancel_body = _stateless_request(
+        bob_cancel_headers, matching_cancel_body = stateless_mcp_request(
             "notifications/cancelled",
             params={"requestId": 77, "reason": "user aborted"},
             request_id=None,
         )
         alice_cancel_headers = dict(bob_cancel_headers)
-        _, unknown_cancel_body = _stateless_request(
+        _, unknown_cancel_body = stateless_mcp_request(
             "notifications/cancelled",
             params={"requestId": 999},
             request_id=None,

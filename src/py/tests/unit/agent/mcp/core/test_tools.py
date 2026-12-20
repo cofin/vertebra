@@ -9,11 +9,7 @@ from typing import Annotated, Any
 import msgspec
 import pytest
 
-from tests.unit.agent.mcp._doubles import (
-    _post_mcp,
-    _rpc_payload,
-    _stateless_request,
-)
+from tests._support.http import post_mcp, rpc_payload, stateless_mcp_request
 from vertebra.agent.agents import Agent
 from vertebra.agent.confirmation import AsyncConfirmationGate, SyncConfirmationGate
 from vertebra.agent.core.context import (
@@ -99,24 +95,24 @@ async def test_mcp_service_tools_list_and_call() -> None:
     service.registry.register_tool(media)
     service.registry.register_tool(profile)
 
-    tools_res = (await _rpc_payload(service, "tools/list", context=AgentContext()))["result"]
+    tools_res = (await rpc_payload(service, "tools/list", context=AgentContext()))["result"]
     assert len(tools_res["tools"]) == 3
     tool_names = [t["name"] for t in tools_res["tools"]]
     assert "calc_add" in tool_names
     assert "get_media" in tool_names
     assert "get_profile" in tool_names
 
-    add_res = (await _rpc_payload(service, "tools/call", {"name": "calc_add", "arguments": {"a": 10, "b": 25}}))[
+    add_res = (await rpc_payload(service, "tools/call", {"name": "calc_add", "arguments": {"a": 10, "b": 25}}))[
         "result"
     ]
     assert add_res["isError"] is False
     assert add_res["content"][0]["text"] == "35"
 
-    media_res = (await _rpc_payload(service, "tools/call", {"name": "get_media", "arguments": {}}))["result"]
+    media_res = (await rpc_payload(service, "tools/call", {"name": "get_media", "arguments": {}}))["result"]
     assert media_res["content"][0]["type"] == "blob"
     assert media_res["content"][0]["data"] == "YmluYXJ5"
 
-    prof_res = (await _rpc_payload(service, "tools/call", {"name": "get_profile", "arguments": {}}))["result"]
+    prof_res = (await rpc_payload(service, "tools/call", {"name": "get_profile", "arguments": {}}))["result"]
     assert prof_res["structuredContent"] == {"name": "Alice", "role": "Admin"}
 
     txt = TextContent(text="hello")
@@ -277,7 +273,7 @@ async def test_struct_tool_output_encodes_once_and_text_matches_structured() -> 
         return result
 
     core.registry.register_tool(get_report)
-    output = (await _rpc_payload(core, "tools/call", {"name": "get_report", "arguments": {}}))["result"]
+    output = (await rpc_payload(core, "tools/call", {"name": "get_report", "arguments": {}}))["result"]
     assert output["structuredContent"] == decode_json(encode_json_bytes(result))
     assert decode_json(output["content"][0]["text"].encode()) == output["structuredContent"]
 
@@ -441,7 +437,7 @@ async def test_mcp_gate_approval_precedes_elicitation_and_marks_the_execution_co
     elicit_meta = stateless_request_meta(capabilities={"elicitation": {"form": {}}})
 
     async def _call(request_id: int, name: str, arguments: dict[str, Any], **extra: Any) -> dict[str, Any]:
-        response = await _post_mcp(
+        response = await post_mcp(
             core,
             {
                 "jsonrpc": "2.0",
@@ -497,22 +493,22 @@ async def test_mcp_stateless_single_round_trip_mrtr_confirmation_and_dry_run_byp
     alice = AgentContext(CallerIdentity(user_id="alice", tenant_id="t1", auth_scheme="jwt"))
     bob = AgentContext(CallerIdentity(user_id="bob", tenant_id="t1", auth_scheme="jwt"))
 
-    dry_headers, dry_body = _stateless_request(
+    dry_headers, dry_body = stateless_mcp_request(
         "tools/call",
         params={"name": "deploy_release", "arguments": {"version": "1.0", "dry_run": True}},
         request_id=1,
     )
-    dry_resp = await _post_mcp(core, dry_body, headers=dry_headers, context=alice)
+    dry_resp = await post_mcp(core, dry_body, headers=dry_headers, context=alice)
     assert dry_resp.status == 200
     assert decode_json(dry_resp.body)["result"]["structuredContent"] == {"version": "1.0", "dry_run": True}
     assert len(executed) == 1
 
-    no_elicit_headers, no_elicit_body = _stateless_request(
+    no_elicit_headers, no_elicit_body = stateless_mcp_request(
         "tools/call",
         params={"name": "deploy_release", "arguments": {"version": "2.0", "dry_run": False}},
         request_id=2,
     )
-    no_elicit_resp = await _post_mcp(core, no_elicit_body, headers=no_elicit_headers, context=alice)
+    no_elicit_resp = await post_mcp(core, no_elicit_body, headers=no_elicit_headers, context=alice)
     assert no_elicit_resp.status == 200
     no_elicit_payload = decode_json(no_elicit_resp.body)
     assert no_elicit_payload["error"]["code"] == CONFIRMATION_REQUIRED
@@ -530,7 +526,7 @@ async def test_mcp_stateless_single_round_trip_mrtr_confirmation_and_dry_run_byp
         "Mcp-Method": "tools/call",
         "Mcp-Name": "deploy_release",
     }
-    challenge_resp = await _post_mcp(
+    challenge_resp = await post_mcp(
         core,
         {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": call_params},
         headers=elicit_headers,
@@ -543,7 +539,7 @@ async def test_mcp_stateless_single_round_trip_mrtr_confirmation_and_dry_run_byp
     request_state = challenge_result["requestState"]
     assert len(executed) == 1
 
-    tampered_resp = await _post_mcp(
+    tampered_resp = await post_mcp(
         core,
         {
             "jsonrpc": "2.0",
@@ -561,7 +557,7 @@ async def test_mcp_stateless_single_round_trip_mrtr_confirmation_and_dry_run_byp
     )
     assert decode_json(tampered_resp.body)["error"]["code"] == INVALID_PARAMS
 
-    wrong_owner_resp = await _post_mcp(
+    wrong_owner_resp = await post_mcp(
         core,
         {
             "jsonrpc": "2.0",
@@ -579,7 +575,7 @@ async def test_mcp_stateless_single_round_trip_mrtr_confirmation_and_dry_run_byp
     assert decode_json(wrong_owner_resp.body)["error"]["code"] == INVALID_PARAMS
     assert len(executed) == 1
 
-    accept_resp = await _post_mcp(
+    accept_resp = await post_mcp(
         core,
         {
             "jsonrpc": "2.0",
@@ -598,14 +594,14 @@ async def test_mcp_stateless_single_round_trip_mrtr_confirmation_and_dry_run_byp
     assert decode_json(accept_resp.body)["result"]["structuredContent"] == {"version": "2.0", "dry_run": False}
     assert len(executed) == 2
 
-    decline_challenge = await _post_mcp(
+    decline_challenge = await post_mcp(
         core,
         {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": call_params},
         headers=elicit_headers,
         context=alice,
     )
     decline_state = decode_json(decline_challenge.body)["result"]["requestState"]
-    decline_resp = await _post_mcp(
+    decline_resp = await post_mcp(
         core,
         {
             "jsonrpc": "2.0",
@@ -623,14 +619,14 @@ async def test_mcp_stateless_single_round_trip_mrtr_confirmation_and_dry_run_byp
     assert decode_json(decline_resp.body)["error"]["code"] == CONFIRMATION_REQUIRED
     assert len(executed) == 2
 
-    cancel_challenge = await _post_mcp(
+    cancel_challenge = await post_mcp(
         core,
         {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": call_params},
         headers=elicit_headers,
         context=alice,
     )
     cancel_state = decode_json(cancel_challenge.body)["result"]["requestState"]
-    cancel_resp = await _post_mcp(
+    cancel_resp = await post_mcp(
         core,
         {
             "jsonrpc": "2.0",
@@ -746,12 +742,12 @@ async def test_mcp_tool_exception_is_redacted_and_output_schema_checked() -> Non
         )
     )
 
-    err_res = (await _rpc_payload(core, "tools/call", {"name": "explode", "arguments": {}}))["result"]
+    err_res = (await rpc_payload(core, "tools/call", {"name": "explode", "arguments": {}}))["result"]
     assert err_res["isError"] is True
     assert err_res["content"] == [{"type": "text", "text": "Tool execution failed"}]
     assert "sensitive" not in err_res["content"][0]["text"]
 
-    mismatch_res = (await _rpc_payload(core, "tools/call", {"name": "bad_obj", "arguments": {}}))["result"]
+    mismatch_res = (await rpc_payload(core, "tools/call", {"name": "bad_obj", "arguments": {}}))["result"]
     assert mismatch_res["isError"] is True
     assert "structuredContent" not in mismatch_res
     await core.aclose()
@@ -782,14 +778,14 @@ async def test_format_tool_output_skips_structured_content_for_raw_blocks_and_er
     core.registry.register_tool(err_result)
     core.registry.register_tool(ok_result)
 
-    block_output = (await _rpc_payload(core, "tools/call", {"name": "raw_block", "arguments": {}}))["result"]
+    block_output = (await rpc_payload(core, "tools/call", {"name": "raw_block", "arguments": {}}))["result"]
     assert "structuredContent" not in block_output
 
-    error_output = (await _rpc_payload(core, "tools/call", {"name": "err_result", "arguments": {}}))["result"]
+    error_output = (await rpc_payload(core, "tools/call", {"name": "err_result", "arguments": {}}))["result"]
     assert error_output["isError"] is True
     assert "structuredContent" not in error_output
 
-    ok_output = (await _rpc_payload(core, "tools/call", {"name": "ok_result", "arguments": {}}))["result"]
+    ok_output = (await rpc_payload(core, "tools/call", {"name": "ok_result", "arguments": {}}))["result"]
     assert ok_output["structuredContent"] == {"status": "ok"}
 
 
@@ -1020,11 +1016,11 @@ async def test_mcp_core_native_di_resolution_lifo_teardown_and_tasks() -> None:
     core.bind_di(registry)
     core.registry.register_tool(di_query)
 
-    listed = (await _rpc_payload(core, "tools/list"))["result"]["tools"]
+    listed = (await rpc_payload(core, "tools/list"))["result"]["tools"]
     assert list(listed[0]["inputSchema"]["properties"].keys()) == ["q"]
 
     caller = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t1"))
-    call_res = await _rpc_payload(core, "tools/call", {"name": "di_query", "arguments": {"q": "hello"}}, context=caller)
+    call_res = await rpc_payload(core, "tools/call", {"name": "di_query", "arguments": {"q": "hello"}}, context=caller)
     assert call_res["result"]["structuredContent"] == {
         "q": "hello",
         "env": "prod",
@@ -1035,7 +1031,7 @@ async def test_mcp_core_native_di_resolution_lifo_teardown_and_tasks() -> None:
     }
     assert events == ["app:enter", "req:enter", "handler:enter", "tool:hello", "handler:exit", "req:exit"]
 
-    spoof_res = await _rpc_payload(
+    spoof_res = await rpc_payload(
         core,
         "tools/call",
         {"name": "di_query", "arguments": {"q": "bad", "token": "forged"}},
@@ -1044,7 +1040,7 @@ async def test_mcp_core_native_di_resolution_lifo_teardown_and_tasks() -> None:
     assert spoof_res["error"]["code"] == INVALID_PARAMS
     assert events == ["app:enter", "req:enter", "handler:enter", "tool:hello", "handler:exit", "req:exit"]
 
-    task_res = await _rpc_payload(
+    task_res = await rpc_payload(
         core,
         "tools/call",
         {
@@ -1089,7 +1085,7 @@ async def test_agent_plugin_native_mount_binds_app_di_registry() -> None:
     assert plugin.mcp_service._di_registry is app.dependency_registry
     assert plugin.mcp_service._app_di_context is app.dependency_context
 
-    res = await _rpc_payload(plugin.mcp_service, "tools/call", {"name": "say_hi", "arguments": {"who": "ada"}})
+    res = await rpc_payload(plugin.mcp_service, "tools/call", {"name": "say_hi", "arguments": {"who": "ada"}})
     assert res["result"]["content"][0]["text"] == "hi ada"
     await plugin.mcp_service.aclose()
 
@@ -1127,7 +1123,7 @@ async def test_frozen_agent_context_meta_and_fork_preservation() -> None:
     caller = AgentContext(identity=CallerIdentity(user_id="u1", tenant_id="t1"))
     assert caller.meta is None
 
-    res = await _rpc_payload(
+    res = await rpc_payload(
         core,
         "tools/call",
         {
@@ -1141,7 +1137,7 @@ async def test_frozen_agent_context_meta_and_fork_preservation() -> None:
     assert caller.meta is None
     assert len(observed) == 1
 
-    task_res = await _rpc_payload(
+    task_res = await rpc_payload(
         core,
         "tools/call",
         {
@@ -1305,19 +1301,19 @@ async def test_closure_local_di_type_dependency_stripped_from_schema_and_resolve
     core.registry.register_tool(local_svc_tool)
 
     try:
-        listed = (await _rpc_payload(core, "tools/list"))["result"]["tools"]
+        listed = (await rpc_payload(core, "tools/list"))["result"]["tools"]
         by_name = {entry["name"]: entry for entry in listed}
         assert list(by_name["closure_svc_tool"]["inputSchema"]["properties"].keys()) == ["text"]
         assert list(by_name["local_svc_tool"]["inputSchema"]["properties"].keys()) == ["text"]
 
-        closure_res = await _rpc_payload(
+        closure_res = await rpc_payload(
             core,
             "tools/call",
             {"name": "closure_svc_tool", "arguments": {"text": "alpha"}},
         )
         assert closure_res["result"]["content"][0]["text"] == "closure:alpha"
 
-        local_res = await _rpc_payload(
+        local_res = await rpc_payload(
             core,
             "tools/call",
             {"name": "local_svc_tool", "arguments": {"text": "beta"}},
@@ -1352,7 +1348,7 @@ async def test_tool_preserves_resolvable_dependency_hints(use_instance: bool) ->
     core.bind_di(DIRegistry({Service: Provider(Service, key=Service, scope="app")}))
     core.registry.register_tool(target)
     try:
-        response = await _rpc_payload(core, "tools/call", {"name": "format", "arguments": {"text": "ok"}})
+        response = await rpc_payload(core, "tools/call", {"name": "format", "arguments": {"text": "ok"}})
         assert response["result"]["content"][0]["text"] == "bound:ok"
     finally:
         await core.aclose()

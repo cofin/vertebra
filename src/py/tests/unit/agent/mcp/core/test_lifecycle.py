@@ -4,9 +4,7 @@ from typing import Any
 
 import pytest
 
-from tests.unit.agent.mcp._doubles import (
-    _post_mcp,
-)
+from tests._support.http import post_mcp
 from vertebra.agent.core.context import (
     AgentContext,
     CallerIdentity,
@@ -41,7 +39,7 @@ from vertebra.utils.serializers import decode_json, encode_json_bytes
 async def test_mcp_core_discover_and_removed_2024_methods() -> None:
     """Verify server/discover 2026-07-28 metadata and -32601 rejection on removed 2024-11-05 methods."""
     core = MCPCore(config=MCPConfig(server_name="test-mcp", server_version="1.2.3"))
-    discover_resp = await _post_mcp(
+    discover_resp = await post_mcp(
         core,
         {"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {}},
         headers={"MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "server/discover"},
@@ -63,7 +61,7 @@ async def test_mcp_core_discover_and_removed_2024_methods() -> None:
 async def test_mcp_core_rejects_removed_2024_methods(removed_method: str) -> None:
     """Verify server/discover 2026-07-28 mode rejects session-only methods with -32601."""
     core = MCPCore(config=MCPConfig(server_name="test-mcp", server_version="1.2.3"))
-    resp = await _post_mcp(
+    resp = await post_mcp(
         core,
         {"jsonrpc": "2.0", "id": 99, "method": removed_method, "params": {}},
         headers={"MCP-Protocol-Version": "2026-07-28"},
@@ -78,7 +76,7 @@ async def test_mcp_tasks_result_removed_across_all_protocol_versions(protocol_ve
     assert "tasks/result" not in SESSION_ONLY_METHODS
     assert "tasks/result" not in MCP_NAME_FIELDS
     core = MCPCore(config=MCPConfig(server_name="test-mcp", server_version="1.2.3"))
-    resp = await _post_mcp(
+    resp = await post_mcp(
         core,
         {"jsonrpc": "2.0", "id": 100, "method": "tasks/result", "params": {"taskId": "t1"}},
         headers={"MCP-Protocol-Version": protocol_version},
@@ -107,7 +105,7 @@ async def test_mcp_core_binds_agent_context(entrypoint: str, user_id: str | None
     try:
         payload: bytes | None
         if entrypoint == "handle":
-            response = await _post_mcp(core, body, context=context)
+            response = await post_mcp(core, body, context=context)
             payload = response.body
         else:
             payload = await core.handle_payload(body, context=context)

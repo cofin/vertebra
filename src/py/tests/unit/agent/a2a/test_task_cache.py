@@ -4,7 +4,7 @@ from typing import Any
 
 import pytest
 
-from tests.unit.agent.a2a._doubles import _sample_card
+from tests._support.http import sample_a2a_card
 from vertebra.agent.a2a import (
     A2AConfig,
     A2AService,
@@ -47,7 +47,7 @@ def test_a2a_config_accepts_sql_cache_urls(sql_url: str) -> None:
 async def test_a2a_distributed_cache_stores_cross_worker_resubscribe_and_close() -> None:
     """Verify CacheA2ATaskStore, cache-backed PushNotificationDispatcher, and CacheSseStreamBroker across workers."""
     shared_sync = SyncCacheStore("memory://")
-    card = _sample_card("/a2a")
+    card = sample_a2a_card("/a2a")
 
     worker1 = A2AService(
         config=A2AConfig(agent_card=card, allow_insecure_webhooks=True),
