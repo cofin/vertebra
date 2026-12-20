@@ -73,8 +73,8 @@ _COLUMNS_FOR_SCHEMA_SQL: Final[str] = (
 )
 
 
-class DataFusionSyncDataDictionary(SyncDataDictionaryBase):
-    """Synchronous Apache DataFusion data dictionary backed by `information_schema`."""
+class _DataFusionDataDictionaryMixin:
+    """Shared Apache DataFusion dialect config, SQL selection, and static feature helpers."""
 
     __slots__ = ()
 
@@ -88,45 +88,46 @@ class DataFusionSyncDataDictionary(SyncDataDictionaryBase):
         """Return `'postgres'` so SQLGlot parses DataFusion DDL accurately."""
         return "postgres"
 
+    def list_available_features(self) -> list[str]:
+        """Return the sorted list of DataFusion capability flag names."""
+        return sorted(DATAFUSION_CONFIG.feature_flags.keys())
+
+    def _columns_query(self, table: str | None, schema: str | None) -> tuple[str, tuple[str, ...]]:
+        target_schema = cast("Any", self).resolve_schema(schema) or "public"
+        if table is not None:
+            return _COLUMNS_FOR_TABLE_SQL, (target_schema, table)
+        return _COLUMNS_FOR_SCHEMA_SQL, (target_schema,)
+
+
+class DataFusionSyncDataDictionary(_DataFusionDataDictionaryMixin, SyncDataDictionaryBase):
+    """Synchronous Apache DataFusion data dictionary backed by `information_schema`."""
+
+    __slots__ = ()
+
     def get_version(self, driver: Any) -> VersionInfo | None:
         """Query `SELECT version()` and parse the semantic version tuple."""
-        raw = driver.select_value_or_none(_VERSION_SQL)
-        return _parse_version(raw)
+        return _parse_version(driver.select_value_or_none(_VERSION_SQL))
 
     def get_tables(self, driver: Any, schema: str | None = None) -> list[TableMetadata]:
         """List registered tables in `schema` (defaulting to `'public'`) from `information_schema.tables`."""
         target_schema = self.resolve_schema(schema) or "public"
-        rows = driver.select(_TABLES_SQL, target_schema)
-        return [_build_table_metadata(row) for row in rows]
+        return [_build_table_metadata(row) for row in driver.select(_TABLES_SQL, target_schema)]
 
     def get_columns(
-        self,
-        driver: Any,
-        table: str | None = None,
-        schema: str | None = None,
+        self, driver: Any, table: str | None = None, schema: str | None = None
     ) -> list[ColumnMetadata]:
         """List columns ordered by zero-based `ordinal_position` with Arrow `data_type` names intact."""
-        target_schema = self.resolve_schema(schema) or "public"
-        if table is not None:
-            rows = driver.select(_COLUMNS_FOR_TABLE_SQL, target_schema, table)
-        else:
-            rows = driver.select(_COLUMNS_FOR_SCHEMA_SQL, target_schema)
-        return [_build_column_metadata(row) for row in rows]
+        sql, args = self._columns_query(table, schema)
+        return [_build_column_metadata(row) for row in driver.select(sql, *args)]
 
     def get_indexes(
-        self,
-        driver: Any,
-        table: str | None = None,
-        schema: str | None = None,
+        self, driver: Any, table: str | None = None, schema: str | None = None
     ) -> list[IndexMetadata]:
         """Return an empty list because DataFusion does not maintain B-tree secondary indexes."""
         return []
 
     def get_foreign_keys(
-        self,
-        driver: Any,
-        table: str | None = None,
-        schema: str | None = None,
+        self, driver: Any, table: str | None = None, schema: str | None = None
     ) -> list[ForeignKeyMetadata]:
         """Return an empty list because DataFusion does not enforce foreign key constraints."""
         return []
@@ -135,69 +136,40 @@ class DataFusionSyncDataDictionary(SyncDataDictionaryBase):
         """Resolve the preferred DataFusion SQL type for `type_category`."""
         return DATAFUSION_CONFIG.type_mappings.get(type_category.lower(), "VARCHAR")
 
-    def list_available_features(self) -> list[str]:
-        """Return the sorted list of DataFusion capability flag names."""
-        return sorted(DATAFUSION_CONFIG.feature_flags.keys())
-
     def get_feature_flag(self, driver: Any, feature: str) -> bool:
         """Return whether DataFusion supports `feature`."""
         return bool(DATAFUSION_CONFIG.feature_flags.get(feature, False))
 
 
-class DataFusionAsyncDataDictionary(AsyncDataDictionaryBase):
+class DataFusionAsyncDataDictionary(_DataFusionDataDictionaryMixin, AsyncDataDictionaryBase):
     """Asynchronous Apache DataFusion data dictionary backed by `information_schema`."""
 
     __slots__ = ()
 
-    dialect: ClassVar[str] = "datafusion"
-
-    def get_dialect_config(self) -> DialectConfig:
-        """Return the static DataFusion `DialectConfig` without querying upstream registries."""
-        return DATAFUSION_CONFIG
-
-    def resolve_ddl_dialect(self, driver: Any) -> str | None:
-        """Return `'postgres'` so SQLGlot parses DataFusion DDL accurately."""
-        return "postgres"
-
     async def get_version(self, driver: Any) -> VersionInfo | None:
         """Query `SELECT version()` asynchronously and parse the semantic version tuple."""
-        raw = await driver.select_value_or_none(_VERSION_SQL)
-        return _parse_version(raw)
+        return _parse_version(await driver.select_value_or_none(_VERSION_SQL))
 
     async def get_tables(self, driver: Any, schema: str | None = None) -> list[TableMetadata]:
         """List registered tables asynchronously from `information_schema.tables`."""
         target_schema = self.resolve_schema(schema) or "public"
-        rows = await driver.select(_TABLES_SQL, target_schema)
-        return [_build_table_metadata(row) for row in rows]
+        return [_build_table_metadata(row) for row in await driver.select(_TABLES_SQL, target_schema)]
 
     async def get_columns(
-        self,
-        driver: Any,
-        table: str | None = None,
-        schema: str | None = None,
+        self, driver: Any, table: str | None = None, schema: str | None = None
     ) -> list[ColumnMetadata]:
         """List columns asynchronously ordered by `ordinal_position` with Arrow `data_type` names intact."""
-        target_schema = self.resolve_schema(schema) or "public"
-        if table is not None:
-            rows = await driver.select(_COLUMNS_FOR_TABLE_SQL, target_schema, table)
-        else:
-            rows = await driver.select(_COLUMNS_FOR_SCHEMA_SQL, target_schema)
-        return [_build_column_metadata(row) for row in rows]
+        sql, args = self._columns_query(table, schema)
+        return [_build_column_metadata(row) for row in await driver.select(sql, *args)]
 
     async def get_indexes(
-        self,
-        driver: Any,
-        table: str | None = None,
-        schema: str | None = None,
+        self, driver: Any, table: str | None = None, schema: str | None = None
     ) -> list[IndexMetadata]:
         """Return an empty list because DataFusion does not maintain B-tree secondary indexes."""
         return []
 
     async def get_foreign_keys(
-        self,
-        driver: Any,
-        table: str | None = None,
-        schema: str | None = None,
+        self, driver: Any, table: str | None = None, schema: str | None = None
     ) -> list[ForeignKeyMetadata]:
         """Return an empty list because DataFusion does not enforce foreign key constraints."""
         return []
@@ -205,10 +177,6 @@ class DataFusionAsyncDataDictionary(AsyncDataDictionaryBase):
     async def get_optimal_type(self, driver: Any, type_category: str) -> str:
         """Resolve the preferred DataFusion SQL type for `type_category`."""
         return DATAFUSION_CONFIG.type_mappings.get(type_category.lower(), "VARCHAR")
-
-    def list_available_features(self) -> list[str]:
-        """Return the sorted list of DataFusion capability flag names."""
-        return sorted(DATAFUSION_CONFIG.feature_flags.keys())
 
     async def get_feature_flag(self, driver: Any, feature: str) -> bool:
         """Return whether DataFusion supports `feature`."""

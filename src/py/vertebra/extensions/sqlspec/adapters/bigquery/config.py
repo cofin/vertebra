@@ -40,6 +40,7 @@ from vertebra.extensions.sqlspec.driver import (
     SyncAdapterConfig,
     _AdapterLifecycleMixin,
 )
+from vertebra.extensions.sqlspec.driver._helpers import extract_url_alias
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = (
@@ -190,6 +191,7 @@ class _BigQueryConfigMixin(_AdapterLifecycleMixin):
         )
         if self._user_connection_hook is not None:
             self.driver_features["on_connection_create"] = self._user_connection_hook
+            self._init_cached_feature_flags()
 
     @property
     def project_id(self) -> str | None:
@@ -230,10 +232,7 @@ class _BigQueryConfigMixin(_AdapterLifecycleMixin):
         if "dataset" in extra_updates and "dataset_id" not in extra_updates:
             extra_updates["dataset_id"] = extra_updates["dataset"]
 
-        has_dsn_override = any(
-            isinstance(extra_updates.get(k), str) and extra_updates[k].strip() for k in ("dsn", "url")
-        )
-        if has_dsn_override:
+        if extract_url_alias(extra_updates, ("dsn", "url")) is not None:
             for key in ("project", "project_id", "dataset", "dataset_id", "dsn", "url"):
                 merged_conn.pop(key, None)
         elif any(k in extra_updates for k in ("project", "project_id", "dataset", "dataset_id")):
@@ -279,23 +278,22 @@ class _BigQueryConfigMixin(_AdapterLifecycleMixin):
 
     def _build_replica_spec_overrides(self, spec_input: str | bool | Mapping[str, Any]) -> dict[str, Any]:
         """Build BigQuery replica `derive_pool` overrides from DSN URIs, project IDs, or mappings."""
-        if isinstance(spec_input, bool):
-            msg = f"{type(self).__name__} requires explicit replica project or connection configuration"
+        return self._build_replica_overrides(spec_input)
+
+    def _parse_replica_endpoint(self, endpoint: str) -> dict[str, Any]:
+        """Parse a BigQuery DSN URI or project ID into replica override kwargs."""
+        cleaned = endpoint.strip()
+        if not cleaned:
+            msg = "BigQuery replica specification must not be empty"
             raise ImproperConfigurationError(msg)
-        if isinstance(spec_input, str):
-            endpoint = spec_input.strip()
-            if not endpoint:
-                msg = "BigQuery replica specification must not be empty"
-                raise ImproperConfigurationError(msg)
-            parsed = urlsplit(endpoint)
-            if parsed.scheme.lower() in {"bigquery", "bq"}:
-                conn_overrides: dict[str, Any] = {"project_id": parsed.netloc, "project": parsed.netloc}
-                dataset = unquote(parsed.path.lstrip("/"))
-                if dataset:
-                    conn_overrides["dataset_id"] = dataset
-                return {"connection_config_overrides": conn_overrides}
-            return {"connection_config_overrides": {"project_id": endpoint, "project": endpoint}}
-        return self._build_mapping_replica_overrides(spec_input)
+        parsed = urlsplit(cleaned)
+        if parsed.scheme.lower() in {"bigquery", "bq"}:
+            conn_overrides: dict[str, Any] = {"project_id": parsed.netloc, "project": parsed.netloc}
+            dataset = unquote(parsed.path.lstrip("/"))
+            if dataset:
+                conn_overrides["dataset_id"] = dataset
+            return {"connection_config_overrides": conn_overrides}
+        return {"connection_config_overrides": {"project_id": cleaned, "project": cleaned}}
 
     @staticmethod
     def _reject_tenant_predicate(tenant_predicate: Any) -> None:

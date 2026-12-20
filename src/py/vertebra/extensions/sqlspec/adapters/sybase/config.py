@@ -26,6 +26,7 @@ from vertebra.extensions.sqlspec.driver import (
     SyncAdapterConfig,
     _AdapterLifecycleMixin,
 )
+from vertebra.extensions.sqlspec.driver._helpers import extract_url_alias
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = ("SybaseAsyncConfig", "SybaseSyncConfig")
@@ -170,6 +171,7 @@ class _SybaseConfigMixin(_AdapterLifecycleMixin):
         )
         if self._user_connection_hook is not None:
             self.driver_features["on_connection_create"] = self._user_connection_hook
+            self._init_cached_feature_flags()
 
     def derive_pool(self, **overrides: Any) -> Self:
         """Clone this Sybase configuration with non-mutating connection or feature overrides."""
@@ -193,14 +195,7 @@ class _SybaseConfigMixin(_AdapterLifecycleMixin):
         explicit_conn_keys: set[str] = set(extra_conn_updates)
         if isinstance(override_conn, Mapping):
             explicit_conn_keys.update(override_conn)
-        url_override_val = next(
-            (
-                extra_conn_updates[alias].strip()
-                for alias in self._URL_ALIAS_KEYS
-                if isinstance(extra_conn_updates.get(alias), str) and extra_conn_updates[alias].strip()
-            ),
-            None,
-        )
+        url_override_val = extract_url_alias(extra_conn_updates, self._URL_ALIAS_KEYS)
         base_cfg = self.driver_config
         if url_override_val is not None:
             for alias in self._URL_ALIAS_KEYS:
@@ -230,11 +225,12 @@ class _SybaseConfigMixin(_AdapterLifecycleMixin):
                         ):
                             continue
                         merged_conn[field_key] = base_val
-        elif any(k in self._ENDPOINT_KEYS for k in extra_conn_updates):
-            for alias in self._URL_ALIAS_KEYS:
-                merged_conn.pop(alias, None)
-            self._inherit_endpoint_fields(merged_conn, extra_conn_updates, base_cfg)
-        elif not any(k in merged_conn for k in self._ENDPOINT_KEYS):
+        elif any(k in self._ENDPOINT_KEYS for k in extra_conn_updates) or not any(
+            k in merged_conn for k in self._ENDPOINT_KEYS
+        ):
+            if any(k in self._ENDPOINT_KEYS for k in extra_conn_updates):
+                for alias in self._URL_ALIAS_KEYS:
+                    merged_conn.pop(alias, None)
             self._inherit_endpoint_fields(merged_conn, extra_conn_updates, base_cfg)
         merged_conn.update(extra_conn_updates)
 
@@ -291,21 +287,20 @@ class _SybaseConfigMixin(_AdapterLifecycleMixin):
 
     def _build_replica_spec_overrides(self, spec_input: str | bool | Mapping[str, Any]) -> dict[str, Any]:
         """Build Sybase replica overrides from endpoint URLs, host shorthand, or explicit mappings."""
-        return self._build_endpoint_replica_overrides(spec_input, self._parse_replica_endpoint)
+        return self._build_replica_overrides(spec_input)
 
-    @classmethod
-    def _parse_replica_endpoint(cls, spec_input: str) -> dict[str, Any]:
+    def _parse_replica_endpoint(self, endpoint: str) -> dict[str, Any]:
         """Parse a Sybase replica URL or ``host:port/database`` shorthand into override parameters."""
-        endpoint = spec_input.strip()
-        if not endpoint:
+        cleaned = endpoint.strip()
+        if not cleaned:
             msg = "Sybase replica endpoint must not be empty"
             raise ImproperConfigurationError(msg)
-        if "://" not in endpoint:
-            endpoint = f"sybase://{endpoint}"
-        if not endpoint.startswith(("sybase://", "sybases://")):
+        if "://" not in cleaned:
+            cleaned = f"sybase://{cleaned}"
+        if not cleaned.startswith(("sybase://", "sybases://")):
             msg = "Sybase replica endpoint must use sybase:// or sybases://"
             raise ImproperConfigurationError(msg)
-        return {"connection_config_overrides": {"url": endpoint}}
+        return {"connection_config_overrides": {"url": cleaned}}
 
     @classmethod
     def _prepare_setup(

@@ -1,7 +1,7 @@
 """SAP ASE / Sybase synchronous and asynchronous data dictionaries."""
 
 import re
-from typing import TYPE_CHECKING, ClassVar, Final, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
 from sqlspec.core import SQL
 from sqlspec.data_dictionary import (
@@ -56,28 +56,28 @@ _RESERVED_LEVEL_ALIAS_PATTERN: Final[re.Pattern[str]] = re.compile(
 )
 
 
-class SybaseSyncDataDictionary(_UpstreamSybaseSyncDataDictionary):
+class _SybaseDataDictionaryMixin:
+    """Shared SAP ASE dialect identity and catalog SQL normalization."""
+
+    __slots__ = ()
+
+    dialect: ClassVar[str] = "sybase"
+
+    def get_query(self, domain: str, operation: str, *, mode: str | None = None) -> SQL:
+        """Return a SAP ASE-compatible catalog ``SQL`` object."""
+        return _normalize_sybase_query(cast("Any", super()).get_query(domain, operation, mode=mode))
+
+
+class SybaseSyncDataDictionary(_SybaseDataDictionaryMixin, _UpstreamSybaseSyncDataDictionary):
     """Synchronous SAP ASE / Sybase data dictionary backed by SQLSpec's shared dialect base."""
 
     __slots__ = ()
 
-    dialect: ClassVar[str] = "sybase"
 
-    def get_query(self, domain: str, operation: str, *, mode: str | None = None) -> SQL:
-        """Return a SAP ASE-compatible catalog ``SQL`` object."""
-        return _normalize_sybase_query(super().get_query(domain, operation, mode=mode))
-
-
-class SybaseAsyncDataDictionary(AsyncDataDictionaryBase):
+class SybaseAsyncDataDictionary(_SybaseDataDictionaryMixin, AsyncDataDictionaryBase):
     """Asynchronous SAP ASE / Sybase data dictionary built on public ``AsyncDataDictionaryBase``."""
 
     __slots__ = ()
-
-    dialect: ClassVar[str] = "sybase"
-
-    def get_query(self, domain: str, operation: str, *, mode: str | None = None) -> SQL:
-        """Return a SAP ASE-compatible catalog ``SQL`` object."""
-        return _normalize_sybase_query(super().get_query(domain, operation, mode=mode))
 
     async def get_metadata_capabilities(
         self,
@@ -172,80 +172,34 @@ class SybaseAsyncDataDictionary(AsyncDataDictionaryBase):
         result.extend(row for row in rows if row.get("table_type", "TABLE").upper() == "VIEW")
         return result
 
+    async def _select_scoped(
+        self, driver: "AsyncDriverAdapterBase", domain: str, table: str | None, schema: str | None
+    ) -> list[dict[str, Any]]:
+        schema_name = self.resolve_schema(schema)
+        if table is None:
+            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation=domain)
+            return await driver.select(self.get_query(domain, "by_schema"), schema_name=schema_name, table_name=None)
+        table_name = self.resolve_identifier(table)
+        self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation=domain)
+        return await driver.select(self.get_query(domain, "by_table"), schema_name=schema_name, table_name=table_name)
+
     async def get_columns(
-        self,
-        driver: "AsyncDriverAdapterBase",
-        table: str | None = None,
-        schema: str | None = None,
+        self, driver: "AsyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> list[ColumnMetadata]:
         """Return SAP ASE column metadata for ``table`` or all tables in ``schema``."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="columns")
-            rows = await driver.select(
-                self.get_query("columns", "by_schema"),
-                schema_name=schema_name,
-                table_name=None,
-            )
-        else:
-            table_name = self.resolve_identifier(table)
-            self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation="columns")
-            rows = await driver.select(
-                self.get_query("columns", "by_table"),
-                schema_name=schema_name,
-                table_name=table_name,
-            )
-        return build_column_metadata(rows)
+        return build_column_metadata(await self._select_scoped(driver, "columns", table, schema))
 
     async def get_indexes(
-        self,
-        driver: "AsyncDriverAdapterBase",
-        table: str | None = None,
-        schema: str | None = None,
+        self, driver: "AsyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> list[IndexMetadata]:
         """Return SAP ASE index metadata for ``table`` or all tables in ``schema``."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="indexes")
-            rows = await driver.select(
-                self.get_query("indexes", "by_schema"),
-                schema_name=schema_name,
-                table_name=None,
-            )
-        else:
-            table_name = self.resolve_identifier(table)
-            self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation="indexes")
-            rows = await driver.select(
-                self.get_query("indexes", "by_table"),
-                schema_name=schema_name,
-                table_name=table_name,
-            )
-        return build_index_metadata(rows)
+        return build_index_metadata(await self._select_scoped(driver, "indexes", table, schema))
 
     async def get_foreign_keys(
-        self,
-        driver: "AsyncDriverAdapterBase",
-        table: str | None = None,
-        schema: str | None = None,
+        self, driver: "AsyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> list[ForeignKeyMetadata]:
         """Return SAP ASE foreign-key metadata for ``table`` or all tables in ``schema``."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="foreign_keys")
-            rows = await driver.select(
-                self.get_query("foreign_keys", "by_schema"),
-                schema_name=schema_name,
-                table_name=None,
-            )
-        else:
-            table_name = self.resolve_identifier(table)
-            self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation="foreign_keys")
-            rows = await driver.select(
-                self.get_query("foreign_keys", "by_table"),
-                schema_name=schema_name,
-                table_name=table_name,
-            )
-        return build_foreign_key_metadata(rows)
+        return build_foreign_key_metadata(await self._select_scoped(driver, "foreign_keys", table, schema))
 
 
 def _normalize_sybase_query(query: SQL) -> SQL:
@@ -263,6 +217,20 @@ def _normalize_sybase_catalog_sql(sql_text: str) -> str:
     return normalized.rstrip().rstrip(";").rstrip()
 
 
+def _skip_sql_string(sql_text: str, start_idx: int) -> int:
+    """Advance past a single-quoted SQL string literal starting at ``start_idx``."""
+    idx = start_idx + 1
+    length = len(sql_text)
+    while idx < length:
+        if sql_text[idx] == "'":
+            if idx + 1 < length and sql_text[idx + 1] == "'":
+                idx += 2
+                continue
+            return idx + 1
+        idx += 1
+    return idx
+
+
 def _rewrite_sybase_cross_joins(sql_text: str) -> str:
     """Rewrite ``CROSS JOIN (<subquery>) <alias>`` clauses to ``JOIN (<subquery>) <alias> ON 1 = 1``."""
     out: list[str] = []
@@ -270,17 +238,9 @@ def _rewrite_sybase_cross_joins(sql_text: str) -> str:
     length = len(sql_text)
     while idx < length:
         if sql_text[idx] == "'":
-            start = idx
-            idx += 1
-            while idx < length:
-                if sql_text[idx] == "'":
-                    if idx + 1 < length and sql_text[idx + 1] == "'":
-                        idx += 2
-                        continue
-                    idx += 1
-                    break
-                idx += 1
-            out.append(sql_text[start:idx])
+            end_idx = _skip_sql_string(sql_text, idx)
+            out.append(sql_text[idx:end_idx])
+            idx = end_idx
             continue
         head_match = _CROSS_JOIN_HEAD_PATTERN.match(sql_text, idx)
         if head_match is not None:
@@ -290,8 +250,7 @@ def _rewrite_sybase_cross_joins(sql_text: str) -> str:
                 alias_match = _ALIAS_TAIL_PATTERN.match(sql_text, close_idx + 1)
                 if alias_match is not None:
                     subquery_inner = _rewrite_sybase_cross_joins(sql_text[open_idx + 1 : close_idx])
-                    alias = alias_match.group(1)
-                    out.append(f"JOIN ({subquery_inner}) {alias} ON 1 = 1")
+                    out.append(f"JOIN ({subquery_inner}) {alias_match.group(1)} ON 1 = 1")
                     idx = alias_match.end()
                     continue
         out.append(sql_text[idx])
@@ -307,15 +266,7 @@ def _find_matching_paren(sql_text: str, open_idx: int) -> int:
     while idx < length:
         ch = sql_text[idx]
         if ch == "'":
-            idx += 1
-            while idx < length:
-                if sql_text[idx] == "'":
-                    if idx + 1 < length and sql_text[idx + 1] == "'":
-                        idx += 2
-                        continue
-                    idx += 1
-                    break
-                idx += 1
+            idx = _skip_sql_string(sql_text, idx)
             continue
         if ch == "(":
             depth += 1

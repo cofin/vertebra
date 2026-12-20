@@ -26,6 +26,7 @@ from vertebra.extensions.sqlspec.driver import (
     SyncAdapterConfig,
     _AdapterLifecycleMixin,
 )
+from vertebra.extensions.sqlspec.driver._helpers import extract_url_alias
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
@@ -126,6 +127,7 @@ class _MySQLConfigMixin(_AdapterLifecycleMixin):
         )
         if self._user_connection_hook is not None:
             self.driver_features["on_connection_create"] = self._user_connection_hook
+            self._init_cached_feature_flags()
 
     def derive_pool(self, **overrides: Any) -> Self:
         """Clone this MySQL configuration with non-mutating connection or feature overrides."""
@@ -151,12 +153,8 @@ class _MySQLConfigMixin(_AdapterLifecycleMixin):
             explicit_conn.update(conn_overrides)
         explicit_conn.update(extra_conn_updates)
 
-        override_url: str | None = None
-        for alias in self._URL_ALIAS_KEYS:
-            candidate = explicit_conn.get(alias)
-            if isinstance(candidate, str) and candidate.strip():
-                override_url = candidate.strip()
-                break
+        override_url = extract_url_alias(explicit_conn, self._URL_ALIAS_KEYS)
+        url_sets_ssl_ca = False
         if override_url is not None:
             for alias in self._URL_ALIAS_KEYS:
                 merged_conn.pop(alias, None)
@@ -165,38 +163,28 @@ class _MySQLConfigMixin(_AdapterLifecycleMixin):
                     merged_conn.pop(endpoint_key, None)
             override_query = parse_qs(urlsplit(override_url).query)
             url_sets_ssl_ca = any(ca_key in override_query for ca_key in ("ssl_ca", "ssl-ca", "sslca"))
-            if "ssl_ca" not in explicit_conn:
-                if url_sets_ssl_ca:
-                    merged_conn.pop("ssl_ca", None)
-                elif self.driver_config.ssl_ca is not None:
-                    merged_conn["ssl_ca"] = self.driver_config.ssl_ca
-            if "token_provider" not in explicit_conn and self.driver_config.token_provider is not None:
-                merged_conn["token_provider"] = self.driver_config.token_provider
         elif any(k in self._ENDPOINT_KEYS for k in explicit_conn):
             for alias in self._URL_ALIAS_KEYS:
                 merged_conn.pop(alias, None)
-            base_fields = self._inherited_endpoint_fields(self.driver_config)
-            for field_key, field_value in base_fields.items():
+            for field_key, field_value in self._inherited_endpoint_fields(self.driver_config).items():
                 if field_key not in merged_conn and field_key not in explicit_conn:
                     merged_conn[field_key] = field_value
-            if "ssl_ca" not in explicit_conn and self.driver_config.ssl_ca is not None:
+        elif not any(k in merged_conn for k in self._URL_ALIAS_KEYS) and not any(
+            k in merged_conn for k in self._ENDPOINT_KEYS
+        ):
+            if self.driver_config.dsn != self._DEFAULT_DSN:
+                merged_conn["dsn"] = self.driver_config.dsn
+            else:
+                for field_key, field_value in self._inherited_endpoint_fields(self.driver_config).items():
+                    merged_conn.setdefault(field_key, field_value)
+
+        if "ssl_ca" not in explicit_conn:
+            if url_sets_ssl_ca:
+                merged_conn.pop("ssl_ca", None)
+            elif self.driver_config.ssl_ca is not None:
                 merged_conn["ssl_ca"] = self.driver_config.ssl_ca
-            if "token_provider" not in explicit_conn and self.driver_config.token_provider is not None:
-                merged_conn["token_provider"] = self.driver_config.token_provider
-        else:
-            if not any(k in merged_conn for k in self._URL_ALIAS_KEYS) and not any(
-                k in merged_conn for k in self._ENDPOINT_KEYS
-            ):
-                if self.driver_config.dsn != self._DEFAULT_DSN:
-                    merged_conn["dsn"] = self.driver_config.dsn
-                else:
-                    for field_key, field_value in self._inherited_endpoint_fields(self.driver_config).items():
-                        if field_key not in merged_conn:
-                            merged_conn[field_key] = field_value
-            if "ssl_ca" not in explicit_conn and self.driver_config.ssl_ca is not None:
-                merged_conn["ssl_ca"] = self.driver_config.ssl_ca
-            if "token_provider" not in explicit_conn and self.driver_config.token_provider is not None:
-                merged_conn["token_provider"] = self.driver_config.token_provider
+        if "token_provider" not in explicit_conn and self.driver_config.token_provider is not None:
+            merged_conn["token_provider"] = self.driver_config.token_provider
         merged_conn.update(explicit_conn)
         self._reconcile_derived_retry_keys(
             self,
@@ -223,21 +211,20 @@ class _MySQLConfigMixin(_AdapterLifecycleMixin):
 
     def _build_replica_spec_overrides(self, spec_input: str | bool | Mapping[str, Any]) -> dict[str, Any]:
         """Build MySQL replica overrides from endpoint URLs, host shorthand, or explicit dictionaries."""
-        return self._build_endpoint_replica_overrides(spec_input, self._parse_replica_endpoint)
+        return self._build_replica_overrides(spec_input)
 
-    @staticmethod
-    def _parse_replica_endpoint(spec_input: str) -> dict[str, Any]:
+    def _parse_replica_endpoint(self, endpoint: str) -> dict[str, Any]:
         """Parse a MySQL/MariaDB replica endpoint URL or host shorthand into override parameters."""
-        endpoint = spec_input.strip()
-        if not endpoint:
+        cleaned = endpoint.strip()
+        if not cleaned:
             msg = "MySQL replica endpoint must not be empty"
             raise ImproperConfigurationError(msg)
-        if "://" not in endpoint:
-            endpoint = f"mysql://{endpoint}"
-        if not endpoint.startswith(("mysql://", "mariadb://")):
+        if "://" not in cleaned:
+            cleaned = f"mysql://{cleaned}"
+        if not cleaned.startswith(("mysql://", "mariadb://")):
             msg = "MySQL replica endpoint must use mysql:// or mariadb://"
             raise ImproperConfigurationError(msg)
-        return {"connection_config_overrides": {"url": endpoint}}
+        return {"connection_config_overrides": {"url": cleaned}}
 
     @classmethod
     def _prepare_setup(

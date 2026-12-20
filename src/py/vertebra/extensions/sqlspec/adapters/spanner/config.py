@@ -17,7 +17,6 @@ from vertebra.db.adapters.spanner import (
 )
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
 from vertebra.db.driver import NotSupportedError
-from vertebra.db.registry import DatabaseRegistry
 from vertebra.extensions.sqlspec.adapters.spanner._typing import (
     SpannerAsyncConnectionContext,
     SpannerAsyncSessionContext,
@@ -47,6 +46,7 @@ from vertebra.extensions.sqlspec.driver import (
     SyncAdapterConfig,
     _AdapterLifecycleMixin,
 )
+from vertebra.extensions.sqlspec.driver._helpers import extract_url_alias
 from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
 from vertebra.typing import ImproperConfigurationError
 
@@ -276,10 +276,7 @@ class _SpannerConfigMixin[DriverT: (SpannerSyncDriver, SpannerAsyncDriver)](_Ada
         if "emulator_host" in extra_updates and "endpoint" not in extra_updates:
             extra_updates["endpoint"] = extra_updates["emulator_host"]
 
-        has_dsn_override = any(
-            isinstance(extra_updates.get(k), str) and extra_updates[k].strip() for k in ("dsn", "url")
-        )
-        if has_dsn_override:
+        if extract_url_alias(extra_updates, ("dsn", "url")) is not None:
             for key in ("project", "project_id", "instance_id", "database_id", "dsn", "url"):
                 merged_conn.pop(key, None)
         elif any(k in extra_updates for k in ("project", "project_id", "instance_id", "database_id")):
@@ -397,6 +394,7 @@ class _SpannerConfigMixin[DriverT: (SpannerSyncDriver, SpannerAsyncDriver)](_Ada
         )
         if self._user_connection_hook is not None:
             self.driver_features["on_connection_create"] = self._user_connection_hook
+            self._init_cached_feature_flags()
 
     def _seed_derived_connection_config(self) -> dict[str, Any]:
         """Snapshot base `SpannerConfig` struct fields and connection metadata for `derive_pool`."""
@@ -413,22 +411,20 @@ class _SpannerConfigMixin[DriverT: (SpannerSyncDriver, SpannerAsyncDriver)](_Ada
 
     def _build_replica_spec_overrides(self, spec_input: str | bool | Mapping[str, Any]) -> dict[str, Any]:
         """Build Spanner replica ``derive_pool`` overrides from DSN URIs, database IDs, or mappings."""
-        if isinstance(spec_input, bool):
-            msg = f"{type(self).__name__} requires explicit replica DSN, database, or connection configuration"
+        return self._build_replica_overrides(spec_input)
+
+    def _parse_replica_endpoint(self, endpoint: str) -> dict[str, Any]:
+        """Parse a Spanner DSN URI, endpoint URL, or database ID into replica override kwargs."""
+        cleaned = endpoint.strip()
+        if not cleaned:
+            msg = "Spanner replica specification must not be empty"
             raise ImproperConfigurationError(msg)
-        if isinstance(spec_input, str):
-            endpoint = spec_input.strip()
-            if not endpoint:
-                msg = "Spanner replica specification must not be empty"
-                raise ImproperConfigurationError(msg)
-            parsed = urlsplit(endpoint)
-            scheme = parsed.scheme.lower()
-            if scheme in {"spanner", "spangres"}:
-                return {"connection_config_overrides": {"dsn": endpoint}}
-            if scheme in {"http", "https"}:
-                return {"connection_config_overrides": {"endpoint": endpoint}}
-            return {"connection_config_overrides": {"database_id": endpoint}}
-        return self._build_mapping_replica_overrides(spec_input)
+        scheme = urlsplit(cleaned).scheme.lower()
+        if scheme in {"spanner", "spangres"}:
+            return {"connection_config_overrides": {"dsn": cleaned}}
+        if scheme in {"http", "https"}:
+            return {"connection_config_overrides": {"endpoint": cleaned}}
+        return {"connection_config_overrides": {"database_id": cleaned}}
 
     @classmethod
     def _resolve_init_options(
@@ -486,15 +482,10 @@ class _SpannerConfigMixin[DriverT: (SpannerSyncDriver, SpannerAsyncDriver)](_Ada
             else features_conn_instance
         )
 
-        config_broker = getattr(config, "broker", None) if isinstance(config, SpannerConfig) else None
-        resolved_broker = (
-            broker
-            if broker is not None
-            else config_broker
-            if config_broker is not None
-            else DatabaseRegistry.default_broker()
-            if resolved_share_pool
-            else None
+        resolved_broker = cls._resolve_adapter_broker(
+            config if isinstance(config, SpannerConfig) else None,
+            broker=broker,
+            share_pool=resolved_share_pool,
         )
         return raw_conn, merged_features, resolved_instance, resolved_broker, resolved_share_pool, user_hook
 
@@ -540,25 +531,16 @@ class _SpannerConfigMixin[DriverT: (SpannerSyncDriver, SpannerAsyncDriver)](_Ada
     def _normalize_spanner_conn_dict(raw_conn: Mapping[str, Any]) -> dict[str, Any]:
         """Map Spanner connection aliases onto `SpannerConfig` struct field names."""
         normalized = dict(raw_conn)
-        if "project" in normalized and "project_id" not in normalized:
-            normalized["project_id"] = normalized.pop("project")
-        else:
-            normalized.pop("project", None)
-        if "emulator_host" in normalized and "endpoint" not in normalized:
-            normalized["endpoint"] = normalized.pop("emulator_host")
-        else:
-            normalized.pop("emulator_host", None)
-        if "url" in normalized and "dsn" not in normalized:
-            normalized["dsn"] = normalized.pop("url")
-        else:
-            normalized.pop("url", None)
+        for alias, target in (("project", "project_id"), ("emulator_host", "endpoint"), ("url", "dsn")):
+            val = normalized.pop(alias, None)
+            if val is not None and target not in normalized:
+                normalized[target] = val
         max_sessions = normalized.pop("max_sessions", None)
         min_sessions = normalized.pop("min_sessions", None)
         if "pool_size" not in normalized:
-            if max_sessions is not None:
-                normalized["pool_size"] = max(1, int(max_sessions))
-            elif min_sessions is not None:
-                normalized["pool_size"] = max(1, int(min_sessions))
+            session_limit = max_sessions if max_sessions is not None else min_sessions
+            if session_limit is not None:
+                normalized["pool_size"] = max(1, int(session_limit))
         return normalized
 
     @staticmethod

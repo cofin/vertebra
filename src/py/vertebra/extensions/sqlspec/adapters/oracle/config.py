@@ -19,7 +19,6 @@ from vertebra.db.adapters.oracle.config import (
     OracleDriverFeatures as NativeOracleDriverFeatures,
 )
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
-from vertebra.db.registry import DatabaseRegistry
 from vertebra.extensions.sqlspec.adapters.oracle._typing import (
     OracleAsyncConnectionContext,
     OracleAsyncSessionContext,
@@ -46,6 +45,7 @@ from vertebra.extensions.sqlspec.driver import (
     SyncAdapterConfig,
     _AdapterLifecycleMixin,
 )
+from vertebra.extensions.sqlspec.driver._helpers import extract_url_alias
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
@@ -145,6 +145,7 @@ class _OracleConfigMixin(_AdapterLifecycleMixin):
         self._user_connection_hook = user_hook
         if user_hook is not None:
             self.driver_features["on_connection_create"] = user_hook
+            self._init_cached_feature_flags()
 
     def build_connection_config(
         self,
@@ -158,12 +159,9 @@ class _OracleConfigMixin(_AdapterLifecycleMixin):
     @classmethod
     def _extract_url(cls, connection_config: Mapping[str, Any], kwargs: Mapping[str, Any]) -> str | None:
         """Resolve Oracle URL/DSN aliases cleanly from `connection_config` or kwargs."""
-        for source in (kwargs, connection_config):
-            for key in cls._ORACLE_URL_ALIAS_KEYS:
-                val = source.get(key)
-                if isinstance(val, str) and val.strip():
-                    return val
-        return None
+        return extract_url_alias(kwargs, cls._ORACLE_URL_ALIAS_KEYS) or extract_url_alias(
+            connection_config, cls._ORACLE_URL_ALIAS_KEYS
+        )
 
     @classmethod
     def _validate_and_strip_checkout_params(cls, merged: dict[str, Any]) -> None:
@@ -193,48 +191,22 @@ class _OracleConfigMixin(_AdapterLifecycleMixin):
     @staticmethod
     def _apply_param_aliases(merged: dict[str, Any]) -> None:
         """Map Oracle pool, wallet, auth, and callback aliases onto canonical `OracleConfig` fields."""
-        if "min_size" in merged and "pool_min_size" not in merged:
-            merged["pool_min_size"] = int(merged.pop("min_size"))
-        elif "min" in merged and "pool_min_size" not in merged:
-            merged["pool_min_size"] = int(merged.pop("min"))
-        else:
-            merged.pop("min_size", None)
-            merged.pop("min", None)
+        for aliases, target, as_int in (
+            (("min_size", "min"), "pool_min_size", True),
+            (("max_size", "max"), "pool_max_size", True),
+            (("stmtcachesize",), "statement_cache_size", True),
+            (("wallet_location",), "wallet_path", False),
+            (("config_dir",), "tns_admin", False),
+            (("on_connect_callback",), "session_callback", False),
+        ):
+            for alias in aliases:
+                val = merged.pop(alias, None)
+                if val is not None and target not in merged:
+                    merged[target] = int(val) if as_int else val
 
-        if "max_size" in merged and "pool_max_size" not in merged:
-            merged["pool_max_size"] = int(merged.pop("max_size"))
-        elif "max" in merged and "pool_max_size" not in merged:
-            merged["pool_max_size"] = int(merged.pop("max"))
-        else:
-            merged.pop("max_size", None)
-            merged.pop("max", None)
-
-        if "stmtcachesize" in merged and "statement_cache_size" not in merged:
-            merged["statement_cache_size"] = int(merged.pop("stmtcachesize"))
-        else:
-            merged.pop("stmtcachesize", None)
-
-        if "wallet_location" in merged and "wallet_path" not in merged:
-            merged["wallet_path"] = merged.pop("wallet_location")
-        else:
-            merged.pop("wallet_location", None)
-
-        if "config_dir" in merged and "tns_admin" not in merged:
-            merged["tns_admin"] = merged.pop("config_dir")
-        else:
-            merged.pop("config_dir", None)
-
-        if "extra_auth_params" in merged and "token_auth_options" not in merged:
-            extra_auth = merged.pop("extra_auth_params")
-            if isinstance(extra_auth, Mapping):
-                merged["token_auth_options"] = {str(k): str(v) for k, v in extra_auth.items()}
-        else:
-            merged.pop("extra_auth_params", None)
-
-        if "on_connect_callback" in merged and "session_callback" not in merged:
-            merged["session_callback"] = merged.pop("on_connect_callback")
-        else:
-            merged.pop("on_connect_callback", None)
+        extra_auth = merged.pop("extra_auth_params", None)
+        if "token_auth_options" not in merged and isinstance(extra_auth, Mapping):
+            merged["token_auth_options"] = {str(k): str(v) for k, v in extra_auth.items()}
 
     @classmethod
     def _normalize_params(
@@ -367,12 +339,7 @@ class _OracleConfigMixin(_AdapterLifecycleMixin):
             resolved_cfg = cls._build_connection_config(config, None, override_params) if override_params else config
             return resolved_cfg, merged_conn, pool_cfg, features_dict
 
-        if broker is not None:
-            resolved_broker = broker
-        elif share_pool:
-            resolved_broker = DatabaseRegistry.default_broker()
-        else:
-            resolved_broker = None
+        resolved_broker = cls._resolve_adapter_broker(None, broker=broker, share_pool=share_pool)
 
         build_kwargs = dict(merged_conn)
         if resolved_broker is not None and "broker" not in build_kwargs:

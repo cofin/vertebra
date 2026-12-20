@@ -69,12 +69,25 @@ class BigQueryMetadataScope(_UpstreamBigQueryMetadataScope):
         return cleaned
 
 
-class BigQuerySyncDataDictionary(_UpstreamBigQuerySyncDataDictionary):
-    """BigQuery synchronous SQLSpec data dictionary backed by SQLSpec's shared dialect base."""
+class _BigQueryDataDictionaryMixin:
+    """Shared BigQuery dialect identity and partition query preparation."""
 
     __slots__ = ()
 
     dialect: ClassVar[str] = "bigquery"
+
+    def _prepare_partitions_query(self, driver: Any, schema: str | None) -> tuple[str, str | None]:
+        scope = BigQueryMetadataScope.from_schema(_resolve_effective_schema(driver, schema))
+        query_text = cast("Any", self).get_query_text("tables", "partitions_by_dataset").format(
+            partitions_table=scope.dataset_information_schema_table("PARTITIONS")
+        )
+        return query_text, scope.schema_name
+
+
+class BigQuerySyncDataDictionary(_BigQueryDataDictionaryMixin, _UpstreamBigQuerySyncDataDictionary):
+    """BigQuery synchronous SQLSpec data dictionary backed by SQLSpec's shared dialect base."""
+
+    __slots__ = ()
 
     def get_tables(self, driver: "SyncDriverAdapterBase", schema: str | None = None) -> list[TableMetadata]:
         """List base tables sorted topologically by FK dependency depth."""
@@ -102,12 +115,8 @@ class BigQuerySyncDataDictionary(_UpstreamBigQuerySyncDataDictionary):
         self, driver: "SyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> list[PartitionMetadata]:
         """Retrieve BigQuery table partition storage statistics."""
-        scope = BigQueryMetadataScope.from_schema(_resolve_effective_schema(driver, schema))
-        query_text = self.get_query_text("tables", "partitions_by_dataset").format(
-            partitions_table=scope.dataset_information_schema_table("PARTITIONS")
-        )
-        rows = driver.select(query_text, schema_name=scope.schema_name, table_name=table)
-        return cast("list[PartitionMetadata]", rows)
+        query_text, schema_name = self._prepare_partitions_query(driver, schema)
+        return cast("list[PartitionMetadata]", driver.select(query_text, schema_name=schema_name, table_name=table))
 
     def _get_native_object_ddl(
         self,
@@ -144,12 +153,10 @@ class BigQuerySyncDataDictionary(_UpstreamBigQuerySyncDataDictionary):
         )
 
 
-class BigQueryAsyncDataDictionary(_UpstreamBigQueryAsyncDataDictionary):
+class BigQueryAsyncDataDictionary(_BigQueryDataDictionaryMixin, _UpstreamBigQueryAsyncDataDictionary):
     """BigQuery asynchronous SQLSpec data dictionary backed by SQLSpec's shared dialect base."""
 
     __slots__ = ()
-
-    dialect: ClassVar[str] = "bigquery"
 
     async def get_tables(self, driver: "AsyncDriverAdapterBase", schema: str | None = None) -> list[TableMetadata]:
         """List base tables sorted topologically by FK dependency depth."""
@@ -177,11 +184,8 @@ class BigQueryAsyncDataDictionary(_UpstreamBigQueryAsyncDataDictionary):
         self, driver: "AsyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> list[PartitionMetadata]:
         """Retrieve BigQuery table partition storage statistics."""
-        scope = BigQueryMetadataScope.from_schema(_resolve_effective_schema(driver, schema))
-        query_text = self.get_query_text("tables", "partitions_by_dataset").format(
-            partitions_table=scope.dataset_information_schema_table("PARTITIONS")
-        )
-        rows = await driver.select(query_text, schema_name=scope.schema_name, table_name=table)
+        query_text, schema_name = self._prepare_partitions_query(driver, schema)
+        rows = await driver.select(query_text, schema_name=schema_name, table_name=table)
         return cast("list[PartitionMetadata]", rows)
 
     async def _get_native_object_ddl(

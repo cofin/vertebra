@@ -10,15 +10,10 @@ from typing import Any, Final, Literal, Self
 import msgspec
 from sqlspec.core import SQL, ParameterStyle, StatementConfig, TypedParameter
 from sqlspec.exceptions import (
-    CheckViolationError,
-    ConnectionTimeoutError,
     DatabaseConnectionError,
     DataError,
-    DeadlockError,
     DialectNotSupportedError,
-    ForeignKeyViolationError,
     IntegrityError,
-    NotNullViolationError,
     OperationalError,
     OperationCancelledError,
     PermissionDeniedError,
@@ -29,25 +24,7 @@ from sqlspec.exceptions import (
     UniqueViolationError,
 )
 
-from vertebra._vertebra import (
-    ConnectionFailure,
-    DatabaseError,
-    GoogleCloudAuthError,
-    GoogleCloudError,
-    InterfaceError,
-    InternalError,
-    NotSupportedError,
-    PoolExhaustedError,
-    ProgrammingError,
-    QueryCancelledError,
-    SerializationFailure,
-    SpannerAbortedError,
-    SpannerError,
-)
-from vertebra._vertebra import DataError as NativeDataError
-from vertebra._vertebra import IntegrityError as NativeIntegrityError
-from vertebra._vertebra import NotFoundError as NativeNotFoundError
-from vertebra._vertebra import OperationalError as NativeOperationalError
+from vertebra._vertebra import SpannerAbortedError, SpannerError
 from vertebra.db.adapters.spanner import (
     Mutation,
     SpannerConfig,
@@ -57,6 +34,15 @@ from vertebra.db.adapters.spanner import (
 )
 from vertebra.db.adapters.spanner.core import SpannerCore
 from vertebra.db.adapters.spanner.farmhash import farm_fingerprint64 as farmhash_fingerprint64
+from vertebra.extensions.sqlspec.driver._helpers import (
+    map_native_database_exception,
+)
+from vertebra.extensions.sqlspec.driver._helpers import (
+    parse_utc_timestamp as _parse_utc_timestamp,
+)
+from vertebra.extensions.sqlspec.driver._helpers import (
+    positive_int_or_none as _positive_int_or_none,
+)
 from vertebra.extensions.sqlspec.statement import native_statement_config
 from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
 from vertebra.typing import ImproperConfigurationError
@@ -223,95 +209,6 @@ def compile_spanner_statement(statement: SQL, *, dialect: str) -> tuple[str, str
     return sql, SpannerCore.encode_parameters_json(encoded, dialect=norm_dialect)
 
 
-def map_native_database_exception(exc: BaseException) -> Exception | None:
-    """Map Vertebra native ``DatabaseError`` / ``GoogleCloudError`` hierarchy exceptions to ``sqlspec.exceptions.*``."""
-    if isinstance(exc, SQLSpecError):
-        return None
-    if not isinstance(exc, (DatabaseError, GoogleCloudError, SpannerError)) and not _is_google_api_exception(exc):
-        return None
-
-    message = str(exc)
-    lower = message.lower()
-    sqlstate = str(getattr(exc, "sqlstate", "") or "").upper()
-    code_attr = getattr(exc, "code", None)
-    code_str = str(code_attr if code_attr is not None else "").upper()
-
-    if (
-        isinstance(exc, GoogleCloudAuthError)
-        or sqlstate in {"42501", "28000", "28P01"}
-        or any(token in lower for token in ("permission denied", "unauthenticated", "forbidden", "access denied"))
-    ):
-        return PermissionDeniedError(message)
-
-    if isinstance(exc, QueryCancelledError) or any(
-        token in lower for token in ("cancelled", "canceled", "query was interrupted", "57014")
-    ):
-        return OperationCancelledError(message)
-
-    if (
-        isinstance(exc, (SpannerAbortedError, SerializationFailure))
-        or sqlstate in {"40001", "40P01"}
-        or any(token in lower for token in ("deadlock", "serialization", "aborted"))
-    ):
-        if "deadlock" in lower or sqlstate == "40P01":
-            return DeadlockError(message)
-        return SerializationConflictError(message)
-
-    if isinstance(exc, NativeIntegrityError) or sqlstate.startswith("23"):
-        if "unique" in lower or "duplicate" in lower or sqlstate == "23505":
-            return UniqueViolationError(message)
-        if "foreign key" in lower or sqlstate == "23503":
-            return ForeignKeyViolationError(message)
-        if "check constraint" in lower or sqlstate == "23514":
-            return CheckViolationError(message)
-        if "not null" in lower or "not-null" in lower or sqlstate == "23502":
-            return NotNullViolationError(message)
-        return IntegrityError(message)
-
-    if isinstance(exc, (ConnectionFailure, PoolExhaustedError)) or sqlstate.startswith("08"):
-        if "timeout" in lower or "timed out" in lower:
-            return ConnectionTimeoutError(message)
-        return DatabaseConnectionError(message)
-
-    if isinstance(exc, (NativeDataError, NativeNotFoundError)) or sqlstate.startswith("22"):
-        return DataError(message)
-
-    if isinstance(exc, NotSupportedError):
-        return DialectNotSupportedError(message)
-
-    if isinstance(exc, NativeOperationalError) or "timeout" in lower or "deadline" in lower:
-        if any(token in lower for token in ("timeout", "timed out", "deadline", "57014")):
-            return QueryTimeoutError(message)
-        if "deadlock" in lower:
-            return DeadlockError(message)
-        if any(token in lower for token in ("connection", "refused", "unreachable", "reset by peer")):
-            return DatabaseConnectionError(message)
-        return OperationalError(message)
-
-    if isinstance(exc, ProgrammingError) or any(
-        token in lower for token in ("syntax", "parse error", "no such table", "does not exist", "undefined")
-    ):
-        return SQLParsingError(message)
-
-    if isinstance(exc, (SpannerError, GoogleCloudError)) or _is_google_api_exception(exc):
-        if "ALREADY_EXISTS" in code_str or "already exists" in lower:
-            return UniqueViolationError(message)
-        if "DEADLINE_EXCEEDED" in code_str or "timeout" in lower:
-            return QueryTimeoutError(message)
-        if "PERMISSION_DENIED" in code_str or "UNAUTHENTICATED" in code_str:
-            return PermissionDeniedError(message)
-        if "ABORTED" in code_str:
-            return SerializationConflictError(message)
-        if "CANCELLED" in code_str:
-            return OperationCancelledError(message)
-        return OperationalError(message)
-
-    if isinstance(exc, (InterfaceError, InternalError, DatabaseError)):
-        return OperationalError(message)
-
-    return OperationalError(message)
-
-
 def map_spanner_exception(exc: BaseException) -> Exception | None:
     """Translate Vertebra ``SpannerError`` and gRPC status codes into SQLSpec exceptions."""
     if isinstance(exc, SQLSpecError):
@@ -353,25 +250,16 @@ def farm_fingerprint_shard(value: str, shard_count: int = 16) -> int:
 
 def parse_utc_timestamp(value: Any) -> datetime:
     """Normalize a timestamp string or ``datetime`` instance into a timezone-aware UTC ``datetime``."""
-    if isinstance(value, datetime):
-        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-    if isinstance(value, (int, float)):
-        return datetime.fromtimestamp(float(value), tz=UTC)
-    text = str(value).strip()
-    if text.endswith("Z"):
-        text = f"{text[:-1]}+00:00"
-    parsed = datetime.fromisoformat(text)
-    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+    return _parse_utc_timestamp(value if isinstance(value, (datetime, int, float, str)) else str(value))
 
 
 def positive_int_or_none(value: Any, name: str) -> int | None:
     """Validate optional positive integer settings without silently converting booleans."""
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+    try:
+        return _positive_int_or_none(value, name)
+    except ValueError as exc:
         msg = f"{name} must be a positive integer when provided"
-        raise ImproperConfigurationError(msg)
-    return int(value)
+        raise ImproperConfigurationError(msg) from exc
 
 
 def validate_spanner_identifier(identifier: str, label: str = "table") -> str:
@@ -638,11 +526,6 @@ def _normalize_spangres_key(key: Any) -> str:
     if text.isdigit():
         return f"p{text}"
     return text
-
-
-def _is_google_api_exception(exc: BaseException) -> bool:
-    """Check whether ``exc`` originates from ``google.api_core`` or ``google.cloud`` without importing them."""
-    return any(cls.__module__.startswith(("google.api_core", "google.cloud")) for cls in type(exc).__mro__)
 
 
 def _validate_dsn_scheme(dsn: str) -> None:

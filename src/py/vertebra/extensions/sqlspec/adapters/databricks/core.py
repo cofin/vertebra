@@ -1,7 +1,6 @@
 """Databricks SQL SQLSpec core statement compilation, identifier, and error helpers."""
 
 from collections.abc import Callable, Mapping
-from datetime import UTC, datetime
 from typing import Any, Final
 
 from sqlspec.core import (
@@ -36,7 +35,10 @@ from vertebra.db.driver import (
     QueryCancelledError,
     SerializationFailure,
 )
-from vertebra.extensions.sqlspec.statement import build_cached_statement_config
+from vertebra.extensions.sqlspec.driver._helpers import (
+    build_adapter_statement_config,
+    ensure_utc,
+)
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -106,7 +108,7 @@ def build_statement_config(
     json_deserializer: Callable[[str], Any] | None = None,
 ) -> StatementConfig:
     """Build a ``databricks`` statement configuration with optional JSON codecs."""
-    return build_cached_statement_config(
+    return build_adapter_statement_config(
         "databricks",
         driver_profile,
         json_serializer=json_serializer,
@@ -263,15 +265,7 @@ def qualify_databricks_table(config: Any, table_name: str) -> str:
     return ".".join(f"`{segment.replace('`', '``')}`" for segment in segments)
 
 
-def databricks_ensure_utc(value: datetime | str) -> datetime:
-    """Normalize a Databricks datetime or ISO-8601 string into a UTC-aware `datetime`."""
-    if isinstance(value, datetime):
-        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-    cleaned = value.strip()
-    if cleaned.endswith(("Z", "z")):
-        cleaned = f"{cleaned[:-1]}+00:00"
-    parsed = datetime.fromisoformat(cleaned)
-    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+databricks_ensure_utc = ensure_utc
 
 
 def databricks_row_value(row: Any, column: str, index: int = 0) -> Any:

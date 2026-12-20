@@ -117,6 +117,7 @@ class _SQLiteConfigMixin(_AdapterLifecycleMixin):
         )
         if self._user_connection_hook is not None:
             self.driver_features["on_connection_create"] = self._user_connection_hook
+            self._init_cached_feature_flags()
 
     def derive_pool(self, **overrides: Any) -> Self:
         """Clone this SQLite configuration with non-mutating connection or feature overrides."""
@@ -137,30 +138,23 @@ class _SQLiteConfigMixin(_AdapterLifecycleMixin):
             merged_conn.update(override_conn)
 
         conn_overrides = overrides.get("connection_config_overrides")
-        if isinstance(conn_overrides, Mapping):
-            if any(alias in conn_overrides for alias in self._URL_ALIAS_KEYS):
-                for alias in (*self._URL_ALIAS_KEYS, "database", "path"):
-                    merged_conn.pop(alias, None)
-            if "database" in conn_overrides and "path" not in conn_overrides:
-                merged_conn["path"] = str(conn_overrides["database"])
-            elif "path" in conn_overrides and "database" not in conn_overrides:
-                merged_conn["database"] = conn_overrides["path"]
-            merged_conn.update(conn_overrides)
-
+        extra_conn: dict[str, Any] = dict(conn_overrides) if isinstance(conn_overrides, Mapping) else {}
         for key, value in overrides.items():
             if key in self._DERIVE_META_KEYS:
                 continue
             if key in self.driver_features or key == "default_transaction_mode":
                 merged_features[key] = value
             else:
-                if key in self._URL_ALIAS_KEYS:
-                    for alias in (*self._URL_ALIAS_KEYS, "database", "path"):
-                        merged_conn.pop(alias, None)
-                elif key == "database" and "path" not in overrides:
-                    merged_conn["path"] = str(value)
-                elif key == "path" and "database" not in overrides:
-                    merged_conn["database"] = value
-                merged_conn[key] = value
+                extra_conn[key] = value
+
+        if any(alias in extra_conn for alias in self._URL_ALIAS_KEYS):
+            for alias in (*self._URL_ALIAS_KEYS, "database", "path"):
+                merged_conn.pop(alias, None)
+        if "database" in extra_conn and "path" not in extra_conn:
+            merged_conn["path"] = str(extra_conn["database"])
+        elif "path" in extra_conn and "database" not in extra_conn:
+            merged_conn["database"] = extra_conn["path"]
+        merged_conn.update(extra_conn)
 
         if self._is_read_only_sqlite(None, merged_conn) and "default_transaction_mode" not in merged_features:
             merged_features["default_transaction_mode"] = "DEFERRED"

@@ -119,6 +119,7 @@ class _DuckDBConfigMixin(_AdapterLifecycleMixin):
         )
         if self._user_connection_hook is not None:
             self.driver_features["on_connection_create"] = self._user_connection_hook
+            self._init_cached_feature_flags()
 
     def derive_pool(self, **overrides: Any) -> Self:
         """Clone this DuckDB configuration with non-mutating connection or feature overrides."""
@@ -235,22 +236,17 @@ class _DuckDBConfigMixin(_AdapterLifecycleMixin):
             self._validate_replica_config(self.connection_config, merged_check, primary_driver_cfg=primary_cfg)
             return raw
 
-        meta: dict[str, Any] = {}
-        conn_updates: dict[str, Any] = {}
-        for key, value in raw.items():
-            if key in self._DERIVE_META_KEYS:
-                meta[key] = value
-            else:
-                conn_updates[key] = value
-        if "read_only" not in conn_updates:
-            conn_updates["read_only"] = True
+        meta = self._build_mapping_replica_overrides(raw)
+        conn_updates = dict(meta.get("connection_config_overrides", {}))
+        conn_updates.setdefault("read_only", True)
         if "database" in conn_updates and "path" not in conn_updates:
             conn_updates["path"] = str(conn_updates["database"])
         elif "path" in conn_updates and "database" not in conn_updates:
             conn_updates["database"] = str(conn_updates["path"])
 
-        merged_check = {**self.connection_config, **conn_updates}
-        self._validate_replica_config(self.connection_config, merged_check, primary_driver_cfg=primary_cfg)
+        self._validate_replica_config(
+            self.connection_config, {**self.connection_config, **conn_updates}, primary_driver_cfg=primary_cfg
+        )
         meta["connection_config_overrides"] = conn_updates
         return meta
 

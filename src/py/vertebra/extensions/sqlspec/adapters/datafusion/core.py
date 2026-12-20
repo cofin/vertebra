@@ -1,7 +1,7 @@
 """Apache DataFusion SQLSpec core statement configuration, config normalization, and error helpers."""
 
 from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, date, datetime
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
@@ -24,7 +24,11 @@ from sqlspec.utils.type_converters import build_decimal_converter, build_uuid_co
 from vertebra.db.adapters.datafusion.config import DataFusionConfig, TableRegistration
 from vertebra.db.adapters.datafusion.core import DataFusionCore
 from vertebra.db.driver import ConnectionFailure, NotSupportedError, QueryCancelledError, SerializationFailure
-from vertebra.extensions.sqlspec.statement import build_cached_statement_config
+from vertebra.extensions.sqlspec.driver._helpers import (
+    build_adapter_statement_config,
+    ensure_utc,
+    escape_sql_literal,
+)
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -105,7 +109,7 @@ def build_statement_config(
     json_deserializer: Callable[[str], Any] | None = None,
 ) -> StatementConfig:
     """Construct an isolated DataFusion `StatementConfig` targeting SQLGlot dialect `'postgres'`."""
-    return build_cached_statement_config(
+    return build_adapter_statement_config(
         "postgres",
         driver_profile,
         json_serializer=json_serializer,
@@ -212,17 +216,7 @@ def split_schema_and_table(identifier: str, *, default_schema: str = "public") -
     raise ImproperConfigurationError(msg)
 
 
-def escape_sql_literal(value: str) -> str:
-    """Escape single quotes inside a DataFusion SQL string literal."""
-    return value.replace("'", "''")
-
-
-def datafusion_ensure_utc(value: datetime | str) -> datetime:
-    """Coerce a naive/aware datetime or ISO-8601 string to a UTC-aware `datetime`."""
-    parsed = datetime.fromisoformat(value) if isinstance(value, str) else value
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
+datafusion_ensure_utc = ensure_utc
 
 
 def datafusion_row_value(row: Any, column: str, index: int = 0) -> Any:

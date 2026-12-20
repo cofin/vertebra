@@ -32,7 +32,11 @@ from sqlspec.exceptions import (
 from sqlspec.utils.type_converters import build_decimal_converter
 
 from vertebra.db.adapters.mysql.config import MySQLConfig
-from vertebra.extensions.sqlspec.statement import build_cached_statement_config
+from vertebra.extensions.sqlspec.driver._helpers import (
+    URL_ALIAS_KEYS,
+    build_adapter_statement_config,
+    extract_url_alias,
+)
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -93,7 +97,7 @@ def build_statement_config(
     json_deserializer: Callable[[str], Any] | None = None,
 ) -> StatementConfig:
     """Build a ``mysql`` statement configuration with optional JSON codecs."""
-    return build_cached_statement_config(
+    return build_adapter_statement_config(
         "mysql",
         driver_profile,
         json_serializer=json_serializer,
@@ -190,14 +194,7 @@ def mysql_table_options(config_section: Mapping[str, Any], key: str = "table_opt
 
 def mysql_index_options(config_section: Mapping[str, Any], key: str = "index_options") -> str:
     """Extract and validate raw MySQL inline index options from extension configuration."""
-    value = config_section.get(key)
-    if value is None:
-        return ""
-    if not isinstance(value, str):
-        msg = f"MySQL extension config '{key}' must be a string"
-        raise ImproperConfigurationError(msg)
-    cleaned = value.strip()
-    return f" {cleaned}" if cleaned else ""
+    return mysql_table_options(config_section, key=key)
 
 
 def build_connection_config(
@@ -213,8 +210,8 @@ def build_connection_config(
     if isinstance(overrides, Mapping):
         merged.update(overrides)
 
-    url = _extract_url_alias(overrides) or _extract_url_alias(connection_config)
-    for alias in ("url", "dsn", "connection_string", "conninfo"):
+    url = extract_url_alias(overrides) or extract_url_alias(connection_config)
+    for alias in URL_ALIAS_KEYS:
         merged.pop(alias, None)
 
     if isinstance(driver_features, Mapping):
@@ -250,70 +247,29 @@ def build_connection_config(
 
 
 _SERVER_ERR_RE = re.compile(r"ERROR\s+(\d+)\s+\(([0-9A-Z]{5})\):")
+_ERRNO_GROUPS: tuple[tuple[type[SQLSpecError], tuple[int, ...]], ...] = (
+    (UniqueViolationError, (1062, 1169, 1586)),
+    (ForeignKeyViolationError, (1216, 1217, 1451, 1452)),
+    (NotNullViolationError, (1048, 1364)),
+    (CheckViolationError, (3819, 4025)),
+    (PermissionDeniedError, (1044, 1045, 1142)),
+    (DeadlockError, (1213,)),
+    (QueryTimeoutError, (1205, 1969, 3024)),
+    (OperationCancelledError, (1317,)),
+    (ConnectionTimeoutError, (2013,)),
+    (
+        DatabaseConnectionError,
+        (
+            1040, 1042, 1043, 1047, 1053, 1152, 1153, 1154, 1155, 1156,
+            1157, 1158, 1159, 1160, 1161, 2002, 2003, 2004, 2005, 2006, 2026, 2055, 4031,
+        ),
+    ),
+    (DataError, (1264, 1265, 1292, 1366, 1406, 1411, 1690, 3140, 3141, 3142, 3143)),
+    (SQLParsingError, (1049, 1050, 1051, 1054, 1064, 1146, 1305)),
+    (OperationalError, (1061, 1091)),
+)
 _ERRNO_MAP: dict[int, type[SQLSpecError]] = {
-    1062: UniqueViolationError,
-    1169: UniqueViolationError,
-    1586: UniqueViolationError,
-    1216: ForeignKeyViolationError,
-    1217: ForeignKeyViolationError,
-    1451: ForeignKeyViolationError,
-    1452: ForeignKeyViolationError,
-    1048: NotNullViolationError,
-    1364: NotNullViolationError,
-    3819: CheckViolationError,
-    4025: CheckViolationError,
-    1044: PermissionDeniedError,
-    1045: PermissionDeniedError,
-    1142: PermissionDeniedError,
-    1213: DeadlockError,
-    1205: QueryTimeoutError,
-    1969: QueryTimeoutError,
-    3024: QueryTimeoutError,
-    1317: OperationCancelledError,
-    2013: ConnectionTimeoutError,
-    1040: DatabaseConnectionError,
-    1042: DatabaseConnectionError,
-    1043: DatabaseConnectionError,
-    1047: DatabaseConnectionError,
-    1053: DatabaseConnectionError,
-    1152: DatabaseConnectionError,
-    1153: DatabaseConnectionError,
-    1154: DatabaseConnectionError,
-    1155: DatabaseConnectionError,
-    1156: DatabaseConnectionError,
-    1157: DatabaseConnectionError,
-    1158: DatabaseConnectionError,
-    1159: DatabaseConnectionError,
-    1160: DatabaseConnectionError,
-    1161: DatabaseConnectionError,
-    2002: DatabaseConnectionError,
-    2003: DatabaseConnectionError,
-    2004: DatabaseConnectionError,
-    2005: DatabaseConnectionError,
-    2006: DatabaseConnectionError,
-    2026: DatabaseConnectionError,
-    2055: DatabaseConnectionError,
-    4031: DatabaseConnectionError,
-    1264: DataError,
-    1265: DataError,
-    1292: DataError,
-    1366: DataError,
-    1406: DataError,
-    1411: DataError,
-    1690: DataError,
-    3140: DataError,
-    3141: DataError,
-    3142: DataError,
-    3143: DataError,
-    1049: SQLParsingError,
-    1050: SQLParsingError,
-    1051: SQLParsingError,
-    1054: SQLParsingError,
-    1064: SQLParsingError,
-    1146: SQLParsingError,
-    1305: SQLParsingError,
-    1061: OperationalError,
-    1091: OperationalError,
+    code: err_cls for err_cls, codes in _ERRNO_GROUPS for code in codes
 }
 
 
@@ -362,14 +318,3 @@ def _extract_errno_and_sqlstate(exc: BaseException) -> tuple[int | None, str | N
             if sqlstate is None:
                 sqlstate = match.group(2)
     return errno, sqlstate
-
-
-def _extract_url_alias(mapping: Mapping[str, Any] | None) -> str | None:
-    """Return the first non-empty URL or DSN string alias from `mapping`, or `None`."""
-    if not isinstance(mapping, Mapping):
-        return None
-    for key in ("url", "dsn", "connection_string", "conninfo"):
-        val = mapping.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    return None

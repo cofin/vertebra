@@ -4,7 +4,6 @@ import re
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any, Final
-from urllib.parse import parse_qsl, urlparse
 
 from sqlspec.core import (
     DriverParameterProfile,
@@ -37,7 +36,12 @@ from vertebra.db.adapters.mssql.config import MSSQLConfig
 from vertebra.db.adapters.mssql.core import MSSQLCore
 from vertebra.db.cloud import AzureEntraTokenProvider
 from vertebra.db.rls import TenantPredicate, TenantScopeConfig
-from vertebra.extensions.sqlspec.statement import build_cached_statement_config
+from vertebra.extensions.sqlspec.driver._helpers import (
+    build_adapter_statement_config,
+    ensure_utc,
+    escape_sql_literal,
+    parse_url_query_params,
+)
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -93,7 +97,7 @@ def build_statement_config(
     json_deserializer: Callable[[str], Any] | None = None,
 ) -> StatementConfig:
     """Build a ``tsql`` statement configuration with optional JSON codecs."""
-    return build_cached_statement_config(
+    return build_adapter_statement_config(
         "tsql",
         driver_profile,
         json_serializer=json_serializer,
@@ -117,11 +121,6 @@ def quote_bracket_identifier(identifier: str) -> str:
     if (cleaned.startswith("[") and cleaned.endswith("]")) or (cleaned.startswith('"') and cleaned.endswith('"')):
         cleaned = cleaned[1:-1].replace("]]", "]").replace('""', '"')
     return f"[{cleaned.replace(']', ']]')}]"
-
-
-def escape_sql_literal(value: str) -> str:
-    """Escape single quotes inside a T-SQL string literal."""
-    return value.replace("'", "''")
 
 
 def split_schema_and_table(identifier: str, *, default_schema: str = "dbo") -> tuple[str, str]:
@@ -164,11 +163,8 @@ def mssql_row_value(row: Any, key: str, index: int = 0) -> Any:
 
 def mssql_ensure_utc(value: Any) -> datetime:
     """Normalize a datetime or ISO-8601 value from SQL Server into a UTC-aware `datetime`."""
-    if isinstance(value, datetime):
-        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-    if isinstance(value, str):
-        parsed = datetime.fromisoformat(value)
-        return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+    if isinstance(value, (datetime, str)):
+        return ensure_utc(value)
     return datetime.now(UTC)
 
 
@@ -317,7 +313,7 @@ def build_connection_config(
     raw_url = merged.pop("url", None)
     raw_dsn = merged.pop("dsn", None)
     url = raw_url or raw_dsn
-    url_query_params = _parse_url_query_params(url)
+    url_query_params = {k.strip().lower(): v for k, v in parse_url_query_params(url).items()}
 
     _extract_entra_auth_config(merged, odbc_parsed, url_query_params)
 
@@ -613,17 +609,26 @@ def _pop_case_insensitive(mapping: dict[str, Any], target_key: str) -> tuple[boo
     return found, value
 
 
-def _parse_url_query_params(url: Any) -> dict[str, str]:
-    """Extract lowercase-keyed query parameters from a URL or DSN string when present."""
-    if not isinstance(url, str):
-        return {}
-    cleaned = url.strip()
-    if not cleaned:
-        return {}
-    parsed = urlparse(cleaned)
-    if not parsed.query:
-        return {}
-    return {key.strip().lower(): value for key, value in parse_qsl(parsed.query, keep_blank_values=True)}
+def _collect_layered_options(
+    keys: tuple[str, ...],
+    merged: dict[str, Any],
+    odbc_map: Mapping[str, str],
+    url_map: Mapping[str, str],
+) -> dict[str, Any]:
+    """Merge options from ODBC, URL query, and explicit kwargs in precedence order."""
+    collected: dict[str, Any] = {}
+    for key in keys:
+        if key in odbc_map:
+            collected[key] = odbc_map[key]
+        if key in url_map:
+            collected[key] = url_map[key]
+        found, val = _pop_case_insensitive(merged, key)
+        if found:
+            if val is not None:
+                collected[key] = val
+            else:
+                collected.pop(key, None)
+    return collected
 
 
 def _extract_entra_auth_config(
@@ -635,31 +640,8 @@ def _extract_entra_auth_config(
     odbc_map = odbc_parsed or {}
     url_map = url_query_params or {}
 
-    provider_kwargs: dict[str, Any] = {}
-    for key in _ENTRA_PROVIDER_FIELD_KEYS:
-        if key in odbc_map:
-            provider_kwargs[key] = odbc_map[key]
-        if key in url_map:
-            provider_kwargs[key] = url_map[key]
-        found, val = _pop_case_insensitive(merged, key)
-        if found:
-            if val is not None:
-                provider_kwargs[key] = val
-            else:
-                provider_kwargs.pop(key, None)
-
-    auth_modes: dict[str, Any] = {}
-    for key in _ENTRA_AUTH_MODE_KEYS:
-        if key in odbc_map:
-            auth_modes[key] = odbc_map[key]
-        if key in url_map:
-            auth_modes[key] = url_map[key]
-        found, val = _pop_case_insensitive(merged, key)
-        if found:
-            if val is not None:
-                auth_modes[key] = val
-            else:
-                auth_modes.pop(key, None)
+    provider_kwargs = _collect_layered_options(_ENTRA_PROVIDER_FIELD_KEYS, merged, odbc_map, url_map)
+    auth_modes = _collect_layered_options(_ENTRA_AUTH_MODE_KEYS, merged, odbc_map, url_map)
 
     odbc_aad = odbc_map.get("aad_token")
     odbc_access = odbc_map.get("access_token")
