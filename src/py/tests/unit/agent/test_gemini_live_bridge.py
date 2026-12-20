@@ -1145,9 +1145,9 @@ async def test_live_session_resumption_update_and_go_away_graceful_close(
 def test_gemini_live_pcm_frames_bypass_json_decode(monkeypatch: pytest.MonkeyPatch) -> None:
     """Client and upstream PCM audio frames bypass decode_json while control frames still parse."""
     import vertebra.agent.live.gemini as gemini_mod
+    from vertebra.utils.serializers import decode_json as real_decode
 
     decode_calls = 0
-    real_decode = gemini_mod.decode_json
 
     def _spy_decode(data: Any) -> Any:
         nonlocal decode_calls

@@ -1082,7 +1082,7 @@ def test_local_resolve_avoids_realpath_and_rejects_symlinks_after_warm_ops(
     real_realpath = os.path.realpath
     realpath_calls: list[str] = []
 
-    def tracking_realpath(path: Any, *, strict: bool = False) -> str:
+    def tracking_realpath(path: str | os.PathLike[str], *, strict: bool = False) -> str:
         realpath_calls.append(os.fspath(path))
         return real_realpath(path, strict=strict)
 

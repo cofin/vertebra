@@ -1107,9 +1107,9 @@ async def test_hundred_node_dag_zero_frame_key_json_decodes(monkeypatch: pytest.
     from vertebra.agent.workflow import _runner, _topology, scheduler
     from vertebra.agent.workflow import engine as engine_mod
     from vertebra.agent.workflow import graph as graph_mod
+    from vertebra.utils.serializers import decode_json as real_decode
 
     decode_calls = 0
-    real_decode = _topology.decode_json
 
     def counting_decode(data: Any, *args: Any, **kwargs: Any) -> Any:
         nonlocal decode_calls
@@ -1240,10 +1240,10 @@ async def test_cancelled_run_cas_conflict_re_raises_cancelled_error() -> None:
             run_id: str,
             expected_revision: int | None,
             state: bytes,
-            outputs: Mapping[str, bytes] | None,
-            plan: bytes | None,
+            outputs: Mapping[str, bytes] | None = None,
+            plan: bytes | None = None,
             *,
-            ttl_seconds: int | None = None,
+            ttl_seconds: float | None = None,
         ) -> bool:
             if self.fail_cas:
                 return False

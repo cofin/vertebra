@@ -435,7 +435,6 @@ def test_mtls_and_iap_identity_sources_cache_networks_and_jwks(monkeypatch: pyte
     import jwt
     from cryptography.hazmat.primitives.asymmetric import ec
 
-    from vertebra.agent.core import identity as identity_mod
     from vertebra.agent.core.context import LoweredHeaders
 
     network_calls = 0
@@ -446,7 +445,7 @@ def test_mtls_and_iap_identity_sources_cache_networks_and_jwks(monkeypatch: pyte
         network_calls += 1
         return real_ip_network(address, strict=strict)
 
-    monkeypatch.setattr(identity_mod.ipaddress, "ip_network", counting_ip_network)
+    monkeypatch.setattr(ipaddress, "ip_network", counting_ip_network)
     mtls = MtlsIdentitySource(trusted_proxies=("10.20.0.0/16",))
     assert network_calls == 1
     req = IdentityRequest(

@@ -102,7 +102,7 @@ async def test_subscriptions_listen_honors_task_ids_and_resource_uris_filters() 
         assert task_payload["method"] == "notifications/tasks/status"
         assert task_payload["params"]["taskId"] == task_a.task_id
     finally:
-        await stream.aclose()
+        await cast("Any", stream).aclose()
         await core.aclose()
 
 

@@ -792,7 +792,16 @@ def test_mcp_auth_policy_and_token_provider_multithreaded_contention() -> None:
     seq_lock = threading.Lock()
 
     class _InProcessTokenClient:
-        async def request(self, _method: str, _url: str, **_kwargs: Any) -> Any:
+        async def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
+            body: Buffer | None = None,
+            timeout_s: float | None = None,
+        ) -> Any:
+            _ = (method, url, headers, body, timeout_s)
             nonlocal token_seq
             with seq_lock:
                 token_seq += 1
@@ -822,7 +831,7 @@ def test_mcp_auth_policy_and_token_provider_multithreaded_contention() -> None:
             acquired = 0
             for iteration in range(20):
                 tok = await provider()
-                assert isinstance(tok, str) and tok
+                assert tok
                 if (worker_id + iteration) % 9 == 0:
                     await provider.invalidate()
                 acquired += 1

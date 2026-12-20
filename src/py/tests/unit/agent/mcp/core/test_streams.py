@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -579,7 +579,7 @@ async def test_lazy_sse_enforces_stream_cap_cancels_on_caller_cancel_and_preserv
         assert capped_resp.stream is None
         assert decode_json(capped_resp.body)["error"]["code"] == SESSION_CAPACITY_EXHAUSTED
     finally:
-        await python_stream(held_stream).aclose()
+        await cast("Any", python_stream(held_stream)).aclose()
 
     hang_task = asyncio.create_task(
         core.handle(

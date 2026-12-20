@@ -13,7 +13,7 @@ import tomllib
 import types
 import uuid
 import weakref
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, cast
@@ -1301,11 +1301,14 @@ def test_cow_bounded_cache_concurrent_reads_and_writes() -> None:
     cache: CopyOnWriteBoundedCache[int, str] = CopyOnWriteBoundedCache(maxsize=64)
     barrier = threading.Barrier(4)
 
+    def _make_value(k: int) -> Callable[[], str]:
+        return lambda: f"v:{k}"
+
     def _worker(worker_id: int) -> None:
         barrier.wait(timeout=5.0)
         for idx in range(200):
             key = (worker_id * 31 + idx) % 96
-            value = cache.get_or_compute(key, lambda k=key: f"v:{k}")
+            value = cache.get_or_compute(key, _make_value(key))
             assert value == f"v:{key}"
             seen = cache.get(key)
             if seen is not None:

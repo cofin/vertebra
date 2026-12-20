@@ -1349,8 +1349,9 @@ async def test_multi_server_transport_paginates_with_cursor_and_fans_out_concurr
             return {}
 
         async def subscriptions_listen(self, *_args: Any, **_kwargs: Any) -> AsyncIterator[dict[str, Any]]:
-            if False:
-                yield {}
+            empty: tuple[dict[str, Any], ...] = ()
+            for item in empty:
+                yield item
 
         async def aclose(self) -> None:
             return None

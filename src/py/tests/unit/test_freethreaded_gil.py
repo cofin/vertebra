@@ -7,6 +7,7 @@ import sysconfig
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any, cast
 
 import pytest
 
@@ -450,9 +451,9 @@ def test_stable_hash64_bytearray_and_strided_memoryview_parity() -> None:
     strided = memoryview(b"a0b1c2d3")[::2]
 
     expected = stable_hash64(payload)
-    assert stable_hash64(ba) == expected
-    assert stable_hash64(mv) == expected
-    assert stable_hash64(strided) == stable_hash64(b"abcd")
+    assert stable_hash64(cast("Any", ba)) == expected
+    assert stable_hash64(cast("Any", mv)) == expected
+    assert stable_hash64(cast("Any", strided)) == stable_hash64(b"abcd")
 
 
 def test_frozen_vertebra_py_classes_concurrent_access() -> None:

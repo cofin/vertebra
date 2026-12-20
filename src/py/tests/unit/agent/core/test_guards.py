@@ -200,7 +200,7 @@ async def test_guard_chain_and_authorize_cache_signature_inspection(monkeypatch:
         sig_calls += 1
         return real_signature(obj, *args, **kwargs)
 
-    monkeypatch.setattr(guards_mod.inspect, "signature", counting_signature)
+    monkeypatch.setattr(inspect, "signature", counting_signature)
 
     async def allow_ctx(ctx: AgentContext) -> None:
         return None

@@ -921,7 +921,7 @@ async def test_mcp_http_handler_decodes_post_body_at_most_once(
     handler = MCPHttpHandler(core, bindings=bindings)
 
     decode_calls = 0
-    original_decode = routes_mod.decode_json
+    original_decode = decode_json
 
     def _counting_decode(data: bytes) -> Any:
         nonlocal decode_calls
@@ -931,7 +931,7 @@ async def test_mcp_http_handler_decodes_post_body_at_most_once(
     monkeypatch.setattr(routes_mod, "decode_json", _counting_decode)
     monkeypatch.setattr(http_mod, "decode_json", _counting_decode)
 
-    ctx = AgentContext(identity=CallerIdentity(user_id="alice", scopes=frozenset({"tools:echo"})))
+    ctx = AgentContext(identity=CallerIdentity(user_id="alice", scopes=("tools:echo",)))
     headers, body = stateless_mcp_request(
         "tools/call", params={"name": "echo", "arguments": {"msg": "hi"}}, request_id=1
     )

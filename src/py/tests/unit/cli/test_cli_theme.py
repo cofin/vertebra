@@ -312,10 +312,13 @@ def test_theme_blocks_and_console_writes_are_thread_safe() -> None:
     vc = Console(file=buf, force_terminal=False)
     barrier = threading.Barrier(8)
 
+    def _make_block(wid: int, i: int) -> Callable[[], str]:
+        return lambda: f"v-{wid}-{i}"
+
     def _worker(worker_id: int) -> None:
         barrier.wait()
         for idx in range(25):
-            register_startup_block(f"w{worker_id}-{idx}", lambda wid=worker_id, i=idx: f"v-{wid}-{i}")
+            register_startup_block(f"w{worker_id}-{idx}", _make_block(worker_id, idx))
             vc.info(f"msg-{worker_id}-{idx}")
         render_startup_blocks(vc)
 

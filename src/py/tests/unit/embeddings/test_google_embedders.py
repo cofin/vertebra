@@ -1450,17 +1450,20 @@ async def test_remote_embedder_reuses_pooled_async_http_client_and_closes() -> N
     thread.start()
     remote = RemoteEmbedder(endpoint=f"http://127.0.0.1:{server.server_port}", dimensions=4)
     try:
-        assert remote._http_client is None
+        initial_client = remote._http_client
+        assert initial_client is None
         out1 = await remote.embed_many(["first"])
         client1 = remote._http_client
         assert client1 is not None
         assert not client1.closed
         out2 = await remote.embed_many(["second"])
-        assert remote._http_client is client1
+        reused_client = remote._http_client
+        assert reused_client is client1
         assert out1.count == 1
         assert out2.count == 1
         await remote.aclose()
-        assert remote._http_client is None
+        closed_client = remote._http_client
+        assert closed_client is None
         assert client1.closed
     finally:
         await remote.aclose()

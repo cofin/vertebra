@@ -441,7 +441,9 @@ def test_websocket_router_and_mount_routers_cached_across_handshakes(monkeypatch
     import vertebra.testing._common as common_mod
     import vertebra.testing._mounts as mounts_mod
     import vertebra.testing._websocket as ws_mod
-    from vertebra.framework.middleware.builtin import ProxyHeadersConfig, ProxyHeadersMiddleware
+    from vertebra._vertebra import Router
+    from vertebra.framework.middleware.builtin import ProxyHeadersMiddleware
+    from vertebra.framework.middleware.config import ProxyHeadersConfig
 
     async def leaf_asgi_ws(scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] == "lifespan":
@@ -476,11 +478,11 @@ def test_websocket_router_and_mount_routers_cached_across_handshakes(monkeypatch
 
     nested_app.mount("/live/{channel}", leaf_asgi_ws, protocol="asgi")
 
-    root_app = Vertebra(proxy_headers_config=ProxyHeadersConfig(trusted_hosts=["127.0.0.1"]))
+    root_app = Vertebra(proxy_headers_config=ProxyHeadersConfig(trusted_hosts=("127.0.0.1",)))
     root_app.mount("/tenants/{tenant_id:int}", nested_app)
 
     router_allocations = 0
-    orig_router = ws_mod.Router
+    orig_router = Router
 
     def _counting_router() -> Any:
         nonlocal router_allocations

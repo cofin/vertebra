@@ -1408,7 +1408,7 @@ def test_telemetry_unindexed_route_does_not_leak_open_spans() -> None:
         TelemetryConfig(open_span_capacity=capacity, propagate_trace_headers=True),
         on_open_span_evicted=lambda key, info: evictions.append((key, info)),
     )
-    hook = plugin._make_before_send_hook()
+    hook: Any = plugin._make_before_send_hook()
 
     for idx in range(capacity + 10):
         req = _unrouted_request(f"/unindexed/{idx}", request_id=idx + 1)
@@ -1433,7 +1433,7 @@ def test_telemetry_request_span_hook_direct_submit_matches_span_id_and_preserves
     def items() -> dict[str, bool]:
         return {"ok": True}
 
-    hook = plugin._make_before_send_hook()
+    hook: Any = plugin._make_before_send_hook()
     req = _route_request("GET", "/items", request_id=101, headers=[("traceparent", _INBOUND_TRACEPARENT)])
     assert plugin._open_request_span(req) is True
     compact = hook.on_direct_submit(req, 200)

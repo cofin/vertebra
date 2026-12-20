@@ -402,8 +402,6 @@ async def test_tool_call_and_should_confirm_avoid_per_call_reflection(monkeypatc
     """Hot Tool.call and Tool.should_confirm invocations do not call inspect.signature per request."""
     import inspect
 
-    from vertebra.agent.core import schema as schema_mod
-
     def confirm_large(arguments: dict[str, Any], context: Any) -> bool:
         return int(arguments.get("count", 0)) > 5
 
@@ -419,7 +417,7 @@ async def test_tool_call_and_should_confirm_avoid_per_call_reflection(monkeypatc
         sig_calls += 1
         return real_signature(obj, *args, **kwargs)
 
-    monkeypatch.setattr(schema_mod.inspect, "signature", counting_signature)
+    monkeypatch.setattr(inspect, "signature", counting_signature)
 
     agent_ctx = AgentContext()
     for _ in range(5):

@@ -732,12 +732,14 @@ async def test_mcp_client_tracks_last_event_id_on_get_sse_reconnect_and_respects
         await client.start_get_sse_listener()
         assert client._get_sse_task is not None
         await client._get_sse_task
-        assert client._last_event_id == "evt-42"
+        first_event_id = client._last_event_id
+        assert first_event_id == "evt-42"
 
         await client.start_get_sse_listener()
         assert client._get_sse_task is not None
         await client._get_sse_task
-        assert client._last_event_id is None
+        second_event_id = client._last_event_id
+        assert second_event_id is None
 
         await client.start_get_sse_listener()
         assert client._get_sse_task is not None
