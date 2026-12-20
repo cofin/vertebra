@@ -835,7 +835,7 @@ async def test_drive_native_batch_struct_fastpath_and_direct_encoder(
     payload: msgspec.Struct,
     expect_special_probe: bool,
 ) -> None:
-    """Plain msgspec.Struct returns bypass special-return probing and match JSONSerializer._encoder.encode."""
+    """Plain msgspec.Struct returns bypass special-return probing and match JSONSerializer.default().encode_bytes."""
     init_transport()
     loop = asyncio.get_running_loop()
     probed: list[Any] = []
@@ -859,7 +859,7 @@ async def test_drive_native_batch_struct_fastpath_and_direct_encoder(
     else:
         assert probed == []
 
-    direct_encoded = JSONSerializer.default()._encoder.encode(payload)
+    direct_encoded = JSONSerializer.default().encode_bytes(payload)
     assert direct_encoded == encode_json_bytes(payload)
     decoded = msgspec.json.decode(direct_encoded)
     if isinstance(payload, _OrderStatusWithCode):
@@ -877,7 +877,7 @@ async def test_drive_native_batch_struct_fastpath_and_direct_encoder(
 async def test_drive_native_batch_propagates_encoder_type_error(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Unserializable return values propagate TypeError through the bound JSONSerializer._encoder.encode."""
+    """Unserializable return values propagate TypeError through the bound JSONSerializer encoder."""
     init_transport()
     loop = asyncio.get_running_loop()
 

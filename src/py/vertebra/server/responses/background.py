@@ -34,11 +34,13 @@ __all__ = (
     "_is_queued_background_task",
     "_notify_direct_submit",
     "_notify_direct_submit_async",
+    "_notify_direct_submit_from_box",
     "_run_after_special_dispatch",
     "_run_background_tasks_async",
     "_run_background_tasks_sync",
     "_run_or_schedule_coro",
     "_schedule_coros",
+    "_set_status_box",
     "get_worker_executor",
     "shutdown_worker_executor",
 )
@@ -295,18 +297,35 @@ def _notify_direct_submit(
             log.exception("on_direct_submit hook %r failed for request %s", hook, request.request_id)
 
 
+def _set_status_box(box: list[int], status_code: int) -> None:
+    """Update a mutable single-item status box for deferred direct-submit completion."""
+    box[0] = status_code
+
+
+def _notify_direct_submit_from_box(
+    ctx: ExceptionDispatchContext,
+    request: Request | _AsyncErrorStub,
+    status_box: list[int],
+    *,
+    scheduler: "EventLoopPool | None" = None,
+    coro_runner: Callable[[Coroutine[Any, Any, Any]], Any] | None = None,
+) -> None:
+    """Invoke ``_notify_direct_submit`` using the final observed status stored in ``status_box``."""
+    _notify_direct_submit(ctx, request, status_box[0], scheduler=scheduler, coro_runner=coro_runner)
+
+
 def _invoke_on_complete(
     on_complete: Callable[[], Any] | None,
     *,
     scheduler: "EventLoopPool | None" = None,
 ) -> None:
-    """Invoke an optional completion callback, forwarding ``scheduler`` to ``_notify_direct_submit`` partials."""
+    """Invoke an optional completion callback, forwarding ``scheduler`` to direct-submit notification partials."""
     if on_complete is None:
         return
     if (
         scheduler is not None
         and isinstance(on_complete, functools.partial)
-        and on_complete.func is _notify_direct_submit
+        and on_complete.func in (_notify_direct_submit, _notify_direct_submit_from_box)
         and "scheduler" not in on_complete.keywords
     ):
         on_complete(scheduler=scheduler)
@@ -321,15 +340,24 @@ def _invoke_on_complete(
 
 
 async def _invoke_on_complete_async(on_complete: Callable[[], Any]) -> None:
-    """Invoke a completion callback asynchronously, awaiting ``_notify_direct_submit`` partials directly."""
-    if isinstance(on_complete, functools.partial) and on_complete.func is _notify_direct_submit:
-        args = on_complete.args
-        kwargs = on_complete.keywords
-        ctx: ExceptionDispatchContext = args[0] if len(args) > 0 else kwargs["ctx"]
-        req: Request | _AsyncErrorStub = args[1] if len(args) > 1 else kwargs["request"]
-        st: int = args[2] if len(args) > 2 else kwargs["status_code"]
-        await _notify_direct_submit_async(ctx, req, st)
-        return
+    """Invoke a completion callback asynchronously, awaiting direct-submit notification partials directly."""
+    if isinstance(on_complete, functools.partial):
+        if on_complete.func is _notify_direct_submit:
+            args = on_complete.args
+            kwargs = on_complete.keywords
+            ctx: ExceptionDispatchContext = args[0] if len(args) > 0 else kwargs["ctx"]
+            req: Request | _AsyncErrorStub = args[1] if len(args) > 1 else kwargs["request"]
+            st: int = args[2] if len(args) > 2 else kwargs["status_code"]
+            await _notify_direct_submit_async(ctx, req, st)
+            return
+        if on_complete.func is _notify_direct_submit_from_box:
+            args = on_complete.args
+            kwargs = on_complete.keywords
+            ctx = args[0] if len(args) > 0 else kwargs["ctx"]
+            req = args[1] if len(args) > 1 else kwargs["request"]
+            status_box: list[int] = args[2] if len(args) > 2 else kwargs["status_box"]
+            await _notify_direct_submit_async(ctx, req, status_box[0])
+            return
     res = on_complete()
     if inspect.isawaitable(res):
         await res

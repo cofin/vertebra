@@ -123,20 +123,22 @@ class MiddlewareMountRunner:
 
         Args:
             requests: Requests routed to this mount.
-            loop: Event loop that runs the requests; ``None`` takes the scheduler's next loop.
+            loop: Event loop that runs the requests; ``None`` delegates to the scheduler.
         """
         coros = [self._serve(request, submit_response) for request in requests]
         if not coros:
             return
-        target = loop if loop is not None else self._scheduler.next_loop()
+        if loop is None or (loop is self._scheduler.primary_loop and not loop.is_running()):
+            self._scheduler.spawn_batch(coros)
+            return
         try:
             running = asyncio.get_running_loop()
         except RuntimeError:
             running = None
-        if running is target:
-            self._spawn_all(target, coros)
+        if running is loop:
+            self._spawn_all(loop, coros)
         else:
-            target.call_soon_threadsafe(self._spawn_all, target, coros)
+            loop.call_soon_threadsafe(self._spawn_all, loop, coros)
 
     async def run_single(self, request: Request) -> Response:
         """Serve one request through the middleware chain and return the buffered response.

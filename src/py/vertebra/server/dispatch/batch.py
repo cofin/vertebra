@@ -29,6 +29,7 @@ from vertebra.server.dispatch.exceptions import (
     ExceptionDispatchContext,
     apply_before_send_async,
     apply_direct_before_send_async,
+    apply_observation_before_send_sync,
     handle_exception_async,
 )
 from vertebra.server.dispatch.handlers import (
@@ -46,25 +47,17 @@ from vertebra.server.offload import register_middleware_stream_response
 from vertebra.server.responses import (
     _DEFAULT_CONTENT_TYPE,
     _DEFAULT_EXCEPTION_CONTEXT,
-    _RETURN_KIND_BYTES,
-    _RETURN_KIND_DIRECT_SUBMIT,
-    _RETURN_KIND_OTHER,
-    _RETURN_KIND_RESPONSE,
-    _RETURN_KIND_STR,
     ResponseContentType,
     _apply_background_overrides,
     _apply_content_type,
     _AsyncErrorStub,
     _await_async_item,
-    _classify_return_type,
     _direct_submit_status,
     _dispatch_special_return,
     _has_custom_not_found,
     _is_background_response,
-    _is_potential_special_return,
     _make_special_middleware_sentinel,
     _merge_special_response_headers,
-    _notify_direct_submit,
     _notify_direct_submit_async,
     _run_background_tasks_async,
     _runs_before_send,
@@ -78,6 +71,8 @@ from vertebra.server.responses import (
     submit_response_raw,
 )
 from vertebra.server.responses import _DIRECT_SUBMIT_TYPES as _DIRECT_SUBMIT_TYPES
+from vertebra.server.responses.background import _notify_direct_submit_from_box, _set_status_box
+from vertebra.server.responses.coercion import _dispatch_sync_native_result, _observe_native_coro
 from vertebra.server.responses.streaming import _STREAM_SENTINEL_HEADER, _extract_streaming_response
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.type_guards import unwrap_type_alias
@@ -245,10 +240,8 @@ def dispatch_batch(
         )
 
     if partitioned.sync_native:
-        append_raw = raw_batch.append
         for _idx, request, spec in partitioned.sync_native:
             req_id = request.request_id
-            status = spec.status_code
             route_ctx = spec.exception_context
             effective_ctx = (
                 dispatch_ctx
@@ -257,59 +250,19 @@ def dispatch_batch(
             )
             try:
                 raw = spec.invoker(request)
-                content_type = spec.content_type
-                kind = _classify_return_type(type(raw))
-                if effective_ctx.before_send and _runs_before_send(raw):
-                    _submit_with_before_send(
-                        _apply_content_type(raw, req_id, status, content_type, effective_ctx.type_encoders),
-                        request,
-                        req_id,
-                        status,
-                        effective_ctx,
-                        submit_response,
-                        scheduler,
-                    )
-                elif kind in (_RETURN_KIND_BYTES, _RETURN_KIND_STR):
-                    body = raw.encode("utf-8") if kind == _RETURN_KIND_STR else raw
-                    raw_header = content_type.raw_header
-                    append_raw((req_id, status, body) if raw_header is None else (req_id, status, body, raw_header))
-                elif kind == _RETURN_KIND_RESPONSE:
-                    if raw.request_id == 0:
-                        raw.request_id = req_id
-                    submit_response(raw)
-                elif kind == _RETURN_KIND_DIRECT_SUBMIT or (
-                    kind == _RETURN_KIND_OTHER and _is_potential_special_return(raw)
-                ):
-                    if raw_batch:
-                        submit_batch_raw(raw_batch)
-                        raw_batch.clear()
-                    status_box = [_direct_submit_status(raw, status)]
-                    direct_complete = (
-                        functools.partial(
-                            _notify_direct_submit_from_box,
-                            effective_ctx,
-                            request,
-                            status_box,
-                        )
-                        if effective_ctx.before_send
-                        else None
-                    )
-                    _submit_coerced(
-                        raw,
-                        req_id,
-                        submit_response,
-                        submit_response_raw,
-                        status_code=status,
-                        type_encoders=effective_ctx.type_encoders,
-                        scheduler=scheduler,
-                        on_complete=direct_complete,
-                        before_send_ctx=effective_ctx if effective_ctx.before_send else None,
-                        request=request if effective_ctx.before_send else None,
-                        on_status=functools.partial(_set_status_box, status_box),
-                    )
-                else:
-                    body = content_type.encode_body(raw, effective_ctx.type_encoders)
-                    append_raw((req_id, status, body, content_type.encoded_header))
+                _dispatch_sync_native_result(
+                    raw,
+                    request,
+                    req_id,
+                    spec.status_code,
+                    spec.content_type,
+                    effective_ctx,
+                    raw_batch,
+                    scheduler,
+                    submit=submit_response,
+                    submit_raw=submit_response_raw,
+                    submit_batch=submit_batch_raw,
+                )
             except Exception as exc:
                 if raw_batch:
                     submit_batch_raw(raw_batch)
@@ -367,7 +320,11 @@ def dispatch_batch(
             active_exec.submit(_dispatch_sync_item)
 
     if partitioned.async_native:
-        native_eligible = not dispatch_ctx.has_custom_pipeline and (scheduler is None or scheduler.size == 1)
+        native_eligible = (
+            not dispatch_ctx.has_custom_pipeline
+            and not dispatch_ctx.has_header_emitting_observation_before_send
+            and (scheduler is None or scheduler.size == 1)
+        )
         if scheduler is None:
             for _idx, _request, spec in partitioned.async_native:
                 route_ctx = spec.exception_context
@@ -377,7 +334,10 @@ def dispatch_batch(
                     else (route_ctx if contexts_premerged else dispatch_ctx.merge_route(route_ctx))
                 )
                 use_default_native = (
-                    native_eligible and not effective_ctx.has_custom_pipeline and not effective_ctx.type_encoders
+                    native_eligible
+                    and not effective_ctx.has_custom_pipeline
+                    and not effective_ctx.has_header_emitting_observation_before_send
+                    and not effective_ctx.type_encoders
                 )
                 if not use_default_native:
                     msg = "dispatch_batch requires an EventLoopPool scheduler for async handlers or RSGI mounts"
@@ -399,52 +359,28 @@ def dispatch_batch(
             except Exception as exc:
                 _submit_exception(exc, request, effective_ctx, submit_response, scheduler)
                 continue
-            has_custom_pipeline = effective_ctx.has_custom_pipeline
-            use_default_native = native_eligible and not has_custom_pipeline and not effective_ctx.type_encoders
+            use_default_native = (
+                native_eligible
+                and not effective_ctx.has_custom_pipeline
+                and not effective_ctx.has_header_emitting_observation_before_send
+                and not effective_ctx.type_encoders
+            )
             if use_default_native:
+                if effective_ctx.observation_before_send:
+                    coro = _observe_native_coro(coro, request, spec.status_code, effective_ctx.observation_before_send)
                 native_items.append(_make_native_async_item(req_id, coro, spec.status_code, request, spec.content_type))
                 continue
-            if has_custom_pipeline:
-                async_coros.append(
-                    _await_async_item(
-                        coro,
-                        req_id,
-                        request,
-                        submit_response,
-                        submit_response_raw,
-                        spec.status_code,
-                        exception_context=effective_ctx,
-                        content_type=spec.content_type,
-                    )
+            async_coros.append(
+                _make_async_item_coro(
+                    coro,
+                    req_id,
+                    request,
+                    spec,
+                    effective_ctx,
+                    submit=submit_response,
+                    submit_raw=submit_response_raw,
                 )
-            elif spec.error_method is not None and spec.error_path is not None:
-                async_coros.append(
-                    _await_async_item(
-                        coro,
-                        req_id,
-                        None,
-                        submit_response,
-                        submit_response_raw,
-                        spec.status_code,
-                        exception_context=effective_ctx,
-                        err_method=spec.error_method,
-                        err_path=spec.error_path,
-                        content_type=spec.content_type,
-                    )
-                )
-            else:
-                async_coros.append(
-                    _await_async_item(
-                        coro,
-                        req_id,
-                        _AsyncErrorStub(req_id, request.method, request.path),
-                        submit_response,
-                        submit_response_raw,
-                        spec.status_code,
-                        exception_context=effective_ctx,
-                        content_type=spec.content_type,
-                    )
-                )
+            )
         if native_items:
             if raw_batch:
                 submit_batch_raw(raw_batch)
@@ -507,6 +443,53 @@ def _make_native_async_item(
     return (req_id, coro, status_code, request)
 
 
+def _make_async_item_coro(
+    coro: Coroutine[Any, Any, Any],
+    req_id: int,
+    request: Request,
+    spec: HandlerSpec,
+    effective_ctx: ExceptionDispatchContext,
+    *,
+    submit: Callable[[Any], None] = submit_response,
+    submit_raw: Callable[..., None] = submit_response_raw,
+) -> Coroutine[Any, Any, None]:
+    """Build an ``_await_async_item`` coroutine carrying the full ``Request`` when hooks need it."""
+    if effective_ctx.has_custom_pipeline or effective_ctx.has_observation_before_send:
+        return _await_async_item(
+            coro,
+            req_id,
+            request,
+            submit,
+            submit_raw,
+            status_code=spec.status_code,
+            exception_context=effective_ctx,
+            content_type=spec.content_type,
+        )
+    if spec.error_method is not None and spec.error_path is not None:
+        return _await_async_item(
+            coro,
+            req_id,
+            None,
+            submit,
+            submit_raw,
+            status_code=spec.status_code,
+            exception_context=effective_ctx,
+            err_method=spec.error_method,
+            err_path=spec.error_path,
+            content_type=spec.content_type,
+        )
+    return _await_async_item(
+        coro,
+        req_id,
+        _AsyncErrorStub(req_id, request.method, request.path),
+        submit,
+        submit_raw,
+        status_code=spec.status_code,
+        exception_context=effective_ctx,
+        content_type=spec.content_type,
+    )
+
+
 def _dispatch_discovery_items(
     items: Sequence[tuple[int, Request, DiscoveryDocument]],
     dispatch_ctx: ExceptionDispatchContext,
@@ -548,6 +531,15 @@ def _dispatch_unmatched_items(
     if _has_custom_not_found(dispatch_ctx):
         for _idx, request in unmatched:
             _submit_exception(NotFoundException(), request, dispatch_ctx, submit_response, scheduler)
+    elif dispatch_ctx.has_observation_before_send:
+        obs_hooks = dispatch_ctx.observation_before_send
+        for _idx, request in unmatched:
+            obs_headers = apply_observation_before_send_sync(request, 404, obs_hooks)
+            raw_batch.append(
+                (request.request_id, 404, b"not found", obs_headers)
+                if obs_headers
+                else (request.request_id, 404, b"not found")
+            )
     else:
         for _idx, request in unmatched:
             raw_batch.append((request.request_id, 404, b"not found"))
@@ -1279,17 +1271,3 @@ def compile_flattened_mount_spec(
         content_type=_DEFAULT_CONTENT_TYPE,
         exception_context=None if entry.ancestors[0].inherit_before_send else ExceptionDispatchContext(),
     )
-
-
-def _set_status_box(box: list[int], status_code: int) -> None:
-    """Update a mutable single-item status box for deferred direct-submit completion."""
-    box[0] = status_code
-
-
-def _notify_direct_submit_from_box(
-    ctx: ExceptionDispatchContext,
-    request: Request,
-    status_box: list[int],
-) -> None:
-    """Invoke ``_notify_direct_submit`` using the final observed status stored in ``status_box``."""
-    _notify_direct_submit(ctx, request, status_box[0])

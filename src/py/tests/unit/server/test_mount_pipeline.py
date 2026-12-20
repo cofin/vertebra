@@ -1420,3 +1420,33 @@ async def test_dispatch_stream_topic_subscription_applies_before_send_direct_hea
     assert sent_status == 201
     assert (b"x-initial", b"yes") in sent_headers
     assert (b"x-topic-hook", b"applied") in sent_headers
+
+
+def test_middleware_mount_runner_spawn_batch_executes_on_idle_inline_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MiddlewareMountRunner.spawn_batch executes requests on an idle inline EventLoopPool without dropping them."""
+    inline_pool = EventLoopPool(size=1, inline_single_loop=True)
+    submitted: list[Response] = []
+    monkeypatch.setattr("vertebra.server.mounts.middleware.submit_response", submitted.append)
+
+    async def app(scope: Any, _receive: Any, send: Any) -> None:
+        if scope["type"] == "lifespan":
+            return
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"inline-ok", "more_body": False})
+
+    try:
+        wrapped = _wrap(_inner("runner", app, inline_pool), inline_pool, add_root_header)
+        assert not inline_pool.primary_loop.is_running()
+        wrapped.spawn_batch([Request.from_parts("GET", "/api/inline", request_id=881)])
+        wrapped.spawn_batch(
+            [Request.from_parts("GET", "/api/inline-explicit", request_id=882)],
+            loop=inline_pool.primary_loop,
+        )
+    finally:
+        inline_pool.stop()
+
+    assert [resp.request_id for resp in submitted] == [881, 882]
+    assert all(resp.status == 200 and bytes(resp.body) == b"inline-ok" for resp in submitted)
+    assert all(_header(resp, "x-root") == "1" for resp in submitted)

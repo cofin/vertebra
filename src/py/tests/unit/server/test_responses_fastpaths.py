@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+import msgspec
 import pyarrow as pa
 import pytest
 
@@ -80,20 +81,109 @@ async def test_async_custom_content_type_preserves_route_encoder() -> None:
     assert dict(submitted[0].headers)[b"content-type"] == b"application/custom"
 
 
-def test_return_kind_memo_bounds_dynamic_types_and_preserves_subclasses() -> None:
+def test_return_kind_memo_bounds_dynamic_types_and_preserves_subclasses(monkeypatch: pytest.MonkeyPatch) -> None:
     class CustomMeta(type):
         def __hash__(cls) -> int:
             msg = "response classification invoked a user-defined metaclass hash"
             raise AssertionError(msg)
 
+        def __eq__(cls, other: object) -> bool:
+            msg = "response classification invoked a user-defined metaclass eq"
+            raise AssertionError(msg)
+
     class Custom(dict[str, int], metaclass=CustomMeta):
         pass
 
+    class PayloadStruct(msgspec.Struct):
+        value: int
+
     for index in range(600):
         assert responses._classify_return_type(type(f"Reply{index}", (dict,), {})) == responses._RETURN_KIND_OTHER
-    assert responses.coercion._cached_return_kind.cache_info().currsize <= 512
+    assert len(responses.coercion._RETURN_KIND_CACHE) <= 512
     assert responses._classify_return_type(Custom) == responses._RETURN_KIND_OTHER
     assert responses._classify_return_type(dict) == responses._RETURN_KIND_PLAIN_JSON
+
+    compute_calls = 0
+    orig_compute = responses.coercion._compute_return_kind
+
+    def counting_compute(raw_type: type[Any]) -> int:
+        nonlocal compute_calls
+        compute_calls += 1
+        return orig_compute(raw_type)
+
+    responses.coercion._RETURN_KIND_CACHE.clear()
+    monkeypatch.setattr(responses.coercion, "_compute_return_kind", counting_compute)
+    assert responses._classify_return_type(PayloadStruct) == responses._RETURN_KIND_OTHER
+    assert responses._classify_return_type(PayloadStruct) == responses._RETURN_KIND_OTHER
+    assert compute_calls == 1
+    assert responses._classify_return_type(Custom) == responses._RETURN_KIND_OTHER
+    assert compute_calls == 2
+
+
+async def test_await_async_item_observation_before_send_skips_materialize_and_preserves_response_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Observation-only before_send skips _materialize_response on plain returns and calls hook(resp, req) on Response."""
+    from vertebra.server.dispatch.exceptions import mark_observation_before_send
+
+    plugin = TelemetryPlugin(TelemetryConfig(service_name="obs-async", span_capacity=16))
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/plain")
+    async def plain_route() -> dict[str, str]:
+        return {"ok": "yes"}
+
+    @app.get("/explicit")
+    async def explicit_route() -> Response:
+        return Response(200, b"explicit", [("traceparent", "00-11111111111111111111111111111111-2222222222222222-01")])
+
+    hook = plugin._make_before_send_hook()
+    assert getattr(hook, "__vertebra_observation_only__", False) is True
+    ctx = ExceptionDispatchContext(before_send=(mark_observation_before_send(hook, emits_headers=True),))
+
+    def fail_materialize(*_args: Any, **_kwargs: Any) -> Response:
+        msg = "_materialize_response must not run for plain observation-only async returns"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(responses.coercion, "_materialize_response", fail_materialize)
+
+    raw_submitted: list[tuple[Any, ...]] = []
+    resp_submitted: list[Response] = []
+
+    req_plain = Request.from_parts("GET", "/plain", request_id=701, handler_id=0)
+    plugin._open_request_span(req_plain)
+    await responses._await_async_item(
+        plain_route(),
+        701,
+        req_plain,
+        resp_submitted.append,
+        lambda *args: raw_submitted.append(args),
+        status_code=200,
+        exception_context=ctx,
+    )
+    assert len(raw_submitted) == 1
+    assert resp_submitted == []
+    assert raw_submitted[0][0] == 701
+    assert raw_submitted[0][1] == 200
+    assert b"traceparent" in raw_submitted[0][3]
+    spans = plugin.span_exporter.drain_spans()
+    assert len(spans) == 1
+    assert spans[0].span_id.encode("ascii") in raw_submitted[0][3]
+
+    req_explicit = Request.from_parts("GET", "/explicit", request_id=702, handler_id=0)
+    plugin._open_request_span(req_explicit)
+    await responses._await_async_item(
+        explicit_route(),
+        702,
+        req_explicit,
+        resp_submitted.append,
+        lambda *args: raw_submitted.append(args),
+        status_code=200,
+        exception_context=ctx,
+    )
+    assert len(resp_submitted) == 1
+    hdrs = {k.lower(): v for k, v in resp_submitted[0].headers}
+    assert hdrs[b"traceparent"] == b"00-11111111111111111111111111111111-2222222222222222-01"
 
 
 @pytest.mark.parametrize(

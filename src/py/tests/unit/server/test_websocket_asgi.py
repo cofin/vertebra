@@ -965,3 +965,73 @@ async def test_forward_propagates_local_task_cancellation() -> None:
         remote_loop.close()
 
     assert replies == []
+
+
+async def test_ws_bridge_accepts_empty_tuple_headers_on_data_frames() -> None:
+    """AsgiWebSocketRegistry handles OP_TEXT/OP_BINARY/OP_CLOSE with empty tuple headers after OP_OPEN."""
+    replies: list[tuple[int, int, bytes]] = []
+    stream_frames: list[tuple[int, int, int, Any, bytes]] = []
+    received_headers: list[list[tuple[bytes, bytes]]] = []
+
+    async def echo_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        received_headers.append(list(scope["headers"]))
+        connect = await receive()
+        assert connect["type"] == "websocket.connect"
+        await send({"type": "websocket.accept"})
+        msg = await receive()
+        assert msg == {"type": "websocket.receive", "text": "hello"}
+        await send({"type": "websocket.send", "text": "echo:hello"})
+        disc = await receive()
+        assert disc["type"] == "websocket.disconnect"
+
+    registry = AsgiWebSocketRegistry(
+        root_target=AsgiWebSocketTarget(app=echo_app),
+        submit_raw=lambda req_id, status, body: replies.append((req_id, status, body)),
+        submit_rejection=lambda req_id, status, _hdrs, body: replies.append((req_id, status, body)),
+        submit_stream=lambda req_id, status, flags, hdrs, chunk: stream_frames.append(
+            (req_id, status, flags, hdrs, chunk)
+        ),
+    )
+
+    open_req = AsgiWebSocketRequest(
+        request_id=201,
+        path="/ws",
+        raw_path=b"/ws",
+        raw_query=b"",
+        headers=[(b"x-handshake", b"present")],
+        http_version="1.1",
+        tls=False,
+        client=("127.0.0.1", 1234),
+        body=_pack_open(77, b"/ws"),
+    )
+    text_req = AsgiWebSocketRequest(
+        request_id=202,
+        path="/",
+        raw_path=b"",
+        raw_query=b"",
+        headers=(),
+        http_version="1.1",
+        tls=False,
+        client=None,
+        body=struct.pack("<BQB", OP_TEXT, 77, CHUNK_FLAG_FINAL) + b"hello",
+    )
+    close_req = AsgiWebSocketRequest(
+        request_id=203,
+        path="/",
+        raw_path=b"",
+        raw_query=b"",
+        headers=(),
+        http_version="1.1",
+        tls=False,
+        client=None,
+        body=struct.pack("<BQH", OP_CLOSE, 77, 1000),
+    )
+
+    await registry.handle(open_req)
+    await registry.handle(text_req)
+    await registry.handle(close_req)
+    await registry.close_all()
+
+    assert received_headers == [[(b"x-handshake", b"present")]]
+    assert (202, 204, b"") in replies
+    assert (203, 204, b"") in replies

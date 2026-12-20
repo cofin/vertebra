@@ -15,7 +15,7 @@ from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -1721,3 +1721,286 @@ async def test_worker_setup_runtime_compiles_flattened_mounts_before_app_middlew
     headers = {k.decode().lower(): v.decode() for k, v in response.headers}
     assert headers["x-root"] == "1"
     assert headers["x-sub"] == "/ping"
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        pytest.param("zpages", id="zpages"),
+        pytest.param("telemetry-no-prop", id="telemetry-no-propagate"),
+        pytest.param("telemetry-default", id="telemetry-default"),
+    ],
+)
+@pytest.mark.usefixtures("single_shard")
+def test_worker_observation_before_send_preserves_native_fastpaths(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Observation-only plugins preserve drive_native_batch and batched submit_batch_raw while recording metrics/spans."""
+    from vertebra.framework.telemetry import TelemetryConfig, TelemetryPlugin
+    from vertebra.server.platform import ZPagesPlugin
+
+    @get("/sync-json")
+    def sync_json() -> dict[str, str]:
+        return {"ok": "sync"}
+
+    @get("/sync-resp")
+    def sync_resp() -> Response:
+        return Response(200, b"explicit", [("traceparent", "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01")])
+
+    @get("/async-json")
+    async def async_json() -> dict[str, str]:
+        return {"ok": "async"}
+
+    zpages_plugin: ZPagesPlugin | None = None
+    telemetry_plugin: TelemetryPlugin | None = None
+    if mode == "zpages":
+        zpages_plugin = ZPagesPlugin()
+        plugins: list[Any] = [zpages_plugin]
+    elif mode == "telemetry-no-prop":
+        telemetry_plugin = TelemetryPlugin(TelemetryConfig(propagate_trace_headers=False, span_capacity=32))
+        plugins = [telemetry_plugin]
+    else:
+        telemetry_plugin = TelemetryPlugin(TelemetryConfig(propagate_trace_headers=True, span_capacity=32))
+        plugins = [telemetry_plugin]
+
+    app = Vertebra(route_handlers=[sync_json, sync_resp, async_json], plugins=plugins)
+    monkeypatch.setattr(worker.runtime, "init_transport", lambda **_kwargs: None)
+    monkeypatch.setattr(worker.runtime, "get_request_notify_fd", lambda: -1)
+
+    w = Worker(app, max_batches=1, batch_timeout_ms=10)
+    runtime = w._setup_runtime()
+    try:
+        w._start_runtime_mounts(runtime)
+        expect_drive_native = mode in {"zpages", "telemetry-no-prop"}
+        assert runtime.can_use_drive_native is expect_drive_native
+
+        raw_batches: list[list[Any]] = []
+        raw_singles: list[tuple[Any, ...]] = []
+        submitted_responses: list[Response] = []
+        drive_native_calls: list[list[Any]] = []
+
+        def fake_drive_native_batch(items: list[Any], *, loop_obj: Any = None) -> int:
+            drive_native_calls.append(list(items))
+            for item in items:
+                coro = item[1]
+                asyncio.run_coroutine_threadsafe(coro, loop_obj).result(timeout=5.0)
+            return len(items)
+
+        monkeypatch.setattr(worker.runner, "submit_batch_raw", lambda items: raw_batches.append(list(items)))
+        monkeypatch.setattr(
+            worker.runner,
+            "submit_response_raw",
+            lambda *args: raw_singles.append(args),
+        )
+        monkeypatch.setattr(worker.runner, "submit_response", submitted_responses.append)
+        monkeypatch.setattr(worker.runner, "drive_native_batch", fake_drive_native_batch)
+
+        def fail_materialize(*_args: Any, **_kwargs: Any) -> Response:
+            msg = "_materialize_response must not run for plain observation-only returns"
+            raise AssertionError(msg)
+
+        monkeypatch.setattr(responses.coercion, "_materialize_response", fail_materialize)
+
+        sync_batch = [
+            make_request(handler_id=handler_id("GET", "/sync-json"), request_id=101, path="/sync-json"),
+            make_request(handler_id=999999, request_id=102, path="/missing"),
+            make_request(handler_id=handler_id("GET", "/sync-resp"), request_id=103, path="/sync-resp"),
+        ]
+        w._process_batch(
+            sync_batch,
+            compiled_handlers=runtime.compiled_handlers,
+            mount_runners=runtime.mount_runners,
+            mount_lookup=runtime.mount_lookup,
+            all_sync_native=runtime.all_sync_native,
+            native_only=runtime.native_only,
+            can_use_drive_native=runtime.can_use_drive_native,
+            loop_pool=runtime.loop_pool,
+            contexts_premerged=True,
+        )
+
+        assert len(raw_batches) == 1
+        assert [item[0] for item in raw_batches[0]] == [101, 102]
+        assert raw_batches[0][0][1] == 200
+        assert raw_batches[0][1][1] == 404
+        assert len(submitted_responses) == 1
+        assert submitted_responses[0].request_id == 103
+        resp_hdrs = {k.lower(): v for k, v in submitted_responses[0].headers}
+        assert resp_hdrs[b"traceparent"] == b"00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01"
+
+        async_batch = [
+            make_request(handler_id=handler_id("GET", "/async-json"), request_id=104, path="/async-json"),
+        ]
+        w._process_batch(
+            async_batch,
+            compiled_handlers=runtime.compiled_handlers,
+            mount_runners=runtime.mount_runners,
+            mount_lookup=runtime.mount_lookup,
+            all_sync_native=runtime.all_sync_native,
+            native_only=runtime.native_only,
+            can_use_drive_native=runtime.can_use_drive_native,
+            loop_pool=runtime.loop_pool,
+            contexts_premerged=True,
+        )
+
+        if expect_drive_native:
+            assert len(drive_native_calls) == 1
+            assert raw_singles == []
+        else:
+            runtime.loop_pool.schedule(asyncio.sleep(0.05)).result(timeout=5.0)
+            assert drive_native_calls == []
+            assert len(raw_singles) == 1
+            assert raw_singles[0][0] == 104
+            assert raw_singles[0][1] == 200
+            assert b"traceparent" in raw_singles[0][3]
+
+        if zpages_plugin is not None:
+            from vertebra.utils.serializers import decode_json
+
+            rpcz_status, rpcz_raw = w.zpages.handle_zpage("/rpcz")
+            assert rpcz_status == 200
+            rpcz = decode_json(rpcz_raw)
+            assert rpcz["GET /sync-json"] == {"count": 1, "errors": 0}
+            assert rpcz["GET /sync-resp"] == {"count": 1, "errors": 0}
+            assert rpcz["GET /async-json"] == {"count": 1, "errors": 0}
+            assert rpcz["unmatched"] == {"count": 1, "errors": 0}
+        elif telemetry_plugin is not None:
+            spans = telemetry_plugin.span_exporter.drain_spans()
+            assert len(spans) == 4
+            if mode == "telemetry-default":
+                assert b"traceparent" in raw_batches[0][0][3]
+                assert b"traceparent" in raw_batches[0][1][3]
+                sync_json_span = next(span for span in spans if span.name == "GET /sync-json")
+                async_json_span = next(span for span in spans if span.name == "GET /async-json")
+                assert sync_json_span.span_id.encode("ascii") in raw_batches[0][0][3]
+                assert async_json_span.span_id.encode("ascii") in raw_singles[0][3]
+    finally:
+        w._shutdown_runtime(runtime)
+
+
+@pytest.mark.parametrize("fastpath", ["asgi", "rsgi", "wsgi"])
+def test_worker_single_root_fastpath_uses_batch_has_reserved_without_iterating(
+    monkeypatch: pytest.MonkeyPatch,
+    fastpath: str,
+) -> None:
+    """RequestBatch.has_reserved() avoids iterating the batch on single-root ASGI/RSGI/WSGI fast paths."""
+    dispatched: list[Any] = []
+
+    class _NoIterBatch:
+        def __len__(self) -> int:
+            return 3
+
+        def has_reserved(self) -> bool:
+            return False
+
+        def _bind_app(self, _app: Any) -> None:
+            return None
+
+        def __iter__(self) -> Any:
+            msg = "single-root fastpath must not iterate RequestBatch when has_reserved() is False"
+            raise AssertionError(msg)
+
+        def __getitem__(self, _index: int) -> Any:
+            msg = "single-root fastpath must not index RequestBatch when has_reserved() is False"
+            raise AssertionError(msg)
+
+    async def asgi_app(scope: Any, _receive: Any, send: Any) -> None:
+        if scope["type"] == "lifespan":
+            msg = "no lifespan"
+            raise NotImplementedError(msg)
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok", "more_body": False})
+
+    async def rsgi_app(_scope: Any, _proto: Any) -> None:
+        return None
+
+    def wsgi_app(_environ: Any, start_response: Any) -> list[bytes]:
+        start_response("200 OK", [])
+        return [b"ok"]
+
+    targets: dict[str, Any] = {"asgi": asgi_app, "rsgi": rsgi_app, "wsgi": wsgi_app}
+    monkeypatch.setattr(worker.runtime, "init_transport", lambda **_kwargs: None)
+    monkeypatch.setattr(worker.runtime, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker.runtime, "resolve_loop_shards", lambda **_kwargs: 1)
+    monkeypatch.setattr(worker.runner, "RequestBatch", _NoIterBatch)
+    monkeypatch.setattr(worker.runner, "get_batch", lambda _timeout: _NoIterBatch())
+    monkeypatch.setattr(worker.runner, "drive_asgi_batch", lambda *_a, **_kw: dispatched.append("asgi"))
+    monkeypatch.setattr(worker.runner, "drive_rsgi_batch", lambda *_a, **_kw: dispatched.append("rsgi"))
+    monkeypatch.setattr(worker.runner, "drive_wsgi_batch", lambda *_a, **_kw: dispatched.append("wsgi"))
+
+    Worker({}, mounts=[("", targets[fastpath], fastpath)], max_batches=1, batch_timeout_ms=10).run()
+    assert dispatched == [fastpath]
+
+
+def test_worker_handle_websocket_request_only_materializes_headers_on_op_open() -> None:
+    """Worker._handle_websocket_request calls req.headers.asgi_items() only for OP_OPEN frames."""
+    import struct
+
+    from vertebra.server.protocols.asgi.ws_bridge import OP_BINARY, OP_CLOSE, OP_OPEN, OP_TEXT
+
+    captured_requests: list[Any] = []
+
+    class _FakeBridge:
+        async def handle(self, ws_req: Any) -> None:
+            captured_requests.append(ws_req)
+
+    class _SpyHeaders:
+        def __init__(self, items: list[tuple[bytes, bytes]]) -> None:
+            self._items = items
+            self.calls = 0
+
+        def asgi_items(self) -> list[tuple[bytes, bytes]]:
+            self.calls += 1
+            return list(self._items)
+
+    class _FakeWsNativeReq:
+        def __init__(self, request_id: int, body: bytes, headers: _SpyHeaders) -> None:
+            self.request_id = request_id
+            self.path = "/ws"
+            self.raw_path = b"/ws"
+            self.raw_query = b"v=1"
+            self.headers = headers
+            self.http_version = "1.1"
+            self.flags = 0
+            self.client = ("127.0.0.1", 5555)
+            self.body = body
+
+    w = Worker({})
+    w._ws_bridge = cast("Any", _FakeBridge())
+    pool = EventLoopPool(size=1, inline_single_loop=False)
+    try:
+        open_headers = _SpyHeaders([(b"x-ws-auth", b"secret")])
+        text_headers = _SpyHeaders([(b"x-should-not-read", b"1")])
+        bin_headers = _SpyHeaders([(b"x-should-not-read", b"2")])
+        close_headers = _SpyHeaders([(b"x-should-not-read", b"3")])
+
+        w._handle_websocket_request(
+            cast("Any", _FakeWsNativeReq(1, struct.pack("<BQ", OP_OPEN, 42), open_headers)),
+            pool,
+        )
+        w._handle_websocket_request(
+            cast("Any", _FakeWsNativeReq(2, struct.pack("<BQ", OP_TEXT, 42), text_headers)),
+            pool,
+        )
+        w._handle_websocket_request(
+            cast("Any", _FakeWsNativeReq(3, struct.pack("<BQ", OP_BINARY, 42), bin_headers)),
+            pool,
+        )
+        w._handle_websocket_request(
+            cast("Any", _FakeWsNativeReq(4, struct.pack("<BQ", OP_CLOSE, 42), close_headers)),
+            pool,
+        )
+
+        pool.schedule(asyncio.sleep(0.05)).result(timeout=5.0)
+    finally:
+        pool.stop()
+
+    assert open_headers.calls == 1
+    assert text_headers.calls == 0
+    assert bin_headers.calls == 0
+    assert close_headers.calls == 0
+    assert len(captured_requests) == 4
+    assert list(captured_requests[0].headers) == [(b"x-ws-auth", b"secret")]
+    assert tuple(captured_requests[1].headers) == ()
+    assert tuple(captured_requests[2].headers) == ()
+    assert tuple(captured_requests[3].headers) == ()

@@ -1,7 +1,6 @@
 """Run worker dispatch loops and handle reserved requests."""
 
 import asyncio
-import functools
 import logging
 import signal
 from collections.abc import Callable, Coroutine, Mapping, Sequence
@@ -37,11 +36,16 @@ from vertebra.server.dispatch.batch import (
     _WEBTRANSPORT_HANDLER_ID,
     _ZPAGES_HANDLER_ID,
     _discovery_response,
+    _make_async_item_coro,
+    _make_native_async_item,
     _run_worker_middleware_request,
     dispatch_batch,
     partition_batch,
 )
-from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
+from vertebra.server.dispatch.exceptions import (
+    ExceptionDispatchContext,
+    apply_observation_before_send_sync,
+)
 from vertebra.server.dispatch.handlers import HandlerSpec
 from vertebra.server.dispatch.websocket import WebSocketRouter
 from vertebra.server.gil_audit import GilAuditReport
@@ -58,6 +62,7 @@ from vertebra.server.platform import (
 )
 from vertebra.server.protocols.asgi.runner import AsgiRunner
 from vertebra.server.protocols.asgi.ws_bridge import (
+    OP_OPEN,
     AsgiWebSocketRegistry,
     AsgiWebSocketRequest,
 )
@@ -69,22 +74,14 @@ from vertebra.server.realtime.sessions import (
 )
 from vertebra.server.responses import (
     _JSON_CONTENT_TYPE_COMPACT,
-    _RAW_BUFFER_TYPES,
-    _apply_content_type,
-    _AsyncErrorStub,
-    _await_async_item,
-    _direct_submit_status,
     _has_custom_not_found,
-    _is_potential_special_return,
-    _notify_direct_submit,
-    _runs_before_send,
     _schedule_coros,
-    _submit_coerced,
     _submit_exception,
     _submit_with_before_send,
     submit_response,
     submit_response_raw,
 )
+from vertebra.server.responses.coercion import _dispatch_sync_native_result, _observe_native_coro
 from vertebra.server.worker import runtime as worker_runtime
 from vertebra.server.worker.runtime import (
     _log_ws_future_error,
@@ -558,14 +555,17 @@ class Worker:
                 )
                 return
 
-            if batch_len == 1 and batch[0].handler_id in _RESERVED_HANDLER_IDS:
-                self._handle_reserved_request(batch[0], loop_pool)
-                return
-
-            has_reserved = batch_len > 1 and any(req.handler_id in _RESERVED_HANDLER_IDS for req in batch)
+            is_native_batch = isinstance(batch, RequestBatch)
+            has_reserved_fn = getattr(batch, "has_reserved", None) if is_native_batch else None
+            if has_reserved_fn is not None:
+                has_reserved = has_reserved_fn()
+            elif batch_len == 1:
+                has_reserved = batch[0].handler_id in _RESERVED_HANDLER_IDS
+            else:
+                has_reserved = any(req.handler_id in _RESERVED_HANDLER_IDS for req in batch)
             if (
                 (single_root_asgi is not None or single_root_rsgi is not None or single_root_wsgi is not None)
-                and isinstance(batch, RequestBatch)
+                and is_native_batch
                 and not has_reserved
             ):
                 if single_root_asgi is not None:
@@ -591,6 +591,9 @@ class Worker:
                 return
 
             if has_reserved:
+                if batch_len == 1:
+                    self._handle_reserved_request(batch[0], loop_pool)
+                    return
                 remaining: list[Any] = []
                 for req in batch:
                     if req.handler_id in _RESERVED_HANDLER_IDS:
@@ -630,10 +633,12 @@ class Worker:
         app_middleware_pipeline: "NextHandler | None" = None,
     ) -> None:
         """Dispatch a native-only batch with inline sync-native handling and batched async scheduling."""
+        has_reserved_fn = getattr(batch, "has_reserved", None) if isinstance(batch, RequestBatch) else None
+        check_reserved = has_reserved_fn() if has_reserved_fn is not None else True
         if app_middleware_pipeline is not None:
             mw_coros: list[Coroutine[Any, Any, None]] = []
             for req in batch:
-                if req.handler_id in _RESERVED_HANDLER_IDS:
+                if check_reserved and req.handler_id in _RESERVED_HANDLER_IDS:
                     self._handle_reserved_request(req, loop_pool)
                     continue
                 mw_coros.append(
@@ -657,6 +662,7 @@ class Worker:
             else (
                 not all_sync_native
                 and not base_ctx.has_custom_pipeline
+                and not base_ctx.has_header_emitting_observation_before_send
                 and not base_ctx.type_encoders
                 and loop_pool.size == 1
             )
@@ -667,7 +673,7 @@ class Worker:
         async_coros: list[Coroutine[Any, Any, None]] | None = None
         for req in batch:
             hid = req.handler_id
-            if hid in _RESERVED_HANDLER_IDS:
+            if check_reserved and hid in _RESERVED_HANDLER_IDS:
                 self._handle_reserved_request(req, loop_pool)
                 continue
             req_id = req.request_id
@@ -678,6 +684,9 @@ class Worker:
                         submit_batch_raw(raw_items)
                         raw_items.clear()
                     _submit_exception(NotFoundException(), req, base_ctx, submit_response, loop_pool)
+                elif base_ctx.has_observation_before_send:
+                    obs_headers = apply_observation_before_send_sync(req, 404, base_ctx.observation_before_send)
+                    append_raw((req_id, 404, b"not found", obs_headers) if obs_headers else (req_id, 404, b"not found"))
                 else:
                     append_raw((req_id, 404, b"not found"))
                 continue
@@ -697,117 +706,50 @@ class Worker:
                         raw_items.clear()
                     _submit_exception(exc, req, effective_ctx, submit_response, loop_pool)
                     continue
-                has_custom_pipeline = effective_ctx.has_custom_pipeline
-                if drive_native_enabled and not has_custom_pipeline and not effective_ctx.type_encoders:
+                use_default_native = (
+                    drive_native_enabled
+                    and not effective_ctx.has_custom_pipeline
+                    and not effective_ctx.has_header_emitting_observation_before_send
+                    and not effective_ctx.type_encoders
+                )
+                if use_default_native:
                     if async_native_items is None:
                         async_native_items = []
-                    ct = spec.content_type
-                    raw_header = ct.raw_header
-                    if raw_header is not None or ct.encode is not None:
-                        async_native_items.append((req_id, coro, spec.status_code, req, raw_header, ct))
-                    else:
-                        async_native_items.append((req_id, coro, spec.status_code, req))
+                    if effective_ctx.observation_before_send:
+                        coro = _observe_native_coro(coro, req, spec.status_code, effective_ctx.observation_before_send)
+                    async_native_items.append(
+                        _make_native_async_item(req_id, coro, spec.status_code, req, spec.content_type)
+                    )
                 else:
                     if async_coros is None:
                         async_coros = []
-                    if has_custom_pipeline:
-                        async_coros.append(
-                            _await_async_item(
-                                coro,
-                                req_id,
-                                req,
-                                submit_response,
-                                submit_response_raw,
-                                status_code=spec.status_code,
-                                exception_context=effective_ctx,
-                                content_type=spec.content_type,
-                            )
+                    async_coros.append(
+                        _make_async_item_coro(
+                            coro,
+                            req_id,
+                            req,
+                            spec,
+                            effective_ctx,
+                            submit=submit_response,
+                            submit_raw=submit_response_raw,
                         )
-                    elif spec.error_method is not None and spec.error_path is not None:
-                        async_coros.append(
-                            _await_async_item(
-                                coro,
-                                req_id,
-                                None,
-                                submit_response,
-                                submit_response_raw,
-                                status_code=spec.status_code,
-                                exception_context=effective_ctx,
-                                err_method=spec.error_method,
-                                err_path=spec.error_path,
-                                content_type=spec.content_type,
-                            )
-                        )
-                    else:
-                        async_coros.append(
-                            _await_async_item(
-                                coro,
-                                req_id,
-                                _AsyncErrorStub(req_id, req.method, req.path),
-                                submit_response,
-                                submit_response_raw,
-                                status_code=spec.status_code,
-                                exception_context=effective_ctx,
-                                content_type=spec.content_type,
-                            )
-                        )
+                    )
                 continue
             try:
                 raw = spec.invoker(req)
-                status = spec.status_code
-                content_type = spec.content_type
-                if effective_ctx.before_send and _runs_before_send(raw):
-                    _submit_with_before_send(
-                        _apply_content_type(raw, req_id, status, content_type, effective_ctx.type_encoders),
-                        req,
-                        req_id,
-                        status,
-                        effective_ctx,
-                        submit_response,
-                        loop_pool,
-                    )
-                elif isinstance(raw, _RAW_BUFFER_TYPES):
-                    raw_header = content_type.raw_header
-                    append_raw((req_id, status, raw) if raw_header is None else (req_id, status, raw, raw_header))
-                elif isinstance(raw, str):
-                    raw_header = content_type.raw_header
-                    body = raw.encode("utf-8")
-                    append_raw((req_id, status, body) if raw_header is None else (req_id, status, body, raw_header))
-                elif isinstance(raw, Response):
-                    if raw.request_id == 0:
-                        raw.request_id = req_id
-                    submit_response(raw)
-                elif _is_potential_special_return(raw):
-                    if raw_items:
-                        submit_batch_raw(raw_items)
-                        raw_items.clear()
-                    status_box = [_direct_submit_status(raw, status)]
-                    direct_complete = (
-                        functools.partial(
-                            _notify_direct_submit_from_box,
-                            effective_ctx,
-                            req,
-                            status_box,
-                        )
-                        if effective_ctx.before_send
-                        else None
-                    )
-                    _submit_coerced(
-                        raw,
-                        req_id,
-                        submit_response,
-                        submit_response_raw,
-                        status_code=status,
-                        type_encoders=effective_ctx.type_encoders,
-                        scheduler=loop_pool,
-                        on_complete=direct_complete,
-                        before_send_ctx=effective_ctx if effective_ctx.before_send else None,
-                        request=req if effective_ctx.before_send else None,
-                        on_status=functools.partial(_set_status_box, status_box),
-                    )
-                else:
-                    body = content_type.encode_body(raw, effective_ctx.type_encoders)
-                    append_raw((req_id, status, body, content_type.encoded_header))
+                _dispatch_sync_native_result(
+                    raw,
+                    req,
+                    req_id,
+                    spec.status_code,
+                    spec.content_type,
+                    effective_ctx,
+                    raw_items,
+                    loop_pool,
+                    submit=submit_response,
+                    submit_raw=submit_response_raw,
+                    submit_batch=submit_batch_raw,
+                )
             except Exception as exc:
                 logger.debug("Worker sync handler raised exception", exc_info=True)
                 if raw_items:
@@ -870,6 +812,14 @@ class Worker:
             return
         if self._has_custom_not_found:
             _submit_exception(NotFoundException(), req, self._exception_context, submit_response, loop_pool)
+            return
+        if self._exception_context.has_observation_before_send:
+            obs_headers = apply_observation_before_send_sync(
+                req,
+                404,
+                self._exception_context.observation_before_send,
+            )
+            submit_response_raw(req.request_id, 404, b"not found", obs_headers)
             return
         submit_response(Response(404, b"not found", None, req.request_id))
 
@@ -945,18 +895,20 @@ class Worker:
         if bridge is None:
             submit_response_raw(req_id, 404, b"Not Found")
             return
-        client_val = req.client
+        raw_body = bytes(req.body or b"")
+        is_open = bool(raw_body) and raw_body[0] == OP_OPEN
+        client_val = req.client if is_open else None
         client: tuple[str, int] | None = (str(client_val[0]), int(client_val[1])) if client_val is not None else None
         ws_req = AsgiWebSocketRequest(
             request_id=req_id,
-            path=req.path or "/",
-            raw_path=req.raw_path,
-            raw_query=req.raw_query,
-            headers=req.headers.asgi_items(),
-            http_version=req.http_version or "1.1",
-            tls=bool(req.flags & (1 << 11)),
+            path=(req.path or "/") if is_open else "/",
+            raw_path=req.raw_path if is_open else b"",
+            raw_query=req.raw_query if is_open else b"",
+            headers=req.headers.asgi_items() if is_open else (),
+            http_version=(req.http_version or "1.1") if is_open else "1.1",
+            tls=bool(req.flags & (1 << 11)) if is_open else False,
             client=client,
-            body=bytes(req.body or b""),
+            body=raw_body,
         )
         coro = bridge.handle(ws_req)
         running_loop = ZPagesRegistry._running_loop_or_none()
@@ -1093,17 +1045,3 @@ def run_worker(
         loop_pool_name=loop_pool_name,
     )
     worker.run()
-
-
-def _set_status_box(box: list[int], status_code: int) -> None:
-    """Update a mutable single-item status box for deferred direct-submit completion."""
-    box[0] = status_code
-
-
-def _notify_direct_submit_from_box(
-    ctx: ExceptionDispatchContext,
-    request: _NativeRequest,
-    status_box: list[int],
-) -> None:
-    """Invoke ``_notify_direct_submit`` using the final observed status stored in ``status_box``."""
-    _notify_direct_submit(ctx, request, status_box[0])

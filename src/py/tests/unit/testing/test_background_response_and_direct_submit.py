@@ -937,3 +937,40 @@ def test_sync_test_client_special_return_forwards_updated_status_box_to_before_s
         assert resp_sync.status_code == 200
 
     assert [status for kind, _req_id, status in sync_events if kind == "on_direct_submit"] == [500]
+
+
+async def test_invoke_on_complete_async_and_sync_recognize_notify_direct_submit_from_box() -> None:
+    """_invoke_on_complete and _invoke_on_complete_async recognize _notify_direct_submit_from_box partials."""
+    import functools
+
+    from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
+    from vertebra.server.loops import EventLoopPool
+    from vertebra.server.responses.background import (
+        _invoke_on_complete,
+        _invoke_on_complete_async,
+        _notify_direct_submit_from_box,
+        _set_status_box,
+    )
+
+    async_events: list[tuple[str, int, int]] = []
+    ctx_async = ExceptionDispatchContext(before_send=(_AsyncDirectSubmitHook(async_events),))
+    req_async = Request.from_parts("GET", "/box-async", request_id=911)
+    status_box = [200]
+    on_complete = functools.partial(_notify_direct_submit_from_box, ctx_async, req_async, status_box)
+    _set_status_box(status_box, 206)
+    await _invoke_on_complete_async(on_complete)
+    assert async_events == [("on_direct_submit", 911, 206)]
+
+    sync_events: list[tuple[str, int, int]] = []
+    ctx_sync = ExceptionDispatchContext(before_send=(_AsyncDirectSubmitHook(sync_events),))
+    req_sync = Request.from_parts("GET", "/box-sync", request_id=912)
+    sync_box = [200]
+    sync_complete = functools.partial(_notify_direct_submit_from_box, ctx_sync, req_sync, sync_box)
+    _set_status_box(sync_box, 502)
+    pool = EventLoopPool(size=1, inline_single_loop=False)
+    try:
+        _invoke_on_complete(sync_complete, scheduler=pool)
+        pool.schedule(asyncio.sleep(0.05)).result(timeout=5.0)
+    finally:
+        pool.stop()
+    assert sync_events == [("on_direct_submit", 912, 502)]
