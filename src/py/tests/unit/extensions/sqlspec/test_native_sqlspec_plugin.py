@@ -1479,10 +1479,11 @@ def test_vtb_cli_coexistence_between_alchemy_and_sqlspec_plugins(
     assert "sqlspec_primary" in sqlspec_res.output
     assert "sqlspec" not in root_cli.commands
 
-    root_cli.add_command(db_group, name="db")
-    register_sqlspec_cli(root_cli)
-    assert root_cli.commands["db"] is db_group
-    assert root_cli.commands["sqlspec"] is sqlspec_group
+    standalone = VertebraExtensionGroup(name="vtb")
+    standalone.add_command(db_group, name="db")
+    register_sqlspec_cli(standalone)
+    assert standalone.commands["db"] is db_group
+    assert standalone.commands["sqlspec"] is sqlspec_group
 
 
 def test_standalone_sqlspec_cli_config_flag_and_pyproject_discovery(
