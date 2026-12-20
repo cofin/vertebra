@@ -5,7 +5,7 @@ status: stable
 type: Spec
 parent_flow: stacked-pr-ci-and-performance-recovery
 chapter_id: ch09-certification
-state: planned
+state: in_progress
 planning_status: complete
 depends_on_chapters: []
 ---
@@ -21,4 +21,4 @@ depends_on_chapters: []
 
 ## Tasks
 
-- [ ] [ch09:t01](tasks/t01-verify.md) Final performance certification and review
+- [~] [ch09:t01](tasks/t01-verify.md) Final performance certification and review

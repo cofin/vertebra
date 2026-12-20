@@ -5,7 +5,7 @@ status: stable
 type: Spec
 parent_flow: stacked-pr-ci-and-performance-recovery
 chapter_id: ch06-framework
-state: planned
+state: in_progress
 planning_status: complete
 depends_on_chapters: []
 ---
@@ -35,4 +35,4 @@ Verify both Python 3.14t and 3.15t with the GIL disabled throughout execution.
 
 ## Tasks
 
-- [ ] [ch06:t01](tasks/t01-verify.md) Python framework and free-threaded runtime
+- [~] [ch06:t01](tasks/t01-verify.md) Python framework and free-threaded runtime

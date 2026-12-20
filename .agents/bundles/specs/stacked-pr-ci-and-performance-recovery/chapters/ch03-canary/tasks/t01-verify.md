@@ -5,7 +5,7 @@ status: stable
 type: Task
 id: "ch03:t01"
 chapter_id: ch03-canary
-state: pending
+state: in_progress
 priority: P0
 worksheet_format: compact
 verification_strategy: integration_acceptance

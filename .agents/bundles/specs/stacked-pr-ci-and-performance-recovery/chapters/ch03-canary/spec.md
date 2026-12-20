@@ -5,7 +5,7 @@ status: stable
 type: Spec
 parent_flow: stacked-pr-ci-and-performance-recovery
 chapter_id: ch03-canary
-state: planned
+state: in_progress
 planning_status: complete
 depends_on_chapters: []
 ---
@@ -20,4 +20,4 @@ depends_on_chapters: []
 
 ## Tasks
 
-- [ ] [ch03:t01](tasks/t01-verify.md) #627 immediate CI failures
+- [~] [ch03:t01](tasks/t01-verify.md) #627 immediate CI failures

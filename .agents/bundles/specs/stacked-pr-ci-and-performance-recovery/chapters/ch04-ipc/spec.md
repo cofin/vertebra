@@ -5,7 +5,7 @@ status: stable
 type: Spec
 parent_flow: stacked-pr-ci-and-performance-recovery
 chapter_id: ch04-ipc
-state: planned
+state: in_progress
 planning_status: complete
 depends_on_chapters: []
 ---
@@ -25,4 +25,4 @@ Acceptance requires SPSC, MPMC, broker, queue and SHM benchmarks meet or exceed 
 
 ## Tasks
 
-- [ ] [ch04:t01](tasks/t01-verify.md) Rust IPC, concurrency and memory safety
+- [~] [ch04:t01](tasks/t01-verify.md) Rust IPC, concurrency and memory safety

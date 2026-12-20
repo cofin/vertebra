@@ -5,7 +5,7 @@ status: stable
 type: Spec
 parent_flow: stacked-pr-ci-and-performance-recovery
 chapter_id: ch02-ci
-state: planned
+state: in_progress
 planning_status: complete
 depends_on_chapters: []
 ---
@@ -25,4 +25,4 @@ depends_on_chapters: []
 
 ## Tasks
 
-- [ ] [ch02:t01](tasks/t01-verify.md) #626 failing CI and test infrastructure
+- [~] [ch02:t01](tasks/t01-verify.md) #626 failing CI and test infrastructure

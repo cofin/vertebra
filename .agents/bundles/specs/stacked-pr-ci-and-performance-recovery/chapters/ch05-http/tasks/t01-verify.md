@@ -5,7 +5,7 @@ status: stable
 type: Task
 id: "ch05:t01"
 chapter_id: ch05-http
-state: pending
+state: in_progress
 priority: P0
 worksheet_format: compact
 verification_strategy: integration_acceptance

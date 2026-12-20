@@ -5,7 +5,7 @@ status: stable
 type: Spec
 parent_flow: stacked-pr-ci-and-performance-recovery
 chapter_id: ch05-http
-state: planned
+state: in_progress
 planning_status: complete
 depends_on_chapters: []
 ---
@@ -24,4 +24,4 @@ Acceptance requires No reproducible throughput or tail-latency regression. SSE p
 
 ## Tasks
 
-- [ ] [ch05:t01](tasks/t01-verify.md) HTTP, SSE and realtime performance
+- [~] [ch05:t01](tasks/t01-verify.md) HTTP, SSE and realtime performance

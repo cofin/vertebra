@@ -44,21 +44,21 @@ The existing 3% throughput and 5% latency thresholds remain automated regression
 
 - [x] [907e561ba] [#623 documentation and packaging accuracy](chapters/ch01-packaging/spec.md)
 
-- [ ] [#626 failing CI and test infrastructure](chapters/ch02-ci/spec.md)
+- [~] [#626 failing CI and test infrastructure](chapters/ch02-ci/spec.md)
 
-- [ ] [#627 immediate CI failures](chapters/ch03-canary/spec.md)
+- [~] [#627 immediate CI failures](chapters/ch03-canary/spec.md)
 
-- [ ] [Rust IPC, concurrency and memory safety](chapters/ch04-ipc/spec.md)
+- [~] [Rust IPC, concurrency and memory safety](chapters/ch04-ipc/spec.md)
 
-- [ ] [HTTP, SSE and realtime performance](chapters/ch05-http/spec.md)
+- [~] [HTTP, SSE and realtime performance](chapters/ch05-http/spec.md)
 
-- [ ] [Python framework and free-threaded runtime](chapters/ch06-framework/spec.md)
+- [~] [Python framework and free-threaded runtime](chapters/ch06-framework/spec.md)
 
-- [ ] [Database, SQLSpec, queues and storage](chapters/ch07-data/spec.md)
+- [~] [Database, SQLSpec, queues and storage](chapters/ch07-data/spec.md)
 
-- [ ] [TypeScript, frontend, agents and remaining optimized surfaces](chapters/ch08-client/spec.md)
+- [~] [TypeScript, frontend, agents and remaining optimized surfaces](chapters/ch08-client/spec.md)
 
-- [ ] [Final performance certification and review](chapters/ch09-certification/spec.md)
+- [~] [Final performance certification and review](chapters/ch09-certification/spec.md)
 
 ## 4. Verification gates
 

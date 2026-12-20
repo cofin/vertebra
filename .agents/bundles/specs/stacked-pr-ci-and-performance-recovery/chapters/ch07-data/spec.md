@@ -5,7 +5,7 @@ status: stable
 type: Spec
 parent_flow: stacked-pr-ci-and-performance-recovery
 chapter_id: ch07-data
-state: planned
+state: in_progress
 planning_status: complete
 depends_on_chapters: []
 ---
@@ -25,4 +25,4 @@ Acceptance requires Preserve existing improvements in storage, DuckDB and SQLSpe
 
 ## Tasks
 
-- [ ] [ch07:t01](tasks/t01-verify.md) Database, SQLSpec, queues and storage
+- [~] [ch07:t01](tasks/t01-verify.md) Database, SQLSpec, queues and storage
