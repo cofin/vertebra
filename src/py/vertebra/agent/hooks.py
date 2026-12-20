@@ -4,6 +4,7 @@ import contextvars
 import hashlib
 import hmac
 import logging
+import threading
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -628,6 +629,7 @@ class ModelConsultTool:
         self.max_consultations: int = require_positive_int(max_consultations, "ModelConsultTool.max_consultations")
         self.max_context_chars: int = require_positive_int(max_context_chars, "ModelConsultTool.max_context_chars")
         self._scoped_counts: OrderedDict[str, int] = OrderedDict()
+        self._scoped_counts_lock = threading.Lock()
 
     def as_tool(self) -> Tool:
         """Build a ``Tool`` descriptor enforcing per-turn consultation caps and context truncation."""
@@ -703,7 +705,8 @@ class ModelConsultTool:
         if turn_counts is not None:
             return turn_counts.get(id(self), 0)
         key = self._scope_key(agent_context)
-        return self._scoped_counts.get(key, 0)
+        with self._scoped_counts_lock:
+            return self._scoped_counts.get(key, 0)
 
     def _increment_used(self, agent_context: AgentContext | None) -> int:
         turn_counts = _TURN_CONSULTATION_COUNTS.get()
@@ -712,12 +715,13 @@ class ModelConsultTool:
             turn_counts[id(self)] = used
             return used
         key = self._scope_key(agent_context)
-        used = self._scoped_counts.get(key, 0) + 1
-        self._scoped_counts[key] = used
-        self._scoped_counts.move_to_end(key)
-        while len(self._scoped_counts) > _MAX_SCOPED_CONSULTATION_KEYS:
-            self._scoped_counts.popitem(last=False)
-        return used
+        with self._scoped_counts_lock:
+            used = self._scoped_counts.get(key, 0) + 1
+            self._scoped_counts[key] = used
+            self._scoped_counts.move_to_end(key)
+            while len(self._scoped_counts) > _MAX_SCOPED_CONSULTATION_KEYS:
+                self._scoped_counts.popitem(last=False)
+            return used
 
     async def _stream_advice(self, messages: Sequence[AgentMessage], context: AgentContext | None) -> str:
         start_batches = getattr(self.advisor_provider, "stream_chat_batches", None)

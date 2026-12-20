@@ -3,33 +3,26 @@
 import asyncio
 import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from types import TracebackType
-from typing import Any, Self
+from typing import Any
 
 import msgspec
 
 from vertebra.agent.classifiers._parsing import (
+    AsyncClassifierMixin,
     build_http_error,
-    parse_finite_float,
-    parse_optional_unit_float,
-    parse_probabilities,
-    parse_unit_float,
+    decode_answer_item,
     parse_usage,
 )
 from vertebra.agent.classifiers._transport import ClassifierHttpTransport
 from vertebra.agent.classifiers.types import (
     Answer,
     Binary,
-    BinaryAnswer,
     Choice,
-    ChoiceAnswer,
     ClassifierError,
     ClassifierInput,
     ClassifierInputPart,
     ClassifierResponse,
     Question,
-    RefusalAnswer,
-    ScoreAnswer,
     validate_questions,
 )
 from vertebra.agent.runtime import RetryPolicy
@@ -47,7 +40,7 @@ _MAX_OPENAI_QUESTIONS: int = 400
 _MAX_OPENAI_SCORE_LEVELS: int = 10
 
 
-class OpenAIDecisionsClassifier:
+class OpenAIDecisionsClassifier(AsyncClassifierMixin):
     """Decisions API classifier targeting OpenAI ``/decisions`` endpoints."""
 
     __slots__ = (
@@ -95,19 +88,6 @@ class OpenAIDecisionsClassifier:
             timeout_s=timeout_s,
             sleep=sleep,
         )
-
-    async def __aenter__(self) -> Self:
-        """Enter the async context manager."""
-        return self
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
-    ) -> None:
-        """Exit the async context manager and release any owned HTTP client."""
-        await self.aclose()
 
     async def aclose(self) -> None:
         """Close the underlying HTTP transport if owned by this classifier."""
@@ -263,69 +243,15 @@ class OpenAIDecisionsClassifier:
 
 
 def _decode_openai_answer(key: str, question: Question, raw_item: object) -> Answer:
-    if not isinstance(raw_item, Mapping):
-        return RefusalAnswer(reason=f"Missing or invalid answer for question '{key}'", code="missing_answer")
-    if raw_item.get("type") == "refusal":
-        reason_raw = raw_item.get("reason")
-        if reason_raw is None:
-            reason_raw = raw_item.get("refusal")
-        if reason_raw is None:
-            reason_raw = raw_item.get("message")
-        code_raw = raw_item.get("code")
-        return RefusalAnswer(
-            reason=str(reason_raw) if reason_raw is not None else "",
-            code=str(code_raw) if code_raw is not None else None,
-        )
-
-    raw_type = raw_item.get("type")
-    confidence, confidence_ok = parse_optional_unit_float(raw_item.get("confidence"))
-    if not confidence_ok:
-        return RefusalAnswer(reason=f"Invalid confidence value for question '{key}'", code="invalid_confidence")
-
-    if isinstance(question, Binary):
-        if raw_type is not None and raw_type not in ("predicate", "binary"):
-            return RefusalAnswer(
-                reason=f"Unexpected answer type {raw_type!r} for question '{key}'",
-                code="invalid_answer_type",
-            )
-        prob_raw = raw_item.get("probability")
-        if prob_raw is None and isinstance(raw_item.get("value"), bool):
-            prob_raw = 1.0 if raw_item["value"] else 0.0
-        prob, prob_ok = parse_unit_float(prob_raw)
-        if not prob_ok or prob is None:
-            return RefusalAnswer(
-                reason=f"Invalid probability for predicate question '{key}'",
-                code="invalid_probability",
-            )
-        return BinaryAnswer(probability=prob, confidence=confidence)
-
-    probabilities, probs_ok = parse_probabilities(raw_item.get("probabilities"))
-    if not probs_ok:
-        return RefusalAnswer(reason=f"Invalid probabilities for question '{key}'", code="invalid_probabilities")
-
-    if isinstance(question, Choice):
-        if raw_type is not None and raw_type != "choice":
-            return RefusalAnswer(
-                reason=f"Unexpected answer type {raw_type!r} for question '{key}'",
-                code="invalid_answer_type",
-            )
-        choice_val = raw_item.get("choice") if "choice" in raw_item else raw_item.get("value")
-        if not isinstance(choice_val, str) or choice_val not in question.labels():
-            return RefusalAnswer(reason=f"Unknown choice label for question '{key}'", code="invalid_choice")
-        return ChoiceAnswer(choice=choice_val, probabilities=probabilities, confidence=confidence)
-
-    if raw_type is not None and raw_type != "score":
-        return RefusalAnswer(
-            reason=f"Unexpected answer type {raw_type!r} for question '{key}'",
-            code="invalid_answer_type",
-        )
-    score_raw = raw_item.get("score") if "score" in raw_item else raw_item.get("level")
-    score_val, score_ok = parse_finite_float(score_raw)
-    if not score_ok or score_val is None:
-        return RefusalAnswer(reason=f"Invalid score for question '{key}'", code="invalid_score")
-    return ScoreAnswer(
-        score=score_val,
-        probabilities=probabilities,
-        confidence=confidence,
-        legend=question.levels,
+    return decode_answer_item(
+        key,
+        question,
+        raw_item,
+        reason_keys=("reason", "refusal", "message"),
+        binary_types=("predicate", "binary"),
+        invalid_type_code="invalid_answer_type",
+        binary_label="predicate",
+        allow_bool_value=True,
+        choice_keys=("choice", "value"),
+        score_keys=("score", "level"),
     )

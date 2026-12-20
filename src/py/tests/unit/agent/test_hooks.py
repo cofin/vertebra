@@ -761,3 +761,24 @@ async def test_model_consult_tool_scopes_budget_per_turn() -> None:
         assert len(recorded_questions) == 2
     finally:
         await consult_wrapper.aclose()
+
+
+def test_model_consult_tool_scoped_counts_thread_safe() -> None:
+    """Concurrent threads mutating ModelConsultTool._scoped_counts complete without RuntimeError."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from typing import cast
+
+    consult = ModelConsultTool(cast("Any", object()), max_consultations=100)
+    barrier = threading.Barrier(4)
+
+    def _worker(worker_idx: int) -> None:
+        barrier.wait()
+        for idx in range(50):
+            ctx = AgentContext(turn_id=f"turn-{worker_idx}-{idx}")
+            assert consult._increment_used(ctx) == 1
+            assert consult._get_used(ctx) == 1
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for fut in [pool.submit(_worker, idx) for idx in range(4)]:
+            fut.result()

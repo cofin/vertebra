@@ -2,12 +2,18 @@
 
 import asyncio
 import re
+import threading
 from collections.abc import Mapping
 from typing import Any, Final, Literal
 
 import msgspec
 
-from vertebra.agent.bots._http import header_value, json_webhook_response
+from vertebra.agent.bots._http import (
+    close_http_client,
+    header_value,
+    json_webhook_response,
+    validate_no_redirect_client,
+)
 from vertebra.agent.bots.router import BotRouter
 from vertebra.agent.bots.types import (
     BotActionButton,
@@ -152,8 +158,7 @@ class GoogleChatBotAdapter:
         client: AsyncHttpClient | AsyncHttpRequester | None = None,
         token_cache: Any = None,
     ) -> None:
-        if isinstance(client, AsyncHttpClient) and client.follow_redirects:
-            raise ValueError("GoogleChatBotAdapter HTTP client must disable redirects (follow_redirects=False)")
+        validate_no_redirect_client(client, "GoogleChatBotAdapter")
         self._config = config
         self._verifier: JWKSVerifier | None = verifier
         self._owns_verifier: bool = verifier is None
@@ -161,6 +166,7 @@ class GoogleChatBotAdapter:
         self._owns_client: bool = client is None
         self._token_cache: Any = token_cache
         self._ambient_token_cache: bool = token_cache is None
+        self._init_lock = threading.Lock()
 
     @property
     def config(self) -> GoogleChatBotConfig:
@@ -361,40 +367,55 @@ class GoogleChatBotAdapter:
 
     async def aclose(self) -> None:
         """Close any internally owned JWKS verifier and HTTP client."""
-        if self._owns_verifier and self._verifier is not None:
-            verifier, self._verifier = self._verifier, None
+        with self._init_lock:
+            verifier = self._verifier if self._owns_verifier else None
+            if verifier is not None:
+                self._verifier = None
+            client = self._client if self._owns_client else None
+            if client is not None:
+                self._client = None
+        if verifier is not None:
             await verifier.aclose()
-        if self._owns_client and self._client is not None:
-            client, self._client = self._client, None
-            if isinstance(client, AsyncHttpClient):
-                client.close()
+        close_http_client(client)
 
     def _get_verifier(self) -> JWKSVerifier:
-        if self._verifier is None:
-            jwks_config = JWKSConfig(
-                jwks_url=self._config.jwks_url,
-                issuer=self._config.issuer,
-                audience=self._config.audience,
-                algorithms=("RS256",),
-                request_timeout_seconds=self._config.request_timeout_s,
-                allow_loopback_http=self._config.allow_loopback_http,
-                subject_required=False,
-            )
-            self._verifier = JWKSVerifier(jwks_config)
-        return self._verifier
+        verifier = self._verifier
+        if verifier is not None:
+            return verifier
+        with self._init_lock:
+            if self._verifier is None:
+                jwks_config = JWKSConfig(
+                    jwks_url=self._config.jwks_url,
+                    issuer=self._config.issuer,
+                    audience=self._config.audience,
+                    algorithms=("RS256",),
+                    request_timeout_seconds=self._config.request_timeout_s,
+                    allow_loopback_http=self._config.allow_loopback_http,
+                    subject_required=False,
+                )
+                self._verifier = JWKSVerifier(jwks_config)
+            return self._verifier
 
     def _get_client(self) -> AsyncHttpClient | AsyncHttpRequester:
-        if self._client is None:
-            self._client = AsyncHttpClient(
-                follow_redirects=False,
-                timeout_s=self._config.request_timeout_s,
-            )
-        return self._client
+        client = self._client
+        if client is not None:
+            return client
+        with self._init_lock:
+            if self._client is None:
+                self._client = AsyncHttpClient(
+                    follow_redirects=False,
+                    timeout_s=self._config.request_timeout_s,
+                )
+            return self._client
 
     def _get_token_cache(self) -> Any:
-        if self._token_cache is None:
-            self._token_cache = AsyncGcpTokenCache(None, self._config.scopes)
-        return self._token_cache
+        token_cache = self._token_cache
+        if token_cache is not None:
+            return token_cache
+        with self._init_lock:
+            if self._token_cache is None:
+                self._token_cache = AsyncGcpTokenCache(None, self._config.scopes)
+            return self._token_cache
 
 
 def _is_scalar_schema(prop_schema: Any) -> bool:

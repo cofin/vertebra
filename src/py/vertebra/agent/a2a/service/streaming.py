@@ -358,11 +358,12 @@ def publish_event(
     if service._wire_streams:
         publish_wire(service, task_id, event)
     frame = SseFrame(id=service.task_store.next_event_id(task_id), event=event.kind, data=encode_json_bytes(event))
-    events = service._recent_events
-    events[id(frame)] = (frame, event)
-    if len(events) > _EVENT_MEMO_SIZE:
-        with contextlib.suppress(KeyError):
-            events.popitem(last=False)
+    with service._events_lock:
+        events = service._recent_events
+        events[id(frame)] = (frame, event)
+        if len(events) > _EVENT_MEMO_SIZE:
+            with contextlib.suppress(KeyError):
+                events.popitem(last=False)
     overflow = None if task_id in service._stream_topics else track_topic(service, task_id)
     service.stream_broker.publish(task_id, frame)
     if overflow is not None:
@@ -408,7 +409,8 @@ def track_topic(service: "A2AService", task_id: str) -> str | None:
 
 def decode_update(service: "A2AService", frame: SseFrame) -> A2ATaskUpdate:
     """Return the event a frame carries, from the in-process memo when this service published it."""
-    entry = service._recent_events.get(id(frame))
+    with service._events_lock:
+        entry = service._recent_events.get(id(frame))
     if entry is not None and entry[0] is frame:
         return entry[1]
     return decode_json(frame.data, type=A2ATaskUpdate)

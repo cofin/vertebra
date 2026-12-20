@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+import threading
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from typing import Any
 
@@ -32,7 +33,7 @@ RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504, 529
 class ClassifierHttpTransport:
     """Pooled HTTP JSON transport enforcing no redirects, retries, and single-shot 401 refresh."""
 
-    __slots__ = ("_client", "_owns_client", "_retry_policy", "_sleep", "_timeout_s")
+    __slots__ = ("_client", "_client_lock", "_owns_client", "_retry_policy", "_sleep", "_timeout_s")
 
     def __init__(
         self,
@@ -51,6 +52,7 @@ class ClassifierHttpTransport:
             raise ValueError(msg)
         self._client: AsyncHttpClient | AsyncHttpRequester | None = client
         self._owns_client: bool = client is None
+        self._client_lock = threading.Lock()
         self._retry_policy: RetryPolicy = retry_policy if retry_policy is not None else RetryPolicy()
         self._timeout_s: float = validated_timeout
         self._sleep: Callable[[float], Awaitable[None]] = sleep
@@ -114,15 +116,22 @@ class ClassifierHttpTransport:
 
     async def aclose(self) -> None:
         """Close an internally created ``AsyncHttpClient`` while leaving caller-owned clients open."""
-        if self._client is not None and self._owns_client:
-            client, self._client = self._client, None
-            if isinstance(client, AsyncHttpClient):
-                client.close()
+        with self._client_lock:
+            client = self._client if self._owns_client else None
+            if client is not None:
+                self._client = None
+        if isinstance(client, AsyncHttpClient):
+            client.close()
 
     def _ensure_client(self) -> AsyncHttpClient | AsyncHttpRequester:
-        if self._client is None:
-            self._client = AsyncHttpClient(follow_redirects=False, timeout_s=self._timeout_s)
-        return self._client
+        client = self._client
+        if client is not None:
+            return client
+        with self._client_lock:
+            if self._client is None:
+                self._client = AsyncHttpClient(follow_redirects=False, timeout_s=self._timeout_s)
+                self._owns_client = True
+            return self._client
 
     def _retry_delay(self, response: HttpResponse, attempt: int) -> float:
         retry_after = response.header("retry-after")

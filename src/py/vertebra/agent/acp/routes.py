@@ -5,6 +5,7 @@ import hashlib
 import logging
 import secrets
 import threading
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any, cast
 
@@ -375,6 +376,10 @@ class ACPMount:
             with self._http_sessions_lock:
                 at_capacity = len(self._http_sessions) >= _MAX_HTTP_SESSIONS
             if at_capacity:
+                await self._evict_expired_local_http_sessions()
+                with self._http_sessions_lock:
+                    at_capacity = len(self._http_sessions) >= _MAX_HTTP_SESSIONS
+            if at_capacity:
                 await self._send_json(
                     send,
                     503,
@@ -668,8 +673,24 @@ class ACPMount:
 
     async def _get_http_session(self, session_token: str, context: AgentContext) -> "_HttpACPSession | None":
         owner_key = context.identity.owner_key()
+        now = time.monotonic()
+        ttl = self.service.config.http_session_ttl_seconds
+        expired_local: _HttpACPSession | None = None
         with self._http_sessions_lock:
             session = self._http_sessions.get(session_token)
+            if (
+                session is not None
+                and self._http_session_store is None
+                and session.in_flight == 0
+                and now - session.last_accessed >= ttl
+            ):
+                expired_local = self._http_sessions.pop(session_token, None)
+                session = None
+            elif session is not None and session.owner_key == owner_key:
+                session.last_accessed = now
+
+        if expired_local is not None:
+            await self._close_http_session(expired_local, delete_shared=True)
 
         if self._http_session_store is None:
             if session is None or session.owner_key != owner_key:
@@ -792,6 +813,20 @@ class ACPMount:
                 return existing
             self._http_sessions[session_token] = candidate
             return candidate
+
+    async def _evict_expired_local_http_sessions(self) -> int:
+        now = time.monotonic()
+        ttl = self.service.config.http_session_ttl_seconds
+        expired: list[_HttpACPSession] = []
+        with self._http_sessions_lock:
+            for token, session in list(self._http_sessions.items()):
+                if session.in_flight == 0 and now - session.last_accessed >= ttl:
+                    self._http_sessions.pop(token, None)
+                    expired.append(session)
+        delete_shared = self._http_session_store is None
+        for session in expired:
+            await self._close_http_session(session, delete_shared=delete_shared)
+        return len(expired)
 
     async def _evict_local_http_session(self, session_token: str) -> None:
         with self._http_sessions_lock:
@@ -982,7 +1017,7 @@ def _serialize_context_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:
 class _HttpACPSession:
     """Mutable state tracking one active ACP Streamable HTTP transport session."""
 
-    __slots__ = ("connection", "in_flight", "owner_key", "session_token", "transport")
+    __slots__ = ("connection", "in_flight", "last_accessed", "owner_key", "session_token", "transport")
 
     def __init__(
         self,
@@ -997,6 +1032,7 @@ class _HttpACPSession:
         self.connection = connection
         self.transport = transport
         self.in_flight = 0
+        self.last_accessed = time.monotonic()
 
 
 def _parse_accept_header(raw_accept: str | None) -> tuple[str, ...]:

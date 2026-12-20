@@ -951,3 +951,26 @@ async def test_slack_event_id_dedup_retry_header_and_async_dispatch() -> None:
             await adapter.aclose()
     finally:
         client.close()
+
+
+async def test_slack_seen_events_and_lazy_client_thread_safe() -> None:
+    """Concurrent threads deduplicating event IDs and lazily creating the HTTP client remain race-free."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    adapter = SlackBotAdapter(_make_config(), clock=lambda: 1700000000.0)
+    barrier = threading.Barrier(4)
+
+    def _worker(worker_idx: int) -> Any:
+        barrier.wait()
+        client = adapter._ensure_client()
+        for idx in range(50):
+            adapter._record_event_id(f"ev-{worker_idx}-{idx}")
+        return client
+
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            clients = [fut.result() for fut in [pool.submit(_worker, idx) for idx in range(4)]]
+        assert len({id(c) for c in clients}) == 1
+    finally:
+        await adapter.aclose()

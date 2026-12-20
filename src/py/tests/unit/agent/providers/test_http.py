@@ -621,3 +621,23 @@ async def test_t02_stream_batches_max_hops_accounting_and_single_close() -> None
         ):
             pass
     assert fail_open.close_count == 1
+
+
+async def test_provider_transport_lazy_client_init_thread_safe() -> None:
+    """Concurrent threads calling ProviderTransport._ensure_client initialize exactly one client."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    transport = ProviderTransport()
+    barrier = threading.Barrier(4)
+
+    def _worker() -> Any:
+        barrier.wait()
+        return transport._ensure_client()
+
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            clients = [fut.result() for fut in [pool.submit(_worker) for _ in range(4)]]
+        assert len({id(c) for c in clients}) == 1
+    finally:
+        await transport.aclose()

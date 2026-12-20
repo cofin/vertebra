@@ -1201,3 +1201,42 @@ async def test_acp_mount_shared_http_session_refreshes_local_conn_state_across_w
         assert refreshed_state.authenticated is True
         assert refreshed_state.client_capabilities.terminal is True
         assert refreshed_state.client_info == ACPImplementationInfo(name="client-v2", version="2.0.0")
+
+
+async def test_acp_mount_evicts_expired_local_http_sessions_before_capacity_503(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Expired local HTTP sessions are evicted on capacity pressure instead of wedging with HTTP 503."""
+    import vertebra.agent.acp.routes as acp_routes_mod
+
+    monkeypatch.setattr(acp_routes_mod, "_MAX_HTTP_SESSIONS", 1)
+    service = ACPService(
+        runtime=AgentRuntime(agent=Agent(name="ttl-acp"), model_provider=_CountingProvider()),
+        config=ACPConfig(enable_http_transport=True, http_session_ttl_seconds=1.0),
+    )
+    mount = ACPMount(service)
+    app = Vertebra()
+    app.mount("/acp", mount, protocol="asgi")
+
+    async with AsyncTestClient(app) as client:
+        init_1 = await client.post(
+            "/acp",
+            content=encode_json({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}),
+        )
+        assert init_1.status_code == 200
+        token_1 = init_1.headers["acp-session-id"]
+
+        blocked = await client.post(
+            "/acp",
+            content=encode_json({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {"protocolVersion": 1}}),
+        )
+        assert blocked.status_code == 503
+
+        mount._http_sessions[token_1].last_accessed -= 10.0
+        init_2 = await client.post(
+            "/acp",
+            content=encode_json({"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {"protocolVersion": 1}}),
+        )
+        assert init_2.status_code == 200
+        assert token_1 not in mount._http_sessions
+        assert init_2.headers["acp-session-id"] in mount._http_sessions

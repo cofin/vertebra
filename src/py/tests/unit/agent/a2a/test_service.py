@@ -1289,3 +1289,34 @@ async def test_respond_direct_sanitizes_egress_file_uri_policy(
                 assert reply.parts[1].data == {"nested": {}}
     finally:
         await service.aclose()
+
+
+async def test_a2a_recent_events_publish_and_decode_thread_safe() -> None:
+    """Concurrent threads publishing and decoding A2A events mutate _recent_events safely under lock."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from vertebra.agent.a2a.models import TaskStatusUpdateEvent
+    from vertebra.agent.a2a.service.streaming import decode_update, publish_event
+
+    service = A2AService()
+    barrier = threading.Barrier(4)
+
+    def _worker(worker_idx: int) -> None:
+        barrier.wait()
+        for step in range(40):
+            task_id = f"t-{worker_idx}-{step}"
+            event = TaskStatusUpdateEvent(
+                task_id=task_id,
+                context_id="ctx",
+                status=TaskStatus(state="working"),
+            )
+            frame = publish_event(service, task_id, event)
+            decoded = decode_update(service, frame)
+            assert decoded.task_id == task_id
+
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for fut in [pool.submit(_worker, idx) for idx in range(4)]:
+                fut.result()
+    finally:
+        await service.aclose()

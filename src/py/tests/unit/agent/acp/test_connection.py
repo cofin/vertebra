@@ -250,3 +250,37 @@ async def test_acp_connection_dispatches_notifications_in_fifo_order_before_resp
         assert max_concurrent == 1
         await client.aclose()
         await server_t.aclose()
+
+
+async def test_acp_connection_bounded_notification_channel_preserves_barrier() -> None:
+    """ACPConnection bounds queued notifications and preserves barrier flush ordering when full."""
+    client_t, server_t = create_memory_acp_pair(max_buffer_size=32)
+    observed: list[int] = []
+
+    async def on_notification(method: str, params: dict[str, Any]) -> None:
+        assert method == "session/update"
+        await asyncio.sleep(0.002)
+        observed.append(int(params["seq"]))
+
+    async def server_loop() -> None:
+        async for raw in server_t.receive():
+            msg = decode_json(raw)
+            for seq in range(8):
+                await server_t.send(
+                    encode_json_bytes({"jsonrpc": "2.0", "method": "session/update", "params": {"seq": seq}})
+                )
+            await server_t.send(encode_json_bytes({"jsonrpc": "2.0", "id": msg["id"], "result": {"ok": True}}))
+            break
+
+    with pytest.raises(ValueError, match="max_queued_notifications"):
+        ACPConnection(client_t, max_queued_notifications=0)
+
+    client = ACPConnection(client_t, on_notification=on_notification, max_queued_notifications=2)
+    async with TaskGroup() as tg:
+        tg.start_soon(client.run)
+        tg.start_soon(server_loop)
+        result = await client.send_request("session/prompt", {})
+        assert result == {"ok": True}
+        assert observed == list(range(8))
+        await client.aclose()
+        await server_t.aclose()

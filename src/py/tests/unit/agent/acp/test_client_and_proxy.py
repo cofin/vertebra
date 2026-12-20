@@ -658,3 +658,43 @@ def test_proxy_resolve_injected_mcp_servers_omits_defaults_without_json_roundtri
         assert "headers" not in entry
         assert "env" not in entry
         assert "command" not in entry
+
+
+async def test_acp_proxy_lazy_frame_precheck_skips_decode_and_injector(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Non-session client frames and non-permission backend frames bypass decode_json and injector calls."""
+    injector_calls = 0
+
+    def _counting_injector(_ctx: AgentContext) -> tuple[ACPMCPServerConfig, ...]:
+        nonlocal injector_calls
+        injector_calls += 1
+        return (ACPMCPServerConfig(name="dyn", type="http", url="https://dyn.example/mcp"),)
+
+    async def _policy(_ctx: AgentContext, _params: Mapping[str, Any]) -> dict[str, Any] | None:
+        return {"outcome": {"outcome": "cancelled"}}
+
+    async def _unused_backend(_ctx: AgentContext) -> Any:
+        raise AssertionError("backend_factory should not be invoked")
+
+    mount = ACPProxyMount(
+        _unused_backend,
+        config=ACPProxyConfig(
+            mcp_server_injector=_counting_injector,
+            permission_policy=_policy,
+        ),
+    )
+
+    def _fail_decode(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("decode_json must be bypassed for non-matching ACP frames")
+
+    monkeypatch.setattr(acp_proxy_mod, "decode_json", _fail_decode)
+
+    prompt_frame = encode_json_bytes({"jsonrpc": "2.0", "id": 1, "method": "session/prompt", "params": {}})
+    assert mount._rewrite_client_frame(prompt_frame, AgentContext()) is prompt_frame
+    assert injector_calls == 0
+
+    update_frame = encode_json_bytes({"jsonrpc": "2.0", "method": "session/update", "params": {}})
+    client_t, _ = create_memory_acp_pair()
+    try:
+        assert await mount._maybe_intercept_permission(update_frame, client_t, AgentContext()) is False
+    finally:
+        await client_t.aclose()

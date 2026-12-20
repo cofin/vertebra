@@ -19,6 +19,7 @@ from vertebra.agent.core.validation import require_positive_int
 from vertebra.agent.mcp.skills import SkillCatalog
 from vertebra.agent.runtime import AgentRuntime, BatchedModelProvider, ModelProvider
 from vertebra.agent.sessions import AgentSessionStore
+from vertebra.utils.concurrency import shield_cleanup
 
 __all__ = (
     "acp_to_a2a",
@@ -82,7 +83,7 @@ def acp_to_tools(
         finally:
             if ephemeral:
                 try:
-                    await client.close_session(active_session_id)
+                    await shield_cleanup(client.close_session(active_session_id))
                 except (ACPProtocolError, OSError, RuntimeError):
                     logger.debug("Failed to close ephemeral ACP tool session %s", active_session_id, exc_info=True)
         return {
@@ -183,7 +184,7 @@ def acp_to_a2a(
         finally:
             if ephemeral:
                 try:
-                    await client.close_session(session_id)
+                    await shield_cleanup(client.close_session(session_id))
                 except (ACPProtocolError, OSError, RuntimeError):
                     logger.debug("Failed to close ephemeral ACP A2A session %s", session_id, exc_info=True)
         stop_reason = str(result.get("stopReason") or "end_turn")

@@ -6,6 +6,7 @@ import hmac
 import inspect
 import logging
 import re
+import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
@@ -14,7 +15,16 @@ from urllib.parse import parse_qs
 
 import msgspec
 
-from vertebra.agent.bots._http import header_value, json_webhook_response
+from vertebra.agent.bots._http import (
+    cancel_background_tasks,
+    check_replay_timestamp,
+    close_http_client,
+    close_websocket,
+    drain_background_tasks,
+    header_value,
+    json_webhook_response,
+    validate_no_redirect_client,
+)
 from vertebra.agent.bots.router import BotRouter
 from vertebra.agent.bots.types import (
     BotError,
@@ -24,9 +34,8 @@ from vertebra.agent.bots.types import (
     BotWebhookResponse,
     encode_hitl_action_id,
 )
-from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.validation import require_positive_finite, require_positive_int
-from vertebra.utils.concurrency import CancelScope, TaskGroup, shield_cleanup
+from vertebra.utils.concurrency import CancelScope, TaskGroup
 from vertebra.utils.http_client import AsyncHttpClient, AsyncHttpRequester
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
@@ -164,19 +173,17 @@ class SlackBotAdapter:
         clock: Callable[[], float] = time.time,
         ws_factory: Callable[[str], Any] | None = None,
     ) -> None:
-        if client is not None and (
-            (isinstance(client, AsyncHttpClient) and client.follow_redirects)
-            or getattr(client, "follow_redirects", False) is True
-        ):
-            raise ValueError("SlackBotAdapter requires an HTTP client with follow_redirects=False")
+        validate_no_redirect_client(client, "SlackBotAdapter")
         self.config: SlackBotConfig = config
         self._client: AsyncHttpClient | AsyncHttpRequester | None = client
         self._owns_client: bool = client is None
+        self._client_lock = threading.Lock()
         self._clock: Callable[[], float] = clock
         self._ws_factory: Callable[[str], Any] | None = ws_factory
         self._signing_secret_bytes: bytes = config.signing_secret.encode("utf-8")
         self._api_base_url: str = config.api_base_url.rstrip("/")
         self._seen_events: OrderedDict[str, float] = OrderedDict()
+        self._seen_events_lock = threading.Lock()
         self._background_tasks: set[asyncio.Task[None]] = set()
 
     @property
@@ -203,15 +210,13 @@ class SlackBotAdapter:
         """Verify Slack ``X-Slack-Signature`` (``v0=...``) and replay timestamp window."""
         signature = header_value(headers, "x-slack-signature")
         timestamp_raw = header_value(headers, "x-slack-request-timestamp")
-        if not signature or not timestamp_raw:
+        if not signature or not signature.isascii() or timestamp_raw is None:
             return False
-        if not timestamp_raw.isascii() or not timestamp_raw.isdigit() or not signature.isascii():
-            return False
-        try:
-            timestamp_int = int(timestamp_raw)
-        except ValueError:
-            return False
-        if abs(float(self._clock()) - timestamp_int) > self.config.timestamp_tolerance_s:
+        if not check_replay_timestamp(
+            timestamp_raw,
+            now=float(self._clock()),
+            tolerance_s=self.config.timestamp_tolerance_s,
+        ):
             return False
         basestring = b"v0:" + timestamp_raw.encode("ascii") + b":" + body
         digest = hmac.new(self._signing_secret_bytes, basestring, hashlib.sha256).hexdigest()
@@ -303,42 +308,33 @@ class SlackBotAdapter:
         try:
             await self._run_socket_session(ws, router, stop_event=stop_event)
         finally:
-            close_fn = getattr(ws, "close", None)
-            if callable(close_fn):
-                await maybe_await(close_fn())
+            await close_websocket(ws)
 
     async def drain_pending(self) -> None:
         """Await all currently scheduled background event dispatch tasks."""
-        while self._background_tasks:
-            pending = tuple(self._background_tasks)
-            await asyncio.gather(*pending, return_exceptions=True)
+        await drain_background_tasks(self._background_tasks)
 
     async def aclose(self) -> None:
         """Cancel tracked background event tasks and close owned HTTP resources."""
-        tasks = tuple(self._background_tasks)
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        if tasks:
-            await shield_cleanup(asyncio.gather(*tasks, return_exceptions=True))
-        self._background_tasks.clear()
-        if self._client is not None and self._owns_client:
-            client, self._client = self._client, None
-            if isinstance(client, AsyncHttpClient):
-                client.close()
-            else:
-                close_fn = getattr(client, "close", None)
-                if callable(close_fn):
-                    close_fn()
+        await cancel_background_tasks(self._background_tasks)
+        with self._client_lock:
+            client = self._client if self._owns_client else None
+            if client is not None:
+                self._client = None
+        close_http_client(client)
 
     def _ensure_client(self) -> AsyncHttpClient | AsyncHttpRequester:
-        if self._client is None:
-            self._client = AsyncHttpClient(
-                follow_redirects=False,
-                timeout_s=self.config.request_timeout_s,
-            )
-            self._owns_client = True
-        return self._client
+        client = self._client
+        if client is not None:
+            return client
+        with self._client_lock:
+            if self._client is None:
+                self._client = AsyncHttpClient(
+                    follow_redirects=False,
+                    timeout_s=self.config.request_timeout_s,
+                )
+                self._owns_client = True
+            return self._client
 
     async def _post_api(
         self,
@@ -393,24 +389,24 @@ class SlackBotAdapter:
         try:
             form_text = body.decode("utf-8")
         except UnicodeDecodeError:
-            return _json_response({"ok": False, "error": "invalid_encoding"}, status_code=400)
+            return json_webhook_response({"ok": False, "error": "invalid_encoding"}, status_code=400)
         form = parse_qs(form_text, keep_blank_values=True)
         if "payload" in form:
             raw_payload = form["payload"][0] if form["payload"] else ""
             try:
                 payload = decode_json(raw_payload)
             except (msgspec.DecodeError, ValueError):
-                return _json_response({"ok": False, "error": "invalid_payload_json"}, status_code=400)
+                return json_webhook_response({"ok": False, "error": "invalid_payload_json"}, status_code=400)
             if not isinstance(payload, dict):
-                return _json_response({"ok": False, "error": "invalid_payload"}, status_code=400)
+                return json_webhook_response({"ok": False, "error": "invalid_payload"}, status_code=400)
             return await self._handle_interactive_payload(payload, router)
 
         fields = {key: values[0] if values else "" for key, values in form.items()}
         result = await self._dispatch_slash_command(fields, router)
         if result is None:
-            return _json_response({"ok": False, "error": "missing_slash_command_fields"}, status_code=400)
+            return json_webhook_response({"ok": False, "error": "missing_slash_command_fields"}, status_code=400)
         _, bot_response, _ = result
-        return _json_response(
+        return json_webhook_response(
             {
                 "response_type": "ephemeral" if bot_response.ephemeral else "in_channel",
                 "text": bot_response.text,
@@ -443,19 +439,20 @@ class SlackBotAdapter:
         now = float(self._clock())
         ttl = max(self.config.timestamp_tolerance_s, 300.0)
         expired_cutoff = now - ttl
-        while self._seen_events:
-            _, oldest_ts = next(iter(self._seen_events.items()))
-            if oldest_ts < expired_cutoff:
+        with self._seen_events_lock:
+            while self._seen_events:
+                _, oldest_ts = next(iter(self._seen_events.items()))
+                if oldest_ts < expired_cutoff:
+                    self._seen_events.popitem(last=False)
+                else:
+                    break
+            if event_id in self._seen_events:
+                self._seen_events.move_to_end(event_id)
+                return True
+            if len(self._seen_events) >= _MAX_SEEN_EVENT_IDS:
                 self._seen_events.popitem(last=False)
-            else:
-                break
-        if event_id in self._seen_events:
-            self._seen_events.move_to_end(event_id)
-            return True
-        if len(self._seen_events) >= _MAX_SEEN_EVENT_IDS:
-            self._seen_events.popitem(last=False)
-        self._seen_events[event_id] = now
-        return False
+            self._seen_events[event_id] = now
+            return False
 
     async def _handle_event_callback(
         self,
@@ -561,7 +558,7 @@ class SlackBotAdapter:
                 workspace_id=workspace_id,
                 user_id=user_id,
             )
-        return _json_response({"ok": False, "error": "unsupported_interaction_type"}, status_code=400)
+        return json_webhook_response({"ok": False, "error": "unsupported_interaction_type"}, status_code=400)
 
     async def _handle_block_actions(
         self,
@@ -589,12 +586,12 @@ class SlackBotAdapter:
         )
         actions = payload.get("actions")
         if not isinstance(actions, list) or not actions or not isinstance(actions[0], Mapping):
-            return _json_response({"ok": False, "error": "missing_action"}, status_code=400)
+            return json_webhook_response({"ok": False, "error": "missing_action"}, status_code=400)
         first_action = actions[0]
         action_id = str(first_action.get("action_id") or "")
         value = str(first_action.get("value") or "")
         if not user_id or not action_id:
-            return _json_response({"ok": False, "error": "missing_interaction_fields"}, status_code=400)
+            return json_webhook_response({"ok": False, "error": "missing_interaction_fields"}, status_code=400)
 
         interaction = BotInteraction(
             platform="slack",
@@ -619,7 +616,7 @@ class SlackBotAdapter:
             thread_ts,
             bot_response,
         )
-        return _json_response({"ok": True}, status_code=200)
+        return json_webhook_response({"ok": True}, status_code=200)
 
     async def _handle_view_submission(
         self,
@@ -631,10 +628,10 @@ class SlackBotAdapter:
     ) -> BotWebhookResponse:
         view = payload.get("view")
         if not isinstance(view, Mapping):
-            return _json_response({"ok": False, "error": "missing_view"}, status_code=400)
+            return json_webhook_response({"ok": False, "error": "missing_view"}, status_code=400)
         action_id = str(view.get("callback_id") or "")
         if not user_id or not action_id:
-            return _json_response({"ok": False, "error": "missing_view_fields"}, status_code=400)
+            return json_webhook_response({"ok": False, "error": "missing_view_fields"}, status_code=400)
         state = view.get("state")
         state_values = state.get("values") if isinstance(state, Mapping) else None
         form_values = _flatten_view_state_values(state_values)
@@ -666,7 +663,7 @@ class SlackBotAdapter:
             thread_ts,
             bot_response,
         )
-        return _json_response({"response_action": "clear"}, status_code=200)
+        return json_webhook_response({"response_action": "clear"}, status_code=200)
 
     async def _deliver_interaction_response(
         self,
@@ -838,7 +835,3 @@ def _decode_private_metadata(raw_meta: Any) -> dict[str, Any]:
     except (msgspec.DecodeError, ValueError):
         return {}
     return decoded if isinstance(decoded, dict) else {}
-
-
-def _json_response(payload: Mapping[str, Any], *, status_code: int) -> BotWebhookResponse:
-    return json_webhook_response(payload, status_code=status_code)

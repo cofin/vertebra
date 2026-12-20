@@ -62,7 +62,7 @@ from vertebra.agent.planning import PlanNodeStatus, PlanTree
 from vertebra.agent.runtime import AgentRuntime, AgentStreamFrame, TurnRequest, TurnResponse
 from vertebra.agent.sessions import AgentSessionStore, MemorySessionStore
 from vertebra.agent.telemetry import AgentTelemetryRecorder
-from vertebra.utils.concurrency import BrokenResourceError, ClosedResourceError, run_sync
+from vertebra.utils.concurrency import BrokenResourceError, ClosedResourceError, run_sync, shield_cleanup
 from vertebra.utils.http_client import AsyncHttpClient
 from vertebra.utils.serializers import to_json_builtins
 
@@ -198,7 +198,7 @@ class ACPService:
         try:
             await conn.run(on_disconnect=on_disconnect)
         finally:
-            await self._cleanup_connection_sessions(conn)
+            await shield_cleanup(self._cleanup_connection_sessions(conn))
 
     async def emit_plan(self, connection: ACPConnection, session_id: str, plan: PlanTree) -> None:
         """Emit an ACP ``session/update`` ``plan`` notification for ``plan``."""
@@ -1131,11 +1131,13 @@ class ACPService:
                     )
                 finally:
                     try:
-                        await connection.send_request(
-                            "terminal/release",
-                            {"sessionId": session_id, "terminalId": terminal_id},
-                            timeout_s=10.0,
-                            scope_key=session_id,
+                        await shield_cleanup(
+                            connection.send_request(
+                                "terminal/release",
+                                {"sessionId": session_id, "terminalId": terminal_id},
+                                timeout_s=10.0,
+                                scope_key=session_id,
+                            )
                         )
                     except (ACPProtocolError, OSError, BrokenResourceError, ClosedResourceError):
                         logger.debug(

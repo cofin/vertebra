@@ -215,8 +215,9 @@ class ACPProxyMount:
             tg.cancel()
 
     def _rewrite_client_frame(self, raw_frame: bytes, context: AgentContext) -> bytes:
-        injected = self._resolve_injected_mcp_servers(context)
-        if not injected:
+        if not self.config.injected_mcp_servers and self.config.mcp_server_injector is None:
+            return raw_frame
+        if b"session/new" not in raw_frame and b"session/load" not in raw_frame:
             return raw_frame
         try:
             decoded = decode_json(raw_frame)
@@ -229,6 +230,9 @@ class ACPProxyMount:
             return raw_frame
         params = decoded.get("params")
         if not isinstance(params, dict):
+            return raw_frame
+        injected = self._resolve_injected_mcp_servers(context)
+        if not injected:
             return raw_frame
         injected_names = {server.get("name") for server in injected if server.get("name") is not None}
         existing: list[Any] = [
@@ -249,6 +253,8 @@ class ACPProxyMount:
         context: AgentContext,
     ) -> bool:
         assert self.config.permission_policy is not None
+        if b"session/request_permission" not in raw_frame:
+            return False
         try:
             decoded = decode_json(raw_frame)
         except msgspec.DecodeError:

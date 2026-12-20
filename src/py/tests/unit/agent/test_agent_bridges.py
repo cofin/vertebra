@@ -980,3 +980,36 @@ async def test_workflow_to_mcp_progress_request_input_pause_and_resume(use_exist
         assert fail_res.isError is True
     finally:
         await failing_core.aclose()
+
+
+async def test_acp_to_tools_shields_close_session_on_cancellation() -> None:
+    """Cancelling an ephemeral acp_to_tools call still completes client.close_session under shield_cleanup."""
+    import asyncio
+
+    from vertebra.agent.bridges.acp import acp_to_tools
+
+    prompt_started = asyncio.Event()
+    closed_sessions: list[str] = []
+
+    class _FakeACPClient:
+        async def new_session(self, cwd: str) -> dict[str, str]:
+            _ = cwd
+            return {"sessionId": "ephemeral-1"}
+
+        async def prompt(self, session_id: str, prompt: str, *, on_update: Any = None) -> dict[str, str]:
+            _ = session_id, prompt, on_update
+            prompt_started.set()
+            await asyncio.sleep(10.0)
+            return {"stopReason": "end_turn"}
+
+        async def close_session(self, session_id: str) -> None:
+            await asyncio.sleep(0)
+            closed_sessions.append(session_id)
+
+    tools = acp_to_tools(cast("Any", _FakeACPClient()), cwd="/repo")
+    task = asyncio.create_task(tools[0].invoke({"prompt": "work"}))
+    await prompt_started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert closed_sessions == ["ephemeral-1"]

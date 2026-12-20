@@ -651,18 +651,20 @@ async def test_memory_acp_session_index_enforces_per_owner_capacity() -> None:
     assert bob_ids == ["b4", "b3"]
 
 
-async def test_kv_acp_session_index_prunes_expired_ids_on_list_and_put() -> None:
-    """KVACPSessionIndex prunes missing/expired session IDs from the owner index on list_sessions and put."""
+async def test_kv_acp_session_index_prunes_expired_ids_on_list_and_o1_put() -> None:
+    """KVACPSessionIndex.put runs in O(1) without entry scans and list_sessions lazily prunes expired IDs."""
 
     class _FakeKVStore:
         def __init__(self) -> None:
             self.data: dict[str, bytes] = {}
+            self.get_keys: list[str] = []
 
         async def set(self, key: str, value: bytes, *, expires_in: int | None = None) -> None:
             _ = expires_in
             self.data[key] = bytes(value)
 
         async def get(self, key: str) -> bytes | None:
+            self.get_keys.append(key)
             return self.data.get(key)
 
         async def delete(self, key: str) -> None:
@@ -679,7 +681,12 @@ async def test_kv_acp_session_index_prunes_expired_ids_on_list_and_put() -> None
     assert decode_json(store.data["test:acp:owner:alice"]) == ["s2"]
 
     store.data.pop("test:acp:entry:alice:s2")
+    store.get_keys.clear()
     await index.put(ACPSessionMetadata(session_id="s3", owner="alice", cwd="/c", updated_at="2026-01-01T00:00:03Z"))
+    assert [key for key in store.get_keys if ":entry:" in key] == []
+
+    after_page = await index.list_sessions("alice")
+    assert [item.session_id for item in after_page.sessions] == ["s3"]
     assert decode_json(store.data["test:acp:owner:alice"]) == ["s3"]
 
 
@@ -1077,3 +1084,70 @@ async def test_acp_service_attach_mcp_servers_sets_address_policy_from_policy(
     finally:
         for item in attached:
             await item.aclose()
+
+
+async def test_sqlspec_acp_session_index_atomic_upsert_and_index() -> None:
+    """SQLSpecACPSessionIndex creates an owner-recency index and performs atomic ON CONFLICT upserts."""
+    import sqlite3
+
+    from vertebra.agent.acp.sessions import SQLSpecACPSessionIndex
+
+    conn = sqlite3.connect(":memory:")
+    executed: list[str] = []
+
+    class _RecordingDriver:
+        async def execute(self, sql: str, params: dict[str, Any] | None = None) -> None:
+            executed.append(sql)
+            conn.execute(sql, params or {})
+            conn.commit()
+
+        async def select_one_or_none(self, sql: str, params: dict[str, Any] | None = None) -> dict[str, Any] | None:
+            cur = conn.execute(sql, params or {})
+            row = cur.fetchone()
+            if row is None:
+                return None
+            return dict(zip([c[0] for c in cur.description], row, strict=True))
+
+        async def select(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            cur = conn.execute(sql, params or {})
+            cols = [c[0] for c in cur.description]
+            return [dict(zip(cols, row, strict=True)) for row in cur.fetchall()]
+
+    try:
+        index = SQLSpecACPSessionIndex(cast("Any", _RecordingDriver()), table_name="acp_atomic_idx")
+        await asyncio.gather(
+            index.put(ACPSessionMetadata(session_id="s1", owner="alice", cwd="/v1", updated_at="2026-01-01T00:00:01Z")),
+            index.put(ACPSessionMetadata(session_id="s1", owner="alice", cwd="/v2", updated_at="2026-01-01T00:00:02Z")),
+        )
+        assert any("CREATE INDEX IF NOT EXISTS" in sql for sql in executed)
+        assert not any(sql.startswith("DELETE") for sql in executed)
+        assert any("ON CONFLICT" in sql for sql in executed)
+        loaded = await index.get("alice", "s1")
+        assert loaded is not None
+        assert loaded.cwd in ("/v1", "/v2")
+    finally:
+        conn.close()
+
+
+async def test_acp_service_shields_connection_cleanup_on_cancellation() -> None:
+    """Cancelled serve_connection tasks still execute _cleanup_connection_sessions under shield_cleanup."""
+    cleaned = False
+
+    class _TrackingService(ACPService):
+        async def _cleanup_connection_sessions(self, connection: Any) -> None:
+            nonlocal cleaned
+            await asyncio.sleep(0)
+            cleaned = True
+            await super()._cleanup_connection_sessions(connection)
+
+    service = _TrackingService(
+        runtime=AgentRuntime(agent=Agent(name="cancel-acp"), model_provider=_ScriptedProvider([])),
+    )
+    client_t, server_t = create_memory_acp_pair()
+    task = asyncio.create_task(service.serve_connection(server_t))
+    await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cleaned is True
+    await client_t.aclose()

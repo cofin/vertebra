@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import logging
 import sys
+import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import Any, Literal
@@ -11,7 +12,16 @@ from urllib.parse import quote, unquote
 
 import msgspec
 
-from vertebra.agent.bots._http import header_value, json_webhook_response
+from vertebra.agent.bots._http import (
+    cancel_background_tasks,
+    check_replay_timestamp,
+    close_http_client,
+    close_websocket,
+    drain_background_tasks,
+    header_value,
+    json_webhook_response,
+    validate_no_redirect_client,
+)
 from vertebra.agent.bots.router import BotRouter
 from vertebra.agent.bots.types import (
     BotError,
@@ -194,8 +204,7 @@ class DiscordBotAdapter:
         clock: Callable[[], float] = time.time,
         ws_factory: Callable[[str], Any] | None = None,
     ) -> None:
-        if isinstance(client, AsyncHttpClient) and client.follow_redirects:
-            raise ValueError("DiscordBotAdapter requires an AsyncHttpClient with follow_redirects=False")
+        validate_no_redirect_client(client, "DiscordBotAdapter")
         self.config = config
         self._base_url = config.api_base_url.rstrip("/")
         self._public_key_bytes = bytes.fromhex(config.public_key.strip())
@@ -203,6 +212,8 @@ class DiscordBotAdapter:
         self._ws_factory = ws_factory
         self._background_tasks: set[asyncio.Task[None]] = set()
         self._interrupt_cache: dict[tuple[str, str], tuple[str, str, tuple[tuple[str, str, bool], ...]]] = {}
+        self._interrupt_cache_lock = threading.Lock()
+        self._client_lock = threading.Lock()
         if client is None:
             owned = AsyncHttpClient(follow_redirects=False, timeout_s=config.request_timeout_s)
             self._owned_client: AsyncHttpClient | None = owned
@@ -241,15 +252,13 @@ class DiscordBotAdapter:
 
         sig_hex = header_value(headers, "x-signature-ed25519")
         timestamp = header_value(headers, "x-signature-timestamp")
-        if not sig_hex or not timestamp:
+        if not sig_hex or timestamp is None:
             return False
-        if not timestamp.isascii() or not timestamp.isdigit():
-            return False
-        try:
-            timestamp_int = int(timestamp)
-        except ValueError:
-            return False
-        if abs(float(self._clock()) - timestamp_int) > self.config.timestamp_tolerance_s:
+        if not check_replay_timestamp(
+            timestamp,
+            now=float(self._clock()),
+            tolerance_s=self.config.timestamp_tolerance_s,
+        ):
             return False
         cleaned_sig = sig_hex.strip()
         if len(cleaned_sig) != 128:
@@ -531,26 +540,18 @@ class DiscordBotAdapter:
                             await self._handle_gateway_message(event, router)
                 tg.cancel()
         finally:
-            await shield_cleanup(_close_websocket(ws))
+            await shield_cleanup(close_websocket(ws))
 
     async def drain_pending(self) -> None:
         """Await all currently scheduled deferred interaction follow-up tasks."""
-        while self._background_tasks:
-            pending = tuple(self._background_tasks)
-            await asyncio.gather(*pending, return_exceptions=True)
+        await drain_background_tasks(self._background_tasks)
 
     async def aclose(self) -> None:
         """Cancel tracked deferred follow-up tasks and close owned HTTP resources."""
-        tasks = tuple(self._background_tasks)
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        if tasks:
-            await shield_cleanup(asyncio.gather(*tasks, return_exceptions=True))
-        self._background_tasks.clear()
-        owned, self._owned_client = self._owned_client, None
-        if owned is not None:
-            owned.close()
+        await cancel_background_tasks(self._background_tasks)
+        with self._client_lock:
+            owned, self._owned_client = self._owned_client, None
+        close_http_client(owned)
 
     def _discord_message_payload(self, response: BotResponse) -> dict[str, Any]:
         self._cache_interrupt_metadata(response)
@@ -576,9 +577,10 @@ class DiscordBotAdapter:
         ):
             title, fields = _extract_modal_schema_fields(response.interrupt_schema)
             key = (response.workflow_run_id, response.interrupt_id)
-            if key not in self._interrupt_cache and len(self._interrupt_cache) >= _MAX_INTERRUPT_CACHE:
-                self._interrupt_cache.pop(next(iter(self._interrupt_cache)))
-            self._interrupt_cache[key] = (title, response.text, fields)
+            with self._interrupt_cache_lock:
+                if key not in self._interrupt_cache and len(self._interrupt_cache) >= _MAX_INTERRUPT_CACHE:
+                    self._interrupt_cache.pop(next(iter(self._interrupt_cache)))
+                self._interrupt_cache[key] = (title, response.text, fields)
 
     def _build_modal_for_trigger(self, custom_id: str) -> dict[str, Any] | None:
         parts = custom_id.split(":")
@@ -588,7 +590,8 @@ class DiscordBotAdapter:
         interrupt_id = unquote(parts[4])
         if not run_id.strip() or not interrupt_id.strip():
             return None
-        cached = self._interrupt_cache.get((run_id, interrupt_id))
+        with self._interrupt_cache_lock:
+            cached = self._interrupt_cache.get((run_id, interrupt_id))
         if cached is not None:
             title, prompt, fields = cached
         else:
@@ -884,17 +887,3 @@ async def _iter_ws_frames(ws: Any) -> AsyncIterator[Any]:
         if frame is None:
             break
         yield frame
-
-
-async def _close_websocket(ws: Any) -> None:
-    aclose = getattr(ws, "aclose", None)
-    if callable(aclose):
-        result = aclose()
-        if inspect.isawaitable(result):
-            await result
-        return
-    close = getattr(ws, "close", None)
-    if callable(close):
-        result = close()
-        if inspect.isawaitable(result):
-            await result
