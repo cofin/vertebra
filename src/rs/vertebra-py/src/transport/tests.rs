@@ -1171,3 +1171,43 @@ fn submit_batch_raw_shm_accepts_response_and_mixed_tuples() {
         assert_eq!(received[2].body.as_ref(), b"tuple-ok");
     });
 }
+
+#[test]
+fn transport_mode_cache_respects_pinned_modes_and_env_when_unset() {
+    let _guard = lock_test_bridge();
+    let prev = set_transport_mode_for_test(TRANSPORT_MODE_UNSET);
+    assert!(!transport_mode_is_shm());
+
+    set_transport_mode_for_test(TRANSPORT_MODE_INPROCESS);
+    assert!(!transport_mode_is_shm());
+
+    set_transport_mode_for_test(TRANSPORT_MODE_SHM);
+    assert!(transport_mode_is_shm());
+
+    set_transport_mode_for_test(prev);
+}
+
+#[test]
+fn request_batch_has_reserved_reflects_snapshot_handler_ids() {
+    use vertebra_core::router::DISCOVERY_HANDLER_ID;
+    use vertebra_core::transport::{BatchSnapshot, TransportNode};
+
+    let user_node = TransportNode {
+        handler_id: 42,
+        correlation_id: 1,
+        ..TransportNode::default()
+    };
+    let user_batch = RequestBatch::new(Arc::new(BatchSnapshot::new(Vec::new(), vec![user_node])));
+    assert!(!user_batch.has_reserved());
+
+    let reserved_node = TransportNode {
+        handler_id: DISCOVERY_HANDLER_ID,
+        correlation_id: 2,
+        ..TransportNode::default()
+    };
+    let mixed_batch = RequestBatch::new(Arc::new(BatchSnapshot::new(
+        Vec::new(),
+        vec![user_node, reserved_node],
+    )));
+    assert!(mixed_batch.has_reserved());
+}

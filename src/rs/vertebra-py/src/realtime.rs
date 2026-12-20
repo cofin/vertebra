@@ -73,7 +73,7 @@ pub fn realtime_grant_put(
         .validate()
         .map_err(|err| PyValueError::new_err(err.to_string()))?;
 
-    let is_shm = std::env::var("VERTEBRA_TRANSPORT_MODE").as_deref() == Ok("shm");
+    let is_shm = crate::transport::transport_mode_is_shm();
     let record = match BatchBridge::get().filter(|_| !is_shm) {
         Some(bridge) => match bridge.put_realtime_grant(record) {
             Ok(outcome) => return Ok(outcome == GrantPut::Stored),

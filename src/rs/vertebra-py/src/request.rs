@@ -869,6 +869,12 @@ impl RequestBatch {
         }
     }
 
+    /// Report whether any request in this batch targets a reserved ingress handler ID.
+    #[inline]
+    pub fn has_reserved(&self) -> bool {
+        self.snapshot.has_reserved()
+    }
+
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         visit.call(self.app.get())
     }

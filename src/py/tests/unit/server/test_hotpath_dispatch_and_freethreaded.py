@@ -1630,3 +1630,111 @@ async def test_lame_duck_tracks_async_batch_tasks_until_completion_and_cancellat
         for future in futures:
             future.result(timeout=10.0)
     assert controller.in_flight == 0
+
+
+def test_headers_get_last_and_multithreaded_path_params_tls() -> None:
+    """Verify Headers.get_last last-wins lookup and thread-local path_params across worker threads."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from vertebra._vertebra import Headers
+
+    headers = Headers.from_pairs(
+        [
+            ("X-Forwarded-For", "10.0.0.1"),
+            ("Content-Type", "application/json"),
+            ("x-forwarded-for", "10.0.0.2"),
+            ("X-FORWARDED-FOR", "10.0.0.3"),
+        ]
+    )
+    assert headers.get_last("x-forwarded-for") == "10.0.0.3"
+    assert headers.get_last("x-forwarded-for") == headers.get_all("x-forwarded-for")[-1]
+    assert headers.get_last("CONTENT-TYPE") == "application/json"
+    assert headers.get_last("x-missing") is None
+
+    thread_count = 6
+    barrier = threading.Barrier(thread_count)
+
+    def _worker(tid: int) -> dict[str, str]:
+        barrier.wait(timeout=5.0)
+        req = Request.from_parts(
+            "GET",
+            f"/orgs/acme/users/{tid}",
+            path_params={"org_id": "acme", "user_id": str(tid)},
+        )
+        first = req.path_params
+        second = req.path_params
+        assert first == second == {"org_id": "acme", "user_id": str(tid)}
+        return second
+
+    with ThreadPoolExecutor(max_workers=thread_count) as executor:
+        results = [future.result(timeout=10.0) for future in [executor.submit(_worker, i) for i in range(thread_count)]]
+    assert [r["user_id"] for r in results] == [str(i) for i in range(thread_count)]
+
+
+def test_vector_batch_view_zero_copy_buffer_and_bytes_ingestion() -> None:
+    """Verify VectorBatchView.from_flat_f32 PEP 3118 fast path and from_f32_bytes validation."""
+    import array
+    import math
+    import struct
+
+    from vertebra._vertebra import VectorBatchView
+
+    vals = [3.0, 4.0, 0.0, 5.0]
+    arr = array.array("f", vals)
+    raw_bytes = struct.pack("<4f", *vals)
+    ro_view = memoryview(raw_bytes).cast("f")
+
+    for source in (arr, ro_view, vals):
+        batch = VectorBatchView.from_flat_f32(source, 2, 2)
+        assert batch.count == 2
+        assert batch.dimensions == 2
+        assert batch.to_list() == [[3.0, 4.0], [0.0, 5.0]]
+
+    norm_batch = VectorBatchView.from_flat_f32(arr, 2, 2, normalize=True)
+    assert math.isclose(norm_batch[0].norm(), 1.0, rel_tol=1e-5)
+    assert math.isclose(norm_batch[1].norm(), 1.0, rel_tol=1e-5)
+
+    for raw_source in (raw_bytes, bytearray(raw_bytes), memoryview(raw_bytes)):
+        bytes_batch = VectorBatchView.from_f32_bytes(raw_source, 2, 2)
+        assert bytes_batch.to_list() == [[3.0, 4.0], [0.0, 5.0]]
+
+    norm_bytes_batch = VectorBatchView.from_f32_bytes(raw_bytes, 2, 2, normalize=True)
+    assert math.isclose(norm_bytes_batch[0].norm(), 1.0, rel_tol=1e-5)
+
+    shm_batch = VectorBatchView.from_f32_bytes(raw_bytes, 2, 2, shm=True)
+    assert shm_batch.to_list() == [[3.0, 4.0], [0.0, 5.0]]
+
+    with pytest.raises(ValueError, match="expected 16 bytes"):
+        VectorBatchView.from_f32_bytes(raw_bytes[:-4], 2, 2)
+
+
+def test_shared_cache_inline_arena_miss_and_expired_paths() -> None:
+    """Verify SharedCache.get inline fast path, arena overflow path, misses, expiry, and has_key."""
+    import time
+
+    from vertebra._vertebra import SharedCache
+
+    cache_name = f"vtb-t07-cache-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    cache = SharedCache(cache_name, capacity_bytes=262_144, max_entries=64, max_value_bytes=8192, arena_bytes=131_072)
+    try:
+        inline_payload = b"i" * 856
+        arena_payload = b"a" * 2048
+
+        assert cache.get("missing") is None
+        assert cache.has_key("missing") is False
+
+        assert cache.set("inline", inline_payload) is True
+        assert cache.has_key("inline") is True
+        assert cache.get("inline") == inline_payload
+        assert cache.get(b"inline") == inline_payload
+
+        assert cache.set("arena", arena_payload) is True
+        assert cache.has_key("arena") is True
+        assert cache.get("arena") == arena_payload
+
+        assert cache.set("short_ttl", b"ephemeral", ttl=0.02) is True
+        time.sleep(0.05)
+        assert cache.get("short_ttl") is None
+        assert cache.has_key("short_ttl") is False
+    finally:
+        cache.unlink()

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyString};
 use vertebra_core::broker::{
     BrokerError, SHM_CACHE_MAX_KEY_BYTES, SharedCache as RsSharedCache,
     SharedCacheStats as RsSharedCacheStats, ShmStatementCache,
@@ -314,6 +314,17 @@ fn parse_py_ttl(ttl: Option<f64>) -> PyResult<ParsedTtl> {
     }
 }
 
+fn with_key_bytes<R>(key: &Bound<'_, PyAny>, f: impl FnOnce(&[u8]) -> PyResult<R>) -> PyResult<R> {
+    if let Ok(b) = key.cast::<PyBytes>() {
+        return f(b.as_bytes());
+    }
+    if let Ok(s) = key.cast::<PyString>() {
+        return f(s.to_str()?.as_bytes());
+    }
+    let owned = key.extract::<Vec<u8>>()?;
+    f(&owned)
+}
+
 #[pyclass(frozen, immutable_type)]
 #[derive(Clone)]
 pub struct SharedCache {
@@ -371,9 +382,16 @@ impl SharedCache {
         py: Python<'py>,
         key: &Bound<'_, PyAny>,
     ) -> PyResult<Option<Bound<'py, PyBytes>>> {
-        let key_bytes = extract_bytes_or_str(key)?;
-        let val = py.detach(|| self.cache.get(&key_bytes));
-        Ok(val.map(|b| PyBytes::new(py, &b)))
+        with_key_bytes(key, |key_bytes| {
+            if let Some(inline_result) = self
+                .cache
+                .try_get_inline_with(key_bytes, |slice| PyBytes::new(py, slice))
+            {
+                return Ok(inline_result);
+            }
+            let val = py.detach(|| self.cache.get(key_bytes));
+            Ok(val.map(|b| PyBytes::new(py, &b)))
+        })
     }
 
     #[pyo3(signature = (key, value, ttl=None))]
@@ -478,10 +496,8 @@ impl SharedCache {
     }
 
     #[pyo3(signature = (key))]
-    pub fn has_key(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
-        let key_bytes = extract_bytes_or_str(key)?;
-        let ok = py.detach(|| self.cache.has_key(&key_bytes));
-        Ok(ok)
+    pub fn has_key(&self, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        with_key_bytes(key, |key_bytes| Ok(self.cache.has_key(key_bytes)))
     }
 
     #[pyo3(signature = (prefix))]
@@ -539,5 +555,56 @@ impl SharedCache {
     #[getter]
     pub fn arena_bytes(&self) -> usize {
         self.cache.arena_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_cache_py_inline_arena_miss_and_expired() {
+        Python::attach(|py| {
+            let name = format!("vtb-py-cache-t07-{}", std::process::id());
+            let cache = SharedCache::new(py, &name, 262_144, 64, 8192, 131_072).unwrap();
+            let k_miss = PyString::new(py, "missing");
+            assert!(cache.get(py, k_miss.as_any()).unwrap().is_none());
+            assert!(!cache.has_key(k_miss.as_any()).unwrap());
+
+            let k_inline = PyString::new(py, "inline");
+            let v_inline = PyBytes::new(py, &vec![b'i'; 856]);
+            assert!(
+                cache
+                    .set(py, k_inline.as_any(), v_inline.as_any(), None)
+                    .unwrap()
+            );
+            assert!(cache.has_key(k_inline.as_any()).unwrap());
+            let got_inline = cache.get(py, k_inline.as_any()).unwrap().unwrap();
+            assert_eq!(got_inline.as_bytes(), v_inline.as_bytes());
+
+            let k_arena = PyBytes::new(py, b"arena");
+            let v_arena = PyBytes::new(py, &vec![b'a'; 2048]);
+            assert!(
+                cache
+                    .set(py, k_arena.as_any(), v_arena.as_any(), None)
+                    .unwrap()
+            );
+            assert!(cache.has_key(k_arena.as_any()).unwrap());
+            let got_arena = cache.get(py, k_arena.as_any()).unwrap().unwrap();
+            assert_eq!(got_arena.as_bytes(), v_arena.as_bytes());
+
+            let k_exp = PyString::new(py, "exp");
+            let v_exp = PyBytes::new(py, b"soon");
+            assert!(
+                cache
+                    .set(py, k_exp.as_any(), v_exp.as_any(), Some(0.01))
+                    .unwrap()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            assert!(cache.get(py, k_exp.as_any()).unwrap().is_none());
+            assert!(!cache.has_key(k_exp.as_any()).unwrap());
+
+            assert!(cache.unlink(py).unwrap());
+        });
     }
 }

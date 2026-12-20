@@ -336,7 +336,7 @@ fn pubsub_publish_bytes(
     payload: &[u8],
     idempotency_key: Option<&str>,
 ) -> PyResult<Option<u64>> {
-    let is_shm = std::env::var("VERTEBRA_TRANSPORT_MODE").as_deref() == Ok("shm");
+    let is_shm = crate::transport::transport_mode_is_shm();
     if !is_shm && let Some(bridge) = vertebra_core::bridge::BatchBridge::get() {
         return Ok(bridge.publish_pubsub(topic, payload, idempotency_key));
     }
