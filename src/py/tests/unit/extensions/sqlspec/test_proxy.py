@@ -2295,9 +2295,7 @@ async def test_proxy_stmt_cache_fast_paths_and_closed_guard(
             assert isinstance(wire_resp, RawJsonResponse)
             assert prepare_calls == after_first
 
-            arrow_res = await settle(
-                mode, active.select_to_arrow("SELECT id, name FROM items WHERE id = ?", 2)
-            )
+            arrow_res = await settle(mode, active.select_to_arrow("SELECT id, name FROM items WHERE id = ?", 2))
             assert arrow_res.to_dict() == [{"id": 2, "name": "beta"}]
             assert prepare_calls == after_first
 
@@ -2337,7 +2335,11 @@ async def test_proxy_end_to_end_eperm_inline_fallback(
     cfg: Any = (
         make_sync_items_config(seed_rows=seed) if mode == "sync" else await make_async_items_config(seed_rows=seed)
     )
-    provider: Any = SQLSpecSyncProvider(cfg, arrow_threshold_rows=1) if mode == "sync" else SQLSpecAsyncProvider(cfg, arrow_threshold_rows=1)
+    provider: Any = (
+        SQLSpecSyncProvider(cfg, arrow_threshold_rows=1)
+        if mode == "sync"
+        else SQLSpecAsyncProvider(cfg, arrow_threshold_rows=1)
+    )
     proxy: Any = ProxySyncDriver(provider) if mode == "sync" else ProxyAsyncDriver(provider)
     try:
         async with enter_context(mode, proxy) as driver:

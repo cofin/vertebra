@@ -552,7 +552,9 @@ def resolve_iap_principal(
         if header_name not in headers:
             continue
         if identity_req is None:
-            identity_req = plugin._identity_request_type(headers=_ensure_iap_headers(plugin, headers), raw_path=raw_path)
+            identity_req = plugin._identity_request_type(
+                headers=_ensure_iap_headers(plugin, headers), raw_path=raw_path
+            )
         try:
             identity = source.resolve(identity_req)
         except NoCredentials:

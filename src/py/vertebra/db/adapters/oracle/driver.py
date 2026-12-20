@@ -924,9 +924,7 @@ class SyncOracleDriver(
                     )
                 )
             except BaseException as exc:
-                self._release_pool_client(
-                    lease, discard=bool(lease.closed) or OracleCore.is_fatal_transport_error(exc)
-                )
+                self._release_pool_client(lease, discard=bool(lease.closed) or OracleCore.is_fatal_transport_error(exc))
                 raise
             self._set_pinned_lease(lease, from_pool=True)
             self._in_transaction = True
@@ -998,7 +996,9 @@ class SyncOracleDriver(
             try:
                 action(active_client)
             except BaseException as exc:
-                discard = always_discard_on_error or bool(active_client.closed) or OracleCore.is_fatal_transport_error(exc)
+                discard = (
+                    always_discard_on_error or bool(active_client.closed) or OracleCore.is_fatal_transport_error(exc)
+                )
                 raise
             finally:
                 self._capture_piggyback(active_client)
@@ -2029,7 +2029,9 @@ class AsyncOracleDriver(
             try:
                 await action(active_client)
             except BaseException as exc:
-                discard = always_discard_on_error or bool(active_client.closed) or OracleCore.is_fatal_transport_error(exc)
+                discard = (
+                    always_discard_on_error or bool(active_client.closed) or OracleCore.is_fatal_transport_error(exc)
+                )
                 raise
             finally:
                 self._capture_piggyback(active_client)

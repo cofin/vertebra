@@ -1173,9 +1173,7 @@ def test_precompiled_csp_template_nonce_interpolation_and_validation() -> None:
         nonce_directives=("script-src", "style-src"),
     )
     expected = (
-        "default-src 'self'; "
-        "script-src 'self' https://cdn.example 'nonce-abc123'; "
-        "style-src 'self' 'nonce-abc123'"
+        "default-src 'self'; script-src 'self' https://cdn.example 'nonce-abc123'; style-src 'self' 'nonce-abc123'"
     )
     assert csp.serialize(nonce="abc123") == expected
     assert csp.serialize(nonce="xyz789") == expected.replace("abc123", "xyz789")

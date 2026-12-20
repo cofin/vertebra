@@ -1589,4 +1589,3 @@ def test_bigquery_open_cursor_signature_probe_is_cached(monkeypatch: pytest.Monk
     assert _open_cursor(conn, create_session=True) == "cursor"
     assert seen == [True, True, True]
     assert calls == 1
-

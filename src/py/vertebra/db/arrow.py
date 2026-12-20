@@ -465,9 +465,7 @@ class ArrowCursor:
         use_shm = row_count >= threshold_rows or len(ipc_buf) >= 65_536
         if use_shm:
             with memoryview(ipc_buf) as ipc_view:
-                shm_cursor_obj = NativeArrowCursor.write_ipc_to_shm(
-                    cls._next_shm_segment_name(), ipc_view, row_count
-                )
+                shm_cursor_obj = NativeArrowCursor.write_ipc_to_shm(cls._next_shm_segment_name(), ipc_view, row_count)
             return cls(
                 b"",
                 rows=(),

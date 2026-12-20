@@ -375,9 +375,7 @@ def _table_metadata_from_rows(rows: Sequence[Any], default_schema: str) -> list[
     return result
 
 
-def _column_metadata_from_rows(
-    rows: Sequence[Any], table: str | None, default_schema: str
-) -> list[ColumnMetadata]:
+def _column_metadata_from_rows(rows: Sequence[Any], table: str | None, default_schema: str) -> list[ColumnMetadata]:
     result: list[ColumnMetadata] = []
     for raw in rows:
         row = dict(raw)

@@ -296,7 +296,9 @@ class _BaseProxyDriverMixin:
     def _should_use_broker_lease(self) -> bool:
         """Return True when this proxy manages its own broker lease separately from its provider."""
         driver = cast("Any", self)
-        return driver.broker is not None and not (driver.provider is not None and driver.broker is driver.provider.broker)
+        return driver.broker is not None and not (
+            driver.provider is not None and driver.broker is driver.provider.broker
+        )
 
     def _apply_acquired_lease(self, resp: BrokerRPCResponse) -> tuple[int, int]:
         """Record acquired lease coordinates and transaction state from an acquire RPC response."""

@@ -107,9 +107,7 @@ class InMemoryMCPTransport(_MCPTransportMethodsMixin):
         self._relay_task: asyncio.Task[None] | None = None
         self._relay_ready: asyncio.Event | None = None
         self._relay_callback_tasks: set[asyncio.Task[None]] = set()
-        self._notification_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
-            maxsize=self._NOTIFICATION_QUEUE_LIMIT
-        )
+        self._notification_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=self._NOTIFICATION_QUEUE_LIMIT)
         self._notification_task: asyncio.Task[None] | None = None
         self._closed = False
 

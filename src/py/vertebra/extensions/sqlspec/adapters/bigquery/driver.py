@@ -786,9 +786,7 @@ class BigQueryAsyncDriver(_BigQueryDriverMixin, BaseAsyncDriver):
         write_disposition = "WRITE_TRUNCATE" if overwrite else "WRITE_APPEND"
         exc_handler = self.handle_database_exceptions()
         async with exc_handler:
-            loaded = await cast("Any", load_fn)(
-                table, payload, mode="PENDING", write_disposition=write_disposition
-            )
+            loaded = await cast("Any", load_fn)(table, payload, mode="PENDING", write_disposition=write_disposition)
             return self._build_arrow_load_job(table, loaded, inferred_rows, len(payload), write_disposition, telemetry)
         self._check_pending_exception(exc_handler)
         return self._storage_job({"destination": table}, telemetry, status="failed")

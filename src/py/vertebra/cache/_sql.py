@@ -216,22 +216,76 @@ class _SqlDialect(msgspec.Struct, frozen=True, gc=False):
 
 _DIALECTS: dict[str, _SqlDialect] = {
     "sqlite": _SqlDialect(
-        "sqlite", "qmark", "TEXT", "BLOB", "DOUBLE PRECISION", "INTEGER", "ESCAPE '\\'", "none", "standard", "on_conflict"
+        "sqlite",
+        "qmark",
+        "TEXT",
+        "BLOB",
+        "DOUBLE PRECISION",
+        "INTEGER",
+        "ESCAPE '\\'",
+        "none",
+        "standard",
+        "on_conflict",
     ),
     "postgres": _SqlDialect(
-        "postgres", "dollar", "TEXT", "BYTEA", "DOUBLE PRECISION", "BIGINT", "ESCAPE '\\'", "for_update", "standard", "on_conflict"
+        "postgres",
+        "dollar",
+        "TEXT",
+        "BYTEA",
+        "DOUBLE PRECISION",
+        "BIGINT",
+        "ESCAPE '\\'",
+        "for_update",
+        "standard",
+        "on_conflict",
     ),
     "duckdb": _SqlDialect(
-        "duckdb", "qmark", "VARCHAR", "BLOB", "DOUBLE PRECISION", "BIGINT", "ESCAPE '\\'", "none", "standard", "on_conflict"
+        "duckdb",
+        "qmark",
+        "VARCHAR",
+        "BLOB",
+        "DOUBLE PRECISION",
+        "BIGINT",
+        "ESCAPE '\\'",
+        "none",
+        "standard",
+        "on_conflict",
     ),
     "mysql": _SqlDialect(
-        "mysql", "qmark", "VARCHAR(512)", "LONGBLOB", "DOUBLE PRECISION", "BIGINT", "ESCAPE '\\\\'", "for_update", "mysql", "mysql"
+        "mysql",
+        "qmark",
+        "VARCHAR(512)",
+        "LONGBLOB",
+        "DOUBLE PRECISION",
+        "BIGINT",
+        "ESCAPE '\\\\'",
+        "for_update",
+        "mysql",
+        "mysql",
     ),
     "mssql": _SqlDialect(
-        "mssql", "at", "NVARCHAR(450)", "VARBINARY(MAX)", "FLOAT", "BIGINT", "ESCAPE N'\\'", "mssql_updlock", "mssql", "mssql"
+        "mssql",
+        "at",
+        "NVARCHAR(450)",
+        "VARBINARY(MAX)",
+        "FLOAT",
+        "BIGINT",
+        "ESCAPE N'\\'",
+        "mssql_updlock",
+        "mssql",
+        "mssql",
     ),
     "oracle": _SqlDialect(
-        "oracle", "colon", "VARCHAR2(512)", "BLOB", "BINARY_DOUBLE", "NUMBER(19)", "ESCAPE '\\'", "for_update", "oracle", "oracle"
+        "oracle",
+        "colon",
+        "VARCHAR2(512)",
+        "BLOB",
+        "BINARY_DOUBLE",
+        "NUMBER(19)",
+        "ESCAPE '\\'",
+        "for_update",
+        "oracle",
+        "oracle",
     ),
 }
 
@@ -381,18 +435,26 @@ class _BaseSqlBackend:
         self._sql_sel_entry = dialect.select_entry_sql(validated_table)
         self._sql_sel_entry_upd = dialect.select_entry_sql(validated_table, for_update=True)
         self._sql_upsert = dialect.upsert_entry_sql(validated_table)
-        self._sql_ins_entry = f"INSERT INTO {validated_table} (cache_key, cache_value, expires_at) VALUES ({p1}, {p2}, {p3})"
+        self._sql_ins_entry = (
+            f"INSERT INTO {validated_table} (cache_key, cache_value, expires_at) VALUES ({p1}, {p2}, {p3})"
+        )
         self._sql_upd_value = f"UPDATE {validated_table} SET cache_value = {p1} WHERE cache_key = {p2}"
         self._sql_upd_expiry = f"UPDATE {validated_table} SET expires_at = {p1} WHERE cache_key = {p2}"
         self._sql_del_key = f"DELETE FROM {validated_table} WHERE cache_key = {p1}"
-        self._sql_del_expired = f"DELETE FROM {validated_table} WHERE cache_key = {p1} AND expires_at IS NOT NULL AND expires_at <= {p2}"
+        self._sql_del_expired = (
+            f"DELETE FROM {validated_table} WHERE cache_key = {p1} AND expires_at IS NOT NULL AND expires_at <= {p2}"
+        )
         self._sql_del_prefix = dialect.delete_prefix_sql(validated_table)
         self._sql_del_prefix_expired = f"{self._sql_del_prefix} AND expires_at IS NOT NULL AND expires_at <= {p2}"
         self._sql_count_live = f"SELECT COUNT(*) FROM {validated_table} WHERE cache_key LIKE {p1} {esc} AND (expires_at IS NULL OR expires_at > {p2})"
         self._sql_sel_meta = dialect._select_locked_sql("last_seq, maxlen, expires_at", meta_table, for_update=False)
         self._sql_sel_meta_upd = dialect._select_locked_sql("last_seq, maxlen, expires_at", meta_table, for_update=True)
-        self._sql_ins_meta = f"INSERT INTO {meta_table} (cache_key, last_seq, maxlen, expires_at) VALUES ({p1}, {p2}, {p3}, {p4})"
-        self._sql_upd_meta = f"UPDATE {meta_table} SET last_seq = {p1}, maxlen = {p2}, expires_at = {p3} WHERE cache_key = {p4}"
+        self._sql_ins_meta = (
+            f"INSERT INTO {meta_table} (cache_key, last_seq, maxlen, expires_at) VALUES ({p1}, {p2}, {p3}, {p4})"
+        )
+        self._sql_upd_meta = (
+            f"UPDATE {meta_table} SET last_seq = {p1}, maxlen = {p2}, expires_at = {p3} WHERE cache_key = {p4}"
+        )
         self._sql_del_meta = f"DELETE FROM {meta_table} WHERE cache_key = {p1}"
         self._sql_del_meta_prefix = dialect.delete_prefix_sql(meta_table)
         self._sql_ins_item = f"INSERT INTO {items_table} (cache_key, seq, item_value) VALUES ({p1}, {p2}, {p3})"
@@ -588,7 +650,9 @@ class _SyncSqlBackend(_BaseSqlBackend):
                 return False
             if effective_ttl is not None and effective_ttl <= 0:
                 return int(self._driver.execute(self._sql_del_key, (dkey,))) > 0
-            return int(self._driver.execute(self._sql_upd_expiry, (self._deadline_for_ttl(effective_ttl, now), dkey))) > 0
+            return (
+                int(self._driver.execute(self._sql_upd_expiry, (self._deadline_for_ttl(effective_ttl, now), dkey))) > 0
+            )
 
     def incr(self, key: str, delta: int) -> tuple[int, float | None]:
         """Atomically increment integer bytes at ``key`` and return ``(new_val, remaining_ttl)``."""
@@ -654,7 +718,9 @@ class _SyncSqlBackend(_BaseSqlBackend):
                 self._expirations += int(
                     self._driver.execute(self._dialect.delete_many_expired_sql(self._table, len(chunk)), (*chunk, now))
                 )
-                removed += int(self._driver.execute(self._dialect.delete_many_sql(self._table, len(chunk)), tuple(chunk)))
+                removed += int(
+                    self._driver.execute(self._dialect.delete_many_sql(self._table, len(chunk)), tuple(chunk))
+                )
         return removed
 
     def delete_prefix(self, prefix: str) -> int:
@@ -874,7 +940,9 @@ class _AsyncSqlBackend(_BaseSqlBackend):
             if effective_ttl is not None and effective_ttl <= 0:
                 return int(await self._driver.execute(self._sql_del_key, (dkey,))) > 0
             return (
-                int(await self._driver.execute(self._sql_upd_expiry, (self._deadline_for_ttl(effective_ttl, now), dkey)))
+                int(
+                    await self._driver.execute(self._sql_upd_expiry, (self._deadline_for_ttl(effective_ttl, now), dkey))
+                )
                 > 0
             )
 

@@ -176,9 +176,7 @@ class StdioMCPTransport(_MCPTransportMethodsMixin):
         self._proc: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
-        self._notification_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
-            maxsize=self._NOTIFICATION_QUEUE_LIMIT
-        )
+        self._notification_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=self._NOTIFICATION_QUEUE_LIMIT)
         self._notification_task: asyncio.Task[None] | None = None
         self._callback_tasks: set[asyncio.Task[None]] = set()
         self._stderr_chunks: deque[bytes] = deque()

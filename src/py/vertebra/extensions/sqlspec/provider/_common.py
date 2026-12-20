@@ -310,7 +310,9 @@ class _BaseSQLSpecProvider[UpstreamT]:
         return False
 
     @staticmethod
-    def _cursor_positional_rows(cursor: ArrowCursor, columns: Sequence[str] | None = None) -> tuple[list[list[Any]], list[str]]:
+    def _cursor_positional_rows(
+        cursor: ArrowCursor, columns: Sequence[str] | None = None
+    ) -> tuple[list[list[Any]], list[str]]:
         """Materialize an inline ArrowCursor into positional rows and column names."""
         with cursor:
             rows, names = ArrowCursor._table_to_rows_and_cols(cursor, list(columns) if columns else None)

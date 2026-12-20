@@ -449,6 +449,7 @@ class ToolHandlers(CoreBase):
             )
         if target_tool._expects_mcp_context:
             exec_ctx = self._ensure_mcp_context(exec_ctx)
+
         def _finalize_output(raw_value: Any) -> dict[str, Any]:
             return self._format_and_validate_tool_output(target_tool, tool_name, raw_value)
 
@@ -639,13 +640,17 @@ class ToolHandlers(CoreBase):
         """Invoke ``target_tool`` with request/handler-scoped native DI and LIFO teardown when bindings exist."""
         eff_registry = self._di_registry
         if eff_registry is None:
-            raw_result = await self._invoke_with_context(target_tool.call, exec_ctx, caller, arguments, context=exec_ctx)
+            raw_result = await self._invoke_with_context(
+                target_tool.call, exec_ctx, caller, arguments, context=exec_ctx
+            )
             return self._finalize_di_outcome(raw_result, finalize_result)
 
         mcp_registry = self._get_mcp_di_registry(eff_registry)
         di_bindings, has_app_scope = self._resolve_cached_tool_di_bindings(target_tool, mcp_registry)
         if not di_bindings:
-            raw_result = await self._invoke_with_context(target_tool.call, exec_ctx, caller, arguments, context=exec_ctx)
+            raw_result = await self._invoke_with_context(
+                target_tool.call, exec_ctx, caller, arguments, context=exec_ctx
+            )
             return self._finalize_di_outcome(raw_result, finalize_result)
 
         for binding in di_bindings:

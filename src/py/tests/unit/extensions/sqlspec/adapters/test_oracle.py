@@ -1684,4 +1684,3 @@ def test_oracle_suspend_on_success_signature_probe_is_cached(monkeypatch: pytest
     assert _execute_accepts_suspend_on_success(conn) is True
     assert _execute_accepts_suspend_on_success(conn) is True
     assert calls == 1
-

@@ -28,8 +28,7 @@ _MYSQL_TEMPLATES = LitestarSQLTemplates(
     delete_sql="DELETE FROM {table} WHERE session_id = ?",
     delete_all_sql="DELETE FROM {table}",
     exists_sql=(
-        "SELECT 1 AS found FROM {table} "
-        "WHERE session_id = ? AND (expires_at IS NULL OR expires_at > UTC_TIMESTAMP(6))"
+        "SELECT 1 AS found FROM {table} WHERE session_id = ? AND (expires_at IS NULL OR expires_at > UTC_TIMESTAMP(6))"
     ),
     expires_in_sql="SELECT expires_at FROM {table} WHERE session_id = ?",
     delete_expired_sql="DELETE FROM {table} WHERE expires_at <= UTC_TIMESTAMP(6)",

@@ -1296,7 +1296,9 @@ async def test_starlette_cors_single_injection_and_gated_when_rust_offload_activ
     monkeypatch.setattr(starlette_plugin_mod, "evaluate_cors_response_headers", _counting_eval)
 
     async def _downstream(_scope: Any, _receive_fn: Any, send_fn: Any) -> None:
-        await send_fn({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/json")]})
+        await send_fn(
+            {"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/json")]}
+        )
         await send_fn({"type": "http.response.body", "body": b'{"ok":true}', "more_body": False})
 
     middleware = StarletteOffloadMiddleware(_downstream, plugin=plugin)

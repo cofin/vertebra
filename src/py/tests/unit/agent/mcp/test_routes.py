@@ -932,7 +932,9 @@ async def test_mcp_http_handler_decodes_post_body_at_most_once(
     monkeypatch.setattr(http_mod, "decode_json", _counting_decode)
 
     ctx = AgentContext(identity=CallerIdentity(user_id="alice", scopes=frozenset({"tools:echo"})))
-    headers, body = stateless_mcp_request("tools/call", params={"name": "echo", "arguments": {"msg": "hi"}}, request_id=1)
+    headers, body = stateless_mcp_request(
+        "tools/call", params={"name": "echo", "arguments": {"msg": "hi"}}, request_id=1
+    )
     resp = await handler.dispatch("POST", "/mcp", headers, body, ctx)
     assert resp.status == 200
     assert decode_calls == 1

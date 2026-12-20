@@ -354,7 +354,9 @@ def build_local_context(
     local.workflow_name = source_ctx.workflow_name
     local.status = source_ctx.status
     local.state = cast("dict[str, Any]", _CowDict(source_ctx.state if state is None else state))
-    local.node_outputs = cast("dict[str, Any]", _CowDict(source_ctx.node_outputs if node_outputs is None else node_outputs))
+    local.node_outputs = cast(
+        "dict[str, Any]", _CowDict(source_ctx.node_outputs if node_outputs is None else node_outputs)
+    )
     local.completed_nodes = cast("set[str]", _CowSet(source_ctx.completed_nodes))
     local.failed_nodes = cast("set[str]", _CowSet(source_ctx.failed_nodes))
     local.skipped_nodes = cast("set[str]", _CowSet(source_ctx.skipped_nodes))

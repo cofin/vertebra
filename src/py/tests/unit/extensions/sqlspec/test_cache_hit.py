@@ -1512,9 +1512,9 @@ async def test_closed_session_projections_execute_many_and_custom_hook_safety(
         await settle(mode, driver.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)"))
         await settle(mode, driver.execute_many("INSERT INTO items VALUES (?, ?)", [(1, "a"), (2, "b")]))
         await settle(mode, driver.execute_many("INSERT INTO items VALUES (?, ?)", [(3, "c")]))
-        assert await settle(mode, driver.select_one("SELECT id, name FROM items WHERE id = ?", 1, schema_type=_CachedItem)) == _CachedItem(
-            id=1, name="a"
-        )
+        assert await settle(
+            mode, driver.select_one("SELECT id, name FROM items WHERE id = ?", 1, schema_type=_CachedItem)
+        ) == _CachedItem(id=1, name="a")
         driver._mark_closed()
         assert driver._bound_connection is None
         assert driver._fetch_structs_fn is None

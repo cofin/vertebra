@@ -798,7 +798,6 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
             raise ImproperConfigurationError(msg)
         return sync_store
 
-
     @staticmethod
     def _normalize_embedded_init_config[ConfigT](
         config: QueueConfig | QueueBackendSettings | ConfigT | str | os.PathLike[str] | None,

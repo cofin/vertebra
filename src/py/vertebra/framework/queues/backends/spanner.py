@@ -150,7 +150,12 @@ class SpannerQueueBackend(_SqlQueueBackendBase[AsyncSpannerQueueStore, SyncSpann
         def _resolve_config() -> SpannerConfig:
             resolved = spanner_config
             if resolved is None:
-                if not raw_url or raw_url in {"spanner://", "spangres://", "spanner+googlesql://", "spanner+spangres://"}:
+                if not raw_url or raw_url in {
+                    "spanner://",
+                    "spangres://",
+                    "spanner+googlesql://",
+                    "spanner+spangres://",
+                }:
                     msg = "SpannerQueueBackend requires a configured spanner:// or spangres:// DSN, driver, or store"
                     raise ImproperConfigurationError(msg)
                 resolved = SpannerConfig.from_dsn(raw_url)
@@ -358,9 +363,7 @@ class SpannerQueueBackend(_SqlQueueBackendBase[AsyncSpannerQueueStore, SyncSpann
         ttl_s: float | None = None,
     ) -> CronLease | None:
         """Acquire a distributed cron leader lease."""
-        return await self.acquire_lease(
-            lease_key, owner_id, ttl_seconds, slot=slot, holder_id=holder_id, ttl_s=ttl_s
-        )
+        return await self.acquire_lease(lease_key, owner_id, ttl_seconds, slot=slot, holder_id=holder_id, ttl_s=ttl_s)
 
     async def renew_lease(
         self,

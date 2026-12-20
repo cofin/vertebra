@@ -138,7 +138,9 @@ class _MCPTransportMethodsMixin:
 
     async def get_prompt(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         """Render a named prompt template."""
-        return await self._transport_rpc("prompts/get", {"name": name, "arguments": arguments or {}}, enable_progress=True)
+        return await self._transport_rpc(
+            "prompts/get", {"name": name, "arguments": arguments or {}}, enable_progress=True
+        )
 
     async def complete(self, ref: Mapping[str, Any], argument: Mapping[str, Any]) -> dict[str, Any]:
         """Request argument completion suggestions via ``completion/complete``."""

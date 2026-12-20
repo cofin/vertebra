@@ -1747,7 +1747,9 @@ class BaseAsyncDriver(AsyncProjection):
             )
             if hit is not None:
                 sql, seq_params, _ = hit
-                async for batch in cast("AsyncIterator[Any]", stream_fn(sql, seq_params or None, batch_size=batch_size)):
+                async for batch in cast(
+                    "AsyncIterator[Any]", stream_fn(sql, seq_params or None, batch_size=batch_size)
+                ):
                     yield batch
                 return
             sql_statement = self.prepare_statement(

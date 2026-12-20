@@ -88,7 +88,9 @@ def _compile_store_sql(spec: _DialectSpec, table_name: str) -> _PreparedStoreSQL
         set=spec.set_sql.format(**fmt),
         set_if_absent=tuple(stmt.format(**fmt) for stmt in spec.set_if_absent_sql),
         delete=f"DELETE FROM {table_name} WHERE {key_col} = {spec.p_key}",
-        delete_all=f"DELETE FROM {table_name} WHERE TRUE" if spec.delete_all_where_true else f"DELETE FROM {table_name}",
+        delete_all=f"DELETE FROM {table_name} WHERE TRUE"
+        if spec.delete_all_where_true
+        else f"DELETE FROM {table_name}",
         expires_in=f"SELECT expires_at FROM {table_name} {where_live}",
         delete_expired=f"DELETE FROM {table_name} WHERE expires_at IS NOT NULL AND expires_at <= {spec.p_now_1}",
     )

@@ -801,9 +801,7 @@ def _compile_confirmation_mode(predicate: ConfirmationPredicate) -> _Confirmatio
         if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
     ]
     has_varargs = any(param.kind is inspect.Parameter.VAR_POSITIONAL for param in sig.parameters.values())
-    kw_only = {
-        param.name for param in sig.parameters.values() if param.kind is inspect.Parameter.KEYWORD_ONLY
-    }
+    kw_only = {param.name for param in sig.parameters.values() if param.kind is inspect.Parameter.KEYWORD_ONLY}
     if has_varargs or len(positional) >= 2:
         return "pos2"
     if len(positional) == 1:

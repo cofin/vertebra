@@ -333,9 +333,7 @@ class _SharedQueueBackendImpl:
         matched = [
             record
             for _, _, record in self._all_records_with_raw()
-            if base_mod.record_matches_filters(
-                record, statuses=status_set, queue=queue, task_name=task_name, key=key
-            )
+            if base_mod.record_matches_filters(record, statuses=status_set, queue=queue, task_name=task_name, key=key)
         ]
         return _paginate_task_records(matched, limit=resolved_limit, offset=resolved_offset)
 

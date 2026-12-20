@@ -113,16 +113,12 @@ class DataFusionSyncDataDictionary(_DataFusionDataDictionaryMixin, SyncDataDicti
         target_schema = self.resolve_schema(schema) or "public"
         return [_build_table_metadata(row) for row in driver.select(_TABLES_SQL, target_schema)]
 
-    def get_columns(
-        self, driver: Any, table: str | None = None, schema: str | None = None
-    ) -> list[ColumnMetadata]:
+    def get_columns(self, driver: Any, table: str | None = None, schema: str | None = None) -> list[ColumnMetadata]:
         """List columns ordered by zero-based `ordinal_position` with Arrow `data_type` names intact."""
         sql, args = self._columns_query(table, schema)
         return [_build_column_metadata(row) for row in driver.select(sql, *args)]
 
-    def get_indexes(
-        self, driver: Any, table: str | None = None, schema: str | None = None
-    ) -> list[IndexMetadata]:
+    def get_indexes(self, driver: Any, table: str | None = None, schema: str | None = None) -> list[IndexMetadata]:
         """Return an empty list because DataFusion does not maintain B-tree secondary indexes."""
         return []
 

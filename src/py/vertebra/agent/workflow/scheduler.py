@@ -355,9 +355,7 @@ class _GraphDriver:
                         tgt_frame["input"] = node_input
                         tgt_frame["status"] = "ready"
                         self.ctx.skipped_nodes.discard(tgt_name)
-                        self.ready_queue.append(
-                            ReadyWork(node_name=tgt_name, node_input=node_input, visit=tgt_visit)
-                        )
+                        self.ready_queue.append(ReadyWork(node_name=tgt_name, node_input=node_input, visit=tgt_visit))
                     else:
                         tgt_frame["status"] = "skipped"
                         self.ctx.frames[tgt_f_key] = tgt_frame

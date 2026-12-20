@@ -260,17 +260,36 @@ _ERRNO_GROUPS: tuple[tuple[type[SQLSpecError], tuple[int, ...]], ...] = (
     (
         DatabaseConnectionError,
         (
-            1040, 1042, 1043, 1047, 1053, 1152, 1153, 1154, 1155, 1156,
-            1157, 1158, 1159, 1160, 1161, 2002, 2003, 2004, 2005, 2006, 2026, 2055, 4031,
+            1040,
+            1042,
+            1043,
+            1047,
+            1053,
+            1152,
+            1153,
+            1154,
+            1155,
+            1156,
+            1157,
+            1158,
+            1159,
+            1160,
+            1161,
+            2002,
+            2003,
+            2004,
+            2005,
+            2006,
+            2026,
+            2055,
+            4031,
         ),
     ),
     (DataError, (1264, 1265, 1292, 1366, 1406, 1411, 1690, 3140, 3141, 3142, 3143)),
     (SQLParsingError, (1049, 1050, 1051, 1054, 1064, 1146, 1305)),
     (OperationalError, (1061, 1091)),
 )
-_ERRNO_MAP: dict[int, type[SQLSpecError]] = {
-    code: err_cls for err_cls, codes in _ERRNO_GROUPS for code in codes
-}
+_ERRNO_MAP: dict[int, type[SQLSpecError]] = {code: err_cls for err_cls, codes in _ERRNO_GROUPS for code in codes}
 
 
 def _identity(value: Any) -> Any:

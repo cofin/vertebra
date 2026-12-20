@@ -713,7 +713,7 @@ async def test_mcp_client_tracks_last_event_id_on_get_sse_reconnect_and_respects
                     b'data: {"jsonrpc":"2.0","method":"notifications/message","params":{"data":"two"}}\n\n'
                 )
             elif get_count == 2:
-                stream = b"id:\n" b'data: {"jsonrpc":"2.0","method":"notifications/message","params":{"data":"three"}}\n\n'
+                stream = b'id:\ndata: {"jsonrpc":"2.0","method":"notifications/message","params":{"data":"three"}}\n\n'
             else:
                 stream = b""
             return 200, {"Content-Type": "text/event-stream"}, _sse_chunks(stream)

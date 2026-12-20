@@ -116,7 +116,12 @@ class _BaseCacheStore:
         if scheme != "shm" and (max_value_bytes is not None or arena_bytes is not None):
             if max_value_bytes is not None:
                 _keys._validate_shm_config(max_value_bytes=max_value_bytes, arena_bytes=arena_bytes, capacity=capacity)
-            elif isinstance(arena_bytes, bool) or arena_bytes is None or arena_bytes < 0 or arena_bytes > _keys._SHM_MAX_ARENA_BYTES:
+            elif (
+                isinstance(arena_bytes, bool)
+                or arena_bytes is None
+                or arena_bytes < 0
+                or arena_bytes > _keys._SHM_MAX_ARENA_BYTES
+            ):
                 raise ValueError(f"arena_bytes must be between 0 and {_keys._SHM_MAX_ARENA_BYTES}")
         validated_prefix = _keys._validate_key_prefix(key_prefix)
         self._url = url
@@ -143,7 +148,9 @@ class _BaseCacheStore:
         self._ns_dir = _keys._object_store_ns_dir(validated_prefix)
         self._l1 = l1_store
         if scheme == "memory":
-            self._state = shared_state if shared_state is not None else _MemoryState(capacity=capacity, clock=self._clock)
+            self._state = (
+                shared_state if shared_state is not None else _MemoryState(capacity=capacity, clock=self._clock)
+            )
         elif scheme == "shm":
             segment, shm_params = _keys._parse_shm_url(url)
             effective_capacity = shm_params.get("capacity", capacity)

@@ -64,9 +64,7 @@ class _BaseBrokerChunkRowSource[DriverT]:
         if not self._has_more or not self._stream_id:
             return [], None
         driver: Any = self._driver
-        return None, driver._build_rpc_request(
-            "stream_fetch", stream_id=self._stream_id, chunk_rows=self._chunk_size
-        )
+        return None, driver._build_rpc_request("stream_fetch", stream_id=self._stream_id, chunk_rows=self._chunk_size)
 
     def _consume_fetch_response(self, resp: BrokerRPCResponse) -> list[dict[str, Any]]:
         _raise_for_error(resp)

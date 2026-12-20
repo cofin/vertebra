@@ -78,8 +78,10 @@ class _BigQueryDataDictionaryMixin:
 
     def _prepare_partitions_query(self, driver: Any, schema: str | None) -> tuple[str, str | None]:
         scope = BigQueryMetadataScope.from_schema(_resolve_effective_schema(driver, schema))
-        query_text = cast("Any", self).get_query_text("tables", "partitions_by_dataset").format(
-            partitions_table=scope.dataset_information_schema_table("PARTITIONS")
+        query_text = (
+            cast("Any", self)
+            .get_query_text("tables", "partitions_by_dataset")
+            .format(partitions_table=scope.dataset_information_schema_table("PARTITIONS"))
         )
         return query_text, scope.schema_name
 

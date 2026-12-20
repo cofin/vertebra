@@ -267,9 +267,7 @@ class FixedWindowOperationRateLimiter:
         if policy is None:
             return RateLimitDecision(allowed=True)
         buckets = [
-            (kind, val)
-            for kind, val in (("c", request.client_key), ("s", request.subject_digest))
-            if val is not None
+            (kind, val) for kind, val in (("c", request.client_key), ("s", request.subject_digest)) if val is not None
         ]
         if not buckets:
             return RateLimitDecision(allowed=True)
@@ -502,8 +500,4 @@ class _KeyedAsyncLocks:
     def active_entries(self) -> dict[tuple[int, str], _AsyncLockEntry]:
         """Return a snapshot of active per-loop lock entries across live event loops."""
         with self._guard:
-            return {
-                (id(loop), key): entry
-                for loop, table in self._loops.items()
-                for key, entry in table.items()
-            }
+            return {(id(loop), key): entry for loop, table in self._loops.items() for key, entry in table.items()}

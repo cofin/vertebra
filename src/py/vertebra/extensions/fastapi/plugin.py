@@ -76,9 +76,7 @@ class FastAPIOffloadMiddleware(BaseAsgiOffloadMiddleware):
         method = str(scope.get("method", "GET")).upper()
         path = resolve_relative_path(scope, mount_prefix)
         raw_headers = scope.get("headers")
-        cors_spec = (
-            plan.cors if (plan is not None and config.offload_cors and not is_rust_offload_active()) else None
-        )
+        cors_spec = plan.cors if (plan is not None and config.offload_cors and not is_rust_offload_active()) else None
 
         if (
             cors_spec is not None

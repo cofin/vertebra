@@ -937,7 +937,9 @@ class SyncMongoDBQueueStore(
     def heartbeat(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> int:
         """Extend the visibility lease for active (job_ids, worker_id) claims."""
         ids = normalize_job_ids(job_ids)
-        return self._exec_count(self._heartbeat_cmd(ids, worker_id=worker_id, lease_seconds=lease_seconds)) if ids else 0
+        return (
+            self._exec_count(self._heartbeat_cmd(ids, worker_id=worker_id, lease_seconds=lease_seconds)) if ids else 0
+        )
 
     def request_cancel(self, job_id: str) -> bool:
         """Flag a claimed job as cancel-requested while leaving the claim with its worker."""
@@ -1033,7 +1035,9 @@ class SyncMongoDBQueueStore(
                 limit=limit,
                 projection={"job_id": 1},
             )
-            deleted = self._exec_count(self._delete_terminal_ids_cmd([str(doc["job_id"]) for doc in docs])) if docs else 0
+            deleted = (
+                self._exec_count(self._delete_terminal_ids_cmd([str(doc["job_id"]) for doc in docs])) if docs else 0
+            )
         self._exec_cmd(self._delete_expired_unique_keys_cmd(before_ms))
         return deleted
 

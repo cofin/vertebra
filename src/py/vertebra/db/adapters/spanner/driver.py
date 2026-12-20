@@ -223,7 +223,10 @@ class _SpannerDriverBase[ClientT](CommonDriverMixin[SpannerConfig]):
         values = [[r.get(c) for c in cols] for r in rows]
         rows_per_chunk = max(1, 20_000 // max(1, len(cols)))
         builder = Mutation.insert_or_update if upsert else Mutation.insert
-        mutations = [builder(table_name, cols, values[idx : idx + rows_per_chunk]) for idx in range(0, len(values), rows_per_chunk)]
+        mutations = [
+            builder(table_name, cols, values[idx : idx + rows_per_chunk])
+            for idx in range(0, len(values), rows_per_chunk)
+        ]
         return mutations, len(rows)
 
     @staticmethod

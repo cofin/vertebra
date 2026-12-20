@@ -1449,7 +1449,9 @@ async def test_sql_nosql_backends_preserve_caller_owned_stores_on_close(
 
     async_store = _SpyAsyncStore()
     sync_store = _SpySyncStore()
-    backend = backend_cls(QueueConfig(backend_url=url), store=cast("Any", async_store), sync_store=cast("Any", sync_store))
+    backend = backend_cls(
+        QueueConfig(backend_url=url), store=cast("Any", async_store), sync_store=cast("Any", sync_store)
+    )
     assert backend.store is async_store
     assert backend.sync_store is sync_store
 
@@ -1630,7 +1632,9 @@ async def test_embedded_queue_backends_concurrent_schema_ready_and_failure_recov
     sync_backend = backend_cls(sync_store=cast("Any", _SlowSchemaSyncStore()), auto_create_schema=True)
 
     def _enqueue_one(idx: int) -> str:
-        return str(sync_backend.enqueue_sync(TaskEnvelope(task_id=f"sync-{idx}", task_name="t.sync", lane="io")).task_id)
+        return str(
+            sync_backend.enqueue_sync(TaskEnvelope(task_id=f"sync-{idx}", task_name="t.sync", lane="io")).task_id
+        )
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(_enqueue_one, range(16)))

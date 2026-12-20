@@ -535,9 +535,7 @@ class SpannerSyncDriver(_SpannerDriverMixin, BaseSyncDriver):
         exclude_txn_from_change_streams: bool = False,
     ) -> int:
         """Execute a large-scale Partitioned DML statement across database splits."""
-        sql, params, pdml_kwargs = self._prepare_partitioned_dml(
-            statement, parameters, exclude_txn_from_change_streams
-        )
+        sql, params, pdml_kwargs = self._prepare_partitioned_dml(statement, parameters, exclude_txn_from_change_streams)
         exc_handler = self.handle_database_exceptions()
         with exc_handler:
             return int(self.connection.execute_partitioned_dml(sql, params, **pdml_kwargs))
@@ -950,9 +948,7 @@ class SpannerAsyncDriver(_SpannerDriverMixin, BaseAsyncDriver):
         exclude_txn_from_change_streams: bool = False,
     ) -> int:
         """Asynchronously execute a large-scale Partitioned DML statement across database splits."""
-        sql, params, pdml_kwargs = self._prepare_partitioned_dml(
-            statement, parameters, exclude_txn_from_change_streams
-        )
+        sql, params, pdml_kwargs = self._prepare_partitioned_dml(statement, parameters, exclude_txn_from_change_streams)
         exc_handler = self.handle_database_exceptions()
         async with exc_handler:
             return int(await self.connection.execute_partitioned_dml(sql, params, **pdml_kwargs))

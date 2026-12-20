@@ -230,9 +230,9 @@ def _dispatch_sync_native_result(
 ) -> None:
     """Submit a synchronous native handler result, keeping observation-only hooks on ``raw_batch``."""
     kind = _classify_return_type(type(raw))
-    if (effective_ctx.has_mutating_before_send or effective_ctx.has_async_observation_before_send) and _runs_before_send(
-        raw
-    ):
+    if (
+        effective_ctx.has_mutating_before_send or effective_ctx.has_async_observation_before_send
+    ) and _runs_before_send(raw):
         _submit_with_before_send(
             _apply_content_type(raw, req_id, status, content_type, effective_ctx.type_encoders),
             request,
@@ -248,7 +248,9 @@ def _dispatch_sync_native_result(
         body = raw.encode("utf-8") if kind == _RETURN_KIND_STR else raw
         raw_header = content_type.raw_header
         if obs_hooks:
-            raw_header = _combine_raw_headers(raw_header, apply_observation_before_send_sync(request, status, obs_hooks))
+            raw_header = _combine_raw_headers(
+                raw_header, apply_observation_before_send_sync(request, status, obs_hooks)
+            )
         raw_batch.append((req_id, status, body) if raw_header is None else (req_id, status, body, raw_header))
         return
     if kind == _RETURN_KIND_RESPONSE:
@@ -848,9 +850,7 @@ async def _await_async_item(
                 response = _materialize_response(raw, request_id, status_code, ctx.type_encoders)
                 active_submit(await _run_before_send_async(response, resolved_target, ctx))
                 return
-            active_submit(
-                _coerce_response(raw, request_id, status_code=status_code, type_encoders=ctx.type_encoders)
-            )
+            active_submit(_coerce_response(raw, request_id, status_code=status_code, type_encoders=ctx.type_encoders))
             return
         if _is_background_response(raw):
             await _submit_background_response_async(

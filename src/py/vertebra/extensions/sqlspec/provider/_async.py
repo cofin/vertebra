@@ -272,7 +272,9 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
         stream_id, rows, columns, has_more = await self._exec_stream_open(
             session, key, request.sql, request.params, request.chunk_rows
         )
-        return self._ok_stream_response(request, key, stream_id=stream_id, has_more=has_more, rows=rows, columns=columns)
+        return self._ok_stream_response(
+            request, key, stream_id=stream_id, has_more=has_more, rows=rows, columns=columns
+        )
 
     async def _acquire_slot(self, request: BrokerRPCRequest) -> tuple[int, int]:
         """Acquire a (slot_idx, generation) pair asynchronously from broker or internal counter."""

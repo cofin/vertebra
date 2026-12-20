@@ -127,13 +127,7 @@ def map_native_database_exception(exc: BaseException) -> Exception | None:
         return SerializationConflictError(message)
 
     if isinstance(exc, NativeIntegrityError) or sqlstate.startswith("23"):
-        if (
-            "unique" in lower
-            or "duplicate" in lower
-            or sqlstate == "23505"
-            or "ora-00001" in lower
-            or "1062" in lower
-        ):
+        if "unique" in lower or "duplicate" in lower or sqlstate == "23505" or "ora-00001" in lower or "1062" in lower:
             return UniqueViolationError(message)
         if (
             "foreign key" in lower

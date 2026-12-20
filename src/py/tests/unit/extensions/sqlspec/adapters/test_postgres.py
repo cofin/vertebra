@@ -601,4 +601,3 @@ async def test_newly_enabled_engines_hit_raw_select_executor(
     assert await settle(mode, driver.select(sql)) == [{"n": 7}]
     assert await settle(mode, driver.select_one(sql)) == {"n": 7}
     assert raw_hits == 2
-

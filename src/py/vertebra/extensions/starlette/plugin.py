@@ -86,7 +86,9 @@ class StarletteOffloadMiddleware(BaseAsgiOffloadMiddleware):
         ):
             return
 
-        cors_headers = evaluate_cors_response_headers(active_cors, headers=req_headers) if active_cors is not None else ()
+        cors_headers = (
+            evaluate_cors_response_headers(active_cors, headers=req_headers) if active_cors is not None else ()
+        )
 
         if method in {"GET", "HEAD"}:
             openapi_spec = self._plugin.resolve_openapi_spec(path, plan)
@@ -106,7 +108,11 @@ class StarletteOffloadMiddleware(BaseAsgiOffloadMiddleware):
             fast_res = await fastpath.dispatch(scope, receive, tracked_send)
             if fast_res is not None:
                 status, fast_headers, body_view = fast_res
-                out_headers = append_missing_byte_headers(list(fast_headers), cors_headers) if cors_headers else list(fast_headers)
+                out_headers = (
+                    append_missing_byte_headers(list(fast_headers), cors_headers)
+                    if cors_headers
+                    else list(fast_headers)
+                )
                 if active_compression is not None:
                     out_body, out_headers = _maybe_compress_body(
                         body_view,

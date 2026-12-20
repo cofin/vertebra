@@ -417,9 +417,7 @@ class OracleSyncDriver(_OracleDriverMixin, BaseSyncDriver):
         rows_processed = 0
         with self.handle_database_exceptions() as exc_handler:
             rows_processed = int(
-                self.connection.load_from_arrow(
-                    table, source, columns=columns, direct_path=direct_path, **kwargs
-                )
+                self.connection.load_from_arrow(table, source, columns=columns, direct_path=direct_path, **kwargs)
             )
         self._check_pending_exception(exc_handler)
         return self._build_arrow_load_job(table, rows_processed, telemetry)
@@ -717,9 +715,7 @@ class OracleAsyncDriver(_OracleDriverMixin, BaseAsyncDriver):
         rows_processed = 0
         async with self.handle_database_exceptions() as exc_handler:
             rows_processed = int(
-                await self.connection.load_from_arrow(
-                    table, source, columns=columns, direct_path=direct_path, **kwargs
-                )
+                await self.connection.load_from_arrow(table, source, columns=columns, direct_path=direct_path, **kwargs)
             )
         self._check_pending_exception(exc_handler)
         return self._build_arrow_load_job(table, rows_processed, telemetry)

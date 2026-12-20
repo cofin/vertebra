@@ -431,7 +431,9 @@ class SSRPlugin(InitPlugin):
         )
         if self._circuit_breaker is not None:
             for dep_key in (SSRCircuitBreaker, "ssr_circuit_breaker"):
-                app_config.dependencies.setdefault(dep_key, Provider.value(self._circuit_breaker, key=dep_key, scope="app"))
+                app_config.dependencies.setdefault(
+                    dep_key, Provider.value(self._circuit_breaker, key=dep_key, scope="app")
+                )
         if self._client is not None:
             app_config.state[self._state_key] = self._client
             proto_key: type[Any] = (

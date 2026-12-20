@@ -315,7 +315,9 @@ def _read_plain_wsgi_body(environ: dict[str, Any]) -> bytes:
     return b""
 
 
-def _build_request_from_plain_wsgi(environ: dict[str, Any], path_params: dict[str, str], raw_body: bytes) -> Request | None:
+def _build_request_from_plain_wsgi(
+    environ: dict[str, Any], path_params: dict[str, str], raw_body: bytes
+) -> Request | None:
     method = str(environ.get("REQUEST_METHOD", environ.get("method", "GET"))).upper()
     path_info = str(environ.get("PATH_INFO", environ.get("path", "/")) or "/")
     qs = str(environ.get("QUERY_STRING", "") or "")

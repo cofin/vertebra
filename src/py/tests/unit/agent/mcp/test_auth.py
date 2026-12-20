@@ -752,8 +752,10 @@ def test_mcp_auth_policy_and_token_provider_multithreaded_contention() -> None:
 
     clock = Clock()
     metadata = server_metadata()
+
     def verifier(token: str) -> AuthenticatedPrincipal:
         return verify_signature(ACCESS_KEY, token)
+
     policy = MCPAuthPolicy(
         resource=RESOURCE,
         metadata=metadata,

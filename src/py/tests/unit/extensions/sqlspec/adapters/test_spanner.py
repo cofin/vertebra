@@ -1806,4 +1806,3 @@ async def test_spanner_lazy_begin_signature_probe_is_cached(
         await settle(mode, driver.commit())
     assert seen == [True, True, True]
     assert calls == 1
-

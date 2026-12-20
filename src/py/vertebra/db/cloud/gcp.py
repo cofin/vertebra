@@ -58,10 +58,7 @@ def _read_exact(sock: socket.socket, length: int, *, eof_message: str) -> bytes:
 def _validate_metadata_exchange_length(body_len: int) -> None:
     """Reject oversized AlloyDB MetadataExchangeResponse frames before allocating or reading."""
     if body_len > _MAX_METADATA_EXCHANGE_BYTES:
-        msg = (
-            f"AlloyDB metadata exchange response length {body_len} "
-            f"exceeds {_MAX_METADATA_EXCHANGE_BYTES}-byte limit"
-        )
+        msg = f"AlloyDB metadata exchange response length {body_len} exceeds {_MAX_METADATA_EXCHANGE_BYTES}-byte limit"
         raise ValueError(msg)
 
 

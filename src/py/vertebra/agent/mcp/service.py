@@ -167,7 +167,9 @@ class MCPCore(
         self._app_di_context: DIContext | None = app_di_context
         self._di_lock = threading.Lock()
         self._mcp_di_registry_cache: dict[DIRegistry, tuple[int, bool, DIRegistry]] = {}
-        self._tool_di_bindings_cache: dict[tuple[Tool, DIRegistry], tuple[int, tuple[DependencyBinding, ...], bool]] = {}
+        self._tool_di_bindings_cache: dict[
+            tuple[Tool, DIRegistry], tuple[int, tuple[DependencyBinding, ...], bool]
+        ] = {}
         self._owned_app_di_contexts: dict[DIRegistry, DIContext] = {}
         self._owned_sync_cache = None
         self._owned_async_cache: AsyncCacheStore | None = None

@@ -269,7 +269,9 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
         stream_id, rows, columns, has_more = self._exec_stream_open(
             session, key, request.sql, request.params, request.chunk_rows
         )
-        return self._ok_stream_response(request, key, stream_id=stream_id, has_more=has_more, rows=rows, columns=columns)
+        return self._ok_stream_response(
+            request, key, stream_id=stream_id, has_more=has_more, rows=rows, columns=columns
+        )
 
     def _acquire_slot(self, request: BrokerRPCRequest) -> tuple[int, int]:
         """Acquire a (slot_idx, generation) pair synchronously from broker or internal counter."""

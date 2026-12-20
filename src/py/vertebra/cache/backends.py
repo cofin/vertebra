@@ -693,7 +693,9 @@ class _SyncRespBackend(_BaseRespBackend):
         return int(self._driver.eval_script(_keys._APPEND_CAPPED_SCRIPT, script_keys, script_args))
 
     def read_capped(self, key: str) -> tuple[int, list[bytes]]:
-        return _keys._decode_capped_reply(self._driver.eval_script(_keys._READ_CAPPED_SCRIPT, self._capped_keys(key), ()))
+        return _keys._decode_capped_reply(
+            self._driver.eval_script(_keys._READ_CAPPED_SCRIPT, self._capped_keys(key), ())
+        )
 
     def delete_capped(self, key: str) -> bool:
         log_key, seq_key = self._capped_keys(key)
@@ -971,9 +973,7 @@ class _BaseObjectBackend:
     def _decode_capped_head_entry(self, found: tuple[float | None, bytes] | None) -> tuple[int, int] | None:
         return None if found is None else _keys._decode_capped_head(found[1])
 
-    def _prepare_incr_update(
-        self, key: str, delta: int, raw: bytes
-    ) -> tuple[bytes | None, int, float | None]:
+    def _prepare_incr_update(self, key: str, delta: int, raw: bytes) -> tuple[bytes | None, int, float | None]:
         deadline, payload = _keys._decode_envelope(raw)
         if not self._check_deadline_live(deadline):
             if self._default_ttl is not None and self._default_ttl <= 0:
@@ -1058,7 +1058,9 @@ class _SyncObjectBackend(_BaseObjectBackend):
             return new_val, remaining_ttl
         if last_exc is not None:
             raise last_exc
-        raise PreconditionError(f"Failed to increment object cache key {key!r} after {_OBJECT_INCR_MAX_RETRIES} retries")
+        raise PreconditionError(
+            f"Failed to increment object cache key {key!r} after {_OBJECT_INCR_MAX_RETRIES} retries"
+        )
 
     def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
         return {key: val for key in keys if (val := self.get(key)) is not None}
@@ -1274,7 +1276,9 @@ class _AsyncObjectBackend(_BaseObjectBackend):
             return new_val, remaining_ttl
         if last_exc is not None:
             raise last_exc
-        raise PreconditionError(f"Failed to increment object cache key {key!r} after {_OBJECT_INCR_MAX_RETRIES} retries")
+        raise PreconditionError(
+            f"Failed to increment object cache key {key!r} after {_OBJECT_INCR_MAX_RETRIES} retries"
+        )
 
     async def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
         result: dict[str, bytes] = {}
@@ -1425,9 +1429,7 @@ class _AsyncObjectBackend(_BaseObjectBackend):
         await self._store.delete(self._object_key(key))
 
 
-def _incr_shm_handle(
-    shm: "SharedCache", key_prefix: str, default_ttl: float | None, key: str, delta: int
-) -> int:
+def _incr_shm_handle(shm: "SharedCache", key_prefix: str, default_ttl: float | None, key: str, delta: int) -> int:
     """Atomically increment an integer entry in a POSIX shared-memory cache handle."""
     dkey = _keys._encode_shm_key(key_prefix, key)
     while True:
