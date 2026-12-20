@@ -14,9 +14,7 @@ from sqlspec.exceptions import (
 
 from tests._support import enter_context, settle
 from tests._support.sql import (
-    FakeAsyncDataDictionaryDriver,
     FakeAsyncPool,
-    FakeDataDictionaryDriver,
     FakeSyncPool,
     RecordingAsyncConn,
     RecordingSyncConn,
@@ -57,6 +55,83 @@ from vertebra.extensions.sqlspec.adapters.databricks.driver import (
     DatabricksSyncDriver,
 )
 from vertebra.typing import ImproperConfigurationError
+
+
+class FakeDataDictionaryDriver:
+    """Minimal sync driver double returning pattern-matched rows for data-dictionary tests."""
+
+    def __init__(
+        self,
+        responses: dict[str, Any] | None = None,
+        *,
+        version: str | None = "15.4.0",
+        one_row: dict[str, Any] | None = None,
+    ) -> None:
+        self.responses: dict[str, Any] = dict(responses or {})
+        self.version = version
+        self._one_row = dict(one_row) if one_row is not None else {"catalog_name": "main", "schema_name": "analytics"}
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def select_value_or_none(self, sql: Any, **kwargs: Any) -> Any:
+        """Record call and return the configured server version."""
+        self.calls.append((str(sql), dict(kwargs)))
+        return self.version
+
+    def select_one_or_none(self, sql: Any, **kwargs: Any) -> dict[str, Any] | None:
+        """Record call and return the configured single-row metadata dict."""
+        self.calls.append((str(sql), dict(kwargs)))
+        return dict(self._one_row)
+
+    def select(self, sql: Any, **kwargs: Any) -> list[Any]:
+        """Record call and return the first pattern-matched response list or raise configured error."""
+        text = str(sql)
+        self.calls.append((text, dict(kwargs)))
+        for key, value in self.responses.items():
+            if key in text:
+                if isinstance(value, Exception):
+                    raise value
+                return list(value)
+        return []
+
+
+class FakeAsyncDataDictionaryDriver:
+    """Minimal async driver double returning pattern-matched rows for async data-dictionary tests."""
+
+    def __init__(
+        self,
+        responses: dict[str, Any] | None = None,
+        *,
+        version: str | None = "15.4.0",
+        one_row: dict[str, Any] | None = None,
+    ) -> None:
+        self._sync = FakeDataDictionaryDriver(responses, version=version, one_row=one_row)
+
+    @property
+    def responses(self) -> dict[str, Any]:
+        """Return configured pattern-to-response mapping."""
+        return self._sync.responses
+
+    @property
+    def version(self) -> str | None:
+        """Return configured server version string."""
+        return self._sync.version
+
+    @property
+    def calls(self) -> list[tuple[str, dict[str, Any]]]:
+        """Return recorded query calls."""
+        return self._sync.calls
+
+    async def select_value_or_none(self, sql: Any, **kwargs: Any) -> Any:
+        """Record async call and return the configured server version."""
+        return self._sync.select_value_or_none(sql, **kwargs)
+
+    async def select_one_or_none(self, sql: Any, **kwargs: Any) -> dict[str, Any] | None:
+        """Record async call and return the configured single-row metadata dict."""
+        return self._sync.select_one_or_none(sql, **kwargs)
+
+    async def select(self, sql: Any, **kwargs: Any) -> list[Any]:
+        """Record async call and return the first pattern-matched response list or raise configured error."""
+        return self._sync.select(sql, **kwargs)
 
 
 class _ItemRecord(msgspec.Struct):

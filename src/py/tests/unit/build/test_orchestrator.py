@@ -3,9 +3,11 @@
 import importlib
 import shutil
 import socket
+import subprocess
 import textwrap
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -23,6 +25,8 @@ from vertebra.build import (
     BundleResult,
     JsConfig,
 )
+from vertebra.build import _orchestrator as orch_mod
+from vertebra.build._orchestrator import _codegen_config_snapshot
 from vertebra.build.import_map import ImportMapGenerator
 from vertebra.build.spa import export_static_spa
 from vertebra.cli.build import build
@@ -1159,3 +1163,231 @@ def test_frozen_bundler_concurrent_access_and_mutable_config_setters(tmp_path: P
     finally:
         bundler.stop_dev()
         ssr_pool.shutdown()
+
+
+def test_orchestrator_build_codegen_vite_and_native_branches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise BuildOrchestrator production, static, Vite fallback, codegen, and dev watch paths."""
+    project = tmp_path / "project"
+    (project / "src").mkdir(parents=True)
+    entry = project / "src/main.ts"
+    entry.write_text("export {};", encoding="utf-8")
+
+    no_fe_orch = BuildOrchestrator(project, BuildConfig(entries=(), codegen=False))
+    assert no_fe_orch.build() is False
+    assert no_fe_orch.dev_proxy_url is None
+    assert no_fe_orch.is_watching is False
+
+    cfg = BuildConfig(
+        entry_configs=(BuildEntryConfig(src="src/main.ts", target="browser"),),
+        codegen=True,
+        app="myapp:app",
+        bundler="native",
+        js=JsConfig(dependencies=("alpinejs@3.14.0",)),
+    )
+    snapshot = _codegen_config_snapshot(cfg)
+    assert isinstance(snapshot["codegen_targets"], list)
+
+    orch = BuildOrchestrator(project, cfg, hmr_base_url="http://127.0.0.1:8000")
+    assert orch._normalize_css_hmr_path("src/a.css", project) == "src/a.css"
+    assert orch._normalize_css_hmr_path(str(project / "src/a.css"), project) == "src/a.css"
+    assert orch._normalize_css_hmr_path(str(tmp_path / "external.css"), project) == "external.css"
+
+    vite_exports = orch.export_litestar_artifacts(
+        SimpleNamespace(
+            plugins=SimpleNamespace(plugins=[SimpleNamespace(export_vite_metadata=lambda: {"entry": "a.js"})]),
+            state={"asyncapi": SimpleNamespace(export_asyncapi_schema=lambda: {"asyncapi": "3.0.0"})},
+        ),
+        output_dir=tmp_path / "artifacts",
+    )
+    assert set(vite_exports) == {"vite", "asyncapi"}
+    assert (tmp_path / "artifacts/litestar-vite.json").is_file()
+    assert (tmp_path / "artifacts/asyncapi.json").is_file()
+
+    assert BuildOrchestrator(project, BuildConfig(dev_port=5199))._resolve_dev_port() == 5199
+    auto_port = orch._resolve_dev_port()
+    assert 5173 <= auto_port < 5200
+    with pytest.raises(RuntimeError, match="No available port"):
+        BuildOrchestrator._find_available_port(start=5199, end=5199)
+
+    vite_build_calls: list[Path] = []
+    monkeypatch.setattr(orch_mod, "run_vite_build", vite_build_calls.append)
+    monkeypatch.setattr(orch_mod, "ensure_module", lambda *_a, **_kw: (_ for _ in ()).throw(ImportError("no native")))
+    monkeypatch.setattr(ImportMapGenerator, "write", staticmethod(lambda *_a, **_kw: None))
+    monkeypatch.setattr(ImportMapGenerator, "sync_wheel_client", staticmethod(lambda *_a, **_kw: None))
+    monkeypatch.setattr(orch, "_run_codegen", lambda **_kw: None)
+
+    assert orch.build() is True
+    assert vite_build_calls == [project.resolve()]
+
+    (project / "vertebra-js.lock").write_text("{}", encoding="utf-8")
+    install_calls: list[tuple[Path, bool, bool]] = []
+    monkeypatch.setattr(
+        orch_mod,
+        "install_js_dependencies",
+        lambda p, *, frozen, offline: install_calls.append((p, frozen, offline)),
+    )
+    orch._resolve_js_deps()
+    assert install_calls == [(project.resolve(), True, True)]
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_kw: subprocess.CompletedProcess([], 0, stdout="", stderr=""),
+    )
+    assert orch._run_codegen_subprocess() is True
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_kw: subprocess.CompletedProcess([], 1, stdout="", stderr="syntax error"),
+    )
+    assert orch._run_codegen_subprocess() is False
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired("python", 30)),
+    )
+    assert orch._run_codegen_subprocess() is False
+
+    events_notified: list[tuple[str, str]] = []
+    done_event = threading.Event()
+
+    class _FakeBundler:
+        is_dev_mode = True
+
+        def __init__(self, _cfg: Any, dev_config: Any = None) -> None:
+            self.dev_config = dev_config
+            self.stopped = False
+            self._polls = 0
+
+        def build(self) -> Any:
+            return SimpleNamespace(outputs=["app.js"], duration_ms=5)
+
+        def start_dev(self) -> None:
+            return None
+
+        def poll_events(self, _timeout: int) -> list[str]:
+            self._polls += 1
+            if self._polls == 1:
+                return [str(project / "src/style.css")]
+            if self._polls == 2:
+                return [str(project / "src/main.ts")]
+            if self._polls == 3:
+                raise RuntimeError("transient poll error")
+            done_event.set()
+            orch._stop_event.wait(timeout=2.0)
+            return []
+
+        def stop_dev(self) -> None:
+            self.stopped = True
+
+    fake_native = SimpleNamespace(
+        BundleEntrySpec=SimpleNamespace,
+        BundleConfig=SimpleNamespace,
+        BundleDevConfig=lambda **kw: SimpleNamespace(extensions=["ts", "js"], **kw),
+        Bundler=_FakeBundler,
+    )
+
+    class _FakeNotifier:
+        def __init__(self, _base: str) -> None:
+            pass
+
+        def notify_css_update(self, path: str) -> None:
+            events_notified.append(("css", path))
+
+        def notify_reload(self, *, reason: str) -> None:
+            events_notified.append(("reload", reason))
+
+        def notify_types_update(self) -> None:
+            events_notified.append(("types", ""))
+
+    monkeypatch.setattr(orch_mod, "ensure_module", lambda *_a, **_kw: fake_native)
+    monkeypatch.setattr(orch_mod, "HmrNotifier", _FakeNotifier)
+    orch._run_native(dev=True)
+    try:
+        assert done_event.wait(timeout=2.0)
+    finally:
+        orch.stop()
+    assert ("css", "src/style.css") in events_notified
+    assert ("reload", "src/main.ts") in events_notified
+
+    monkeypatch.setattr(orch_mod, "export_static_spa", lambda proj, *_a, **_kw: proj / "dist")
+    assert orch.build_static() == project.resolve() / "dist"
+
+    class _FakeViteServer:
+        def __init__(self, _root: Path, port: int, *, base: str | None = None) -> None:
+            del base
+            self.proxy_url = f"http://127.0.0.1:{port}"
+            self.started = False
+            self.stopped = False
+
+        def start(self) -> None:
+            self.started = True
+
+        def stop(self) -> None:
+            self.stopped = True
+
+    monkeypatch.setattr(orch_mod, "DevServerProcess", _FakeViteServer)
+    vite_orch = BuildOrchestrator(
+        project,
+        BuildConfig(entry_configs=(BuildEntryConfig(src="src/main.ts", target="browser"),), bundler="vite"),
+    )
+    vite_orch._run_vite(dev=True)
+    assert vite_orch.dev_proxy_url == "http://127.0.0.1:5173"
+    vite_orch.stop()
+
+    no_app_orch = BuildOrchestrator(project, BuildConfig(codegen=True, app=""))
+    no_app_orch._run_codegen()
+
+    emitted_routes: list[Any] = []
+
+    class _FakeCodegenPlugin:
+        def __init__(self, _cfg: Any) -> None:
+            pass
+
+        def emit_all(self, routes: Any, *, app: Any = None) -> None:
+            del app
+            emitted_routes.extend(routes)
+
+    monkeypatch.setattr(orch_mod, "import_app", lambda _path: SimpleNamespace(plugins=None, state=None))
+    monkeypatch.setattr(orch_mod, "RouteCollector", lambda: SimpleNamespace(collect=lambda _app: ["r1"]))
+    monkeypatch.setattr(orch_mod, "CodegenPlugin", _FakeCodegenPlugin)
+    cg_out = BuildOrchestrator(project, BuildConfig(codegen=True, app="pkg:app")).codegen_only(
+        output_dir=tmp_path / "cg_out"
+    )
+    assert cg_out == tmp_path / "cg_out"
+    assert emitted_routes == ["r1"]
+
+    monkeypatch.setattr(orch_mod, "import_app", lambda _path: (_ for _ in ()).throw(RuntimeError("bad app")))
+    with pytest.raises(RuntimeError, match="bad app"):
+        BuildOrchestrator(project, BuildConfig(codegen=True, app="pkg:bad"))._run_codegen()
+
+    captured_cb: list[Any] = []
+
+    class _FakeCodegenWatcher:
+        def __init__(self, _dir: Path, cb: Any) -> None:
+            captured_cb.append(cb)
+            self.is_running = True
+
+        def start(self) -> None:
+            return None
+
+        def stop(self) -> None:
+            self.is_running = False
+
+    monkeypatch.setattr(orch_mod, "CodegenWatcher", _FakeCodegenWatcher)
+    dev_orch = BuildOrchestrator(
+        project,
+        BuildConfig(entries=(), codegen=True, app="pkg:app"),
+        hmr_base_url="http://127.0.0.1:8000",
+    )
+    monkeypatch.setattr(dev_orch, "_run_codegen", lambda **_kw: None)
+    monkeypatch.setattr(dev_orch, "_run_codegen_subprocess", lambda **_kw: True)
+    dev_orch.dev(watch_codegen=True)
+    assert bool(dev_orch.is_watching)
+    captured_cb[0]()
+    assert ("types", "") in events_notified
+    dev_orch.stop()
+
+    assert isinstance(BuildOrchestrator._render_routes_ts([]), str)

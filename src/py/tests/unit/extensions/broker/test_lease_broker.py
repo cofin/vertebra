@@ -808,27 +808,26 @@ def test_async_broker_weakref_evicts_closed_event_loop() -> None:
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
 
+    finalized = threading.Event()
+
     def _run_and_close_loop() -> weakref.ref[asyncio.AbstractEventLoop]:
         loop = asyncio.new_event_loop()
-        loop_ref = weakref.ref(loop)
+        loop_ref = weakref.ref(loop, lambda _ref: finalized.set())
         try:
             loop.run_until_complete(_contend_once())
             loop.run_until_complete(_drain_pending_tasks())
-            loop.run_until_complete(asyncio.sleep(0.05))
-            drainer = getattr(loop, "_vertebra_core_completion_drainer", None)
-            if callable(drainer):
-                drainer()
+            loop.run_until_complete(asyncio.sleep(0))
             loop.run_until_complete(loop.shutdown_asyncgens())
+            loop.run_until_complete(loop.shutdown_default_executor())
         finally:
             loop.close()
         return loop_ref
 
     loop_ref = _run_and_close_loop()
-    deadline = time.monotonic() + 1.0
-    while loop_ref() is not None and time.monotonic() < deadline:
+    gc.collect()
+    if loop_ref() is not None:
+        finalized.wait(timeout=1.0)
         gc.collect()
-        if loop_ref() is not None:
-            time.sleep(0.005)
     assert loop_ref() is None
 
 

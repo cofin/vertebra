@@ -23,6 +23,7 @@ from vertebra import (
     Provider,
     Route,
     Router,
+    UploadFile,
     Vertebra,
     delete,
     get,
@@ -1325,7 +1326,6 @@ async def test_client_encodes_multipart_files_and_form_data(
     expected_fields: dict[str, Any],
 ) -> None:
     """Verify both clients encode RFC 7578 multipart payloads from ``files=`` and ``data=``."""
-    from vertebra import UploadFile
 
     @post("/inspect-upload")
     def inspect_upload(request: Request) -> dict[str, Any]:

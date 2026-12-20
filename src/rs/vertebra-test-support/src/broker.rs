@@ -144,7 +144,18 @@ pub fn assert_broker_per_lease_cancel_and_fencing<F: CancellableFixture>(fixture
         assert_eq!(decode_response_status(&resp), (0, None));
     }
 
+    struct ReleaseSlowQueriesGuard<'a, F: CancellableFixture>(&'a F);
+
+    impl<F: CancellableFixture> Drop for ReleaseSlowQueriesGuard<'_, F> {
+        fn drop(&mut self) {
+            self.0.release_slow_queries();
+        }
+    }
+
     std::thread::scope(|scope| {
+        // Drop inside the scope closure so blocked mock queries are woken before
+        // `std::thread::scope` joins `handle_a` and `handle_b` on assertion panic.
+        let release_guard = ReleaseSlowQueriesGuard(fixture);
         let handle_a = scope.spawn(|| {
             backend
                 .execute(
@@ -164,16 +175,24 @@ pub fn assert_broker_per_lease_cancel_and_fencing<F: CancellableFixture>(fixture
 
         fixture.wait_slow_queries_entered(2);
 
-        let stale_cancel = backend
-            .execute(
-                pool_id,
-                &encode_request_frame(DbRpcOp::Cancel, 504, 0, 1, None, None),
-            )
-            .expect("stale cancel frame");
-        let (stale_status, stale_msg) = decode_response_status(&stale_cancel);
-        assert_ne!(stale_status, 0, "stale Cancel must fail");
+        let stale_cancel = decode_response(
+            &backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(DbRpcOp::Cancel, 504, 0, 1, None, None),
+                )
+                .expect("stale cancel frame"),
+        );
+        assert_eq!(stale_cancel.status, 1, "stale Cancel must fail");
+        assert_eq!(
+            stale_cancel.err_class.as_deref(),
+            Some("OperationalError"),
+            "stale Cancel must report OperationalError"
+        );
         assert!(
-            stale_msg
+            stale_cancel
+                .err_msg
+                .as_deref()
                 .unwrap_or_default()
                 .contains("stale lease generation"),
             "stale Cancel must report stale lease generation"
@@ -200,7 +219,7 @@ pub fn assert_broker_per_lease_cancel_and_fencing<F: CancellableFixture>(fixture
             "slot 1 slow query must remain unaffected by slot 0 Cancel"
         );
 
-        fixture.release_slow_queries();
+        drop(release_guard);
 
         let resp_b = handle_b.join().expect("slot 1 thread join");
         assert_eq!(decode_response_status(&resp_b), (0, None));

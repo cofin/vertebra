@@ -484,7 +484,7 @@ def test_async_oracle_driver_lease_pooled_transaction_and_cancel(
         async def _cancellable_checkout() -> None:
             async with driver.checkout_cursor():
                 entered.set()
-                await asyncio.sleep(60)
+                await asyncio.Event().wait()
 
         task = asyncio.create_task(_cancellable_checkout())
         await entered.wait()
@@ -1172,7 +1172,7 @@ def test_async_oracle_driver_pooled_broker_autocommit_cancel_and_fatal_discard(
 
         async def _blocking_fetch_value(*args: Any, **kwargs: Any) -> Any:
             entered.set()
-            await asyncio.sleep(60)
+            await asyncio.Event().wait()
             return await original_fetch_value(*args, **kwargs)
 
         monkeypatch.setattr(idle_client, "fetch_value", _blocking_fetch_value)

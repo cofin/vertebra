@@ -6,17 +6,13 @@ import contextlib
 import re
 import sqlite3
 from collections.abc import Mapping
-from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
-from sqlspec.config import AsyncDatabaseConfig, NoPoolAsyncConfig, NoPoolSyncConfig, SyncDatabaseConfig
 from sqlspec.core import ParameterStyle, StatementConfig
 
 from tests._support import CountingAwaitable, enter_context, settle
-from tests._support.sql_adapters.bigquery import MockBigQueryRestServer
 from tests._support.sql_adapters.spanner import (
     ClosableFakeSpannerClient,
-    FakeAsyncSpannerClient,
     FakeSpannerClient,
 )
 from vertebra.db import ArrowCursor, AsyncAlloyDBDialer, ChangeEvent, NotFoundError
@@ -48,7 +44,6 @@ if TYPE_CHECKING:
 
 __all__ = (
     "EMBEDDED_NATIVE_DRIVERS",
-    "ClosableFakeSpannerClient",
     "ConformingAsyncChangeSource",
     "ConformingNotificationSource",
     "CountingAsyncCursor",
@@ -58,67 +53,33 @@ __all__ = (
     "CountingSyncCursor",
     "DelegatingAsyncCursor",
     "DelegatingSyncCursor",
-    "ExecuteOnlyAsyncConn",
-    "ExecuteOnlySyncConn",
-    "FailingAsyncConfig",
-    "FailingAsyncSession",
-    "FailingRollbackAsyncConn",
-    "FailingRollbackSyncConn",
-    "FailingSyncConfig",
-    "FailingSyncSession",
-    "FakeAsyncDataDictionaryDriver",
     "FakeAsyncPool",
-    "FakeAsyncSpannerClient",
     "FakeCursorWithRowId",
-    "FakeDataDictionaryDriver",
     "FakeReader",
-    "FakeSpannerClient",
     "FakeSyncPool",
     "FakeWriter",
     "InMemoryBigQueryEngine",
     "LazyAsyncStreamDriver",
     "LazySyncStreamDriver",
-    "LifecycleAsyncPoolConfig",
-    "LifecycleSyncPoolConfig",
-    "MockBigQueryRestServer",
     "NativeBindConnection",
-    "NoPoolAsyncTestConfig",
-    "NoTransactionSyncConfig",
-    "RecordingAsyncConfig",
     "RecordingAsyncConn",
     "RecordingAsyncCursor",
     "RecordingAsyncNativeDriver",
-    "RecordingConfigMixin",
-    "RecordingSession",
-    "RecordingSyncConfig",
     "RecordingSyncConn",
     "RecordingSyncCursor",
     "RecordingSyncNativeDriver",
-    "ResettableAsyncNative",
-    "ResettableSyncNative",
-    "RollbackOnlyAsyncConn",
-    "RollbackOnlySyncConn",
     "SampleAsyncAdapter",
     "SampleSyncAdapter",
     "SavepointAsyncConn",
     "SavepointSyncConn",
-    "ScriptedAsyncConfig",
     "ScriptedAsyncDriver",
-    "ScriptedResult",
-    "ScriptedSyncConfig",
     "ScriptedSyncDriver",
     "SimulatedAsyncCoreDriver",
-    "SimulatedAsyncCursor",
     "SimulatedSyncCoreDriver",
-    "SimulatedSyncCursor",
     "StoreFakeSpannerClient",
-    "ToggleRollbackAsyncDriver",
     "ToggleRollbackSyncDriver",
     "TrackingStream",
-    "TxRecordingAsyncNative",
-    "TxRecordingSyncNative",
     "enter_context",
-    "is_row_returning_sql",
     "make_async_items_config",
     "make_sync_items_config",
     "settle",
@@ -127,7 +88,7 @@ __all__ = (
 _ROW_RETURNING_PREFIXES = ("SELECT", "WITH", "SHOW", "PRAGMA", "VALUES", "GRAPH")
 
 
-def is_row_returning_sql(sql: str) -> bool:
+def _is_row_returning_sql(sql: str) -> bool:
     """Return whether a SQL statement produces result rows in test-double cursors."""
     upper = sql.lstrip().upper()
     return (
@@ -370,7 +331,7 @@ class _RecordingCursorBase(_CursorBufferMixin):
             self._driver.calls.append(("execute", (sql, parameters), dict(self._record_kwargs)))
         else:
             self._driver.calls.append(("execute", sql, parameters))
-        if is_row_returning_sql(sql):
+        if _is_row_returning_sql(sql):
             self.description, self._rows = _resolve_result_set(
                 self._driver,
                 fallback_column=self._fallback_column,
@@ -479,7 +440,7 @@ class DelegatingSyncCursor(_DelegatingCursorBase):
     def execute(self, sql: str, parameters: Any = None) -> None:
         """Delegate execution to the backing connection and buffer any returned rows."""
         params = None if parameters in (None, (), [], {}) else parameters
-        if is_row_returning_sql(sql):
+        if _is_row_returning_sql(sql):
             rows, cols = self._conn.execute_with_description(sql, params)
             self._populate_rows(rows, cols)
             return
@@ -512,7 +473,7 @@ class DelegatingAsyncCursor(_DelegatingCursorBase):
     async def execute(self, sql: str, parameters: Any = None) -> None:
         """Delegate async execution to the backing connection and buffer any returned rows."""
         params = None if parameters in (None, (), [], {}) else parameters
-        if is_row_returning_sql(sql):
+        if _is_row_returning_sql(sql):
             rows, cols = await self._conn.execute_with_description(sql, params)
             self._populate_rows(rows, cols)
             return
@@ -1705,12 +1666,12 @@ class _SimulatedCursorBase(_CursorBufferMixin):
         self.query_metadata = dict(self._driver.last_query_metadata)
 
 
-class SimulatedSyncCursor(_SimulatedCursorBase):
+class _SimulatedSyncCursor(_SimulatedCursorBase):
     """PEP 249 cursor adapter over ``SimulatedSyncCoreDriver``."""
 
     def execute(self, sql: str, parameters: Any = None) -> None:
         """Execute a simulated GoogleSQL query or DML statement."""
-        if is_row_returning_sql(sql):
+        if _is_row_returning_sql(sql):
             self._populate_select(self._driver.select(sql, parameters))
         else:
             self._populate_affected(self._driver.execute(sql, parameters))
@@ -1736,12 +1697,12 @@ class SimulatedSyncCursor(_SimulatedCursorBase):
         self._rows.clear()
 
 
-class SimulatedAsyncCursor(_SimulatedCursorBase):
+class _SimulatedAsyncCursor(_SimulatedCursorBase):
     """Async PEP 249 cursor adapter over ``SimulatedAsyncCoreDriver``."""
 
     async def execute(self, sql: str, parameters: Any = None) -> None:
         """Execute a simulated async GoogleSQL query or DML statement."""
-        if is_row_returning_sql(sql):
+        if _is_row_returning_sql(sql):
             self._populate_select(await self._driver.select(sql, parameters))
         else:
             self._populate_affected(await self._driver.execute(sql, parameters))
@@ -1797,9 +1758,9 @@ class SimulatedSyncCoreDriver:
         """No-op rollback."""
         return
 
-    def cursor(self) -> SimulatedSyncCursor:
-        """Create a ``SimulatedSyncCursor`` bound to this driver."""
-        return SimulatedSyncCursor(self)
+    def cursor(self) -> _SimulatedSyncCursor:
+        """Create a ``_SimulatedSyncCursor`` bound to this driver."""
+        return _SimulatedSyncCursor(self)
 
     def execute(
         self,
@@ -1981,9 +1942,9 @@ class SimulatedAsyncCoreDriver:
         """No-op async rollback."""
         return
 
-    def cursor(self) -> SimulatedAsyncCursor:
-        """Create a ``SimulatedAsyncCursor`` bound to this driver."""
-        return SimulatedAsyncCursor(self)
+    def cursor(self) -> _SimulatedAsyncCursor:
+        """Create a ``_SimulatedAsyncCursor`` bound to this driver."""
+        return _SimulatedAsyncCursor(self)
 
     async def execute(
         self,
@@ -2088,152 +2049,6 @@ class SimulatedAsyncCoreDriver:
         return self._sync.load_from_object_store(table, source_uris, **kwargs)
 
 
-class TxRecordingSyncNative(RecordingSyncNativeDriver):
-    """Sync native driver recording commit and rollback counts for SyncAdapterConfig tests."""
-
-    def __init__(self, config: Any = None, *, broker: Any = None) -> None:
-        super().__init__(config=config, broker=broker)
-        self.rollbacks = 0
-        self.commits = 0
-
-    def commit(self) -> None:
-        """Increment commit counter and commit."""
-        self.commits += 1
-        super().commit()
-
-    def rollback(self) -> None:
-        """Increment rollback counter and roll back."""
-        self.rollbacks += 1
-        super().rollback()
-
-
-class TxRecordingAsyncNative(RecordingAsyncNativeDriver):
-    """Async native driver recording commit and rollback counts for AsyncAdapterConfig tests."""
-
-    def __init__(self, config: Any = None, *, broker: Any = None) -> None:
-        super().__init__(config=config, broker=broker)
-        self.rollbacks = 0
-        self.commits = 0
-
-    async def commit(self) -> None:
-        """Increment commit counter and commit asynchronously."""
-        self.commits += 1
-        await super().commit()
-
-    async def rollback(self) -> None:
-        """Increment rollback counter and roll back asynchronously."""
-        self.rollbacks += 1
-        await super().rollback()
-
-
-class ResettableSyncNative(TxRecordingSyncNative):
-    """Sync native double tracking ``reset_session()`` calls."""
-
-    def __init__(self, config: Any = None, *, broker: Any = None) -> None:
-        super().__init__(config, broker=broker)
-        self.reset_calls = 0
-
-    def reset_session(self) -> None:
-        """Record a synchronous session reset."""
-        self.reset_calls += 1
-
-
-class ResettableAsyncNative(TxRecordingAsyncNative):
-    """Async native double tracking async ``reset_session()`` calls."""
-
-    def __init__(self, config: Any = None, *, broker: Any = None) -> None:
-        super().__init__(config, broker=broker)
-        self.reset_calls = 0
-
-    async def reset_session(self) -> None:
-        """Record an asynchronous session reset."""
-        self.reset_calls += 1
-
-
-class RollbackOnlySyncConn(TxRecordingSyncNative):
-    """Sync native double exposing a non-None ``_client`` for rollback-only cleanup checks."""
-
-    def __init__(self, *, client: Any = None) -> None:
-        super().__init__()
-        self._client = object() if client is None else client
-
-
-class RollbackOnlyAsyncConn(TxRecordingAsyncNative):
-    """Async native double exposing a non-None ``_client`` for rollback-only cleanup checks."""
-
-    def __init__(self, *, client: Any = None) -> None:
-        super().__init__()
-        self._client = object() if client is None else client
-
-
-class ExecuteOnlySyncConn:
-    """Minimal sync connection double exposing only ``execute`` for SQL-fallback rollback tests."""
-
-    def __init__(self, *, client: Any = None, closed: bool = False, in_transaction: bool = True) -> None:
-        self._client = client
-        self.closed = closed
-        self.in_transaction = in_transaction
-        self.executed: list[str] = []
-
-    def execute(self, sql: str) -> None:
-        """Record executed SQL text."""
-        self.executed.append(sql)
-
-
-class ExecuteOnlyAsyncConn:
-    """Minimal async connection double exposing only ``execute`` for SQL-fallback rollback tests."""
-
-    def __init__(self, *, client: Any = None, closed: bool = False, in_transaction: bool = True) -> None:
-        self._client = client
-        self.closed = closed
-        self.in_transaction = in_transaction
-        self.executed: list[str] = []
-
-    async def execute(self, sql: str) -> None:
-        """Record executed SQL text asynchronously."""
-        self.executed.append(sql)
-
-
-class FailingRollbackSyncConn(RecordingSyncConn):
-    """Sync recording connection double whose ``rollback`` raises a configurable exception."""
-
-    def __init__(
-        self,
-        *,
-        error: Exception | None = None,
-        rows: list[dict[str, Any]] | None = None,
-        columns: list[str] | None = None,
-        scalar: Any = None,
-    ) -> None:
-        super().__init__(rows=rows, columns=columns, scalar=scalar)
-        self._rollback_error = error if error is not None else RuntimeError("sync rollback failure")
-
-    def rollback(self) -> None:
-        """Record rollback attempt and raise the configured exception."""
-        self.tx_events.append("rollback")
-        raise self._rollback_error
-
-
-class FailingRollbackAsyncConn(RecordingAsyncConn):
-    """Async recording connection double whose ``rollback`` raises a configurable exception."""
-
-    def __init__(
-        self,
-        *,
-        error: Exception | None = None,
-        rows: list[dict[str, Any]] | None = None,
-        columns: list[str] | None = None,
-        scalar: Any = None,
-    ) -> None:
-        super().__init__(rows=rows, columns=columns, scalar=scalar)
-        self._rollback_error = error if error is not None else RuntimeError("async rollback failure")
-
-    async def rollback(self) -> None:
-        """Record rollback attempt and raise the configured exception asynchronously."""
-        self.tx_events.append("rollback")
-        raise self._rollback_error
-
-
 class SavepointSyncConn(RecordingSyncConn):
     """Sync recording double exposing native savepoint lifecycle methods."""
 
@@ -2286,7 +2101,7 @@ class SavepointAsyncConn(RecordingAsyncConn):
         self.savepoints.append(("rollback", name))
 
 
-class ScriptedResult:
+class _ScriptedResult:
     """Minimal driver execution result exposing ``rows_affected``."""
 
     def __init__(self, rows_affected: int | None = 1) -> None:
@@ -2311,15 +2126,15 @@ class ScriptedSyncDriver:
         self.executed: list[tuple[str, tuple[Any, ...]]] = []
         self.selected: list[tuple[str, tuple[Any, ...]]] = []
 
-    def execute(self, sql: str, *params: Any) -> ScriptedResult:
-        """Record statement execution and return the next queued ``ScriptedResult``."""
+    def execute(self, sql: str, *params: Any) -> _ScriptedResult:
+        """Record statement execution and return the next queued ``_ScriptedResult``."""
         if self._fail_with is not None:
             raise self._fail_with
         self.executed.append((sql, params))
         affected = self._exec_queue.pop(0) if self._exec_queue else 1
-        return ScriptedResult(rows_affected=affected)
+        return _ScriptedResult(rows_affected=affected)
 
-    def execute_script(self, sql: str) -> ScriptedResult:
+    def execute_script(self, sql: str) -> _ScriptedResult:
         """Record script execution through ``execute``."""
         return self.execute(sql)
 
@@ -2374,11 +2189,11 @@ class ScriptedAsyncDriver:
         """Return recorded selection tuples."""
         return self._sync.selected
 
-    async def execute(self, sql: str, *params: Any) -> ScriptedResult:
-        """Record async statement execution and return the next queued ``ScriptedResult``."""
+    async def execute(self, sql: str, *params: Any) -> _ScriptedResult:
+        """Record async statement execution and return the next queued ``_ScriptedResult``."""
         return self._sync.execute(sql, *params)
 
-    async def execute_script(self, sql: str) -> ScriptedResult:
+    async def execute_script(self, sql: str) -> _ScriptedResult:
         """Record async script execution through ``execute``."""
         return self._sync.execute_script(sql)
 
@@ -2397,583 +2212,6 @@ class ScriptedAsyncDriver:
     async def rollback(self) -> None:
         """No-op async rollback."""
         return
-
-
-class _ScriptedSyncSessionCM:
-    """Sync context manager yielding a ``ScriptedSyncDriver``."""
-
-    def __init__(self, driver: ScriptedSyncDriver) -> None:
-        self._driver = driver
-
-    def __enter__(self) -> ScriptedSyncDriver:
-        return self._driver
-
-    def __exit__(self, *args: object) -> None:
-        _ = args
-
-
-class _ScriptedAsyncSessionCM:
-    """Async context manager yielding a ``ScriptedAsyncDriver``."""
-
-    def __init__(self, driver: ScriptedAsyncDriver) -> None:
-        self._driver = driver
-
-    async def __aenter__(self) -> ScriptedAsyncDriver:
-        return self._driver
-
-    async def __aexit__(self, *args: object) -> None:
-        _ = args
-
-
-class ScriptedSyncConfig(SyncDatabaseConfig[Any, Any, Any]):
-    """Sync SQLSpec config double yielding a ``ScriptedSyncDriver`` per session."""
-
-    supports_connection_pooling = False
-    supports_transactions = True
-    connection_type = object
-    driver_type = ScriptedSyncDriver
-
-    def __init__(
-        self,
-        driver: ScriptedSyncDriver,
-        *,
-        bind_key: str | None = None,
-        extension_config: dict[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(bind_key=bind_key, extension_config=extension_config, **kwargs)
-        self._scripted_driver = driver
-
-    def _create_pool(self) -> Any:
-        return None
-
-    def _close_pool(self) -> None:
-        return None
-
-    def create_connection(self) -> Any:
-        return object()
-
-    @contextmanager
-    def provide_connection(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
-        _ = (args, kwargs)
-        yield object()
-
-    def provide_session(self, *args: Any, **kwargs: Any) -> Any:
-        _ = (args, kwargs)
-        return _ScriptedSyncSessionCM(self._scripted_driver)
-
-
-class ScriptedAsyncConfig(AsyncDatabaseConfig[Any, Any, Any]):
-    """Async SQLSpec config double yielding a ``ScriptedAsyncDriver`` per session."""
-
-    supports_connection_pooling = False
-    supports_transactions = True
-    connection_type = object
-    driver_type = ScriptedAsyncDriver
-
-    def __init__(
-        self,
-        driver: ScriptedAsyncDriver,
-        *,
-        bind_key: str | None = None,
-        extension_config: dict[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(bind_key=bind_key, extension_config=extension_config, **kwargs)
-        self._scripted_driver = driver
-
-    async def _create_pool(self) -> Any:
-        return None
-
-    async def _close_pool(self) -> None:
-        return None
-
-    async def create_connection(self) -> Any:
-        return object()
-
-    @asynccontextmanager
-    async def provide_connection(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
-        _ = (args, kwargs)
-        yield object()
-
-    def provide_session(self, *args: Any, **kwargs: Any) -> Any:
-        _ = (args, kwargs)
-        return _ScriptedAsyncSessionCM(self._scripted_driver)
-
-
-class RecordingSession:
-    """Session double appending ``<name>:commit`` and ``<name>:rollback`` events, optionally failing commit."""
-
-    def __init__(self, name: str, events: list[str], commit_exc: Exception | None = None) -> None:
-        self.name = name
-        self.events = events
-        self.commit_exc = commit_exc
-        self.connection = object()
-
-    def commit(self) -> None:
-        """Record commit and optionally raise ``commit_exc``."""
-        self.events.append(f"{self.name}:commit")
-        if self.commit_exc is not None:
-            raise self.commit_exc
-
-    def rollback(self) -> None:
-        """Record rollback."""
-        self.events.append(f"{self.name}:rollback")
-
-
-class _RecordingCtx:
-    """Sync and async context manager double appending ``<name>:exit:<exc type>`` on exit."""
-
-    def __init__(self, session: RecordingSession) -> None:
-        self.session = session
-
-    def _record_exit(self, exc_type: type[BaseException] | None) -> None:
-        self.session.events.append(f"{self.session.name}:exit:{exc_type.__name__ if exc_type else None}")
-
-    def __enter__(self) -> RecordingSession:
-        return self.session
-
-    def __exit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: Any) -> None:
-        self._record_exit(exc_type)
-
-    async def __aenter__(self) -> RecordingSession:
-        return self.session
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
-    ) -> None:
-        self._record_exit(exc_type)
-
-
-class RecordingConfigMixin:
-    """Primary, replica, and routing session factories recording every finalization step."""
-
-    supports_connection_pooling = False
-    supports_transactions = True
-    connection_type = object
-    driver_type = object
-
-    def __init__(
-        self,
-        *,
-        routing_commit_exc: Exception | None = None,
-        bind_key: str | None = None,
-        **options: Any,
-    ) -> None:
-        routing_key = f"{bind_key}_routing" if bind_key else "db_routing"
-        cast("Any", super()).__init__(
-            bind_key=bind_key,
-            extension_config={"vertebra": {"routing_session_key": routing_key, **options}},
-        )
-        self.events: list[str] = []
-        self.routing_commit_exc = routing_commit_exc
-
-    def provide_session(self, *args: Any, **kwargs: Any) -> _RecordingCtx:
-        """Return a recording context manager for the primary session."""
-        _ = (args, kwargs)
-        return _RecordingCtx(RecordingSession("primary", self.events))
-
-    def provide_replica_session(self, *args: Any, **kwargs: Any) -> _RecordingCtx:
-        """Return a recording context manager for the replica session."""
-        _ = (args, kwargs)
-        return _RecordingCtx(RecordingSession("replica", self.events))
-
-    def provide_routing_session(self, *args: Any, **kwargs: Any) -> Any:
-        """Return a recording context manager for the routing session."""
-        _ = (args, kwargs)
-        return _RecordingCtx(RecordingSession("routing", self.events, self.routing_commit_exc))
-
-
-class RecordingSyncConfig(RecordingConfigMixin, SyncDatabaseConfig[Any, Any, Any]):
-    """Sync config double whose sessions record commit, rollback, and exit events."""
-
-    def _create_pool(self) -> Any:
-        return None
-
-    def _close_pool(self) -> None:
-        return None
-
-    def create_connection(self) -> Any:
-        return object()
-
-    @contextmanager
-    def provide_connection(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
-        _ = (args, kwargs)
-        yield object()
-
-
-class RecordingAsyncConfig(RecordingConfigMixin, AsyncDatabaseConfig[Any, Any, Any]):
-    """Async config double whose sessions record commit, rollback, and exit events."""
-
-    async def _create_pool(self) -> Any:
-        return None
-
-    async def _close_pool(self) -> None:
-        return None
-
-    async def create_connection(self) -> Any:
-        return object()
-
-    @asynccontextmanager
-    async def provide_connection(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
-        _ = (args, kwargs)
-        yield object()
-
-
-class FailingSyncSession:
-    """Sync session double whose ``commit`` and ``rollback`` both raise to test fallback logging."""
-
-    def __init__(self, commit_exc: Exception, rollback_exc: Exception) -> None:
-        self._commit_exc = commit_exc
-        self._rollback_exc = rollback_exc
-        self.connection = object()
-        self.commit_called = False
-        self.rollback_called = False
-
-    def commit(self) -> None:
-        """Mark commit called and raise ``commit_exc``."""
-        self.commit_called = True
-        raise self._commit_exc
-
-    def rollback(self) -> None:
-        """Mark rollback called and raise ``rollback_exc``."""
-        self.rollback_called = True
-        raise self._rollback_exc
-
-
-class FailingSyncConfig(SyncDatabaseConfig[Any, Any, Any]):
-    """Sync config yielding a failing session and recording context exit."""
-
-    supports_connection_pooling = False
-    supports_transactions = True
-    connection_type = object
-    driver_type = object
-
-    def __init__(self, session: FailingSyncSession, *, bind_key: str = "failing_sync") -> None:
-        super().__init__(bind_key=bind_key)
-        self.session = session
-        self.exited = False
-        self.exit_exc_type: type[BaseException] | None = None
-
-    def _create_pool(self) -> Any:
-        return None
-
-    def _close_pool(self) -> None:
-        return None
-
-    def create_connection(self) -> Any:
-        return self.session.connection
-
-    @contextmanager
-    def provide_connection(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
-        _ = (args, kwargs)
-        yield self.session.connection
-
-    def provide_session(self, *args: Any, **kwargs: Any) -> Any:
-        _ = (args, kwargs)
-        cfg = self
-
-        class _Ctx:
-            def __enter__(self) -> FailingSyncSession:
-                return cfg.session
-
-            def __exit__(
-                self,
-                exc_type: type[BaseException] | None,
-                exc_val: BaseException | None,
-                exc_tb: Any,
-            ) -> None:
-                _ = (exc_val, exc_tb)
-                cfg.exited = True
-                cfg.exit_exc_type = exc_type
-
-        return _Ctx()
-
-
-class FailingAsyncSession:
-    """Async session double whose ``commit`` and ``rollback`` both raise to test fallback logging."""
-
-    def __init__(self, commit_exc: Exception, rollback_exc: Exception) -> None:
-        self._commit_exc = commit_exc
-        self._rollback_exc = rollback_exc
-        self.connection = object()
-        self.commit_called = False
-        self.rollback_called = False
-
-    async def commit(self) -> None:
-        """Mark commit called and raise ``commit_exc``."""
-        self.commit_called = True
-        raise self._commit_exc
-
-    async def rollback(self) -> None:
-        """Mark rollback called and raise ``rollback_exc``."""
-        self.rollback_called = True
-        raise self._rollback_exc
-
-
-class FailingAsyncConfig(AsyncDatabaseConfig[Any, Any, Any]):
-    """Async config yielding a failing async session and recording context exit."""
-
-    supports_connection_pooling = False
-    supports_transactions = True
-    connection_type = object
-    driver_type = object
-
-    def __init__(self, session: FailingAsyncSession, *, bind_key: str = "failing_async") -> None:
-        super().__init__(bind_key=bind_key)
-        self.session = session
-        self.exited = False
-        self.exit_exc_type: type[BaseException] | None = None
-
-    async def _create_pool(self) -> Any:
-        return None
-
-    async def _close_pool(self) -> None:
-        return None
-
-    async def create_connection(self) -> Any:
-        return self.session.connection
-
-    @asynccontextmanager
-    async def provide_connection(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
-        _ = (args, kwargs)
-        yield self.session.connection
-
-    def provide_session(self, *args: Any, **kwargs: Any) -> Any:
-        _ = (args, kwargs)
-        cfg = self
-
-        class _AsyncCtx:
-            async def __aenter__(self) -> FailingAsyncSession:
-                return cfg.session
-
-            async def __aexit__(
-                self,
-                exc_type: type[BaseException] | None,
-                exc_val: BaseException | None,
-                exc_tb: Any,
-            ) -> None:
-                _ = (exc_val, exc_tb)
-                cfg.exited = True
-                cfg.exit_exc_type = exc_type
-
-        return _AsyncCtx()
-
-
-class LifecycleSyncPoolConfig(SyncDatabaseConfig[Any, Any, Any]):
-    """Pooled sync config double recording create/close order with optional failure injection."""
-
-    supports_connection_pooling = True
-    supports_transactions = True
-    connection_type = object
-    driver_type = object
-
-    def __init__(
-        self,
-        bind_key: str,
-        events: list[str],
-        *,
-        fail_create: Exception | None = None,
-        fail_close: Exception | None = None,
-    ) -> None:
-        super().__init__(bind_key=bind_key)
-        self._events = events
-        self._fail_create = fail_create
-        self._fail_close = fail_close
-        self.pool_handle = object()
-
-    def _create_pool(self) -> Any:
-        self._events.append(f"create:{self.bind_key}")
-        if self._fail_create is not None:
-            raise self._fail_create
-        return self.pool_handle
-
-    def _close_pool(self) -> None:
-        self._events.append(f"close:{self.bind_key}")
-        if self._fail_close is not None:
-            raise self._fail_close
-
-    def create_connection(self) -> Any:
-        return object()
-
-    @contextmanager
-    def provide_connection(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
-        _ = (args, kwargs)
-        yield object()
-
-    @contextmanager
-    def provide_session(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
-        _ = (args, kwargs)
-        yield object()
-
-
-class LifecycleAsyncPoolConfig(AsyncDatabaseConfig[Any, Any, Any]):
-    """Pooled async config double recording create/close order with optional failure injection."""
-
-    supports_connection_pooling = True
-    supports_transactions = True
-    connection_type = object
-    driver_type = object
-
-    def __init__(
-        self,
-        bind_key: str,
-        events: list[str],
-        *,
-        fail_create: Exception | None = None,
-        fail_close: Exception | None = None,
-    ) -> None:
-        super().__init__(bind_key=bind_key)
-        self._events = events
-        self._fail_create = fail_create
-        self._fail_close = fail_close
-        self.pool_handle = object()
-
-    async def _create_pool(self) -> Any:
-        self._events.append(f"create:{self.bind_key}")
-        if self._fail_create is not None:
-            raise self._fail_create
-        return self.pool_handle
-
-    async def _close_pool(self) -> None:
-        self._events.append(f"close:{self.bind_key}")
-        if self._fail_close is not None:
-            raise self._fail_close
-
-    async def create_connection(self) -> Any:
-        return object()
-
-    @asynccontextmanager
-    async def provide_connection(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
-        _ = (args, kwargs)
-        yield object()
-
-    @asynccontextmanager
-    async def provide_session(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
-        _ = (args, kwargs)
-        yield object()
-
-
-class NoTransactionSyncConfig(NoPoolSyncConfig[Any, Any]):
-    """Minimal non-transactional sync config for testing ``supports_transactions=False`` rules."""
-
-    supports_transactions = False
-    connection_type = object
-    driver_type = object
-
-    def create_connection(self) -> Any:
-        return object()
-
-    @contextmanager
-    def provide_connection(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
-        _ = (args, kwargs)
-        yield object()
-
-    @contextmanager
-    def provide_session(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
-        _ = (args, kwargs)
-        yield object()
-
-
-class NoPoolAsyncTestConfig(NoPoolAsyncConfig[Any, Any]):
-    """Minimal no-pool async config for verifying ``replica_pool_key`` fallback to ``None``."""
-
-    supports_transactions = False
-    connection_type = object
-    driver_type = object
-
-    async def create_connection(self) -> Any:
-        return object()
-
-    @asynccontextmanager
-    async def provide_connection(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
-        _ = (args, kwargs)
-        yield object()
-
-    @asynccontextmanager
-    async def provide_session(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
-        _ = (args, kwargs)
-        yield object()
-
-
-class FakeDataDictionaryDriver:
-    """Minimal sync driver double returning pattern-matched rows for data-dictionary tests."""
-
-    def __init__(
-        self,
-        responses: dict[str, Any] | None = None,
-        *,
-        version: str | None = "15.4.0",
-        one_row: dict[str, Any] | None = None,
-    ) -> None:
-        self.responses: dict[str, Any] = dict(responses or {})
-        self.version = version
-        self._one_row = dict(one_row) if one_row is not None else {"catalog_name": "main", "schema_name": "analytics"}
-        self.calls: list[tuple[str, dict[str, Any]]] = []
-
-    def select_value_or_none(self, sql: Any, **kwargs: Any) -> Any:
-        """Record call and return the configured server version."""
-        self.calls.append((str(sql), dict(kwargs)))
-        return self.version
-
-    def select_one_or_none(self, sql: Any, **kwargs: Any) -> dict[str, Any] | None:
-        """Record call and return the configured single-row metadata dict."""
-        self.calls.append((str(sql), dict(kwargs)))
-        return dict(self._one_row)
-
-    def select(self, sql: Any, **kwargs: Any) -> list[Any]:
-        """Record call and return the first pattern-matched response list or raise configured error."""
-        text = str(sql)
-        self.calls.append((text, dict(kwargs)))
-        for key, value in self.responses.items():
-            if key in text:
-                if isinstance(value, Exception):
-                    raise value
-                return list(value)
-        return []
-
-
-class FakeAsyncDataDictionaryDriver:
-    """Minimal async driver double returning pattern-matched rows for async data-dictionary tests."""
-
-    def __init__(
-        self,
-        responses: dict[str, Any] | None = None,
-        *,
-        version: str | None = "15.4.0",
-        one_row: dict[str, Any] | None = None,
-    ) -> None:
-        self._sync = FakeDataDictionaryDriver(responses, version=version, one_row=one_row)
-
-    @property
-    def responses(self) -> dict[str, Any]:
-        """Return configured pattern-to-response mapping."""
-        return self._sync.responses
-
-    @property
-    def version(self) -> str | None:
-        """Return configured server version string."""
-        return self._sync.version
-
-    @property
-    def calls(self) -> list[tuple[str, dict[str, Any]]]:
-        """Return recorded query calls."""
-        return self._sync.calls
-
-    async def select_value_or_none(self, sql: Any, **kwargs: Any) -> Any:
-        """Record async call and return the configured server version."""
-        return self._sync.select_value_or_none(sql, **kwargs)
-
-    async def select_one_or_none(self, sql: Any, **kwargs: Any) -> dict[str, Any] | None:
-        """Record async call and return the configured single-row metadata dict."""
-        return self._sync.select_one_or_none(sql, **kwargs)
-
-    async def select(self, sql: Any, **kwargs: Any) -> list[Any]:
-        """Record async call and return the first pattern-matched response list or raise configured error."""
-        return self._sync.select(sql, **kwargs)
 
 
 class ToggleRollbackSyncDriver(SQLiteSyncDriver):
@@ -2997,26 +2235,3 @@ class ToggleRollbackSyncDriver(SQLiteSyncDriver):
         if should_fail:
             raise self._rollback_error
         super().rollback()
-
-
-class ToggleRollbackAsyncDriver(SQLiteAsyncDriver):
-    """SQLiteAsyncDriver subclass whose async ``rollback`` can be toggled to raise on demand."""
-
-    def __init__(
-        self,
-        connection: Any,
-        *,
-        statement_config: StatementConfig | None = None,
-        fail_rollback: "bool | Callable[[], bool]" = False,
-        error: Exception | None = None,
-    ) -> None:
-        super().__init__(connection, statement_config=statement_config)
-        self.fail_rollback = fail_rollback
-        self._rollback_error = error if error is not None else RuntimeError("async rollback failed")
-
-    async def rollback(self) -> None:
-        """Raise configured error when ``fail_rollback`` is active, else delegate."""
-        should_fail = self.fail_rollback() if callable(self.fail_rollback) else self.fail_rollback
-        if should_fail:
-            raise self._rollback_error
-        await super().rollback()

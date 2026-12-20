@@ -1,6 +1,4 @@
-"""Branch coverage for PostgreSQL Arrow IPC chunkers and sync/async COPY loaders."""
-
-from __future__ import annotations
+"""Unit tests for PostgreSQL Arrow IPC chunkers and sync/async COPY loaders."""
 
 import array
 import ctypes
@@ -8,7 +6,7 @@ import datetime as dt
 import struct
 import uuid
 from collections.abc import AsyncIterator, Sequence
-from typing import Any, cast
+from typing import Any, Self, cast
 
 import pytest
 
@@ -105,7 +103,7 @@ class _AsyncBatchSource:
         self.schema = schema
         self.closed = False
 
-    def __aiter__(self) -> _AsyncBatchSource:
+    def __aiter__(self) -> Self:
         """Return self as an async iterator."""
         self._idx = 0
         return self

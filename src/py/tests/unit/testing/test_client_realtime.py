@@ -5,7 +5,6 @@ import time
 from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import Any, Literal
 
-import msgspec
 import pytest
 
 from tests.unit.testing.test_client_http import _CLIENT_MODES, _make_asgi_echo_app, _UnifiedClient
@@ -115,8 +114,10 @@ async def test_client_streaming_and_sse_responses(mode: Literal["sync", "async"]
 
 
 @_CLIENT_MODES
+@pytest.mark.parametrize("path", ["/broken-sync-stream", "/broken-async-stream"])
 async def test_client_stream_errors_surface_when_raise_server_exceptions_enabled(
     mode: Literal["sync", "async"],
+    path: str,
 ) -> None:
     """Verify mid-stream sync and async generator errors surface when ``raise_server_exceptions=True``."""
 
@@ -135,15 +136,13 @@ async def test_client_stream_errors_surface_when_raise_server_exceptions_enabled
     app = Vertebra(route_handlers=[broken_sync_stream, broken_async_stream])
 
     async with _UnifiedClient(mode, app, raise_server_exceptions=False) as lenient:
-        for path in ("/broken-sync-stream", "/broken-async-stream"):
-            res = await lenient.get(path)
-            assert res.status_code == 200
-            assert res.content == b"part-1"
+        res = await lenient.get(path)
+        assert res.status_code == 200
+        assert res.content == b"part-1"
 
     async with _UnifiedClient(mode, app, raise_server_exceptions=True) as strict:
-        for path in ("/broken-sync-stream", "/broken-async-stream"):
-            with pytest.raises(RuntimeError, match="Streaming response terminated with an error"):
-                await strict.get(path)
+        with pytest.raises(RuntimeError, match="Streaming response terminated with an error"):
+            await strict.get(path)
 
 
 class _TicketLiveState(LiveState):
@@ -262,7 +261,7 @@ def _build_echo_websocket_app(
                     "cookie": headers_dict.get("cookie"),
                     "state": dict(scope.get("state", {})),
                 }
-                await send({"type": "websocket.send", "text": msgspec.json.encode(payload).decode("utf-8")})
+                await send({"type": "websocket.send", "text": encode_json_bytes(payload).decode("utf-8")})
             elif event.get("text") == "__bytes_json__":
                 await send({"type": "websocket.send", "bytes": encode_json_bytes({"from": "bytes"})})
             elif event.get("text") is not None:
@@ -394,7 +393,7 @@ def _build_nested_websocket_app() -> Vertebra:
         await send(
             {
                 "type": "websocket.send",
-                "text": msgspec.json.encode(
+                "text": encode_json_bytes(
                     {
                         "root_path": scope["root_path"],
                         "path": scope["path"],
@@ -601,22 +600,6 @@ async def test_client_live_state_ticket_mount_websocket_end_to_end(
             reply = StateDeltaFrame.decode(await ws.receive_bytes())
             assert reply.opcode == StateOpcode.SYNC_RESPONSE
 
-        for headers, extensions, exc_cls, expected in (
-            (origin_headers, None, WebSocketDenialError, 401),
-            (origin_headers, {}, WebSocketDisconnect, 4401),
-            ({"origin": "https://evil.example.test"}, None, WebSocketDenialError, 403),
-            ({"origin": "https://evil.example.test"}, {}, WebSocketDisconnect, 4403),
-        ):
-            ws_kwargs: dict[str, Any] = {"headers": headers}
-            if extensions is not None:
-                ws_kwargs["extensions"] = extensions
-            with pytest.raises(exc_cls) as err:
-                async with client.websocket_connect("/_live/doc", **ws_kwargs):
-                    pass
-            exc_obj: Any = err.value
-            actual = exc_obj.status_code if isinstance(exc_obj, WebSocketDenialError) else exc_obj.code
-            assert actual == expected
-
         ticket_for_outage_res = await client.post("/_live/ticket", headers=auth_headers, json={"topic": "doc"})
         assert ticket_for_outage_res.status_code == 200
         outage_ticket = ticket_for_outage_res.json()["ticket"]
@@ -631,6 +614,43 @@ async def test_client_live_state_ticket_mount_websocket_end_to_end(
             ):
                 pass
         assert unavailable_close.value.code == 1013
+        if mode == "async":
+            assert set(asyncio.all_tasks()) == before_tasks
+
+
+@_CLIENT_MODES
+@pytest.mark.parametrize("via_plugin", [False, True])
+@pytest.mark.parametrize(
+    ("headers", "extensions", "exc_cls", "expected"),
+    [
+        ({"origin": "https://app.example.test"}, None, WebSocketDenialError, 401),
+        ({"origin": "https://app.example.test"}, {}, WebSocketDisconnect, 4401),
+        ({"origin": "https://evil.example.test"}, None, WebSocketDenialError, 403),
+        ({"origin": "https://evil.example.test"}, {}, WebSocketDisconnect, 4403),
+    ],
+    ids=["missing_ticket_http", "missing_ticket_close", "bad_origin_http", "bad_origin_close"],
+)
+async def test_client_live_state_ticket_mount_websocket_denials(
+    mode: Literal["sync", "async"],
+    via_plugin: bool,
+    headers: dict[str, str],
+    extensions: dict[str, Any] | None,
+    exc_cls: type[Exception],
+    expected: int,
+) -> None:
+    """Verify ``LiveStateTicketMount`` rejects missing tickets and disallowed origins via HTTP or close code."""
+    app = _build_live_state_ws_app(via_plugin=via_plugin)
+    ws_kwargs: dict[str, Any] = {"headers": headers}
+    if extensions is not None:
+        ws_kwargs["extensions"] = extensions
+    async with _UnifiedClient(mode, app, base_url="https://api.example.test") as client:
+        before_tasks = set(asyncio.all_tasks()) if mode == "async" else set()
+        with pytest.raises(exc_cls) as err:
+            async with client.websocket_connect("/_live/doc", **ws_kwargs):
+                pass
+        exc_obj: Any = err.value
+        actual = exc_obj.status_code if isinstance(exc_obj, WebSocketDenialError) else exc_obj.code
+        assert actual == expected
         if mode == "async":
             assert set(asyncio.all_tasks()) == before_tasks
 
@@ -724,14 +744,14 @@ _MOUNTED_SSE_EVENTS = [{"event": "tick", "data": "1"}, {"event": "message", "dat
 
 
 @_CLIENT_MODES
-async def test_client_mounted_sse_responses(mode: Literal["sync", "async"]) -> None:
+@pytest.mark.parametrize("path", ["/events/stream", "/sub/tick"])
+async def test_client_mounted_sse_responses(mode: Literal["sync", "async"], path: str) -> None:
     """Verify ``iter_sse()`` reads every event from mounted ASGI and nested ``Vertebra`` SSE responses."""
     async with _UnifiedClient(mode, _build_mounted_sse_app()) as client:
-        for path in ("/events/stream", "/sub/tick"):
-            res = await client.get(path)
-            assert res.status_code == 200
-            assert res.headers["content-type"] == "text/event-stream"
-            assert list(res.iter_sse()) == _MOUNTED_SSE_EVENTS
+        res = await client.get(path)
+        assert res.status_code == 200
+        assert res.headers["content-type"] == "text/event-stream"
+        assert list(res.iter_sse()) == _MOUNTED_SSE_EVENTS
 
 
 @pytest.mark.parametrize("prefix", ["/", "/api"])
@@ -995,11 +1015,24 @@ async def test_client_rsgi_mount_websocket(
             await ws.receive_json()
             await ws.close()
 
-        for denied_path, status in (("/deny", 401), ("/ignore", 403)):
-            with pytest.raises(WebSocketDenialError) as denial:
-                async with client.websocket_connect(f"{root_path}{denied_path}"):
-                    pass
-            assert denial.value.status_code == status
+
+@_CLIENT_MODES
+@pytest.mark.parametrize(("layout", "root_path"), _RSGI_WS_LAYOUTS)
+@pytest.mark.parametrize(("denied_path", "status"), [("/deny", 401), ("/ignore", 403)])
+async def test_client_rsgi_mount_websocket_denials(
+    mode: Literal["sync", "async"],
+    layout: str,
+    root_path: str,
+    denied_path: str,
+    status: int,
+) -> None:
+    """Verify RSGI mounts reject pre-accept close and ignored WebSocket upgrades with expected HTTP statuses."""
+    app = _build_rsgi_websocket_app(layout)
+    async with _UnifiedClient(mode, app, base_url="https://api.example.test", client=("10.1.2.3", 4567)) as client:
+        with pytest.raises(WebSocketDenialError) as denial:
+            async with client.websocket_connect(f"{root_path}{denied_path}"):
+                pass
+        assert denial.value.status_code == status
 
 
 @pytest.mark.parametrize("prefix", ["/", "/api"])
@@ -1032,7 +1065,7 @@ async def test_websocket_handshake_timeout_cancels_server_task() -> None:
             return
         await receive()
         try:
-            await asyncio.sleep(60.0)
+            await asyncio.Event().wait()
         except asyncio.CancelledError:
             cancelled = True
             raise

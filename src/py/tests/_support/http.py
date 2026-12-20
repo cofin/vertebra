@@ -2,14 +2,16 @@
 
 import asyncio
 import inspect
-import json
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 
+import jwt as pyjwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+from jwt.algorithms import RSAAlgorithm
 
 from vertebra._vertebra import Request, Response
 from vertebra._vertebra import TestResponseSink as NativeSink
@@ -516,8 +518,6 @@ def stateless_mcp_json(
 
 def hs256_token(claims: dict[str, Any], secret: str = JWT_SECRET, *, exp_delta: int = 300) -> str:
     """Return an HS256 token carrying ``claims`` and an expiry ``exp_delta`` seconds from now."""
-    import jwt as pyjwt
-
     return pyjwt.encode({**claims, "exp": int(time.time()) + exp_delta}, secret, algorithm="HS256")
 
 
@@ -547,10 +547,7 @@ def status_route(app: Vertebra, method: str, path: str) -> Any:
 
 def rsa_key_pair(kid: str = "rsa-1") -> tuple[Any, dict[str, Any]]:
     """Generate a 2048-bit RSA private key and corresponding RS256 JWK dictionary."""
-    from cryptography.hazmat.primitives.asymmetric import rsa
-    from jwt.algorithms import RSAAlgorithm
-
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    jwk = json.loads(RSAAlgorithm.to_jwk(private_key.public_key()))
+    jwk = cast("dict[str, Any]", decode_json(RSAAlgorithm.to_jwk(private_key.public_key())))
     jwk.update(kid=kid, alg="RS256", use="sig")
     return private_key, jwk

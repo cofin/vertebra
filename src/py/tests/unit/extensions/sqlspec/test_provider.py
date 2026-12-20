@@ -5,7 +5,7 @@ import os
 import sqlite3
 import threading
 import warnings
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
 from types import SimpleNamespace
 from typing import Any, Literal, cast
@@ -32,7 +32,6 @@ from tests._support.broker import (
 from tests._support.sql import (
     LazyAsyncStreamDriver,
     LazySyncStreamDriver,
-    ToggleRollbackAsyncDriver,
     ToggleRollbackSyncDriver,
     make_async_items_config,
     make_sync_items_config,
@@ -65,6 +64,29 @@ from vertebra.extensions.sqlspec.proxy import (
     ProxySyncDriver,
 )
 from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
+
+
+class ToggleRollbackAsyncDriver(SQLiteAsyncDriver):
+    """SQLiteAsyncDriver subclass whose async ``rollback`` can be toggled to raise on demand."""
+
+    def __init__(
+        self,
+        connection: Any,
+        *,
+        statement_config: StatementConfig | None = None,
+        fail_rollback: bool | Callable[[], bool] = False,
+        error: Exception | None = None,
+    ) -> None:
+        super().__init__(connection, statement_config=statement_config)
+        self.fail_rollback = fail_rollback
+        self._rollback_error = error if error is not None else RuntimeError("async rollback failed")
+
+    async def rollback(self) -> None:
+        """Raise configured error when ``fail_rollback`` is active, else delegate."""
+        should_fail = self.fail_rollback() if callable(self.fail_rollback) else self.fail_rollback
+        if should_fail:
+            raise self._rollback_error
+        await super().rollback()
 
 
 async def test_proxy_async_driver_and_provider_reclaim_async_broker_leases() -> None:

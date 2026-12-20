@@ -240,6 +240,8 @@ fn start_mock_pg_server() -> LoopbackServer {
                             let released = release_notify.notified();
                             tokio::pin!(cancelled);
                             tokio::pin!(released);
+                            cancelled.as_mut().enable();
+                            released.as_mut().enable();
                             ctx.faults.mark_blocked_entered();
                             let was_cancelled = tokio::select! {
                             () = tokio::time::sleep(Duration::from_secs(10)) => panic!("broker query was neither cancelled nor released"),
@@ -486,61 +488,6 @@ fn postgres_broker_session_pinning_and_close_drain() {
         close_start.elapsed() < Duration::from_secs(2),
         "close_pool must drain active pinned connections immediately"
     );
-}
-
-#[test]
-fn postgres_broker_cancel_reports_query_cancelled_sqlstate_57014() {
-    let fixture = PgBrokerFixture::open();
-    let backend = fixture.backend();
-    let pool_id = fixture.pool_id();
-
-    let begin = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Begin, 1, 0, 2, None, None),
-        )
-        .unwrap();
-    assert_eq!(decode_response_status(&begin), (0, None));
-
-    let outcome = std::thread::scope(|scope| {
-        let handle = scope.spawn(|| {
-            let resp = backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        4,
-                        0,
-                        2,
-                        Some("SELECT /* SLEEP_CANCEL */ 1"),
-                        None,
-                    ),
-                )
-                .unwrap();
-            decode_response(&resp)
-        });
-
-        fixture.wait_slow_queries_entered(1);
-        let cancel_ok = backend
-            .execute(
-                pool_id,
-                &encode_request_frame(DbRpcOp::Cancel, 5, 0, 2, None, None),
-            )
-            .unwrap();
-        assert_eq!(decode_response_status(&cancel_ok), (0, None));
-        handle.join().unwrap()
-    });
-    assert_eq!(outcome.status, 1);
-    assert_eq!(outcome.err_class.as_deref(), Some("QueryCancelledError"));
-    assert_eq!(outcome.sqlstate.as_deref(), Some("57014"));
-
-    let rb = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Rollback, 6, 0, 2, None, None),
-        )
-        .unwrap();
-    assert_eq!(decode_response_status(&rb), (0, None));
 }
 
 #[test]

@@ -406,8 +406,8 @@ async def test_oracle_26ai_aq_raw_binary_notification_and_clean_close(
     unique_table_name: Callable[..., str],
 ) -> None:
     """Verify live `DBMS_AQ` raw binary notification enqueue/dequeue and prompt listener cancellation on `close()`."""
-    qtable = unique_table_name("aq_qt", max_len=24, uppercase=True)
-    qname = unique_table_name("aq_q", max_len=24, uppercase=True)
+    qtable = f"VTB_AQ_{unique_table_name('qt', max_len=21, uppercase=True).removeprefix('VTB_')}"
+    qname = f"VTB_AQ_{unique_table_name('q', max_len=21, uppercase=True).removeprefix('VTB_')}"
     cleanup_plsql = (
         "DECLARE n NUMBER; BEGIN "
         f"SELECT COUNT(*) INTO n FROM USER_QUEUE_TABLES WHERE QUEUE_TABLE = '{qtable}'; "
@@ -424,7 +424,7 @@ async def test_oracle_26ai_aq_raw_binary_notification_and_clean_close(
     binary_payload = b"\x00\xff\xfevtb-aq-binary\x00\x80"
 
     async with AsyncOracleDriver(oracle_config) as driver:
-        notify_cfg = OracleNotifyConfig(queue_prefix="", wait_timeout_seconds=30, poll_timeout=0.5)
+        notify_cfg = OracleNotifyConfig(wait_timeout_seconds=30, poll_timeout=0.5)
         source = AsyncOracleNotificationSource(driver, notify_cfg)
         try:
             await driver.execute(setup_plsql)
@@ -470,9 +470,9 @@ async def test_oracle_26ai_aq_wait_timeout_seconds_idle_liveness_and_delivery(
     oracle_config: OracleConfig,
     unique_table_name: Callable[..., str],
 ) -> None:
-    """Verify ``OracleNotifyConfig(queue_prefix="", wait_timeout_seconds=2)`` probes liveness across an idle window and delivers messages."""
-    qtable = unique_table_name("aql_qt", max_len=24, uppercase=True)
-    qname = unique_table_name("aql_q", max_len=24, uppercase=True)
+    """Verify ``OracleNotifyConfig(wait_timeout_seconds=2)`` probes liveness across an idle window and delivers messages."""
+    qtable = f"VTB_AQ_{unique_table_name('lqt', max_len=21, uppercase=True).removeprefix('VTB_')}"
+    qname = f"VTB_AQ_{unique_table_name('lq', max_len=21, uppercase=True).removeprefix('VTB_')}"
     cleanup_plsql = (
         "DECLARE n NUMBER; BEGIN "
         f"SELECT COUNT(*) INTO n FROM USER_QUEUE_TABLES WHERE QUEUE_TABLE = '{qtable}'; "
@@ -489,7 +489,7 @@ async def test_oracle_26ai_aq_wait_timeout_seconds_idle_liveness_and_delivery(
     payload = b"vtb-aq-after-idle-liveness-probe"
 
     async with AsyncOracleDriver(oracle_config) as driver:
-        notify_cfg = OracleNotifyConfig(queue_prefix="", wait_timeout_seconds=2, poll_timeout=0.5)
+        notify_cfg = OracleNotifyConfig(wait_timeout_seconds=2, poll_timeout=0.5)
         source = AsyncOracleNotificationSource(driver, notify_cfg)
         try:
             await driver.execute(setup_plsql)

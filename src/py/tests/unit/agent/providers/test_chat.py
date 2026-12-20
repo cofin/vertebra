@@ -4,7 +4,7 @@ from base64 import b64encode
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
 from hashlib import sha256
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from urllib.parse import urlsplit
 
 import msgspec
@@ -1279,22 +1279,32 @@ class _AnthropicCapturingClient:
         self.closed = True
 
 
+@pytest.mark.parametrize("bad_beta", [[""], ["   "], ["a,b"], ["bad\r\nheader"]])
+def test_anthropic_rejects_invalid_beta_headers(bad_beta: list[str]) -> None:
+    """Reject empty, whitespace, comma-separated, and CRLF anthropic_beta entries without echoing them."""
+    with pytest.raises(ValueError) as beta_err:
+        AnthropicProvider("claude", api_key="k", anthropic_beta=bad_beta)
+    assert "bad" not in str(beta_err.value)
+
+
+@pytest.mark.parametrize(
+    "reserved",
+    ["Host", "X-API-Key", "Anthropic-Version", "Anthropic-Beta", "Authorization", "Content-Type"],
+)
+def test_anthropic_rejects_reserved_extra_headers(reserved: str) -> None:
+    """Reject reserved Anthropic extra header names without echoing the header value."""
+    secret_val = "TOP_SECRET_HEADER_VALUE_42"
+    with pytest.raises(ValueError) as res_err:
+        AnthropicProvider("claude", api_key="k", extra_headers={reserved: secret_val})
+    assert secret_val not in str(res_err.value)
+
+
 async def test_anthropic_headers_are_validated_copied_and_protected() -> None:
     """Copy beta/extra headers, omit beta by default, reject reserved/invalid values without echoing them."""
     secret_val = "TOP_SECRET_HEADER_VALUE_42"
     with pytest.raises(ValueError) as bare_err:
         AnthropicProvider("claude", api_key="k", anthropic_beta="prompt-caching-2024-07-31")
     assert "prompt-caching" not in str(bare_err.value)
-
-    for bad_beta in ([""], ["   "], ["a,b"], ["bad\r\nheader"]):
-        with pytest.raises(ValueError) as beta_err:
-            AnthropicProvider("claude", api_key="k", anthropic_beta=bad_beta)
-        assert "bad" not in str(beta_err.value)
-
-    for reserved in ("Host", "X-API-Key", "Anthropic-Version", "Anthropic-Beta", "Authorization", "Content-Type"):
-        with pytest.raises(ValueError) as res_err:
-            AnthropicProvider("claude", api_key="k", extra_headers={reserved: secret_val})
-        assert secret_val not in str(res_err.value)
 
     with pytest.raises(ValueError) as dup_err:
         AnthropicProvider("claude", api_key="k", extra_headers={"X-Trace": secret_val, "x-trace": "other"})
@@ -1315,7 +1325,7 @@ async def test_anthropic_headers_are_validated_copied_and_protected() -> None:
         base_url="http://127.0.0.1:9999/v1",
         anthropic_beta=betas,
         extra_headers=extras,
-        client=client,  # type: ignore[arg-type]
+        client=cast("AsyncHttpClient", client),
         max_frame_bytes=4096,
         max_buffered_bytes=8192,
         timeout_s=3.0,
@@ -1345,7 +1355,9 @@ async def test_anthropic_headers_are_validated_copied_and_protected() -> None:
         assert call["timeout_s"] == 3.0
 
     default_client = _AnthropicCapturingClient()
-    default_provider = AnthropicProvider("claude", base_url="http://127.0.0.1:9999/v1", client=default_client)  # type: ignore[arg-type]
+    default_provider = AnthropicProvider(
+        "claude", base_url="http://127.0.0.1:9999/v1", client=cast("AsyncHttpClient", default_client)
+    )
     [b async for b in default_provider.stream_chat_batches((AgentMessage(role="user", content="hi"),), (), "")]
     assert "anthropic-beta" not in default_client.calls[0]["headers"]
 
@@ -1400,7 +1412,7 @@ async def test_ollama_correlates_named_tool_results_and_enforces_ids_and_limits(
     async with OllamaProvider(
         "llama3",
         base_url="http://127.0.0.1:11434",
-        client=client,  # type: ignore[arg-type]
+        client=cast("AsyncHttpClient", client),
         max_frame_bytes=4096,
         max_buffered_bytes=8192,
         timeout_s=5.0,

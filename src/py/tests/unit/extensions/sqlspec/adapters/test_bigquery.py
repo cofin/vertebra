@@ -3,36 +3,50 @@
 import json
 import threading
 from collections.abc import Callable, Mapping, Sequence
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, time, timedelta
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from types import SimpleNamespace
 from typing import Any, Literal, NoReturn, cast
 
 import pyarrow as pa
 import pytest
 from sqlspec import StatementStack
 from sqlspec.core import SQL, ParameterStyle, StatementConfig, TypedParameter
-from sqlspec.exceptions import ImproperConfigurationError as SQLSpecImproperConfigurationError
-from sqlspec.exceptions import NotFoundError as SQLSpecNotFoundError
 from sqlspec.exceptions import (
+    ConnectionTimeoutError,
+    DatabaseConnectionError,
+    DataError,
+    DialectNotSupportedError,
+    IntegrityError,
+    OperationalError,
     PermissionDeniedError,
+    QueryTimeoutError,
     SQLParsingError,
+    SQLSpecError,
     StackExecutionError,
 )
+from sqlspec.exceptions import ImproperConfigurationError as SQLSpecImproperConfigurationError
+from sqlspec.exceptions import NotFoundError as SQLSpecNotFoundError
 
 from tests._support import enter_context, settle
 from tests._support.sql import (
     CountingAsyncCursor,
     CountingSyncCursor,
     InMemoryBigQueryEngine,
-    MockBigQueryRestServer,
     RecordingAsyncCursor,
     RecordingSyncCursor,
     SimulatedAsyncCoreDriver,
     SimulatedSyncCoreDriver,
 )
+from tests._support.sql_adapters.bigquery import MockBigQueryRestServer
 from vertebra._vertebra import ArrowCursor as RustArrowCursor
 from vertebra._vertebra import (
     BigQueryError,
+    BigQueryRowError,
+    DatabaseError,
+    GoogleCloudAuthError,
+    GoogleCloudError,
     NotSupportedError,
 )
 from vertebra.db.adapters.bigquery import (
@@ -57,6 +71,7 @@ from vertebra.extensions.sqlspec.adapters.bigquery import (
     BigQuerySyncDriver,
     default_statement_config,
 )
+from vertebra.extensions.sqlspec.adapters.bigquery import core as bq_core
 from vertebra.extensions.sqlspec.adapters.bigquery.core import (
     bigquery_partition_clauses,
     compile_bigquery_statement,
@@ -1589,3 +1604,282 @@ def test_bigquery_open_cursor_signature_probe_is_cached(monkeypatch: pytest.Monk
     assert _open_cursor(conn, create_session=True) == "cursor"
     assert seen == [True, True, True]
     assert calls == 1
+
+
+def test_bigquery_core_parameters_scripts_config_and_exceptions() -> None:
+    """Exercise BigQuery core typed encoding, script detection, config resolution, and exception mapping."""
+    assert bq_core.build_profile().name == "BigQuery"
+    assert bq_core.default_statement_config() is not None
+
+    encoded = bq_core.encode_typed_bigquery_parameters(
+        {
+            "json_obj": TypedParameter({"a": 1}, original_type=dict),
+            "flag": TypedParameter(True),
+            "num": TypedParameter(7),
+            "flt": TypedParameter(1.5),
+            "dec": TypedParameter(Decimal("12.34")),
+            "raw": TypedParameter(memoryview(b"abc")),
+            "ts": TypedParameter(datetime(2026, 1, 1, tzinfo=UTC)),
+            "dt": TypedParameter(date(2026, 1, 1)),
+            "tm": TypedParameter(time(12, 30)),
+            "empty_arr": TypedParameter([]),
+            "int_arr": TypedParameter([1, 2]),
+            "struct_val": TypedParameter({"x": TypedParameter(5), "y": "ok"}, semantic_name="STRUCT"),
+            "mv": memoryview(b"z"),
+        }
+    )
+    assert encoded["json_obj"]["type"] == "JSON"
+    assert encoded["flag"]["type"] == "BOOL"
+    assert encoded["num"]["type"] == "INT64"
+    assert encoded["flt"]["type"] == "FLOAT64"
+    assert encoded["dec"]["type"] == "NUMERIC"
+    assert encoded["raw"] == {"type": "BYTES", "value": b"abc"}
+    assert encoded["ts"]["type"] == "TIMESTAMP"
+    assert encoded["dt"]["type"] == "DATE"
+    assert encoded["tm"]["type"] == "TIME"
+    assert encoded["empty_arr"] == {"type": "ARRAY<STRING>", "values": []}
+    assert encoded["int_arr"] == {"type": "ARRAY<INT64>", "values": [1, 2]}
+    assert encoded["struct_val"]["fields"]["x"] == {"type": "INT64", "value": 5}
+    assert encoded["mv"] == b"z"
+
+    assert bq_core.encode_typed_bigquery_parameters(None) is None
+    assert bq_core.encode_typed_bigquery_parameters([memoryview(b"a")]) == [b"a"]
+    assert bq_core.encode_typed_bigquery_parameters(99) == 99
+    assert bq_core.encode_typed_bigquery_many(None) == []
+    assert bq_core.encode_typed_bigquery_many([{"a": 1}]) == [{"a": 1}]
+    assert bq_core.encode_typed_bigquery_many({"a": 1}) == [{"a": 1}]
+
+    sql_text, params = bq_core.compile_bigquery_statement(
+        SQL("SELECT 1", statement_config=bq_core.BIGQUERY_STATEMENT_CONFIG)
+    )
+    assert "SELECT 1" in sql_text
+    assert params is None
+
+    assert bq_core.is_compound_googlesql_script("") is False
+    assert bq_core.is_compound_googlesql_script("SELECT 'BEGIN END' -- DECLARE x") is False
+    assert bq_core.is_compound_googlesql_script("DECLARE x INT64 DEFAULT 1; SELECT x;") is True
+    assert bq_core.is_compound_googlesql_script("BEGIN SELECT 1; END;") is True
+
+    assert bq_core.positive_int_or_none(None, "x") is None
+    assert bq_core.positive_int_or_none(5, "x") == 5
+
+    assert bq_core.quote_bigquery_identifier(" my_col ") == "`my_col`"
+    with pytest.raises(ImproperConfigurationError):
+        bq_core.quote_bigquery_identifier("   ")
+
+    nested_src = SimpleNamespace(
+        connection_instance=SimpleNamespace(config=SimpleNamespace(effective_project_id="p-eff", dataset_id="ds1"))
+    )
+    assert bq_core.resolve_project_id(nested_src) == "p-eff"
+    assert bq_core.resolve_dataset_id(nested_src) == "ds1"
+    assert bq_core.qualify_store_table(nested_src, "events") == "`p-eff`.`ds1`.`events`"
+    assert bq_core.qualify_store_table({"dataset_id": "ds2"}, "events") == "`ds2`.`events`"
+    assert bq_core.qualify_store_table({}, "ds3.events") == "`ds3`.`events`"
+
+    part, opts = bq_core.bigquery_partition_clauses(
+        "created_at", enabled=True, expiration_days=7, require_filter=True, cluster_by=("channel",)
+    )
+    assert "PARTITION BY DATE(created_at)" in part
+    assert "CLUSTER BY channel" in part
+    assert "partition_expiration_days = 7" in opts
+    assert "require_partition_filter = TRUE" in opts
+    assert bq_core.bigquery_partition_clauses("created_at", enabled=False, cluster_by=("id",)) == (
+        "\nCLUSTER BY id",
+        "",
+    )
+
+    existing_cfg = BigQueryConfig(project_id="proj-a")
+    assert bq_core.resolve_bigquery_config(existing_cfg) is existing_cfg
+    assert bq_core.resolve_bigquery_config("bigquery://proj-b/ds-b").project_id == "proj-b"
+    with pytest.raises(ImproperConfigurationError, match="bigquery:// or bq://"):
+        bq_core.resolve_bigquery_config("postgres://localhost/db")
+    mapped_cfg = bq_core.resolve_bigquery_config(
+        {"project": "proj-c", "dataset": "ds-c", "statement_cache_size": 32, "rest_endpoint": "http://localhost:9050"}
+    )
+    assert mapped_cfg.project_id == "proj-c"
+    assert mapped_cfg.dataset_id == "ds-c"
+
+    assert bq_core.parse_utc_timestamp(None).tzinfo == UTC
+    assert bq_core.parse_utc_timestamp(datetime(2026, 1, 1)).tzinfo == UTC
+    assert bq_core.parse_utc_timestamp(1_700_000_000).tzinfo == UTC
+    assert bq_core.parse_utc_timestamp("2026-01-01T00:00:00Z").tzinfo == UTC
+    with pytest.raises(DataError):
+        bq_core.parse_utc_timestamp(object())
+
+    job_cfg = SimpleNamespace(
+        query_parameters=[
+            SimpleNamespace(name="p1", value=10, type_="INT64"),
+            SimpleNamespace(name="arr", values=[1, 2], array_type="INT64"),
+            SimpleNamespace(
+                name="st",
+                sub_parameters={"a": SimpleNamespace(name=None, value="v", type_="STRING")},
+            ),
+            SimpleNamespace(
+                name="st_seq",
+                sub_parameters=[SimpleNamespace(name="k", value=1, type_="INT64")],
+            ),
+            SimpleNamespace(name=None, value="pos", type_=None),
+        ],
+        maximum_bytes_billed=1024,
+        labels={"env": "test"},
+        destination="p.d.t",
+        write_disposition="WRITE_TRUNCATE",
+    )
+    merged, job_kwargs = bq_core.extract_bigquery_job_config({"base": 1}, job_cfg)
+    assert isinstance(merged, dict)
+    assert merged["p1"] == {"type": "INT64", "value": 10}
+    assert merged["arr"] == {"type": "ARRAY<INT64>", "values": [1, 2]}
+    assert merged["st"]["type"] == "STRUCT"
+    assert merged["st_seq"]["fields"]["k"] == {"type": "INT64", "value": 1}
+    assert job_kwargs == {
+        "maximum_bytes_billed": 1024,
+        "job_labels": {"env": "test"},
+        "destination_table": "p.d.t",
+        "write_disposition": "WRITE_TRUNCATE",
+    }
+
+    assert bq_core.is_bigquery_table_missing(SQLSpecNotFoundError("missing")) is True
+    assert bq_core.is_bigquery_table_missing(RuntimeError("HTTP 404 table not found")) is True
+    assert bq_core.is_bigquery_table_missing(RuntimeError("other")) is False
+
+    existing_err = SQLSpecError("already")
+    assert bq_core.map_bigquery_exception(existing_err) is existing_err
+    assert isinstance(bq_core.map_bigquery_exception(NotSupportedError("no")), DialectNotSupportedError)
+    assert isinstance(bq_core.map_bigquery_exception(GoogleCloudAuthError("auth")), PermissionDeniedError)
+    assert isinstance(bq_core.map_bigquery_exception(BigQueryRowError("row")), DataError)
+    assert isinstance(bq_core.map_bigquery_exception(RuntimeError("HTTP 403 denied")), PermissionDeniedError)
+    assert isinstance(bq_core.map_bigquery_exception(RuntimeError("HTTP 404 missing")), SQLSpecNotFoundError)
+    assert isinstance(
+        bq_core.map_bigquery_exception(RuntimeError("HTTP 408 query deadline exceeded")), QueryTimeoutError
+    )
+    assert isinstance(
+        bq_core.map_bigquery_exception(RuntimeError("HTTP 408 connect timed out")), ConnectionTimeoutError
+    )
+    assert isinstance(bq_core.map_bigquery_exception(RuntimeError("HTTP 409 already exists")), IntegrityError)
+    assert isinstance(bq_core.map_bigquery_exception(RuntimeError("HTTP 503 unavailable")), OperationalError)
+    assert isinstance(bq_core.map_bigquery_exception(RuntimeError("HTTP 400 syntax error")), SQLParsingError)
+    assert isinstance(bq_core.map_bigquery_exception(RuntimeError("HTTP 400 bad value")), DataError)
+    assert isinstance(bq_core.map_bigquery_exception(BigQueryError("permission denied")), PermissionDeniedError)
+    assert isinstance(bq_core.map_bigquery_exception(BigQueryError("table does not exist")), SQLSpecNotFoundError)
+    assert isinstance(bq_core.map_bigquery_exception(BigQueryError("invalid query")), SQLParsingError)
+    assert isinstance(bq_core.map_bigquery_exception(GoogleCloudError("network error")), DatabaseConnectionError)
+    assert isinstance(bq_core.map_bigquery_exception(DatabaseError("generic failure")), OperationalError)
+    assert bq_core.map_bigquery_exception(ValueError("plain")) is None
+
+
+@pytest.mark.parametrize("bad_int", [0, -1, True, "5"])
+def test_bigquery_core_positive_int_or_none_rejects_invalid(bad_int: Any) -> None:
+    """BigQuery positive_int_or_none rejects non-positive, boolean, and non-integer inputs."""
+    with pytest.raises(ImproperConfigurationError):
+        bq_core.positive_int_or_none(bad_int, "x")
+
+
+def test_bigquery_connection_and_query_job_branches(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise BigQueryConnection wrapper methods and BigQueryConnectionQueryJob accessors."""
+    calls: list[str] = []
+
+    class _FakeBQDriver:
+        project_id = "proj-x"
+        dataset_id = "ds-x"
+        config = SimpleNamespace(location="EU")
+        last_query_metadata = {
+            "job_id": "job-1",
+            "session_id": "sess-1",
+            "total_bytes_processed": 512,
+            "total_bytes_billed": 1024,
+            "cache_hit": True,
+            "num_dml_affected_rows": 2,
+        }
+
+        def connect(self) -> None:
+            calls.append("connect")
+
+        def close(self) -> None:
+            calls.append("close")
+
+        def select(self, _sql: str, _params: Any = None, **_kw: Any) -> list[dict[str, Any]]:
+            calls.append("select")
+            return [{"id": 1, "name": "a"}]
+
+        def cursor(self, **_kw: Any) -> str:
+            calls.append("cursor")
+            return "cur"
+
+        def execute(self, _sql: str, _params: Any = None, **_kw: Any) -> int:
+            calls.append("execute")
+            return 3
+
+        def execute_with_description(
+            self, _sql: str, _params: Any = None, **_kw: Any
+        ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+            calls.append("execute_with_description")
+            return [(1,)], ("id",)
+
+        def execute_script(self, _sql: str, _params: Any = None) -> list[dict[str, Any]]:
+            calls.append("execute_script")
+            return [{"ok": True}]
+
+        def dry_run(self, _sql: str, _params: Any = None) -> dict[str, int]:
+            calls.append("dry_run")
+            return {"bytes": 10}
+
+        def select_to_arrow(self, _sql: str, _params: Any = None, **_kw: Any) -> str:
+            calls.append("select_to_arrow")
+            return "arrow"
+
+        def load_from_arrow(self, _table: str, _data: Any, **_kw: Any) -> int:
+            calls.append("load_from_arrow")
+            return 4
+
+        def begin(self) -> None:
+            calls.append("begin")
+
+        def commit(self) -> None:
+            calls.append("commit")
+
+        def rollback(self) -> None:
+            calls.append("rollback")
+
+        def _after_query(self, _meta: dict[str, Any]) -> None:
+            calls.append("_after_query")
+
+    with bq_core.BigQueryConnection(_FakeBQDriver()) as conn:
+        assert conn.project == "proj-x"
+        assert conn.dataset_id == "ds-x"
+        assert conn.location == "EU"
+        job = conn.query("SELECT 1", job_config=SimpleNamespace(maximum_bytes_billed=2048))
+        assert job.job_id == "job-1"
+        assert job.session_id == "sess-1"
+        assert job.total_bytes_processed == 512
+        assert job.total_bytes_billed == 1024
+        assert job.cache_hit is True
+        assert job.num_dml_affected_rows == 2
+        assert job.result() == [{"id": 1, "name": "a"}]
+        assert list(job) == [{"id": 1, "name": "a"}]
+        assert len(job) == 1
+
+        explicit_cursor = SimpleNamespace(to_arrow_table=lambda: "explicit-arrow")
+        job_with_cursor = bq_core.BigQueryConnectionQueryJob([{"id": 1}], {}, arrow_cursor=cast("Any", explicit_cursor))
+        assert job_with_cursor.to_arrow() == "explicit-arrow"
+        monkeypatch.setattr(
+            ArrowCursor,
+            "from_rows",
+            staticmethod(lambda _rows, **_kw: SimpleNamespace(to_arrow_table=lambda: "fallback-arrow")),
+        )
+        assert job.to_arrow() == "fallback-arrow"
+
+        assert conn.cursor() == "cur"
+        assert conn.execute("DELETE FROM t", job_config=SimpleNamespace(labels={"k": "v"})) == 3
+        assert conn.execute("DELETE FROM t") == 3
+        assert conn.execute_with_description("SELECT 1") == ([(1,)], ("id",))
+        assert conn.select("SELECT 1") == [{"id": 1, "name": "a"}]
+        assert conn.execute_script("BEGIN SELECT 1; END;") == [{"ok": True}]
+        assert conn.dry_run("SELECT 1") == {"bytes": 10}
+        assert conn.select_to_arrow("SELECT 1") == "arrow"
+        assert conn.load_from_arrow("t", []) == 4
+        conn.begin()
+        conn.commit()
+        conn.rollback()
+        conn._after_query({})
+
+    assert "connect" in calls and "close" in calls

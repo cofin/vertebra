@@ -20,8 +20,6 @@ from tests._support import enter_context, settle
 from tests._support.sql import (
     CountingAsyncCursor,
     CountingSyncCursor,
-    FailingRollbackAsyncConn,
-    FailingRollbackSyncConn,
     FakeAsyncPool,
     FakeSyncPool,
     RecordingAsyncConn,
@@ -52,6 +50,46 @@ from vertebra.extensions.sqlspec.adapters.mysql.core import (
 )
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json
+
+
+class FailingRollbackSyncConn(RecordingSyncConn):
+    """Sync recording connection double whose ``rollback`` raises a configurable exception."""
+
+    def __init__(
+        self,
+        *,
+        error: Exception | None = None,
+        rows: list[dict[str, Any]] | None = None,
+        columns: list[str] | None = None,
+        scalar: Any = None,
+    ) -> None:
+        super().__init__(rows=rows, columns=columns, scalar=scalar)
+        self._rollback_error = error if error is not None else RuntimeError("sync rollback failure")
+
+    def rollback(self) -> None:
+        """Record rollback attempt and raise the configured exception."""
+        self.tx_events.append("rollback")
+        raise self._rollback_error
+
+
+class FailingRollbackAsyncConn(RecordingAsyncConn):
+    """Async recording connection double whose ``rollback`` raises a configurable exception."""
+
+    def __init__(
+        self,
+        *,
+        error: Exception | None = None,
+        rows: list[dict[str, Any]] | None = None,
+        columns: list[str] | None = None,
+        scalar: Any = None,
+    ) -> None:
+        super().__init__(rows=rows, columns=columns, scalar=scalar)
+        self._rollback_error = error if error is not None else RuntimeError("async rollback failure")
+
+    async def rollback(self) -> None:
+        """Record rollback attempt and raise the configured exception asynchronously."""
+        self.tx_events.append("rollback")
+        raise self._rollback_error
 
 
 def test_mysql_core_driver_dictionary_events_and_litestar() -> None:

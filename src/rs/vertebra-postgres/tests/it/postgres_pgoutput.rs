@@ -273,6 +273,7 @@ fn pgoutput_four_state_tuple_fidelity_omits_dropped_and_hydrates_python_toast() 
     );
     decoder.finish_clean_eof().expect("clean EOF");
 
+    let _py_lock = crate::support::lock_python_test();
     Python::initialize();
     Python::attach(|py| {
         let Some(types_mod) = import_postgres_types(py) else {
@@ -774,6 +775,7 @@ fn pgoutput_type_frame_retains_matching_custom_types_invalidates_mismatches_and_
         PgOutputTupleValue::Value(PgValue::Bytes(vec![0xAA, 0xBB]))
     );
 
+    let _py_lock = crate::support::lock_python_test();
     Python::initialize();
     Python::attach(|py| {
         let gc = py.import("gc").expect("import gc");
@@ -3014,6 +3016,7 @@ fn replication_stream_event_to_python_projects_v2_streaming_records() {
         ReplicationDedupKey, ReplicationRecord, ReplicationStreamEvent,
         replication_stream_event_to_python,
     };
+    let _py_lock = crate::support::lock_python_test();
     Python::initialize();
     Python::attach(|py| {
         if import_postgres_types(py).is_none() {

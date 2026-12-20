@@ -7,11 +7,10 @@ import socket
 import zipfile
 from collections import deque
 from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final, cast
 
 import msgspec
 
-from vertebra.db.adapters.oracle import _native as _oracle
 from vertebra.db.adapters.oracle.config import OracleDriverFeatures
 from vertebra.db.adapters.oracle.core import OracleCore
 from vertebra.db.arrow import ArrowCursor
@@ -22,7 +21,10 @@ from vertebra.db.driver import (
     PoolExhaustedError,
 )
 from vertebra.db.rls import TenantScopeConfig
-from vertebra.utils.module_loader import import_optional
+from vertebra.utils.module_loader import ensure_module, import_optional
+
+if TYPE_CHECKING:
+    from vertebra.db.adapters.oracle import _native as _oracle
 
 __all__ = (
     "MOCK_OAUTH_TOKEN",
@@ -116,7 +118,7 @@ class StubAsyncListener:
     def __init__(
         self,
         queue_name: str,
-        queue_store: dict[str, deque[_oracle.OracleNotification]],
+        queue_store: "dict[str, deque[_oracle.OracleNotification]]",
         *,
         consumer_name: str | None = None,
         fail_mode: str | None = None,
@@ -129,7 +131,7 @@ class StubAsyncListener:
         self._queue_store = queue_store
         self._fail_mode = fail_mode
 
-    async def next_notification(self, timeout: float | None = None) -> _oracle.OracleNotification | None:
+    async def next_notification(self, timeout: float | None = None) -> "_oracle.OracleNotification | None":
         """Pop the next queued `OracleNotification` or inject a transient disconnect."""
         _ = timeout
         if self.is_closed:
@@ -314,9 +316,12 @@ class StubSyncOracleCursor:
         size: int = 0,
         arraysize: int = 1,
         outconverter: Callable[[Any], Any] | None = None,
-    ) -> _oracle.OracleOutBindVar:
+    ) -> "_oracle.OracleOutBindVar":
         """Create an `OracleOutBindVar` placeholder."""
-        return _oracle.OracleOutBindVar(type_code, size=size, arraysize=arraysize, outconverter=outconverter)
+        return cast(
+            "_oracle.OracleOutBindVar",
+            _oracle_native().OracleOutBindVar(type_code, size=size, arraysize=arraysize, outconverter=outconverter),
+        )
 
     def execute(
         self,
@@ -773,7 +778,7 @@ class StubSyncOracleClient:
         out_binds: Any = None,
         fetch_decimals: bool = False,
         enable_lowercase_column_names: bool | None = None,
-    ) -> _oracle.OracleQueryResult:
+    ) -> "_oracle.OracleQueryResult":
         """Record a `query()` dispatch and pop the next configured `OracleQueryResult`."""
         self._ensure_open()
         self._flush_piggyback()
@@ -799,7 +804,7 @@ class StubSyncOracleClient:
         out_binds: Any = None,
         fetch_decimals: bool = False,
         enable_lowercase_column_names: bool | None = None,
-    ) -> _oracle.OracleQueryResult:
+    ) -> "_oracle.OracleQueryResult":
         """Record an `execute()` dispatch and pop the next configured `OracleQueryResult`."""
         self._ensure_open()
         self._flush_piggyback()
@@ -932,7 +937,7 @@ class StubSyncOracleClient:
         operations: Sequence[tuple[Any, ...]],
         *,
         continue_on_error: bool = False,
-    ) -> list[_oracle.OraclePipelineOutcome]:
+    ) -> "list[_oracle.OraclePipelineOutcome]":
         """Record a single worker-batch pipeline flush and return configured step outcomes."""
         self._ensure_open()
         self._flush_piggyback()
@@ -940,7 +945,8 @@ class StubSyncOracleClient:
         self.calls.append(("execute_pipeline_batch", {"operations": ops, "continue_on_error": continue_on_error}))
         if self.queued_pipeline:
             return self.queued_pipeline.popleft()
-        return [_oracle.OraclePipelineOutcome("completed", _oracle.OracleQueryResult([], [], rowcount=1)) for _ in ops]
+        oracle = _oracle_native()
+        return [oracle.OraclePipelineOutcome("completed", oracle.OracleQueryResult([], [], rowcount=1)) for _ in ops]
 
     def enqueue_notification(
         self,
@@ -965,7 +971,7 @@ class StubSyncOracleClient:
                 },
             )
         )
-        frame = _oracle.OracleNotification(queue_name, msg_id, bytes(payload), consumer_name, 1700000000000)
+        frame = _oracle_native().OracleNotification(queue_name, msg_id, bytes(payload), consumer_name, 1700000000000)
         self.aq_queues.setdefault(queue_name, deque()).append(frame)
         return msg_id
 
@@ -990,16 +996,17 @@ class StubSyncOracleClient:
                 if v is not None:
                     self._active_attrs[k] = v
 
-    def _pop_result(self, enable_lowercase: bool | None) -> _oracle.OracleQueryResult:
+    def _pop_result(self, enable_lowercase: bool | None) -> "_oracle.OracleQueryResult":
         if not self.queued_results:
-            return _oracle.OracleQueryResult([], [], rowcount=1)
+            return cast("_oracle.OracleQueryResult", _oracle_native().OracleQueryResult([], [], rowcount=1))
         nxt = self.queued_results.popleft()
         if isinstance(nxt, BaseException):
             raise nxt
         if enable_lowercase is None:
             return nxt
+        oracle = _oracle_native()
         cols = [
-            _oracle.OracleColumn(
+            oracle.OracleColumn(
                 c.name.lower() if enable_lowercase else c.name.upper(),
                 c.type_name,
                 c.type_code,
@@ -1010,12 +1017,15 @@ class StubSyncOracleClient:
             )
             for c in nxt.columns
         ]
-        return _oracle.OracleQueryResult(
-            cols,
-            nxt.rows,
-            rowcount=nxt.rowcount,
-            out_binds=nxt.out_binds,
-            lastrowid=nxt.lastrowid,
+        return cast(
+            "_oracle.OracleQueryResult",
+            oracle.OracleQueryResult(
+                cols,
+                nxt.rows,
+                rowcount=nxt.rowcount,
+                out_binds=nxt.out_binds,
+                lastrowid=nxt.lastrowid,
+            ),
         )
 
 
@@ -1899,3 +1909,8 @@ class FakeAsyncOracleNotifySource:
 
     async def publish(self, channel: str, payload: str) -> None:
         self.published.append((channel, payload))
+
+
+def _oracle_native() -> Any:
+    """Load the optional Oracle native extension module on demand."""
+    return ensure_module("vertebra.db.adapters.oracle._native", package="vertebra-core[oracle]", extra="oracle")

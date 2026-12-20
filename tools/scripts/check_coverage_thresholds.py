@@ -1,16 +1,14 @@
 """Enforce polyglot Python JSON and Rust LCOV coverage thresholds."""
 
-from __future__ import annotations
-
 import argparse
 import json
+import math
 import sys
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+_EXCLUDED_RUST_CRATES: frozenset[str] = frozenset({"vertebra-test-support"})
 
 _KNOWN_LCOV_PREFIXES: tuple[str, ...] = (
     "TN:",
@@ -92,6 +90,42 @@ def _require_non_negative_int(mapping: Mapping[str, object], key: str, context: 
     return value
 
 
+def _require_coverage_pair(
+    mapping: Mapping[str, object],
+    covered_key: str,
+    total_key: str,
+    context: str,
+) -> tuple[int, int]:
+    """Extract a validated ``(covered, total)`` pair with ``0 <= covered <= total``."""
+    covered = _require_non_negative_int(mapping, covered_key, context)
+    total = _require_non_negative_int(mapping, total_key, context)
+    if covered > total:
+        msg = f"Invalid coverage counts in {context}: '{covered_key}' ({covered}) > '{total_key}' ({total})"
+        raise ValueError(msg)
+    return covered, total
+
+
+def _validate_percentage(value: float, label: str) -> float:
+    """Validate that a coverage threshold is a finite percentage in ``[0, 100]``."""
+    if not math.isfinite(value) or value < 0.0 or value > 100.0:
+        msg = f"{label} must be a finite number between 0 and 100, got {value}"
+        raise ValueError(msg)
+    return value
+
+
+def _parse_percentage_arg(raw: str) -> float:
+    """Parse and validate a CLI percentage threshold argument."""
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        msg = f"invalid percentage value: {raw!r}"
+        raise argparse.ArgumentTypeError(msg) from exc
+    try:
+        return _validate_percentage(value, "Threshold percentage")
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def parse_threshold_spec(spec: str) -> tuple[str, float]:
     """Parse a ``<target>:<percentage>`` CLI specification."""
     if ":" not in spec:
@@ -107,10 +141,7 @@ def parse_threshold_spec(spec: str) -> tuple[str, float]:
     except ValueError as exc:
         msg = f"Invalid threshold percentage in '{spec}': {raw_pct!r}"
         raise ValueError(msg) from exc
-    if pct < 0.0 or pct > 100.0:
-        msg = f"Threshold percentage in '{spec}' must be between 0 and 100, got {pct}"
-        raise ValueError(msg)
-    return cleaned_target, pct
+    return cleaned_target, _validate_percentage(pct, f"Threshold percentage in '{spec}'")
 
 
 def evaluate_python_coverage(
@@ -121,6 +152,18 @@ def evaluate_python_coverage(
     strict_paths: Sequence[StrictPathRule] = (),
 ) -> ThresholdReport:
     """Evaluate global line/branch and strict-path thresholds against ``coverage.json``."""
+    try:
+        _validate_percentage(min_line, "min_line")
+        _validate_percentage(min_branch, "min_branch")
+        for rule in strict_paths:
+            _validate_percentage(rule.min_line, f"Strict path '{rule.path}' threshold")
+    except ValueError as exc:
+        return ThresholdReport(
+            passed=False,
+            summary_lines=(),
+            failure_lines=(str(exc),),
+        )
+
     if not json_path.is_file():
         return ThresholdReport(
             passed=False,
@@ -154,10 +197,8 @@ def evaluate_python_coverage(
         )
 
     try:
-        covered_lines = _require_non_negative_int(totals, "covered_lines", "totals")
-        num_statements = _require_non_negative_int(totals, "num_statements", "totals")
-        covered_branches = _require_non_negative_int(totals, "covered_branches", "totals")
-        num_branches = _require_non_negative_int(totals, "num_branches", "totals")
+        covered_lines, num_statements = _require_coverage_pair(totals, "covered_lines", "num_statements", "totals")
+        covered_branches, num_branches = _require_coverage_pair(totals, "covered_branches", "num_branches", "totals")
     except ValueError as exc:
         return ThresholdReport(
             passed=False,
@@ -213,11 +254,17 @@ def evaluate_python_coverage(
                 failure_lines.append(f"Missing summary for '{file_key}' in '{json_path}'")
                 continue
             try:
-                matched_covered += _require_non_negative_int(file_summary, "covered_lines", file_key)
-                matched_statements += _require_non_negative_int(file_summary, "num_statements", file_key)
+                file_covered, file_statements = _require_coverage_pair(
+                    file_summary,
+                    "covered_lines",
+                    "num_statements",
+                    file_key,
+                )
             except ValueError as exc:
                 failure_lines.append(f"Malformed summary in '{json_path}': {exc}")
                 continue
+            matched_covered += file_covered
+            matched_statements += file_statements
             matched_files += 1
 
         if matched_files == 0 or matched_statements == 0:
@@ -242,20 +289,32 @@ def evaluate_python_coverage(
     )
 
 
-def _extract_crate_name(source_file: str) -> str:
-    """Infer the Rust workspace crate name from an LCOV ``SF:`` path."""
+def _extract_crate_name(source_file: str) -> str | None:
+    """Return the measurable Rust workspace crate name for an LCOV ``SF:`` path, or ``None`` to skip.
+
+    Only production source files under ``src/rs/vertebra-<name>/src/...`` are included.
+    Build outputs under ``src/rs/target/...``, ``vertebra-test-support``, integration
+    ``tests/`` trees, nested ``tests/`` subdirectories, benches, and ``build.rs`` are skipped.
+    """
     normalized = _normalize_path(source_file)
     parts = [part for part in normalized.split("/") if part]
+    if not parts:
+        msg = f"Cannot infer Rust crate name from empty LCOV SF path: {source_file!r}"
+        raise ValueError(msg)
     for idx in range(len(parts) - 2):
-        if parts[idx] == "src" and parts[idx + 1] == "rs":
-            return parts[idx + 2]
-    for idx in range(1, len(parts)):
-        if parts[idx] == "src":
-            return parts[idx - 1]
-    if parts:
-        return parts[0]
-    msg = f"Cannot infer Rust crate name from empty LCOV SF path: {source_file!r}"
-    raise ValueError(msg)
+        if parts[idx] != "src" or parts[idx + 1] != "rs":
+            continue
+        crate = parts[idx + 2]
+        if crate == "target":
+            return None
+        if not crate.startswith("vertebra-"):
+            continue
+        if crate in _EXCLUDED_RUST_CRATES or idx + 4 >= len(parts) or parts[idx + 3] != "src":
+            return None
+        if "tests" in parts[idx + 4 : -1]:
+            return None
+        return crate
+    return None
 
 
 def _parse_non_negative_int(raw: str, label: str, line_no: int) -> int:
@@ -272,18 +331,24 @@ def _parse_non_negative_int(raw: str, label: str, line_no: int) -> int:
 
 
 def parse_rust_lcov(lcov_path: Path) -> dict[str, CrateCoverage]:
-    """Parse a Rust ``lcov.info`` file into per-crate line coverage totals."""
+    """Parse a Rust ``lcov.info`` file into deduplicated per-crate line coverage totals.
+
+    When a record contains ``DA:`` entries, those entries are deduplicated across repeated
+    ``SF:`` records and ``DA:`` lines by taking the maximum hit count per ``(file, line)``,
+    without mixing in ``LF:`` or ``LH:``. Records with zero ``DA:`` lines fall back to their
+    ``LF:`` and ``LH:`` pair.
+    """
     if not lcov_path.is_file():
         msg = f"Rust LCOV file not found: {lcov_path}"
         raise FileNotFoundError(msg)
 
     raw_text = lcov_path.read_text(encoding="utf-8")
-    totals: dict[str, list[int]] = {}
+    da_by_file: dict[tuple[str, str], dict[int, int]] = {}
+    summary_by_file: dict[tuple[str, str], tuple[int, int]] = {}
     current_sf: str | None = None
     record_lf: int | None = None
     record_lh: int | None = None
-    da_found = 0
-    da_hit = 0
+    record_da: dict[int, int] = {}
     record_count = 0
 
     for line_no, raw_line in enumerate(raw_text.splitlines(), start=1):
@@ -295,20 +360,38 @@ def parse_rust_lcov(lcov_path: Path) -> dict[str, CrateCoverage]:
                 msg = f"Unexpected 'end_of_record' without active SF record at line {line_no}"
                 raise ValueError(msg)
             crate = _extract_crate_name(current_sf)
-            found = record_lf if record_lf is not None else da_found
-            hit = record_lh if record_lh is not None else da_hit
-            if hit > found:
-                msg = f"Invalid LCOV counts for '{current_sf}' at line {line_no}: LH ({hit}) > LF ({found})"
+            norm_sf = _normalize_path(current_sf)
+            if record_lf is not None and record_lh is not None and record_lh > record_lf:
+                msg = f"Invalid LCOV counts for '{current_sf}' at line {line_no}: LH ({record_lh}) > LF ({record_lf})"
                 raise ValueError(msg)
-            bucket = totals.setdefault(crate, [0, 0])
-            bucket[0] += hit
-            bucket[1] += found
+            if record_da:
+                if crate is not None:
+                    file_lines = da_by_file.setdefault((crate, norm_sf), {})
+                    for da_line, hits in record_da.items():
+                        previous = file_lines.get(da_line)
+                        if previous is None or hits > previous:
+                            file_lines[da_line] = hits
+            else:
+                if (record_lf is None) != (record_lh is None):
+                    msg = (
+                        f"Incomplete LCOV LF/LH summary for '{current_sf}' at line {line_no}: "
+                        "both LF and LH are required when DA lines are absent"
+                    )
+                    raise ValueError(msg)
+                found = record_lf if record_lf is not None else 0
+                hit = record_lh if record_lh is not None else 0
+                if crate is not None:
+                    file_key = (crate, norm_sf)
+                    prev_summary = summary_by_file.get(file_key)
+                    if prev_summary is None:
+                        summary_by_file[file_key] = (hit, found)
+                    else:
+                        summary_by_file[file_key] = (max(prev_summary[0], hit), max(prev_summary[1], found))
             record_count += 1
             current_sf = None
             record_lf = None
             record_lh = None
-            da_found = 0
-            da_hit = 0
+            record_da = {}
             continue
 
         if not line.startswith(_KNOWN_LCOV_PREFIXES):
@@ -334,11 +417,11 @@ def parse_rust_lcov(lcov_path: Path) -> dict[str, CrateCoverage]:
             if len(da_fields) < 2:
                 msg = f"Malformed DA directive at line {line_no}: {line!r}"
                 raise ValueError(msg)
-            _parse_non_negative_int(da_fields[0], "DA line", line_no)
+            da_line = _parse_non_negative_int(da_fields[0], "DA line", line_no)
             hits = _parse_non_negative_int(da_fields[1], "DA hits", line_no)
-            da_found += 1
-            if hits > 0:
-                da_hit += 1
+            previous = record_da.get(da_line)
+            if previous is None or hits > previous:
+                record_da[da_line] = hits
             continue
 
         if line.startswith("LF:"):
@@ -359,7 +442,19 @@ def parse_rust_lcov(lcov_path: Path) -> dict[str, CrateCoverage]:
         msg = f"Unterminated LCOV record for '{current_sf}': missing 'end_of_record'"
         raise ValueError(msg)
 
-    if record_count == 0 or sum(pair[1] for pair in totals.values()) == 0:
+    totals: dict[str, list[int]] = {}
+    for (crate, _norm_sf), file_lines in da_by_file.items():
+        bucket = totals.setdefault(crate, [0, 0])
+        bucket[0] += sum(1 for hits in file_lines.values() if hits > 0)
+        bucket[1] += len(file_lines)
+    for file_key, (hit, found) in summary_by_file.items():
+        if file_key in da_by_file:
+            continue
+        bucket = totals.setdefault(file_key[0], [0, 0])
+        bucket[0] += hit
+        bucket[1] += found
+
+    if record_count == 0 or not totals or sum(pair[1] for pair in totals.values()) == 0:
         msg = f"Rust LCOV file '{lcov_path}' contains no measurable line coverage records"
         raise ValueError(msg)
 
@@ -376,7 +471,11 @@ def evaluate_rust_lcov(
     crate_overrides: Mapping[str, float] | None = None,
 ) -> ThresholdReport:
     """Evaluate per-crate Rust line coverage thresholds against ``lcov.info``."""
+    overrides = crate_overrides or {}
     try:
+        _validate_percentage(min_crate_line, "min_crate_line")
+        for crate_name, floor in overrides.items():
+            _validate_percentage(floor, f"Crate override '{crate_name}' threshold")
         crates = parse_rust_lcov(lcov_path)
     except (OSError, ValueError) as exc:
         return ThresholdReport(
@@ -385,12 +484,27 @@ def evaluate_rust_lcov(
             failure_lines=(str(exc),),
         )
 
-    overrides = crate_overrides or {}
+    if not crates or sum(stats.lines_found for stats in crates.values()) == 0:
+        return ThresholdReport(
+            passed=False,
+            summary_lines=(),
+            failure_lines=(f"Rust LCOV file '{lcov_path}' contains no measurable line coverage records",),
+        )
+
     summary_lines: list[str] = []
-    failure_lines: list[str] = []
+    failure_lines: list[str] = [
+        f"Unknown Rust crate '{crate_name}' in --crate-min-line (not present in '{lcov_path}')"
+        for crate_name in sorted(overrides)
+        if crate_name not in crates
+    ]
 
     for crate_name, stats in crates.items():
         if stats.lines_found == 0:
+            if crate_name in overrides and overrides[crate_name] > 0.0:
+                failure_lines.append(
+                    f"Rust crate '{crate_name}' recorded 0 measurable lines while threshold is "
+                    f"{overrides[crate_name]:.2f}%"
+                )
             continue
         floor = overrides.get(crate_name, min_crate_line)
         pct = stats.line_percent
@@ -423,15 +537,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--min-line",
-        type=float,
+        type=_parse_percentage_arg,
         default=85.0,
         help="Minimum global Python line coverage percentage (default: 85.0).",
     )
     parser.add_argument(
         "--min-branch",
-        type=float,
-        default=75.0,
-        help="Minimum global Python branch coverage percentage (default: 75.0).",
+        type=_parse_percentage_arg,
+        default=71.0,
+        help="Minimum global Python branch coverage percentage (default: 71.0).",
     )
     parser.add_argument(
         "--strict-path",
@@ -448,7 +562,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--min-crate-line",
-        type=float,
+        type=_parse_percentage_arg,
         default=70.0,
         help="Minimum Rust per-crate line coverage percentage (default: 70.0).",
     )

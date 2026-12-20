@@ -14,10 +14,12 @@ from unittest.mock import Mock, call
 import msgspec
 import pytest
 
+import vertebra.framework.queues.backends.core as queue_core_mod
 from tests._support.broker import (
     create_backend_by_url,
 )
 from vertebra._vertebra import SharedQueue
+from vertebra.db.driver.capabilities import QueueHeartbeatResult
 from vertebra.framework.queues import (
     DeadLetterEntry,
     MemoryQueueBackend,
@@ -1157,3 +1159,278 @@ def test_memory_queue_backend_concurrent_thread_safety() -> None:
     assert stats["completed"] == total_tasks
     assert stats["total"] == total_tasks
     assert all(count >= 0 for count in stats.values())
+
+
+def _make_envelope(
+    *,
+    task_id: str | None = None,
+    task_name: str = "demo.work",
+    lane: Any = "io",
+    priority: int = 0,
+    max_retries: int = 2,
+    scheduled_at: float | None = None,
+    expires_at: float | None = None,
+    idempotency_key: str | None = None,
+    queue: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> TaskEnvelope:
+    """Create a TaskEnvelope with deterministic defaults for branch testing."""
+    return TaskEnvelope(
+        task_id=task_id or uuid.uuid4().hex,
+        task_name=task_name,
+        lane=lane,
+        args=(1,),
+        kwargs={"k": "v"},
+        attempt=1,
+        max_retries=max_retries,
+        enqueued_at=time.time(),
+        scheduled_at=scheduled_at,
+        expires_at=expires_at,
+        idempotency_key=idempotency_key,
+        queue=queue,
+        priority=priority,
+        metadata=metadata or {},
+    )
+
+
+async def test_memory_queue_backend_priority_expiry_heartbeat_cancel_dlq_and_purge() -> None:
+    """MemoryQueueBackend exercises priority ordering, expiry, lease reclaim, cancel, DLQ replay, and purge."""
+    backend = MemoryQueueBackend(QueueConfig(visibility_timeout_seconds=0.05))
+    now = time.time()
+
+    low = _make_envelope(task_id="t-low", priority=1, queue="q1", idempotency_key="idem-1")
+    high = _make_envelope(task_id="t-high", priority=10, queue="q1")
+    mid = _make_envelope(task_id="t-mid", priority=5, queue="q1")
+    assert backend.enqueue_sync(low).task_id == "t-low"
+    assert backend.enqueue_sync(_make_envelope(task_id="t-dup", idempotency_key="idem-1")).task_id == "t-low"
+    await backend.enqueue(high)
+    await backend.enqueue(mid)
+
+    expired_ready = _make_envelope(task_id="t-exp-ready", priority=20, expires_at=now - 5.0, queue="q1")
+    expired_sched = _make_envelope(task_id="t-exp-sched", scheduled_at=now + 100.0, expires_at=now - 5.0, queue="q1")
+    due_expired_sched = _make_envelope(task_id="t-due-exp", scheduled_at=now - 1.0, expires_at=now - 0.5, queue="q1")
+    future_sched = _make_envelope(task_id="t-future", scheduled_at=now + 60.0, queue="q2")
+    await backend.enqueue(expired_ready)
+    await backend.enqueue(expired_sched)
+    backend._scheduled.append(due_expired_sched)
+    await backend.enqueue(future_sched)
+
+    claimed = await backend.dequeue(["io"], batch_size=3)
+    assert [e.task_id for e in claimed] == ["t-high", "t-mid", "t-low"]
+    exp_rec = await backend.get_task("t-exp-ready")
+    assert exp_rec is not None and exp_rec.status == "expired"
+
+    assert await backend.request_cancel("t-high") is True
+    assert await backend.request_cancel("missing-id") is False
+    hb_env = await backend.heartbeat(claimed[0], lease_seconds=5.0)
+    assert hb_env.touched_job_ids == frozenset({"t-high"})
+    assert hb_env.cancel_requested_job_ids == frozenset({"t-high"})
+    hb_miss = await backend.heartbeat(_make_envelope(task_id="not-in-flight"))
+    assert hb_miss.missed_job_ids == frozenset({"not-in-flight"})
+    hb_seq = await backend.heartbeat(["t-high", "", "ghost"])
+    assert hb_seq.touched_job_ids == frozenset({"t-high"})
+    assert hb_seq.missed_job_ids == frozenset({"ghost"})
+
+    assert await backend.release(_make_envelope(task_id="no-handle")) is False
+    assert await backend.release(claimed[1], delay_seconds=30.0) is True
+    assert await backend.release(claimed[2]) is True
+
+    reclaimed_low = await backend.dequeue(["io"], batch_size=1)
+    assert reclaimed_low[0].task_id == "t-low"
+    dlq_entry = await backend.nack(reclaimed_low[0], error="fatal", send_to_dlq=True)
+    assert dlq_entry is not None
+    assert dlq_entry.error_type == "TaskExecutionError"
+    assert len(await backend.list_dlq(limit=10)) == 1
+
+    replayed = await backend.replay_dlq("t-low")
+    assert replayed is not None and replayed.attempt == 1
+    assert await backend.replay_dlq("missing-dlq") is None
+
+    assert await backend.cancel_task("t-low") is True
+    assert await backend.cancel_task("t-future") is True
+    assert await backend.cancel_task("t-high", include_running=False) is False
+    assert await backend.cancel_task("t-high", include_running=True) is True
+    assert await backend.cancel_task("unknown") is False
+
+    retried = await backend.retry_task("t-low")
+    assert retried is not None and retried.attempt == 1
+    assert await backend.retry_task("unknown") is None
+
+    await backend.astore_result(TaskResultRecord(task_id="t-high", status="completed", result={"ok": True}))
+    res = await backend.aget_result("t-high")
+    assert res is not None and res.result == {"ok": True}
+
+    tasks_filtered, total = await backend.list_tasks(
+        status="ready", queue="q1", lane="io", task_name="demo.work", key="idem-1"
+    )
+    assert total == 1 and tasks_filtered[0].task_id == "t-low"
+    stats = await backend.get_statistics(queue="q1")
+    assert stats["total"] >= 1
+
+    assert await backend.reserve_identity("id-1", "t-1", ttl_seconds=0.001) is True
+    assert await backend.reserve_identity("id-1", "t-1", ttl_seconds=10.0) is True
+    assert await backend.reserve_identity("id-1", "t-2", ttl_seconds=10.0) is False
+    assert await backend.has_identity("id-1") is True
+    assert await backend.reset_identity("id-1", expected_task_id="wrong") is False
+    assert await backend.reset_identity("id-1", expected_task_id="t-1") is True
+    assert await backend.has_identity("id-1") is False
+
+    lease = await backend.acquire_lease("cron:1", "w1", 10.0, slot="s1")
+    assert lease is not None
+    assert await backend.acquire_lease("cron:1", "w2", 10.0) is None
+    assert await backend.renew_lease("cron:1", "w2", 10.0) is None
+    renewed = await backend.renew_lease("cron:1", "w1", 20.0)
+    assert renewed is not None and renewed.last_slot == "s1"
+
+    assert await backend.purge_terminal(limit=2) == 2
+    await backend.on_drain()
+    await backend.close()
+
+
+class _FakeSharedQueue:
+    """In-memory SharedQueue double for exercising SharedQueueBackend without requiring POSIX SHM."""
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        capacity: int = 64,
+        slot_bytes: int = 4096,
+        spill_dir: str | None = None,
+    ) -> None:
+        self.name = name
+        self.capacity = capacity
+        self.slot_bytes = slot_bytes
+        self.spill_dir = spill_dir
+        self.records: dict[str, bytes] = {}
+        self.wakeups: list[bytes] = []
+        self.woken = False
+        self.closed = False
+
+    def put_record(self, key: str, value: bytes) -> None:
+        """Store raw record bytes."""
+        self.records[key] = bytes(value)
+
+    def get_record(self, key: str) -> bytes | None:
+        """Fetch raw record bytes."""
+        return self.records.get(key)
+
+    def cas_record(self, key: str, expected: bytes | None, replacement: bytes | None) -> bool:
+        """Atomically compare-and-swap a record entry."""
+        current = self.records.get(key)
+        if current != expected:
+            return False
+        if replacement is None:
+            self.records.pop(key, None)
+        else:
+            self.records[key] = bytes(replacement)
+        return True
+
+    def list_records(self, prefix: str) -> list[tuple[str, bytes]]:
+        """List all records matching prefix."""
+        return [(k, v) for k, v in self.records.items() if k.startswith(prefix)]
+
+    def push(self, payload: bytes) -> bool:
+        """Append wakeup token."""
+        self.wakeups.append(bytes(payload))
+        return True
+
+    def try_pop(self) -> bytes | None:
+        """Pop one wakeup token if available."""
+        return self.wakeups.pop(0) if self.wakeups else None
+
+    def wait(self, timeout_ms: int) -> bool:
+        """Return False immediately so timeout loops terminate deterministically."""
+        _ = timeout_ms
+        return False
+
+    def wake(self, all_waiters: bool = False) -> None:
+        """Record wake call."""
+        _ = all_waiters
+        self.woken = True
+
+    def close(self) -> None:
+        """Mark ring closed."""
+        self.closed = True
+
+
+async def test_shared_queue_backend_branches(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SharedQueueBackend exercises lifecycle, lease reclaim, cancel, DLQ, identity, results, and purge."""
+    monkeypatch.setattr(queue_core_mod, "SharedQueue", _FakeSharedQueue)
+    backend = queue_core_mod.SharedQueueBackend(
+        QueueConfig(backend_url="shm://test-ring?capacity=64&slot_bytes=4096", visibility_timeout_seconds=1.0)
+    )
+    assert backend.ring_name == "test-ring"
+    assert backend.capacity == 64
+    assert backend.slot_bytes == 4096
+    assert backend.spill_dir is None
+
+    now = time.time()
+    e1 = _make_envelope(task_id="shm-1", lane="io", idempotency_key="shm-idem", priority=5, max_retries=2)
+    assert backend.enqueue_sync(e1).task_id == "shm-1"
+    assert backend.enqueue_sync(_make_envelope(task_id="shm-dup", idempotency_key="shm-idem")).task_id == "shm-dup"
+    await backend.enqueue(_make_envelope(task_id="shm-sched", lane="io", scheduled_at=now + 60.0))
+    await backend.enqueue(_make_envelope(task_id="shm-exp", lane="io", expires_at=now - 5.0))
+    assert await backend.expire_overdue(now=now) == 1
+
+    claimed = await backend.dequeue(["io"], batch_size=2)
+    assert len(claimed) == 1 and claimed[0].task_id == "shm-1"
+
+    assert await backend.request_cancel("") is False
+    assert await backend.request_cancel("shm-1") is True
+    hb_env = await backend.heartbeat(claimed[0], lease_seconds=5.0)
+    assert hb_env.touched_job_ids == frozenset({"shm-1"})
+    assert hb_env.cancel_requested_job_ids == frozenset({"shm-1"})
+    assert (await backend.heartbeat(_make_envelope(task_id="no-handle"))).missed_job_ids == frozenset({"no-handle"})
+    hb_seq = await backend.heartbeat(["shm-1", "missing"])
+    assert hb_seq.touched_job_ids == frozenset({"shm-1"})
+    assert hb_seq.missed_job_ids == frozenset({"missing"})
+    assert await backend.heartbeat([]) == QueueHeartbeatResult()
+
+    assert await backend.release(_make_envelope(task_id="no-handle")) is False
+    assert await backend.release(claimed[0], delay_seconds=0.0) is True
+
+    reclaimed = await backend.dequeue(["io"], batch_size=1)
+    assert len(reclaimed) == 1
+    assert await backend.nack(reclaimed[0], error="retry", delay_seconds=0.0) is None
+    reclaimed_2 = await backend.dequeue(["io"], batch_size=1)
+    dlq = await backend.nack(reclaimed_2[0], error=RuntimeError("fatal"), send_to_dlq=True)
+    assert dlq is not None
+    assert len(await backend.list_dlq()) == 1
+    assert (await backend.get_task("shm-1")) is not None
+
+    replayed = await backend.retry_task("shm-1")
+    assert replayed is not None and replayed.attempt == 1
+    assert await backend.retry_task("absent") is None
+
+    assert await backend.cancel_task("shm-1") is True
+    assert await backend.cancel_task("shm-sched") is True
+    assert await backend.cancel_task("absent") is False
+    assert await backend.ack(_make_envelope(task_id="no-handle")) is False
+
+    await backend.astore_result(
+        TaskResultRecord(task_id="shm-res", status="completed", result={"ok": True}, completed_at=now)
+    )
+    res = await backend.aget_result("shm-res")
+    assert res is not None and res.result == {"ok": True}
+    assert await backend.get_task("shm-res") is not None
+
+    recs, total = await backend.list_tasks(status="completed")
+    assert total >= 1 and len(recs) >= 1
+    stats = await backend.get_statistics()
+    assert stats["total"] >= 1
+
+    assert await backend.acquire_lease("shm-cron", "w1", 10.0, slot="s1") is not None
+    assert await backend.acquire_lease("shm-cron", "w2", 10.0) is None
+    assert await backend.renew_lease("shm-cron", "w1", 10.0, slot="s2") is not None
+    assert await backend.renew_lease("shm-cron", "w2", 10.0) is None
+
+    assert await backend.reserve_identity("id-k", "t1", ttl_seconds=10.0) is True
+    assert await backend.reserve_identity("id-k", "t2", ttl_seconds=10.0) is False
+    assert await backend.has_identity("id-k") is True
+    assert await backend.reset_identity("id-k", expected_task_id="t1") is True
+    assert await backend.has_identity("id-k") is False
+
+    assert await backend.purge_terminal(limit=5) >= 1
+    await backend.on_drain()
+    await backend.close()

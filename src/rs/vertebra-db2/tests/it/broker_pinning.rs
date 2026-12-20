@@ -121,6 +121,7 @@ fn start_mock_drda_server() -> LoopbackServer {
                     let release = ctx.faults.blocked_notifier();
                     let notified = release.notified();
                     tokio::pin!(notified);
+                    notified.as_mut().enable();
                     ctx.faults.mark_blocked_entered();
                     let _ = tokio::time::timeout(Duration::from_secs(5), notified).await;
                 }

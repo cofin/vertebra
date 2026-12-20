@@ -3,7 +3,6 @@
 from collections.abc import Callable, Iterable
 from typing import Any
 
-import msgspec
 import pytest
 
 from vertebra import NextHandler, Vertebra, get
@@ -11,6 +10,7 @@ from vertebra._vertebra import Request, Response
 from vertebra.framework.middleware.config import ProxyHeadersConfig
 from vertebra.framework.routing.websocket import WebSocket
 from vertebra.testing import AsyncTestClient, SyncTestClient
+from vertebra.utils.serializers import encode_json_bytes
 
 
 class _Boom(Exception):
@@ -109,7 +109,7 @@ _FORWARDED = {
 
 
 def _fields(scheme: str, host: str | None, client: str, forwarded_host: str | None) -> bytes:
-    return msgspec.json.encode(
+    return encode_json_bytes(
         {"scheme": scheme, "host": host, "client_ip": client.rsplit(":", 1)[0], "forwarded_host": forwarded_host}
     )
 

@@ -42,6 +42,7 @@ from sqlalchemy.sql import quoted_name
 from sqlalchemy.util.concurrency import greenlet_spawn
 
 import vertebra.db.adapters.oracle._native as _oracle_native
+from tests._support import settle
 from tests._support.sql import NativeBindConnection
 from tests._support.sql_adapters.oracle import StubAsyncOracleClient, StubSyncOracleClient
 from vertebra.db import (
@@ -133,8 +134,6 @@ def test_sync_dialect_sqlite_transaction_ownership(autocommit: bool) -> None:
 @pytest.mark.parametrize("autocommit", [False, True])
 async def test_dbapi_native_dml_transaction_ownership(mode: Literal["sync", "async"], autocommit: bool) -> None:
     """Sync and async DB-API cursors honor implicit transaction boundaries for single and batched DML."""
-    from tests._support import settle
-
     port: NativeBindConnection | None = None
     driver: Any
     conn: Any

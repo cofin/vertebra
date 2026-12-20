@@ -2,6 +2,7 @@
 
 ## 2026-12-20
 
+- 2026-12-20 `archive`: stacked-pr-ci-and-performance-recovery (Stacked PR remediation and performance recovery) — 17 task(s) closed; removed from specs/
 - 2026-12-20 `verify` · [Stacked PR recovery](specs/stacked-pr-ci-and-performance-recovery/spec.md) tracks the signed implementation commits through `603ba97a8`. Packaging passes. Rust coverage, full CI and performance certification remain open.
 
 - 2026-12-20 `archive`: `repo-wide-performance-and-debloat` (Repo-Wide Performance, P0 Safety, and Non-Breaking Debloat) — 8 chapters, 79 tasks (`a7e40880..0a712aa6d`) closed, independently reviewed (correctness + quality, 0 P0/P1 defects), benchmarked (`gmake build`, `gmake bench-micro`, `gmake bench-check BASELINE=pre-perf-20261219`, `gmake bench-ft` 60,240 RPS JSON on CPython 3.15t), and verified on the Full Release Gate (`gmake lint-all`, `gmake rs-test`, `gmake ts-test`/`ts-coverage` 525 passed, `gmake py-test` 25,996 passed + 299 integration passed, `gmake coverage` 86.13% line / 72.50% branch / 91.71% `sqlspec/driver` / 98.38% `sqlspec/native.py`, `gmake core-wheel-check`, `gmake server-wheel-check`, `flow okf validate --strict --json`); present-tense knowledge synced across 31 OKF chapters (`ch08:t09`, `ch08:t10`); removed `specs/` and `research/` so both remain lazy.

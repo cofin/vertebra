@@ -1,7 +1,6 @@
 """Unit tests for Vertebra SQLSpec Spanner adapter, driver, cursor, and cache-hit execution."""
 
 import asyncio
-import json
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, contextmanager, nullcontext
@@ -24,15 +23,17 @@ from sqlspec.utils.adapters import resolve_adapter_name
 
 from tests._support import enter_context, settle
 from tests._support.sql import (
-    ClosableFakeSpannerClient,
     CountingAsyncCursor,
     CountingSyncCursor,
-    FakeAsyncSpannerClient,
     RecordingAsyncCursor,
     RecordingSyncCursor,
     StoreFakeSpannerClient,
 )
-from tests._support.sql_adapters.spanner import in_process_spanner_wire_server
+from tests._support.sql_adapters.spanner import (
+    ClosableFakeSpannerClient,
+    FakeAsyncSpannerClient,
+    in_process_spanner_wire_server,
+)
 from vertebra._vertebra import SpannerError
 from vertebra.db.adapters.spanner import (
     AsyncSpannerDriver,
@@ -79,6 +80,7 @@ from vertebra.extensions.sqlspec.driver import (
     BaseSyncDriver,
 )
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.serializers import decode_json
 
 
 class _ClosableFakeAsyncSpannerClient(FakeAsyncSpannerClient):
@@ -1395,7 +1397,7 @@ async def test_spanner_native_cursor_dml_returning_and_execute_many(mode: Litera
     assert len(many_conn.cursors[0].executemany_calls) == 1
     batch_sql, batch_params = many_conn.cursors[0].executemany_calls[0]
     assert "INSERT INTO users" in batch_sql
-    assert [json.loads(item) for item in batch_params] == [{"id": 1}, {"id": 2}, {"id": 3}]
+    assert [decode_json(item) for item in batch_params] == [{"id": 1}, {"id": 2}, {"id": 3}]
 
 
 @pytest.mark.parametrize("dialect", ["spanner", "spangres"])
@@ -1414,7 +1416,7 @@ def test_spanner_compile_statement_typed_parameter_and_cursor_tags(dialect: str)
     )
     assert "SELECT" in compiled_sql and params_json is not None
     expected_key = "p1" if dialect == "spangres" else "ts"
-    assert json.loads(params_json)[expected_key] == {"type": "TIMESTAMP", "value": "2026-11-20T12:30:00Z"}
+    assert decode_json(params_json)[expected_key] == {"type": "TIMESTAMP", "value": "2026-11-20T12:30:00Z"}
 
     staleness = StalenessBound.exact_staleness(250)
     conn = _CountingSpannerConnection(rows=[(1,)], description=(("a", None, None, None, None, None, None),))

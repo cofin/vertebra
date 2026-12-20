@@ -5,10 +5,10 @@ import concurrent.futures
 import contextlib
 import importlib
 import sys
+import time
 import types
 import uuid
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -39,6 +39,9 @@ from vertebra.db.adapters.mysql.queue import AsyncMySQLQueueStore, SyncMySQLQueu
 from vertebra.db.adapters.oracle.queue import AsyncOracleQueueStore, SyncOracleQueueStore
 from vertebra.db.adapters.postgres import PostgreSQLConfig
 from vertebra.db.adapters.postgres.queue import AsyncPostgresQueueStore, SyncPostgresQueueStore
+from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SyncSQLiteDriver
+from vertebra.db.adapters.sqlite.config import SQLiteConfig
+from vertebra.db.adapters.sqlite.queue import AsyncSQLiteQueueStore, SyncSQLiteQueueStore
 from vertebra.db.driver import AsyncQueueStore, QueueEntry, QueueReservation
 from vertebra.db.driver.capabilities import QueueHeartbeatResult
 from vertebra.extensions.litestar.queues.backend import StoreQueueBackend, StoreQueueBackendConfig
@@ -58,9 +61,23 @@ from vertebra.framework.queues import (
     SQLiteQueueBackend,
     TaskEnvelope,
     TaskRecord,
+    TaskResultRecord,
     task,
 )
 from vertebra.framework.queues.backends.duckdb import DUCKDB_QUEUE_DDL
+from vertebra.framework.queues.backends.sql import (
+    _SqlQueueBackendBase,
+    decode_entry_envelope,
+    decode_queue_result,
+    envelope_to_queue_entry,
+    error_type_and_message,
+    pop_dead_letter_entry,
+    unpack_queue_settings,
+)
+from vertebra.framework.queues.backends.sqlite import (
+    _resolve_sqlite_config,
+    _serialize_result,
+)
 from vertebra.framework.queues.service.enqueue import build_backend
 from vertebra.typing import (
     ImproperConfigurationError,
@@ -70,8 +87,7 @@ from vertebra.typing import (
 from vertebra.utils.serializers import encode_json_bytes
 
 
-@dataclass(frozen=True, slots=True)
-class _StoreBackendSpec:
+class _StoreBackendSpec(msgspec.Struct, frozen=True):
     """Declarative specification for SQL/document store-backed queue backends."""
 
     name: str
@@ -392,8 +408,14 @@ def test_store_queue_backend_accepts_injected_drivers_and_stores(
 
 
 @pytest.mark.parametrize(("spec", "url"), _STORE_BACKEND_URL_CASES)
-async def test_store_queue_backend_lifecycle_operations(spec: _StoreBackendSpec, url: str) -> None:
+async def test_store_queue_backend_lifecycle_operations(
+    spec: _StoreBackendSpec,
+    url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Store-backed queue backends support enqueue, dequeue, ack, nack, DLQ, cancel_task, and QueueService drain."""
+    now = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: now[0])
     store = StatefulAsyncQueueStore()
     cfg = QueueConfig(backend_url=url, consumer_name=f"{spec.name}-worker-1")
     backend = spec.backend_cls(cfg, store=cast("Any", store))
@@ -415,7 +437,7 @@ async def test_store_queue_backend_lifecycle_operations(spec: _StoreBackendSpec,
     first_claim = await backend.dequeue(["io"], batch_size=1)
     assert len(first_claim) == 1
     assert await backend.nack(first_claim[0], error="transient", delay_seconds=0.001) is None
-    await asyncio.sleep(0.005)
+    now[0] += 0.01
     second_claim = await backend.dequeue(["io"], batch_size=1)
     assert len(second_claim) == 1
     assert second_claim[0].attempt == 2
@@ -1328,25 +1350,35 @@ async def test_duckdb_queue_backend_settings_injection_and_native_guard(
         sync_driver._bind_client(None)
 
 
+@pytest.mark.parametrize(
+    "ddl",
+    [mssql_queue_mod.MSSQL_QUEUE_DDL, mysql_queue_mod.MYSQL_QUEUE_DDL],
+    ids=["mssql", "mysql"],
+)
+@pytest.mark.parametrize(
+    "col",
+    [
+        "job_id",
+        "queue",
+        "max_attempts",
+        "scheduled_at_ms",
+        "lease_until_ms",
+        "worker_id",
+        "headers",
+        "metadata",
+        "cancel_requested",
+        "created_at_ms",
+        "vertebra_queue_unique_keys",
+    ],
+)
+def test_sql_backends_ddl_contains_required_column(ddl: str, col: str) -> None:
+    """Verify MSSQL and MySQL DDL exports include every required queue store column and table."""
+    assert col in ddl
+
+
 async def test_sql_backends_ddl_parity_owned_drivers_and_zero_delay_nack() -> None:
     """Verify MSSQL/MySQL DDL exports match store schema, caller drivers stay open on close, and delay=0.0 is preserved."""
     assert "_SqlQueueBackendBase" not in sql_queue_mod.__all__
-
-    for ddl in (mssql_queue_mod.MSSQL_QUEUE_DDL, mysql_queue_mod.MYSQL_QUEUE_DDL):
-        for col in (
-            "job_id",
-            "queue",
-            "max_attempts",
-            "scheduled_at_ms",
-            "lease_until_ms",
-            "worker_id",
-            "headers",
-            "metadata",
-            "cancel_requested",
-            "created_at_ms",
-            "vertebra_queue_unique_keys",
-        ):
-            assert col in ddl
     assert "UPDLOCK, READPAST, ROWLOCK" in mssql_queue_mod.CLAIM_MSSQL_JOBS_SQL
     assert "lease_until_ms" in mssql_queue_mod.CLAIM_MSSQL_JOBS_SQL
     assert "FOR UPDATE SKIP LOCKED" in mysql_queue_mod.CLAIM_MYSQL_JOBS_SQL
@@ -1640,3 +1672,393 @@ async def test_embedded_queue_backends_concurrent_schema_ready_and_failure_recov
         results = list(pool.map(_enqueue_one, range(16)))
     assert len(results) == 16
     assert sync_ensure_calls == 1
+
+
+def _make_envelope(
+    *,
+    task_id: str | None = None,
+    task_name: str = "demo.work",
+    lane: Any = "io",
+    priority: int = 0,
+    max_retries: int = 2,
+    scheduled_at: float | None = None,
+    expires_at: float | None = None,
+    idempotency_key: str | None = None,
+    queue: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> TaskEnvelope:
+    """Create a TaskEnvelope with deterministic defaults for branch testing."""
+    return TaskEnvelope(
+        task_id=task_id or uuid.uuid4().hex,
+        task_name=task_name,
+        lane=lane,
+        args=(1,),
+        kwargs={"k": "v"},
+        attempt=1,
+        max_retries=max_retries,
+        enqueued_at=time.time(),
+        scheduled_at=scheduled_at,
+        expires_at=expires_at,
+        idempotency_key=idempotency_key,
+        queue=queue,
+        priority=priority,
+        metadata=metadata or {},
+    )
+
+
+class _DummySqlBackend(_SqlQueueBackendBase[Any, Any]):
+    """Concrete _SqlQueueBackendBase subclass for exercising fallback store seams."""
+
+    def __init__(self, *, store: Any = None, sync_store: Any = None, config: QueueConfig | None = None) -> None:
+        self._init_base(config or QueueConfig(poll_interval_seconds=0.001, visibility_timeout_seconds=10.0))
+        self._claim_id = "worker-test"
+        self._store = store
+        self._sync_store = sync_store
+        self._owns_store = store is not None
+        self._owns_sync_store = sync_store is not None
+
+
+class _MinimalFallbackSqlStore:
+    """Minimal AsyncQueueStore exercising fallback paths in _SqlQueueBackendBase."""
+
+    def __init__(
+        self,
+        *,
+        heartbeat_return: int | None = None,
+        with_pop_dlq: bool = False,
+        with_cancel: bool = False,
+        with_cleanup: bool = False,
+    ) -> None:
+        self.entries: dict[str, QueueEntry] = {}
+        self.dlq_entries: list[QueueEntry] = []
+        self.released_unique: list[str] = []
+        self.reservations: dict[str, str] = {}
+        self.claim_calls = 0
+        self.closed = False
+        self._heartbeat_return = heartbeat_return
+        if with_pop_dlq:
+            self.pop_dead_letter = self._pop_dlq
+        if with_cancel:
+            self.cancel = self._cancel
+        if with_cleanup:
+            self.cleanup_terminal = self._cleanup_terminal
+        if heartbeat_return is not None:
+            self.heartbeat = self._heartbeat
+
+    async def enqueue(self, entry: QueueEntry) -> str:
+        """Store entry by job_id."""
+        self.entries[entry.job_id] = entry
+        return entry.job_id
+
+    async def claim(
+        self,
+        queues: Sequence[str],
+        *,
+        limit: int = 1,
+        worker_id: str = "",
+        lease_seconds: float = 30.0,
+    ) -> list[QueueEntry]:
+        """Return empty on first call to exercise timeout retry poll, then return entries."""
+        _ = (queues, worker_id, lease_seconds)
+        self.claim_calls += 1
+        if self.claim_calls == 1:
+            return []
+        return list(self.entries.values())[:limit]
+
+    async def ack(self, job_id: str, *, attempt: int, worker_id: str = "") -> bool:
+        """Acknowledge entry if present."""
+        _ = (attempt, worker_id)
+        return self.entries.pop(job_id, None) is not None
+
+    async def nack(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        error: str,
+        retry_delay_s: float | None = None,
+        worker_id: str = "",
+    ) -> bool:
+        """Return False for missing job_id and True for existing jobs."""
+        _ = (attempt, error, retry_delay_s, worker_id)
+        return job_id in self.entries
+
+    async def promote_scheduled(self, *, limit: int = 100) -> int:
+        """Return zero promoted entries."""
+        _ = limit
+        return 0
+
+    async def list_entries(self, queue: str, *, status: str | None = None, limit: int = 100) -> list[QueueEntry]:
+        """Return dead-letter or active entries for queue."""
+        if status == "dead_letter":
+            return [e for e in self.dlq_entries if e.queue == queue][:limit]
+        return [e for e in self.entries.values() if e.queue == queue][:limit]
+
+    async def get_entry(self, job_id: str) -> QueueEntry | None:
+        """Return entry from active or DLQ storage."""
+        if job_id in self.entries:
+            return self.entries[job_id]
+        for entry in self.dlq_entries:
+            if entry.job_id == job_id:
+                return entry
+        return None
+
+    async def release_unique_key(self, key: str) -> bool:
+        """Record released unique key."""
+        self.released_unique.append(key)
+        return True
+
+    async def acquire_lease(self, lease_key: str, *, owner_id: str, ttl_seconds: float) -> bool:
+        """Grant lease only for owner-1."""
+        _ = (lease_key, ttl_seconds)
+        return owner_id == "owner-1"
+
+    async def reserve_identity(
+        self, key: str, *, job_id: str, task_name: str = "", ttl_seconds: float | None = None
+    ) -> str | None:
+        """Reserve identity key when unused."""
+        _ = (task_name, ttl_seconds)
+        if key in self.reservations:
+            return self.reservations[key]
+        self.reservations[key] = job_id
+        return None
+
+    async def get_reservation(self, key: str) -> str | None:
+        """Return existing reservation owner."""
+        return self.reservations.get(key)
+
+    async def reset_identity(self, key: str, *, expected_job_id: str | None = None) -> bool:
+        """Reset identity if owner matches."""
+        cur = self.reservations.get(key)
+        if cur is None or (expected_job_id is not None and cur != expected_job_id):
+            return False
+        del self.reservations[key]
+        return True
+
+    async def aclose(self) -> None:
+        """Mark store closed."""
+        self.closed = True
+
+    def _heartbeat(self, task_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> int:
+        _ = (task_ids, worker_id, lease_seconds)
+        assert self._heartbeat_return is not None
+        return self._heartbeat_return
+
+    def _pop_dlq(self, job_id: str) -> QueueEntry | None:
+        for idx, entry in enumerate(self.dlq_entries):
+            if entry.job_id == job_id:
+                return self.dlq_entries.pop(idx)
+        return None
+
+    def _cancel(self, job_id: str) -> bool:
+        return self.entries.pop(job_id, None) is not None
+
+    def _cleanup_terminal(self, *, before_ms: int, limit: int | None = None) -> int:
+        _ = (before_ms, limit)
+        return 3
+
+
+async def test_sql_base_helpers_and_fallback_branches() -> None:
+    """sql.py helpers and _SqlQueueBackendBase cover corrupt decode, fallback heartbeat/cancel/purge/retry."""
+    env = _make_envelope(task_id="sql-1", idempotency_key="k1", queue="orders", metadata={"a": 1})
+    entry = envelope_to_queue_entry(env)
+    assert entry.headers["idempotency_key"] == "k1"
+    assert entry.headers["queue"] == "orders"
+
+    decoded = decode_entry_envelope(entry, receipt_handle="r1", attempt_override=2)
+    assert decoded.receipt_handle == "r1" and decoded.attempt == 2
+
+    corrupt = QueueEntry(job_id="bad-1", queue="io", task_name="t", payload=b"{broken-json")
+    with pytest.raises(msgspec.DecodeError, match="Failed to decode queue payload for job 'bad-1'"):
+        decode_entry_envelope(corrupt)
+
+    assert decode_queue_result(b'{"x": 1}') == {"x": 1}
+    assert decode_queue_result(b"\xff\xfe") == b"\xff\xfe"
+    assert decode_queue_result(42) == 42
+    assert error_type_and_message(ValueError("bad")) == ("ValueError", "bad")
+    assert error_type_and_message("oops") == ("TaskExecutionError", "oops")
+
+    settings = QueueBackendSettings(kind="sqlite", store="S", sync_store="SS", driver="D", sync_driver="SD")
+    assert unpack_queue_settings(settings, None, None, None, None) == ("S", "SS", "D", "SD")
+
+    unconfigured = _DummySqlBackend(store=None, sync_store=None)
+    with pytest.raises(ImproperConfigurationError, match="Synchronous enqueue requires"):
+        unconfigured.enqueue_sync(env)
+    with pytest.raises(ImproperConfigurationError, match="Asynchronous queue operations require"):
+        await unconfigured.enqueue(env)
+
+    store = _MinimalFallbackSqlStore(heartbeat_return=1, with_pop_dlq=True, with_cancel=True, with_cleanup=True)
+    backend = _DummySqlBackend(store=store)
+    await backend.enqueue(env)
+    claimed = await backend.dequeue(["io"], batch_size=1, timeout_seconds=0.01)
+    assert len(claimed) == 1 and store.claim_calls == 2
+
+    hb_partial = await backend.heartbeat(["sql-1", "sql-2"])
+    assert hb_partial.touched_job_ids == frozenset({"sql-1"})
+    assert hb_partial.missed_job_ids == frozenset({"sql-2"})
+    assert await backend.heartbeat([]) == QueueHeartbeatResult()
+
+    no_hb_backend = _DummySqlBackend(store=_MinimalFallbackSqlStore(heartbeat_return=None))
+    assert (await no_hb_backend.heartbeat(["a"])).missed_job_ids == frozenset({"a"})
+
+    zero_hb_backend = _DummySqlBackend(store=_MinimalFallbackSqlStore(heartbeat_return=0))
+    assert (await zero_hb_backend.heartbeat(["a"])).missed_job_ids == frozenset({"a"})
+
+    assert await backend.release(env) is False
+    assert await backend.nack(_make_envelope(task_id="missing"), error="e", send_to_dlq=True) is None
+    assert await backend.nack(env, error=RuntimeError("retryable"), delay_seconds=2.0) is None
+
+    dlq_env = _make_envelope(task_id="dlq-1", idempotency_key="idem-dlq", lane="io")
+    dlq_entry_1 = msgspec.structs.replace(
+        envelope_to_queue_entry(dlq_env), error="ValueError: bad", completed_at_ms=1000
+    )
+    dlq_entry_2 = msgspec.structs.replace(
+        envelope_to_queue_entry(_make_envelope(task_id="dlq-2", lane="io")), error="bare error"
+    )
+    dlq_entry_3 = msgspec.structs.replace(
+        envelope_to_queue_entry(_make_envelope(task_id="dlq-3", lane="io")), error=None
+    )
+    store.dlq_entries.extend([dlq_entry_1, dlq_entry_2, dlq_entry_3])
+
+    dlq_list = await backend.list_dlq(limit=3)
+    assert [(d.error_type, d.error_message) for d in dlq_list] == [
+        ("ValueError", "bad"),
+        ("DeadLetterError", "bare error"),
+        ("DeadLetterError", "Job exceeded max retries"),
+    ]
+    popped = await pop_dead_letter_entry(cast("Any", store), "dlq-1")
+    assert popped is not None and popped.job_id == "dlq-1"
+    store.dlq_entries.append(dlq_entry_1)
+    replayed = await backend.replay_dlq("dlq-1")
+    assert replayed is not None and store.released_unique == ["idem-dlq"]
+    assert await backend.replay_dlq("absent") is None
+
+    assert await backend.get_task("sql-1") is not None
+    assert await backend.get_task("absent") is None
+    recs, total = await backend.list_tasks(queue="orders", task_name="demo.work", key="k1")
+    assert total == 1 and isinstance(recs[0], TaskRecord)
+    stats = await backend.get_statistics(queue="orders")
+    assert stats["total"] == 1
+
+    assert await backend.cancel_task("sql-1") is True
+    assert await backend.cancel_task("absent", include_running=True) is False
+    assert await backend.purge_terminal(older_than_seconds=10.0, limit=5) == 3
+
+    assert await backend.acquire_lease("l1", "owner-1", 5.0) is not None
+    assert await backend.acquire_lease("l1", "owner-2", 5.0) is None
+    assert await backend.reserve_identity("rk", "t1") is True
+    assert await backend.has_identity("rk") is True
+    assert await backend.reset_identity("rk", expected_task_id="t1") is True
+    await backend.on_drain()
+    await backend.close()
+    assert store.closed is True
+
+
+async def test_sqlite_and_duckdb_queue_backend_branches(tmp_path: Path) -> None:
+    """SQLiteQueueBackend and DuckDBQueueBackend exercise config variants, lifecycle, events, and helpers."""
+    assert _resolve_sqlite_config(None).path == ":memory:"
+    assert _resolve_sqlite_config("sqlite:///:memory:").path == ":memory:"
+    assert _resolve_sqlite_config(str(tmp_path / "q.db")).path == str(tmp_path / "q.db")
+    assert _serialize_result(None) == b"null"
+    assert _serialize_result(b"raw") == b"raw"
+    assert _serialize_result(bytearray(b"ba")) == b"ba"
+    assert _serialize_result(memoryview(b"mv")) == b"mv"
+    assert decode_queue_result(b'{"k": 1}') == {"k": 1}
+    assert decode_queue_result(b"\xff\x00") == b"\xff\x00"
+
+    sq_backend = SQLiteQueueBackend.from_settings(
+        QueueConfig(backend_url="sqlite:///:memory:", visibility_timeout_seconds=1.0),
+        auto_create_schema=False,
+    )
+    assert sq_backend.auto_create_schema is False
+    await sq_backend.ensure_schema()
+
+    e1 = _make_envelope(task_id="sq-1", lane="io", max_retries=2)
+    assert sq_backend.enqueue_sync(e1).task_id == "sq-1"
+    assert await sq_backend.get_result("sq-1") is None
+    claimed = await sq_backend.dequeue(["io"], batch_size=1)
+    assert len(claimed) == 1
+    hb = await sq_backend.heartbeat(claimed[0], lease_seconds=5.0)
+    assert "sq-1" in hb.touched_job_ids
+    assert await sq_backend.ack(claimed[0], result={"answer": 42}) is True
+    res = await sq_backend.aget_result("sq-1")
+    assert res is not None and res.result == {"answer": 42}
+    await sq_backend.astore_result(TaskResultRecord(task_id="sq-1", status="completed", result=b"opaque"))
+
+    e2 = _make_envelope(task_id="sq-2", lane="io", max_retries=1)
+    await sq_backend.enqueue(e2)
+    c2 = await sq_backend.dequeue(["io"], batch_size=1)
+    dlq = await sq_backend.nack(c2[0], error="bad payload", send_to_dlq=True)
+    assert dlq is not None
+    assert len(await sq_backend.list_dlq()) == 1
+    replayed = await sq_backend.replay_dlq(dlq.dlq_id)
+    assert replayed is not None
+    assert await sq_backend.retry_task("missing") is None
+    assert await sq_backend.cancel_task("sq-2") is True
+    assert await sq_backend.cancel_task("missing", include_running=True) is False
+    assert await sq_backend.reap_stale() == 0
+    assert await sq_backend.promote_scheduled(now=time.time()) == 0
+    assert await sq_backend.purge_terminal(older_than_seconds=0.0, limit=10) >= 0
+
+    lease = await sq_backend.acquire_lease("sq-cron", "w1", 10.0, slot="s1")
+    assert lease is not None
+    assert await sq_backend.renew_lease("sq-cron", "w1", 20.0, slot="s2") is not None
+    assert await sq_backend.release_lease("sq-cron", "w1") is True
+    assert sq_backend.reserve_identity_sync("sq-id", "t1") is True
+    assert await sq_backend.has_identity("sq-id") is True
+    assert await sq_backend.reset_identity("sq-id", expected_task_id="t1") is True
+
+    ev_sync = sq_backend.append_event_sync("sq-1", "started", {"step": 1})
+    ev_async = await sq_backend.append_event("sq-1", "finished", b"done")
+    assert ev_sync["event_type"] == "started" and ev_async["event_type"] == "finished"
+    events = await sq_backend.list_events("sq-1")
+    assert len(events) == 2
+    await sq_backend.close()
+
+    sync_sq_drv = SyncSQLiteDriver(SQLiteConfig(path=":memory:"))
+    from_sync_drv = SQLiteQueueBackend(driver=sync_sq_drv)
+    assert from_sync_drv.sqlite_config == sync_sq_drv.config
+    from_sync_store = SQLiteQueueBackend(store=SyncSQLiteQueueStore(sync_sq_drv))
+    assert from_sync_store.sync_store is not None
+    sync_sq_drv.close()
+
+    async_sq_drv = AsyncSQLiteDriver(SQLiteConfig(path=":memory:"))
+    from_async_store = SQLiteQueueBackend(store=AsyncSQLiteQueueStore(async_sq_drv))
+    assert from_async_store.store is not None
+    await async_sq_drv.close()
+
+    with pytest.raises(ImproperConfigurationError, match="DuckDBQueueBackend requires"):
+        DuckDBQueueBackend("postgres://localhost/db")
+
+    ddb_backend = DuckDBQueueBackend.from_settings(
+        QueueConfig(backend_url="duckdb:///:memory:", visibility_timeout_seconds=1.0),
+    )
+    assert ddb_backend.dsn == "duckdb:///:memory:"
+    await ddb_backend.ensure_schema()
+
+    de1 = _make_envelope(task_id="ddb-1", lane="io", max_retries=2)
+    assert ddb_backend.enqueue_sync(de1).task_id == "ddb-1"
+    dc1 = await ddb_backend.dequeue(["io"], batch_size=1)
+    assert len(dc1) == 1
+    assert await ddb_backend.nack(dc1[0], error=ValueError("retry"), delay_seconds=0.0) is None
+    assert await ddb_backend.promote_scheduled(now=time.time() + 5.0) >= 0
+    dc2 = await ddb_backend.dequeue(["io"], batch_size=1)
+    assert len(dc2) == 1
+    ddb_dlq = await ddb_backend.nack(dc2[0], error="dead", send_to_dlq=True)
+    assert ddb_dlq is not None
+    assert await ddb_backend.reap_stale() == 0
+    assert await ddb_backend.acquire_lease("ddb-lease", "w1", 10.0) is not None
+    assert await ddb_backend.release_lease("ddb-lease", "w1") is True
+    await ddb_backend.close()
+
+    sync_ddb = SyncDuckDBDriver(DuckDBConfig(path=":memory:", database=":memory:"))
+    from_sync_ddb = DuckDBQueueBackend(driver=sync_ddb)
+    assert from_sync_ddb.duckdb_config == sync_ddb.config
+    from_sync_ddb_store = DuckDBQueueBackend(store=SyncDuckDBQueueStore(sync_ddb))
+    assert from_sync_ddb_store.sync_store is not None
+    sync_ddb.close()
+
+    async_ddb = AsyncDuckDBDriver(DuckDBConfig(path=":memory:", database=":memory:"))
+    from_async_ddb_store = DuckDBQueueBackend(store=AsyncDuckDBQueueStore(async_ddb))
+    assert from_async_ddb_store.store is not None
+    await async_ddb.close()

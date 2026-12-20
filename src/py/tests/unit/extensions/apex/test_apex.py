@@ -1191,10 +1191,12 @@ async def test_concurrent_sync_batches_with_same_etag_produce_single_write() -> 
     """Two concurrent sync_batch calls with the same registered ETag serialize and produce exactly one write."""
     writes: list[str] = []
     entered = asyncio.Event()
+    release = asyncio.Event()
+    second_started = asyncio.Event()
 
     async def slow_row_handler(_ctx: ApexSessionContext, mutation: ApexOfflineMutation) -> bool:
         entered.set()
-        await asyncio.sleep(0.02)
+        await release.wait()
         writes.append(mutation.mutation_id)
         return True
 
@@ -1219,10 +1221,16 @@ async def test_concurrent_sync_batches_with_same_etag_produce_single_write() -> 
         etag="etag-v1",
     )
 
-    res_a, res_b = await asyncio.gather(
-        engine.sync_batch(ctx, [mut_a]),
-        engine.sync_batch(ctx, [mut_b]),
-    )
+    async def _run_second() -> Any:
+        second_started.set()
+        return await engine.sync_batch(ctx, [mut_b])
+
+    task_a = asyncio.create_task(engine.sync_batch(ctx, [mut_a]))
+    await entered.wait()
+    task_b = asyncio.create_task(_run_second())
+    await second_started.wait()
+    release.set()
+    res_a, res_b = await asyncio.gather(task_a, task_b)
     assert entered.is_set()
     assert len(writes) == 1
     applied_counts = sorted((len(res_a.applied_ids), len(res_b.applied_ids)))

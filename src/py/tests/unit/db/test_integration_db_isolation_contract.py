@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from msgspec import structs
 
-from tests.integration.conftest import make_unique_identifier
+from tests._identifiers import make_unique_identifier
 from tests.integration.db.test_driver_conformance import (
     ENGINE_SPECS,
     EngineConformanceSpec,
@@ -34,6 +34,7 @@ _FORBIDDEN_LITERAL_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _ALLOWED_SPEC_FIELD_DEFAULTS = frozenset({"items_table", "types_table"})
+_DEFAULT_AQ_PREFIX = "VTB_AQ_"
 
 
 def _collect_docstring_node_ids(tree: ast.AST) -> set[int]:
@@ -71,14 +72,37 @@ def _collect_allowed_spec_default_ids(tree: ast.AST) -> set[int]:
     return allowed_ids
 
 
-@pytest.mark.parametrize("filename", _FLAGGED_FILES)
-def test_integration_db_files_contain_no_hardcoded_object_literals(filename: str) -> None:
-    """All 6 flagged integration DB suites contain zero hardcoded DDL/DML table, proc, or AQ queue names."""
-    source_path = _INTEGRATION_DB_DIR / filename
-    source = source_path.read_text(encoding="utf-8")
-    tree = ast.parse(source, filename=str(source_path))
-    ignored_ids = _collect_docstring_node_ids(tree) | _collect_allowed_spec_default_ids(tree)
+def _collect_allowed_aq_prefix_ids(tree: ast.AST) -> set[int]:
+    """Return AST node ids where the default ``VTB_AQ_`` prefix is paired with a dynamic queue suffix or kwarg."""
+    allowed_ids: set[int] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.keyword)
+            and node.arg == "queue_prefix"
+            and isinstance(node.value, ast.Constant)
+            and node.value.value == _DEFAULT_AQ_PREFIX
+        ):
+            allowed_ids.add(id(node.value))
+        elif (
+            isinstance(node, ast.JoinedStr)
+            and len(node.values) >= 2
+            and isinstance(node.values[0], ast.Constant)
+            and node.values[0].value == _DEFAULT_AQ_PREFIX
+            and isinstance(node.values[1], ast.FormattedValue)
+            and not isinstance(node.values[1].value, ast.Constant)
+        ):
+            allowed_ids.add(id(node.values[0]))
+    return allowed_ids
 
+
+def _find_forbidden_object_literals(source: str, filename: str) -> list[str]:
+    """Return hardcoded DDL/DML table, proc, or AQ queue literal violations in ``source``."""
+    tree = ast.parse(source, filename=filename)
+    ignored_ids = (
+        _collect_docstring_node_ids(tree)
+        | _collect_allowed_spec_default_ids(tree)
+        | _collect_allowed_aq_prefix_ids(tree)
+    )
     violations: list[str] = []
     for node in ast.walk(tree):
         if id(node) in ignored_ids:
@@ -87,8 +111,35 @@ def test_integration_db_files_contain_no_hardcoded_object_literals(filename: str
             match = _FORBIDDEN_LITERAL_PATTERN.search(node.value)
             if match is not None:
                 violations.append(f"{filename}:{node.lineno}: matched {match.group(0)!r} in {node.value!r}")
+    return violations
 
-    assert violations == []
+
+@pytest.mark.parametrize("filename", _FLAGGED_FILES)
+def test_integration_db_files_contain_no_hardcoded_object_literals(filename: str) -> None:
+    """All 6 flagged integration DB suites contain zero hardcoded DDL/DML table, proc, or AQ queue names."""
+    source_path = _INTEGRATION_DB_DIR / filename
+    source = source_path.read_text(encoding="utf-8")
+    assert _find_forbidden_object_literals(source, filename) == []
+
+
+@pytest.mark.parametrize(
+    ("snippet", "expect_violation"),
+    [
+        ('OracleNotifyConfig(queue_prefix="VTB_AQ_")\n', False),
+        ('qname = f"VTB_AQ_{suffix}"\n', False),
+        ('qname = "VTB_AQ_NATIVE_Q"\n', True),
+        ('qname = "VTB_AQ_"\n', True),
+        ("qname = f\"VTB_AQ_{'STATIC'}\"\n", True),
+        ('qname = f"VTB_AQ_STATIC_{suffix}"\n', True),
+    ],
+)
+def test_aq_prefix_contract_allows_default_prefix_only_with_dynamic_name(
+    snippet: str,
+    expect_violation: bool,
+) -> None:
+    """Default ``VTB_AQ_`` is permitted for ``queue_prefix`` and dynamic f-strings, not static queue names."""
+    violations = _find_forbidden_object_literals(snippet, "sample.py")
+    assert bool(violations) is expect_violation
 
 
 @pytest.mark.parametrize("spec", ENGINE_SPECS, ids=[s.engine for s in ENGINE_SPECS])

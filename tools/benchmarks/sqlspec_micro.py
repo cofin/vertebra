@@ -1,33 +1,37 @@
 """Deterministic offline SQLSpec microbenchmark harness and regression gate."""
 
-from __future__ import annotations
-
 import argparse
 import datetime as dt
 import math
+import platform
 import statistics
+import subprocess
 import sys
 import time
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated
+from typing import Annotated
 
 import msgspec
 
+import vertebra
+import vertebra._vertebra as _vertebra_native
+from tools.benchmarks.adapters.base import detect_gil_enabled
 from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteSyncConfig, SQLiteSyncDriver
 from vertebra.extensions.sqlspec.native import SQLSpecPlugin
 from vertebra.framework.app import Vertebra
 from vertebra.framework.di import Dependency
 from vertebra.framework.routing.router import get
 from vertebra.testing import SyncTestClient
+from vertebra.utils.serializers import decode_json, format_json
 
-if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 DEFAULT_CEILINGS_US: dict[str, float] = {
-    "provide_session": 25_000.0,
-    "select_one_struct": 15_000.0,
-    "execute_json_bytes": 15_000.0,
-    "sqlspec_plugin_request": 50_000.0,
+    "provide_session": 1_000.0,
+    "select_one_struct": 500.0,
+    "execute_json_bytes": 500.0,
+    "sqlspec_plugin_request": 2_000.0,
 }
 
 WORKLOAD_NAMES: tuple[str, ...] = (
@@ -65,6 +69,73 @@ class SqlSpecMicroReport(msgspec.Struct, frozen=True, kw_only=True):
     timestamp: str
     workloads: dict[str, WorkloadSample]
     all_passed: bool
+    commit: str = "unknown"
+    host: str = "unknown"
+    python_version: str = "unknown"
+    gil_enabled: bool | None = None
+
+
+def _resolve_git_commit(repo_root: Path = _REPO_ROOT) -> str:
+    """Return the current Git ``HEAD`` commit SHA or ``'unknown'`` when unavailable."""
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return "unknown"
+    commit = result.stdout.strip()
+    if result.returncode == 0 and commit:
+        return commit
+    return "unknown"
+
+
+def verify_runtime_provenance(
+    repo_root: Path = _REPO_ROOT,
+    *,
+    module_files: Mapping[str, str | None] | None = None,
+) -> None:
+    """Verify ``vertebra`` and ``vertebra._vertebra`` resolve inside this checkout or its virtualenv.
+
+    Accepts checkout sources under ``src/py/vertebra``, repo-local ``.venv`` and ``.venv-ft``
+    directories (including symlinked worktree virtualenvs and CI wheels installed into ``.venv``),
+    and an active virtualenv located inside ``repo_root``.
+    """
+    resolved_root = repo_root.resolve()
+    allowed_roots: list[Path] = [
+        (resolved_root / "src" / "py" / "vertebra").resolve(),
+        (resolved_root / ".venv").resolve(),
+        (resolved_root / ".venv-ft").resolve(),
+    ]
+    active_prefix = Path(sys.prefix).resolve()
+    base_prefix = Path(sys.base_prefix).resolve()
+    if (
+        active_prefix != base_prefix
+        and active_prefix.is_relative_to(resolved_root)
+        and active_prefix not in allowed_roots
+    ):
+        allowed_roots.append(active_prefix)
+
+    targets: Mapping[str, str | None] = (
+        {
+            "vertebra": getattr(vertebra, "__file__", None),
+            "vertebra._vertebra": getattr(_vertebra_native, "__file__", None),
+        }
+        if module_files is None
+        else module_files
+    )
+    for name, raw_file in targets.items():
+        if not raw_file:
+            msg = f"Module {name!r} is missing __file__; cannot verify benchmark provenance"
+            raise RuntimeError(msg)
+        resolved_file = Path(raw_file).resolve()
+        if not any(resolved_file.is_relative_to(root) for root in allowed_roots):
+            roots_display = ", ".join(str(root) for root in allowed_roots)
+            msg = f"Module {name!r} resolved to {resolved_file}, outside expected roots ({roots_display})"
+            raise RuntimeError(msg)
 
 
 def _measure_callable(
@@ -202,7 +273,7 @@ def benchmark_execute_json_bytes(
             (1,),
             return_format="json_bytes",
         )
-        decoded = msgspec.json.decode(verified.body)
+        decoded = decode_json(verified.body)
         if decoded != [{"id": 1, "name": "alpha", "score": 42.5}]:
             msg = f"Unexpected json_bytes payload: {decoded!r}"
             raise RuntimeError(msg)
@@ -277,6 +348,7 @@ def run_suite(
     ceilings_us: Mapping[str, float] | None = None,
 ) -> SqlSpecMicroReport:
     """Run all four offline SQLSpec microbenchmark workloads and return a structured report."""
+    verify_runtime_provenance()
     resolved = dict(DEFAULT_CEILINGS_US)
     if ceilings_us is not None:
         resolved.update(ceilings_us)
@@ -311,6 +383,10 @@ def run_suite(
         timestamp=dt.datetime.now(tz=dt.UTC).isoformat(),
         workloads=samples,
         all_passed=all(sample.passed for sample in samples.values()),
+        commit=_resolve_git_commit(),
+        host=platform.node() or "unknown",
+        python_version=platform.python_version(),
+        gil_enabled=detect_gil_enabled(),
     )
 
 
@@ -391,8 +467,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         warmup_rounds=args.warmup,
         ceilings_us=overrides,
     )
-    payload = msgspec.json.format(msgspec.json.encode(report), indent=2)
     if args.json_out is not None:
+        payload = format_json(report, indent=2).encode("utf-8")
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_bytes(payload + b"\n")
 

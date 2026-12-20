@@ -31,13 +31,39 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: ci-full-${{ github.ref }}
+  group: >-
+    ci-full-${{ github.ref }}${{
+      (github.event_name == 'pull_request' &&
+       github.event.action == 'labeled' &&
+       github.event.label.name != 'full-ci' &&
+       github.event.label.name != 'macos' &&
+       github.event.label.name != 'windows')
+      && format('-ignored-{0}', github.run_id) || ''
+    }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   gate:
     runs-on: ubuntu-slim
     timeout-minutes: 5
+    if: >-
+      github.event_name != 'pull_request' ||
+      (
+        github.event.action == 'labeled' &&
+        (
+          github.event.label.name == 'full-ci' ||
+          github.event.label.name == 'macos' ||
+          github.event.label.name == 'windows'
+        )
+      ) ||
+      (
+        github.event.action != 'labeled' &&
+        (
+          contains(github.event.pull_request.labels.*.name, 'full-ci') ||
+          contains(github.event.pull_request.labels.*.name, 'macos') ||
+          contains(github.event.pull_request.labels.*.name, 'windows')
+        )
+      )
     outputs:
       should_run: ${{ steps.check.outputs.should_run }}
       run_macos: ${{ steps.check.outputs.run_macos }}
@@ -250,7 +276,7 @@ jobs:
           PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
           uv run --no-sync pytest -n auto --dist loadscope -m "not repo_meta" src/py/tests/unit -q
           uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework -q
-          uv run --no-sync pytest src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings -q
+          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings -q
 
   test-rust-macos:
     runs-on: macos-latest

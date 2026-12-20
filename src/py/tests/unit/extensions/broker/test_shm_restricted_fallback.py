@@ -1,11 +1,9 @@
-"""Branch coverage for broker transport SHM fallback, attach errors, and statement cache fallback."""
-
-from __future__ import annotations
+"""Unit tests for broker transport SHM fallback, attach errors, and statement cache fallback."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
 from typing import Any, cast
 
+import msgspec
 import pytest
 
 import vertebra.extensions.broker.transport as broker_transport
@@ -22,8 +20,7 @@ from vertebra.extensions.broker.transport import (
 )
 
 
-@dataclass(slots=True)
-class _FakeNativeStats:
+class _FakeNativeStats(msgspec.Struct):
     active_leases: int = 0
     primary_in_use: int = 0
     overflow_in_use: int = 0
@@ -38,15 +35,13 @@ class _FakeNativeStats:
     total_disposed: int = 0
 
 
-@dataclass(slots=True)
-class _FakeStatementStats:
+class _FakeStatementStats(msgspec.Struct):
     hits: int = 0
     misses: int = 0
     evictions: int = 0
 
 
-@dataclass(slots=True)
-class _FakeCachedStatement:
+class _FakeCachedStatement(msgspec.Struct):
     sql_hash: int
     compiled_sql: bytes
     param_plan: bytes

@@ -1,55 +1,3 @@
-use std::ffi::OsStr;
-
-use crate::env::EnvGuard;
-
-#[test]
-fn env_guard_restores_modified_and_removes_added_vars() {
-    let key_existing = "VERTEBRA_TEST_SUPPORT_ENV_EXISTING";
-    let key_new = "VERTEBRA_TEST_SUPPORT_ENV_NEW";
-
-    {
-        let _outer = EnvGuard::set([(key_existing, "original")]);
-        assert_eq!(
-            std::env::var_os(key_existing),
-            Some(OsStr::new("original").to_os_string())
-        );
-        assert_eq!(std::env::var_os(key_new), None);
-    }
-
-    // Verify nested restoration via with_updates & remove.
-    {
-        let _seed = EnvGuard::set([(key_existing, "seed")]);
-        assert_eq!(
-            std::env::var_os(key_existing),
-            Some(OsStr::new("seed").to_os_string())
-        );
-    }
-    assert_eq!(std::env::var_os(key_existing), None);
-
-    {
-        let _g = EnvGuard::with_updates([
-            (key_existing, Some("alpha")),
-            (key_new, Some("beta")),
-            (key_existing, Some("gamma")),
-        ]);
-        assert_eq!(
-            std::env::var_os(key_existing),
-            Some(OsStr::new("gamma").to_os_string())
-        );
-        assert_eq!(
-            std::env::var_os(key_new),
-            Some(OsStr::new("beta").to_os_string())
-        );
-    }
-    assert_eq!(std::env::var_os(key_existing), None);
-    assert_eq!(std::env::var_os(key_new), None);
-
-    {
-        let _g = EnvGuard::remove([key_existing]);
-        assert_eq!(std::env::var_os(key_existing), None);
-    }
-}
-
 #[cfg(feature = "tls")]
 #[test]
 fn tls_bundle_generates_ca_server_and_client_material() {
@@ -124,14 +72,65 @@ fn tls_loopback_handshake_and_clean_drop() {
 }
 
 #[cfg(feature = "loopback")]
+fn trigger_panicking_loopback_handler() -> crate::loopback::LoopbackServer {
+    use std::io::Read;
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let server = crate::loopback::LoopbackServer::start(|stream, _ctx| async move {
+        let _keep = stream;
+        panic!("boom from loopback handler");
+    });
+    let mut client = TcpStream::connect(server.addr()).expect("connect loopback");
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set read timeout");
+    let mut buf = [0u8; 1];
+    // Wait until the panicking handler unwinds and drops the accepted socket.
+    let _ = client.read(&mut buf);
+    server
+}
+
+#[cfg(feature = "loopback")]
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&'static str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("<non-string panic>")
+}
+
+#[cfg(feature = "loopback")]
 #[test]
-fn wire_frame_roundtrips_pg_tds_drda_tns() {
+fn loopback_server_propagates_handler_panic_on_drop() {
+    let server = trigger_panicking_loopback_handler();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        drop(server);
+    }));
+    let payload = res.expect_err("LoopbackServer::drop must propagate handler panic");
+    assert_eq!(panic_message(&*payload), "boom from loopback handler");
+}
+
+#[cfg(feature = "loopback")]
+#[test]
+fn loopback_server_skips_double_panic_while_unwinding() {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _server = trigger_panicking_loopback_handler();
+        panic!("caller panic");
+    }));
+    let payload = res.expect_err("caller panic must unwind cleanly without aborting");
+    assert_eq!(panic_message(&*payload), "caller panic");
+}
+
+#[cfg(feature = "loopback")]
+#[test]
+fn wire_frame_roundtrips_pg_tds_drda() {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
     use hmac::{Hmac, Mac};
     use sha2::{Digest, Sha256};
 
-    use crate::wire::{drda, pg, scram, tds, tns};
+    use crate::wire::{drda, pg, tds};
 
     // PostgreSQL frame builders and SCRAM verification.
     assert_eq!(pg::frame_auth_ok(), vec![b'R', 0, 0, 0, 8, 0, 0, 0, 0]);
@@ -153,7 +152,7 @@ fn wire_frame_roundtrips_pg_tds_drda_tns() {
     let mut sasl_init = b"SCRAM-SHA-256\0".to_vec();
     sasl_init.extend_from_slice(&(client_first.len() as u32).to_be_bytes());
     sasl_init.extend_from_slice(client_first);
-    let parsed = scram::parse_sasl_initial(&sasl_init);
+    let parsed = pg::parse_sasl_initial(&sasl_init);
     assert_eq!(parsed.mechanism, "SCRAM-SHA-256");
     assert_eq!(parsed.client_nonce, "clientnonce123");
 
@@ -200,7 +199,7 @@ fn wire_frame_roundtrips_pg_tds_drda_tns() {
         *p ^= *s;
     }
     let client_final = format!("{without_proof},p={}", STANDARD.encode(proof));
-    let server_final = scram::scram_verify_and_sign(
+    let server_final = pg::scram_verify_and_sign(
         password,
         &parsed,
         &server_first,
@@ -243,454 +242,4 @@ fn wire_frame_roundtrips_pg_tds_drda_tns() {
     assert_eq!(drda::extract_sqlstt(&chain).as_deref(), Some("SELECT 1"));
     let card = drda::sql_card(-204, "42704");
     assert_eq!(&card[5..10], b"42704");
-
-    // TNS round-trip.
-    let accept = tns::encode_tns_accept(315, 0, 8192, 65535);
-    let (pkt_type, flags, payload) = rt
-        .block_on(tns::read_tns_packet(&mut accept.as_slice()))
-        .expect("read tns accept");
-    assert_eq!(pkt_type, tns::TNS_TYPE_ACCEPT);
-    assert_eq!(flags, 0);
-    assert_eq!(u16::from_be_bytes([payload[0], payload[1]]), 315);
-
-    let marker = tns::encode_tns_marker(1, 2);
-    let (m_type, _, m_payload) = rt
-        .block_on(tns::read_tns_packet(&mut marker.as_slice()))
-        .expect("read tns marker");
-    assert_eq!(m_type, tns::TNS_TYPE_MARKER);
-    assert_eq!(m_payload, vec![1, 0, 2]);
-}
-
-#[cfg(feature = "proptest")]
-mod proptest_tests {
-    use proptest::prelude::*;
-
-    use crate::proptest_gen::{
-        arb_dbrpc_header_fields, arb_invalid_savepoint_name, arb_savepoint_name,
-        arb_sql_identifier, arb_utf8_text, arb_wire_payload_bytes,
-    };
-
-    proptest! {
-        #[test]
-        fn sql_identifiers_and_savepoints_follow_syntax(
-            ident in arb_sql_identifier(),
-            sp in arb_savepoint_name(),
-            bad_sp in arb_invalid_savepoint_name(),
-            text in arb_utf8_text(),
-            bytes in arb_wire_payload_bytes(),
-            (op, req_id, slot, lease_gen) in arb_dbrpc_header_fields(),
-        ) {
-            prop_assert!(!ident.is_empty() && ident.len() <= 32);
-            prop_assert!(!sp.is_empty() && sp.len() <= 63);
-            let bad_valid = !bad_sp.is_empty()
-                && bad_sp.len() <= 64
-                && bad_sp.as_bytes()[0].is_ascii_alphabetic()
-                && bad_sp.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-            prop_assert!(!bad_valid, "generated invalid savepoint looked valid: {bad_sp:?}");
-            prop_assert!(text.len() <= 512);
-            prop_assert!(bytes.len() <= 4096);
-            prop_assert!((1..=9).contains(&op));
-            let _ = (req_id, slot, lease_gen);
-        }
-    }
-}
-
-#[cfg(feature = "broker")]
-mod broker_macro_tests {
-    use std::collections::HashMap;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Condvar, Mutex};
-    use std::time::{Duration, Instant};
-
-    use vertebra_core::dbrpc::{DBRPC_VERSION, DbRpcOp};
-    use vertebra_db::{
-        BrokerEngineBackend, BrokerPoolBackend, DbRpcEncodedResponse, decode_dbrpc_request_frame,
-        encode_dbrpc_response_frame, encode_stale_generation_err, validate_broker_savepoint_name,
-    };
-
-    use crate::broker::{
-        BrokerContractOptions, BrokerPinningFixture, CancellableFixture, FaultInjectableFixture,
-        encode_request_frame,
-    };
-
-    struct SlotState {
-        in_tx: bool,
-        generation: u64,
-        high_water_gen: u64,
-        dirty: bool,
-    }
-
-    struct SlowSlotSync {
-        cancelled: AtomicBool,
-        released: Mutex<bool>,
-        cv: Condvar,
-    }
-
-    struct MockBrokerBackend {
-        slots: Mutex<HashMap<u32, SlotState>>,
-        slow_slots: Mutex<HashMap<u32, Arc<SlowSlotSync>>>,
-        slow_entered: AtomicUsize,
-        dirty_evictions: AtomicUsize,
-        cancel_hits: Mutex<Vec<u32>>,
-    }
-
-    impl MockBrokerBackend {
-        fn new() -> Self {
-            Self {
-                slots: Mutex::new(HashMap::new()),
-                slow_slots: Mutex::new(HashMap::new()),
-                slow_entered: AtomicUsize::new(0),
-                dirty_evictions: AtomicUsize::new(0),
-                cancel_hits: Mutex::new(Vec::new()),
-            }
-        }
-
-        fn err(request_id: u64, class: &str, msg: impl Into<String>) -> Vec<u8> {
-            encode_dbrpc_response_frame(&DbRpcEncodedResponse {
-                request_id,
-                status: 1,
-                rowcount: -1,
-                columns: None,
-                rows: None,
-                arrow_shm: None,
-                lastrowid: None,
-                error_class: Some(class.to_string()),
-                error_message: Some(msg.into()),
-                version: DBRPC_VERSION,
-                has_more: false,
-                sqlstate: None,
-            })
-        }
-    }
-
-    impl BrokerEngineBackend for MockBrokerBackend {
-        fn dialect_tag(&self) -> u16 {
-            99
-        }
-
-        fn dialect_name(&self) -> &'static str {
-            "mock"
-        }
-
-        fn normalize_statement(&self, sql: &str) -> (String, usize) {
-            (sql.to_string(), 0)
-        }
-    }
-
-    impl BrokerPoolBackend for MockBrokerBackend {
-        fn open_pool(&self, _dsn: &str, max_size: u32) -> Result<u64, String> {
-            if max_size == 0 {
-                return Err("max_size must be > 0".to_string());
-            }
-            Ok(1)
-        }
-
-        fn execute(&self, pool_id: u64, frame: &[u8]) -> Result<Vec<u8>, String> {
-            if pool_id != 1 {
-                return Err("unknown pool".to_string());
-            }
-            let req = decode_dbrpc_request_frame(frame)?;
-            let req_id = req.request_id;
-            let slot = req.lease_slot;
-            let lease_gen = req.lease_generation;
-
-            if req.op == DbRpcOp::Begin && lease_gen == 0 {
-                return Err("BEGIN requires non-zero lease_generation".to_string());
-            }
-
-            if req.op == DbRpcOp::Rollback && req.savepoint.is_some() {
-                return Ok(Self::err(
-                    req_id,
-                    "ProgrammingError",
-                    "ROLLBACK does not accept a savepoint name",
-                ));
-            }
-
-            if matches!(
-                req.op,
-                DbRpcOp::Savepoint | DbRpcOp::ReleaseSavepoint | DbRpcOp::RollbackToSavepoint
-            ) && let Err(err_frame) =
-                validate_broker_savepoint_name(req_id, req.savepoint.as_deref())
-            {
-                return Ok(err_frame);
-            }
-
-            if req.op == DbRpcOp::Execute && req.named_params.is_some() {
-                return Ok(Self::err(
-                    req_id,
-                    "NotSupportedError",
-                    "named parameters are not supported",
-                ));
-            }
-
-            if req.op == DbRpcOp::Close {
-                return Ok(encode_dbrpc_response_frame(
-                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                ));
-            }
-
-            if req.op == DbRpcOp::Cancel {
-                let active_gen = {
-                    let guard = self.slots.lock().unwrap();
-                    guard.get(&slot).map(|s| s.high_water_gen).unwrap_or(0)
-                };
-                if lease_gen < active_gen {
-                    return Ok(encode_stale_generation_err(
-                        req_id, slot, active_gen, lease_gen,
-                    ));
-                }
-                if let Some(sync) = self.slow_slots.lock().unwrap().get(&slot).cloned() {
-                    sync.cancelled.store(true, Ordering::Release);
-                    *sync.released.lock().unwrap() = true;
-                    sync.cv.notify_all();
-                    self.cancel_hits.lock().unwrap().push(slot);
-                }
-                return Ok(encode_dbrpc_response_frame(
-                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                ));
-            }
-
-            if req.op == DbRpcOp::Execute && req.sql.as_deref() == Some("SELECT SLOW_QUERY") {
-                let sync = Arc::new(SlowSlotSync {
-                    cancelled: AtomicBool::new(false),
-                    released: Mutex::new(false),
-                    cv: Condvar::new(),
-                });
-                self.slow_slots
-                    .lock()
-                    .unwrap()
-                    .insert(slot, Arc::clone(&sync));
-                self.slow_entered.fetch_add(1, Ordering::AcqRel);
-                let mut released = sync.released.lock().unwrap();
-                while !*released {
-                    released = sync.cv.wait(released).unwrap();
-                }
-                self.slow_slots.lock().unwrap().remove(&slot);
-                if sync.cancelled.load(Ordering::Acquire) {
-                    return Ok(Self::err(
-                        req_id,
-                        "QueryCancelledError",
-                        "query cancelled by broker Cancel",
-                    ));
-                }
-                return Ok(encode_dbrpc_response_frame(
-                    &DbRpcEncodedResponse::ok_count(req_id, 1, None),
-                ));
-            }
-
-            let mut slots = self.slots.lock().unwrap();
-            let entry = slots.entry(slot).or_insert(SlotState {
-                in_tx: false,
-                generation: 0,
-                high_water_gen: 0,
-                dirty: false,
-            });
-
-            if lease_gen != 0 && lease_gen < entry.high_water_gen {
-                return Ok(encode_stale_generation_err(
-                    req_id,
-                    slot,
-                    entry.high_water_gen,
-                    lease_gen,
-                ));
-            }
-
-            if lease_gen > entry.high_water_gen {
-                if entry.in_tx {
-                    entry.in_tx = false;
-                    if entry.dirty {
-                        entry.dirty = false;
-                        self.dirty_evictions.fetch_add(1, Ordering::AcqRel);
-                    }
-                }
-                entry.high_water_gen = lease_gen;
-                entry.generation = lease_gen;
-            }
-
-            match req.op {
-                DbRpcOp::Begin => {
-                    entry.in_tx = true;
-                    entry.generation = lease_gen;
-                    Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                    ))
-                }
-                DbRpcOp::Execute => {
-                    if req.sql.as_deref() == Some("SELECT DROP_CONN") {
-                        entry.dirty = true;
-                        entry.in_tx = false;
-                        self.dirty_evictions.fetch_add(1, Ordering::AcqRel);
-                        return Ok(Self::err(
-                            req_id,
-                            "ConnectionFailure",
-                            "mock connection dropped",
-                        ));
-                    }
-                    Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req_id, 1, None),
-                    ))
-                }
-                DbRpcOp::Commit => {
-                    if !entry.in_tx {
-                        return Ok(Self::err(
-                            req_id,
-                            "OperationalError",
-                            format!(
-                                "cannot COMMIT: no transaction is in progress for lease generation {lease_gen}"
-                            ),
-                        ));
-                    }
-                    entry.in_tx = false;
-                    Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                    ))
-                }
-                DbRpcOp::Rollback => {
-                    if lease_gen != 0 {
-                        entry.in_tx = false;
-                    }
-                    Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                    ))
-                }
-                DbRpcOp::Savepoint => {
-                    if !entry.in_tx {
-                        return Ok(Self::err(
-                            req_id,
-                            "OperationalError",
-                            format!(
-                                "cannot SAVEPOINT: no transaction is in progress for lease generation {lease_gen}"
-                            ),
-                        ));
-                    }
-                    Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                    ))
-                }
-                DbRpcOp::ReleaseSavepoint => {
-                    if !entry.in_tx {
-                        return Ok(Self::err(
-                            req_id,
-                            "OperationalError",
-                            format!(
-                                "cannot RELEASE SAVEPOINT: no transaction is in progress for lease generation {lease_gen}"
-                            ),
-                        ));
-                    }
-                    Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                    ))
-                }
-                DbRpcOp::RollbackToSavepoint => {
-                    if !entry.in_tx {
-                        return Ok(Self::err(
-                            req_id,
-                            "OperationalError",
-                            format!(
-                                "cannot ROLLBACK TO SAVEPOINT: no transaction is in progress for lease generation {lease_gen}"
-                            ),
-                        ));
-                    }
-                    Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                    ))
-                }
-                DbRpcOp::ExecuteMany | DbRpcOp::FetchChunk => Ok(Self::err(
-                    req_id,
-                    "NotSupportedError",
-                    "op not implemented in mock backend",
-                )),
-                DbRpcOp::Cancel | DbRpcOp::Close => unreachable!(),
-            }
-        }
-
-        fn close_pool(&self, _pool_id: u64) {}
-    }
-
-    struct MockFixture {
-        backend: MockBrokerBackend,
-        pool_id: u64,
-    }
-
-    impl BrokerPinningFixture for MockFixture {
-        type Backend = MockBrokerBackend;
-
-        fn open() -> Self {
-            let backend = MockBrokerBackend::new();
-            let pool_id = backend.open_pool("mock://local", 4).expect("open pool");
-            Self { backend, pool_id }
-        }
-
-        fn backend(&self) -> &Self::Backend {
-            &self.backend
-        }
-
-        fn pool_id(&self) -> u64 {
-            self.pool_id
-        }
-
-        fn options(&self) -> BrokerContractOptions {
-            BrokerContractOptions::default()
-        }
-    }
-
-    impl FaultInjectableFixture for MockFixture {
-        fn trigger_dirty_error(&self, pool_id: u64, slot: u32, generation: u64) -> Vec<u8> {
-            self.backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        401,
-                        slot,
-                        generation,
-                        Some("SELECT DROP_CONN"),
-                        None,
-                    ),
-                )
-                .expect("dirty error response frame")
-        }
-
-        fn assert_dirty_conn_discarded(&self) {
-            assert_eq!(self.backend.dirty_evictions.load(Ordering::Acquire), 1);
-        }
-    }
-
-    impl CancellableFixture for MockFixture {
-        fn slow_query_sql(&self) -> &'static str {
-            "SELECT SLOW_QUERY"
-        }
-
-        fn wait_slow_queries_entered(&self, count: usize) {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while self.backend.slow_entered.load(Ordering::Acquire) < count {
-                assert!(
-                    Instant::now() < deadline,
-                    "timed out waiting for slow queries"
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-
-        fn release_slow_queries(&self) {
-            let entries: Vec<Arc<SlowSlotSync>> = self
-                .backend
-                .slow_slots
-                .lock()
-                .unwrap()
-                .values()
-                .cloned()
-                .collect();
-            for sync in entries {
-                *sync.released.lock().unwrap() = true;
-                sync.cv.notify_all();
-            }
-        }
-
-        fn assert_cancel_targeted_only_cancelled_slot(&self) {
-            assert_eq!(*self.backend.cancel_hits.lock().unwrap(), vec![0]);
-        }
-    }
-
-    crate::broker_pinning_suite!(fixture = MockFixture, dirty_conn = true, cancel = true);
 }

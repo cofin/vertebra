@@ -1,7 +1,6 @@
 """Unit tests for Oracle client lifecycle, Arrow/SHM, TNS/wallet, and 26ai vector/OSON codecs."""
 
 import asyncio
-import importlib
 import io
 import sys
 import zipfile
@@ -51,6 +50,7 @@ from vertebra.typing import (
     ImproperConfigurationError,
     VertebraError,
 )
+from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -386,7 +386,7 @@ def test_oracle_driver_defers_native_extension_import() -> None:
         if name in {"vertebra.db.adapters.oracle._native", "vertebra.db.adapters.oracle.driver"}
     }
     try:
-        drv_mod = importlib.import_module("vertebra.db.adapters.oracle.driver")
+        drv_mod = ensure_module("vertebra.db.adapters.oracle.driver")
         assert "vertebra.db.adapters.oracle._native" not in sys.modules
         flag = drv_mod.ORACLESQL_NATIVE_TTC_PIPELINE_SUPPORTED
         assert isinstance(flag, bool)
