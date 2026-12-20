@@ -27,8 +27,8 @@ from sqlspec.exceptions import (
 )
 from sqlspec.observability import ObservabilityConfig, ObservabilityRuntime
 
-from tests.unit.db._doubles import settle
-from tests.unit.extensions.sqlspec._doubles import (
+from tests._support import settle
+from tests._support.sql import (
     EMBEDDED_NATIVE_DRIVERS,
     CountingDriver,
     RecordingAsyncCursor,

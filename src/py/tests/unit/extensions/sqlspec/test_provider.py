@@ -21,10 +21,19 @@ from sqlspec.exceptions import (
     SQLSpecError,
 )
 
-from tests.unit.db._doubles import settle
-from tests.unit.extensions.sqlspec._doubles import (
+from tests._support import settle
+from tests._support.broker import (
+    AsyncRecordingBroker,
+    CancelBrokerDouble,
+    EventLoopAsyncBroker,
+    NoQuarantineBroker,
+    RecordingBroker,
+)
+from tests._support.sql import (
     LazyAsyncStreamDriver,
     LazySyncStreamDriver,
+    ToggleRollbackAsyncDriver,
+    ToggleRollbackSyncDriver,
     make_async_items_config,
     make_sync_items_config,
 )
@@ -580,15 +589,9 @@ async def test_provider_accepts_sqlspec_configs_and_drivers_end_to_end() -> None
 
 async def test_providers_reject_non_protocol_brokers_at_construction() -> None:
     """Verify SQLSpecSyncProvider and SQLSpecAsyncProvider reject non-protocol brokers with TypeError."""
-
-    class _NoQuarantineBroker:
-        def acquire(self, *, bind_key: str | None = "default", worker_id: int | None = None) -> tuple[int, int]:
-            _ = (bind_key, worker_id)
-            return (0, 1)
-
     sync_cfg = SQLiteSyncConfig(path=":memory:", share_pool=False)
     async_cfg = SQLiteAsyncConfig(path=":memory:", share_pool=False)
-    bad_broker: Any = _NoQuarantineBroker()
+    bad_broker: Any = NoQuarantineBroker()
     pattern = r"SyncBrokerLeaseSource.*AsyncBrokerLeaseSource"
     try:
         with pytest.raises(TypeError, match=pattern):
@@ -610,55 +613,17 @@ async def test_async_broker_lease_source_runs_coroutines_on_event_loop() -> None
     expected_thread = threading.get_ident()
     fail_rollback = False
 
-    class _EventLoopLease:
-        def __init__(self, slot_index: int, generation: int, events: list[tuple[str, Any, int]]) -> None:
-            self.slot_index = slot_index
-            self.generation = generation
-            self.quarantined = False
-            self.released = 0
-            self._events = events
-
-        async def release(self) -> None:
-            loop = asyncio.get_running_loop()
-            self._events.append(("release", loop, threading.get_ident()))
-            self.released += 1
-
-    class _EventLoopAsyncBroker:
-        def __init__(self) -> None:
-            self.events: list[tuple[str, Any, int]] = []
-            self.leases: list[_EventLoopLease] = []
-
-        async def acquire(
-            self,
-            *,
-            bind_key: str | None = "default",
-            worker_id: int | None = None,
-        ) -> _EventLoopLease:
-            _ = (bind_key, worker_id)
-            loop = asyncio.get_running_loop()
-            self.events.append(("acquire", loop, threading.get_ident()))
-            lease = _EventLoopLease(0, len(self.leases) + 1, self.events)
-            self.leases.append(lease)
-            return lease
-
-        async def quarantine(self, lease: _EventLoopLease, /) -> None:
-            loop = asyncio.get_running_loop()
-            self.events.append(("quarantine", loop, threading.get_ident()))
-            lease.quarantined = True
-
-    class _ToggleRollbackDriver(SQLiteAsyncDriver):
-        async def rollback(self) -> None:
-            if fail_rollback:
-                raise RuntimeError("async rollback failed")
-            await super().rollback()
-
     class _ToggleRollbackConfig(SQLiteAsyncConfig):
         @asynccontextmanager
         async def provide_session(self, *args: Any, **kwargs: Any) -> AsyncGenerator[SQLiteAsyncDriver]:
             async with super().provide_session(*args, **kwargs) as driver:
-                yield _ToggleRollbackDriver(driver.connection, statement_config=driver.statement_config)
+                yield ToggleRollbackAsyncDriver(
+                    driver.connection,
+                    statement_config=driver.statement_config,
+                    fail_rollback=lambda: fail_rollback,
+                )
 
-    broker = _EventLoopAsyncBroker()
+    broker = EventLoopAsyncBroker()
     assert isinstance(broker, AsyncBrokerLeaseSource)
     cfg = _ToggleRollbackConfig(path=":memory:", share_pool=False)
     provider = SQLSpecAsyncProvider(cfg, broker=broker)
@@ -691,38 +656,11 @@ async def test_async_broker_lease_source_runs_coroutines_on_event_loop() -> None
 async def test_sqlspec_provider_quarantines_without_release_on_sync_and_async_failures(failure_mode: str) -> None:
     """Verify sync/async provider and proxy session release quarantines without release and preserves context."""
 
-    class RecordingLease:
-        def __init__(self, slot: int, gen: int) -> None:
-            self.slot_index = slot
-            self.generation = gen
-            self.released = 0
-            self.quarantined = False
-
-        def release(self) -> None:
-            self.released += 1
-
-    class SyncBrokerDouble:
-        def __init__(self) -> None:
-            self.leases: list[RecordingLease] = []
-            self.quarantined_calls = 0
-
-        def acquire(self, *, bind_key: str | None = "default", worker_id: int | None = None) -> RecordingLease:
-            _ = (bind_key, worker_id)
-            lease = RecordingLease(2, len(self.leases) + 1)
-            self.leases.append(lease)
-            return lease
-
-        def quarantine(self, lease: RecordingLease) -> None:
-            self.quarantined_calls += 1
-            lease.quarantined = True
+    class _QuarantineSyncBroker(RecordingBroker):
+        def quarantine(self, lease: Any, /) -> None:
+            super().quarantine(lease)
             if failure_mode == "quarantine_error":
                 raise OSError("quarantine backend unreachable")
-
-    class _FailingSyncDriver(SQLiteSyncDriver):
-        def rollback(self) -> None:
-            if failure_mode in ("rollback_error", "quarantine_error"):
-                raise ValueError("dirty rollback failure")
-            super().rollback()
 
     class _FailingSyncConfig(SQLiteSyncConfig):
         def __init__(self) -> None:
@@ -732,7 +670,12 @@ async def test_sqlspec_provider_quarantines_without_release_on_sync_and_async_fa
         @contextmanager
         def provide_session(self, *args: Any, **kwargs: Any) -> Generator[SQLiteSyncDriver]:
             with super().provide_session(*args, **kwargs) as driver:
-                failing = _FailingSyncDriver(driver.connection, statement_config=driver.statement_config)
+                failing = ToggleRollbackSyncDriver(
+                    driver.connection,
+                    statement_config=driver.statement_config,
+                    fail_rollback=failure_mode in ("rollback_error", "quarantine_error"),
+                    error=ValueError("dirty rollback failure"),
+                )
                 try:
                     yield failing
                 finally:
@@ -740,7 +683,7 @@ async def test_sqlspec_provider_quarantines_without_release_on_sync_and_async_fa
                     if failure_mode == "exit_error":
                         raise RuntimeError("session context exit failure")
 
-    sync_broker = SyncBrokerDouble()
+    sync_broker = _QuarantineSyncBroker()
     assert isinstance(sync_broker, SyncBrokerLeaseSource)
     sync_cfg = _FailingSyncConfig()
     sync_provider = SQLSpecSyncProvider(sync_cfg, broker=sync_broker)
@@ -754,35 +697,18 @@ async def test_sqlspec_provider_quarantines_without_release_on_sync_and_async_fa
         if failure_mode == "quarantine_error":
             assert "quarantine backend unreachable" in str(exc_info.value.__cause__)
             assert "dirty rollback failure" in str(exc_info.value.__cause__)
-        assert sync_broker.quarantined_calls == 1
-        assert sync_broker.leases[0].released == 0
+        assert len(sync_broker.quarantined) == 1
+        assert sync_broker.release_calls == []
     finally:
         sync_driver.close()
         sync_provider.close()
         sync_cfg.close_pool()
 
-    class AsyncBrokerDouble:
-        def __init__(self) -> None:
-            self.leases: list[RecordingLease] = []
-            self.quarantined_calls = 0
-
-        async def acquire(self, *, bind_key: str | None = "default", worker_id: int | None = None) -> RecordingLease:
-            _ = (bind_key, worker_id)
-            lease = RecordingLease(3, len(self.leases) + 1)
-            self.leases.append(lease)
-            return lease
-
-        async def quarantine(self, lease: RecordingLease) -> None:
-            self.quarantined_calls += 1
-            lease.quarantined = True
+    class _QuarantineAsyncBroker(AsyncRecordingBroker):
+        async def quarantine(self, lease: Any, /) -> None:
+            await super().quarantine(lease)
             if failure_mode == "quarantine_error":
                 raise OSError("async quarantine failure")
-
-    class _FailingAsyncDriver(SQLiteAsyncDriver):
-        async def rollback(self) -> None:
-            if failure_mode in ("rollback_error", "quarantine_error"):
-                raise ValueError("async rollback failure")
-            await super().rollback()
 
     class _FailingAsyncConfig(SQLiteAsyncConfig):
         def __init__(self) -> None:
@@ -792,7 +718,12 @@ async def test_sqlspec_provider_quarantines_without_release_on_sync_and_async_fa
         @asynccontextmanager
         async def provide_session(self, *args: Any, **kwargs: Any) -> AsyncGenerator[SQLiteAsyncDriver]:
             async with super().provide_session(*args, **kwargs) as driver:
-                failing = _FailingAsyncDriver(driver.connection, statement_config=driver.statement_config)
+                failing = ToggleRollbackAsyncDriver(
+                    driver.connection,
+                    statement_config=driver.statement_config,
+                    fail_rollback=failure_mode in ("rollback_error", "quarantine_error"),
+                    error=ValueError("async rollback failure"),
+                )
                 try:
                     yield failing
                 finally:
@@ -800,7 +731,7 @@ async def test_sqlspec_provider_quarantines_without_release_on_sync_and_async_fa
                     if failure_mode == "exit_error":
                         raise RuntimeError("async context exit failure")
 
-    async_broker = AsyncBrokerDouble()
+    async_broker = _QuarantineAsyncBroker()
     assert isinstance(async_broker, AsyncBrokerLeaseSource)
     async_cfg = _FailingAsyncConfig()
     async_provider = SQLSpecAsyncProvider(async_cfg, broker=async_broker)
@@ -814,8 +745,8 @@ async def test_sqlspec_provider_quarantines_without_release_on_sync_and_async_fa
         if failure_mode == "quarantine_error":
             assert "async quarantine failure" in str(a_exc_info.value.__cause__)
             assert "async rollback failure" in str(a_exc_info.value.__cause__)
-        assert async_broker.quarantined_calls == 1
-        assert async_broker.leases[0].released == 0
+        assert len(async_broker.quarantined) == 1
+        assert async_broker.release_calls == []
     finally:
         await async_driver.close()
         await async_provider.close()
@@ -894,24 +825,12 @@ async def test_proxy_and_provider_post_failed_commit_transaction_release_and_rol
 async def test_cancelled_error_propagates_unwrapped_from_release_lease_and_provider() -> None:
     """Verify asyncio.CancelledError propagates unwrapped while still quarantining broker leases."""
 
-    class _CancelBrokerDouble:
-        def __init__(self) -> None:
-            self.quarantined = 0
-
-        def acquire(self, *, bind_key: str | None = "default", worker_id: int | None = None) -> tuple[int, int]:
-            _ = (bind_key, worker_id)
-            return (0, 1)
-
-        def quarantine(self, lease: Any) -> None:
-            _ = lease
-            self.quarantined += 1
-
     async def _cancel_on_release_transport(req: BrokerRPCRequest) -> BrokerRPCResponse:
         if req.op == "release":
             raise asyncio.CancelledError("loop cancelled")
         return BrokerRPCResponse(request_id=req.request_id, ok=True, slot_idx=0, generation=1)
 
-    proxy_broker = _CancelBrokerDouble()
+    proxy_broker = CancelBrokerDouble()
     proxy_driver = ProxyAsyncDriver(_cancel_on_release_transport, broker=proxy_broker)
     try:
         await proxy_driver.acquire_lease()
@@ -925,7 +844,7 @@ async def test_cancelled_error_propagates_unwrapped_from_release_lease_and_provi
         async def rollback(self) -> None:
             raise asyncio.CancelledError("upstream rollback cancelled")
 
-    provider_broker = _CancelBrokerDouble()
+    provider_broker = CancelBrokerDouble()
     cancel_conn = AsyncSQLiteDriver()
     upstream = _CancellingRollbackDriver(cancel_conn)
     provider = SQLSpecAsyncProvider(upstream, broker=provider_broker)
@@ -987,12 +906,11 @@ async def test_sqlspec_provider_idle_commit_cancelled_quarantine_and_stack_cance
             _ = lease
             raise asyncio.CancelledError("quarantine cancelled")
 
-    class _BoomRollbackDriver(SQLiteAsyncDriver):
-        async def rollback(self) -> None:
-            raise ValueError("rollback exploded")
-
     boom_conn = AsyncSQLiteDriver()
-    async_provider = SQLSpecAsyncProvider(_BoomRollbackDriver(boom_conn), broker=_CancelQuarantineBroker())
+    async_provider = SQLSpecAsyncProvider(
+        ToggleRollbackAsyncDriver(boom_conn, fail_rollback=True, error=ValueError("rollback exploded")),
+        broker=_CancelQuarantineBroker(),
+    )
     try:
         idle_resp = await async_provider.handle_request(
             BrokerRPCRequest(request_id=2, op="commit", pool_name="default", worker_pid=os.getpid())

@@ -7,7 +7,7 @@ import pyarrow as pa
 import pytest
 from sqlspec.core import SQL
 
-from tests.unit.extensions.sqlspec._doubles import (
+from tests._support.sql import (
     RecordingAsyncCursor,
     RecordingAsyncNativeDriver,
     RecordingSyncCursor,

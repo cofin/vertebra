@@ -44,18 +44,25 @@ from sqlspec.exceptions import (
 from sqlspec.exceptions import ImproperConfigurationError as SQLSpecConfigurationError
 from sqlspec.observability import ObservabilityConfig, ObservabilityRuntime, StatementEvent
 
-from tests.unit.db._doubles import settle
-from tests.unit.extensions.sqlspec._doubles import (
+from tests._support import enter_context, settle
+from tests._support.sql import (
     EMBEDDED_NATIVE_DRIVERS,
     CountingDriver,
+    ExecuteOnlyAsyncConn,
+    ExecuteOnlySyncConn,
     RecordingAsyncCursor,
     RecordingAsyncNativeDriver,
     RecordingSyncCursor,
     RecordingSyncNativeDriver,
+    ResettableAsyncNative,
+    ResettableSyncNative,
+    RollbackOnlyAsyncConn,
+    RollbackOnlySyncConn,
     SampleAsyncAdapter,
     SampleSyncAdapter,
     TrackingStream,
-    enter_context,
+    TxRecordingAsyncNative,
+    TxRecordingSyncNative,
 )
 from vertebra._vertebra import (
     BigQueryError,
@@ -322,52 +329,14 @@ async def test_shared_pool_refcounted_close_defers_until_final_release(tmp_path:
     assert SyncAdapterConfig._shared_native_refcount(sync_native) == 0
 
 
-class _TxRecordingSyncNative(RecordingSyncNativeDriver):
-    """Sync native driver recording transaction lifecycle calls for SyncAdapterConfig tests."""
-
-    def __init__(self, config: Any = None, *, broker: Any = None) -> None:
-        super().__init__()
-        self.config = config
-        self._broker = broker
-        self.rollbacks = 0
-        self.commits = 0
-
-    def commit(self) -> None:
-        self.commits += 1
-        super().commit()
-
-    def rollback(self) -> None:
-        self.rollbacks += 1
-        super().rollback()
-
-
-class _TxRecordingAsyncNative(RecordingAsyncNativeDriver):
-    """Async native driver recording transaction lifecycle calls for AsyncAdapterConfig tests."""
-
-    def __init__(self, config: Any = None, *, broker: Any = None) -> None:
-        super().__init__()
-        self.config = config
-        self._broker = broker
-        self.rollbacks = 0
-        self.commits = 0
-
-    async def commit(self) -> None:
-        self.commits += 1
-        await super().commit()
-
-    async def rollback(self) -> None:
-        self.rollbacks += 1
-        await super().rollback()
-
-
 class _CustomBuildSyncConfig(SyncAdapterConfig[dict[str, Any], Any, Any, SampleSyncAdapter]):
     """SyncAdapterConfig subclass exercising build_connection_config hook."""
 
     dialect: ClassVar[str] = "sqlite"
     is_async: ClassVar[bool] = False
-    connection_type: ClassVar[type[Any]] = _TxRecordingSyncNative
+    connection_type: ClassVar[type[Any]] = TxRecordingSyncNative
     _config_cls: ClassVar[type[Any]] = dict
-    _driver_cls: ClassVar[type[Any]] = _TxRecordingSyncNative
+    _driver_cls: ClassVar[type[Any]] = TxRecordingSyncNative
     driver_type: ClassVar[type[Any]] = SampleSyncAdapter
 
     def build_connection_config(
@@ -391,9 +360,9 @@ class _CustomBuildAsyncConfig(AsyncAdapterConfig[dict[str, Any], Any, Any, Sampl
 
     dialect: ClassVar[str] = "sqlite"
     is_async: ClassVar[bool] = True
-    connection_type: ClassVar[type[Any]] = _TxRecordingAsyncNative
+    connection_type: ClassVar[type[Any]] = TxRecordingAsyncNative
     _config_cls: ClassVar[type[Any]] = dict
-    _driver_cls: ClassVar[type[Any]] = _TxRecordingAsyncNative
+    _driver_cls: ClassVar[type[Any]] = TxRecordingAsyncNative
     driver_type: ClassVar[type[Any]] = SampleAsyncAdapter
 
     def build_connection_config(
@@ -425,9 +394,9 @@ async def test_adapter_config_build_hook_derive_pool_session_rollback_and_async_
     assert async_cfg.driver_config["pool_tag"] == "replica"
 
     sync_pool = sync_cfg.provide_pool()
-    assert isinstance(sync_pool, _TxRecordingSyncNative)
+    assert isinstance(sync_pool, TxRecordingSyncNative)
     async_pool = await async_cfg.provide_pool()
-    assert isinstance(async_pool, _TxRecordingAsyncNative)
+    assert isinstance(async_pool, TxRecordingAsyncNative)
 
     with pytest.raises(RuntimeError, match="sync boom"), sync_cfg.provide_session() as sync_session:
         sync_session.begin()
@@ -589,36 +558,14 @@ def test_base_driver_lazy_store_attr_defers_import() -> None:
             sys.modules.pop(target_mod, None)
 
 
-class _ResettableSyncNative(_TxRecordingSyncNative):
-    """Sync native double tracking reset_session calls."""
-
-    def __init__(self, config: Any = None, *, broker: Any = None) -> None:
-        super().__init__(config, broker=broker)
-        self.reset_calls = 0
-
-    def reset_session(self) -> None:
-        self.reset_calls += 1
-
-
-class _ResettableAsyncNative(_TxRecordingAsyncNative):
-    """Async native double tracking async reset_session calls."""
-
-    def __init__(self, config: Any = None, *, broker: Any = None) -> None:
-        super().__init__(config, broker=broker)
-        self.reset_calls = 0
-
-    async def reset_session(self) -> None:
-        self.reset_calls += 1
-
-
 class _ResetSyncConfig(_CustomBuildSyncConfig):
-    connection_type: ClassVar[type[Any]] = _ResettableSyncNative
-    _driver_cls: ClassVar[type[Any]] = _ResettableSyncNative
+    connection_type: ClassVar[type[Any]] = ResettableSyncNative
+    _driver_cls: ClassVar[type[Any]] = ResettableSyncNative
 
 
 class _ResetAsyncConfig(_CustomBuildAsyncConfig):
-    connection_type: ClassVar[type[Any]] = _ResettableAsyncNative
-    _driver_cls: ClassVar[type[Any]] = _ResettableAsyncNative
+    connection_type: ClassVar[type[Any]] = ResettableAsyncNative
+    _driver_cls: ClassVar[type[Any]] = ResettableAsyncNative
 
 
 async def test_concurrent_provide_session_distinct_drivers_exit_cleanup_and_arg_forwarding() -> None:
@@ -1397,38 +1344,7 @@ def test_custom_adapter_config_connection_without_begin_returns_none() -> None:
 
 async def test_mysql_and_mssql_merged_cleanup_helpers_cover_rollback_fallback_reset_and_unopened() -> None:
     """Merged MySQL and MSSQL rollback/reset helpers preserve native rollback, SQL fallback, reset, and unopened skip."""
-
-    class _RollbackOnlySyncConn(_TxRecordingSyncNative):
-        def __init__(self) -> None:
-            super().__init__()
-            self._client = object()
-
-    class _RollbackOnlyAsyncConn(_TxRecordingAsyncNative):
-        def __init__(self) -> None:
-            super().__init__()
-            self._client = object()
-
-    class _ExecuteOnlySyncConn:
-        def __init__(self, *, client: Any, closed: bool = False) -> None:
-            self._client = client
-            self.closed = closed
-            self.in_transaction = True
-            self.executed: list[str] = []
-
-        def execute(self, sql: str) -> None:
-            self.executed.append(sql)
-
-    class _ExecuteOnlyAsyncConn:
-        def __init__(self, *, client: Any, closed: bool = False) -> None:
-            self._client = client
-            self.closed = closed
-            self.in_transaction = True
-            self.executed: list[str] = []
-
-        async def execute(self, sql: str) -> None:
-            self.executed.append(sql)
-
-    mysql_sync_rb = _RollbackOnlySyncConn()
+    mysql_sync_rb = RollbackOnlySyncConn()
     mysql_sync_rb.begin()
     mysql_sync_cfg = MySQLSyncConfig(
         url="mysql://user:pw@127.0.0.1:3306/appdb",
@@ -1439,7 +1355,7 @@ async def test_mysql_and_mssql_merged_cleanup_helpers_cover_rollback_fallback_re
         raise RuntimeError("boom")
     assert mysql_sync_rb.rollbacks == 1
 
-    mssql_sync_rb = _RollbackOnlySyncConn()
+    mssql_sync_rb = RollbackOnlySyncConn()
     mssql_sync_rb.begin()
     mssql_sync_cfg = MSSQLSyncConfig(
         url="mssql://sa:pw@127.0.0.1:1433/appdb",
@@ -1450,7 +1366,7 @@ async def test_mysql_and_mssql_merged_cleanup_helpers_cover_rollback_fallback_re
         raise RuntimeError("boom")
     assert mssql_sync_rb.rollbacks == 1
 
-    mysql_async_rb = _RollbackOnlyAsyncConn()
+    mysql_async_rb = RollbackOnlyAsyncConn()
     await mysql_async_rb.begin()
     mysql_async_cfg = MySQLAsyncConfig(
         url="mysql://user:pw@127.0.0.1:3306/appdb",
@@ -1462,7 +1378,7 @@ async def test_mysql_and_mssql_merged_cleanup_helpers_cover_rollback_fallback_re
             raise RuntimeError("boom")
     assert mysql_async_rb.rollbacks == 1
 
-    mssql_async_rb = _RollbackOnlyAsyncConn()
+    mssql_async_rb = RollbackOnlyAsyncConn()
     await mssql_async_rb.begin()
     mssql_async_cfg = MSSQLAsyncConfig(
         url="mssql://sa:pw@127.0.0.1:1433/appdb",
@@ -1474,7 +1390,7 @@ async def test_mysql_and_mssql_merged_cleanup_helpers_cover_rollback_fallback_re
             raise RuntimeError("boom")
     assert mssql_async_rb.rollbacks == 1
 
-    mysql_exec_sync = _ExecuteOnlySyncConn(client=object())
+    mysql_exec_sync = ExecuteOnlySyncConn(client=object())
     mysql_exec_sync_cfg = MySQLSyncConfig(
         url="mysql://user:pw@127.0.0.1:3306/appdb",
         share_pool=False,
@@ -1485,7 +1401,7 @@ async def test_mysql_and_mssql_merged_cleanup_helpers_cover_rollback_fallback_re
         raise ValueError("fail")
     assert mysql_exec_sync.executed == ["ROLLBACK", "RESET CONNECTION"]
 
-    mssql_exec_sync = _ExecuteOnlySyncConn(client=object())
+    mssql_exec_sync = ExecuteOnlySyncConn(client=object())
     mssql_exec_sync_cfg = MSSQLSyncConfig(
         url="mssql://sa:pw@127.0.0.1:1433/appdb",
         share_pool=False,
@@ -1496,7 +1412,7 @@ async def test_mysql_and_mssql_merged_cleanup_helpers_cover_rollback_fallback_re
         raise ValueError("fail")
     assert mssql_exec_sync.executed == ["ROLLBACK TRANSACTION", "EXEC sp_reset_connection"]
 
-    mysql_exec_async = _ExecuteOnlyAsyncConn(client=object())
+    mysql_exec_async = ExecuteOnlyAsyncConn(client=object())
     mysql_exec_async_cfg = MySQLAsyncConfig(
         url="mysql://user:pw@127.0.0.1:3306/appdb",
         share_pool=False,
@@ -1508,7 +1424,7 @@ async def test_mysql_and_mssql_merged_cleanup_helpers_cover_rollback_fallback_re
             raise ValueError("fail")
     assert mysql_exec_async.executed == ["ROLLBACK", "RESET CONNECTION"]
 
-    mssql_exec_async = _ExecuteOnlyAsyncConn(client=object())
+    mssql_exec_async = ExecuteOnlyAsyncConn(client=object())
     mssql_exec_async_cfg = MSSQLAsyncConfig(
         url="mssql://sa:pw@127.0.0.1:1433/appdb",
         share_pool=False,
@@ -1520,7 +1436,7 @@ async def test_mysql_and_mssql_merged_cleanup_helpers_cover_rollback_fallback_re
             raise ValueError("fail")
     assert mssql_exec_async.executed == ["ROLLBACK TRANSACTION", "EXEC sp_reset_connection"]
 
-    mysql_unopened_sync = _ExecuteOnlySyncConn(client=None)
+    mysql_unopened_sync = ExecuteOnlySyncConn(client=None)
     mysql_unopened_cfg = MySQLSyncConfig(
         url="mysql://user:pw@127.0.0.1:3306/appdb",
         share_pool=False,
@@ -1531,7 +1447,7 @@ async def test_mysql_and_mssql_merged_cleanup_helpers_cover_rollback_fallback_re
         raise ValueError("unopened")
     assert mysql_unopened_sync.executed == []
 
-    mssql_closed_sync = _ExecuteOnlySyncConn(client=object(), closed=True)
+    mssql_closed_sync = ExecuteOnlySyncConn(client=object(), closed=True)
     mssql_closed_cfg = MSSQLSyncConfig(
         url="mssql://sa:pw@127.0.0.1:1433/appdb",
         share_pool=False,
@@ -1542,7 +1458,7 @@ async def test_mysql_and_mssql_merged_cleanup_helpers_cover_rollback_fallback_re
         raise ValueError("closed")
     assert mssql_closed_sync.executed == []
 
-    mysql_unopened_async = _ExecuteOnlyAsyncConn(client=None)
+    mysql_unopened_async = ExecuteOnlyAsyncConn(client=None)
     mysql_unopened_async_cfg = MySQLAsyncConfig(
         url="mysql://user:pw@127.0.0.1:3306/appdb",
         share_pool=False,
@@ -1554,7 +1470,7 @@ async def test_mysql_and_mssql_merged_cleanup_helpers_cover_rollback_fallback_re
             raise ValueError("unopened")
     assert mysql_unopened_async.executed == []
 
-    mssql_closed_async = _ExecuteOnlyAsyncConn(client=object(), closed=True)
+    mssql_closed_async = ExecuteOnlyAsyncConn(client=object(), closed=True)
     mssql_closed_async_cfg = MSSQLAsyncConfig(
         url="mssql://sa:pw@127.0.0.1:1433/appdb",
         share_pool=False,

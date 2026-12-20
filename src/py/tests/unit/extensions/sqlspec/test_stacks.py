@@ -8,12 +8,12 @@ from sqlspec import SQL, StatementStack
 from sqlspec.core.filters import NullFilter
 from sqlspec.core.statement import StatementConfig
 
+from tests._support.sql import NativeBindConnection
 from tests.unit.db.adapters.postgres._doubles.ports import (
     FakeAsyncPostgresPool,
     FakePostgresCluster,
     FakeSyncPostgresPool,
 )
-from tests.unit.extensions.sqlspec._doubles import NativeBindConnection
 from vertebra.db.adapters.mysql import AsyncMySQLDriver, MySQLConfig, SyncMySQLDriver
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, PostgreSQLConfig, SyncPostgreSQLDriver
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SyncSQLiteDriver

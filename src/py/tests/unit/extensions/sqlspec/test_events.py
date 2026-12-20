@@ -19,8 +19,7 @@ from sqlspec.extensions.events import (
     encode_notify_payload,
 )
 
-from tests.unit.db._doubles import settle
-from tests.unit.extensions.sqlspec._doubles import enter_context
+from tests._support import enter_context, settle
 from vertebra.db.cdc import CDCConfig, ChangeFeed
 from vertebra.db.driver.capabilities import NotificationEvent
 from vertebra.extensions.sqlspec import events as events_module
