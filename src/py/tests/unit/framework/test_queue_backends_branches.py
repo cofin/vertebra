@@ -534,7 +534,7 @@ async def test_resp_stream_queue_backend_branches() -> None:
 
     claimed_again = await backend.dequeue(["io"], batch_size=1)
     assert len(claimed_again) == 1
-    assert await backend.nack(claimed_again[0], error="retry-err", delay_seconds=0.0) is None
+    assert await backend.nack(claimed_again[0], error="retry-err", delay_seconds=0.5) is None
     promoted = await backend.promote_scheduled(now=time.time() + 5.0)
     assert promoted == 1
 
