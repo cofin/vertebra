@@ -8,6 +8,7 @@ chapter_id: ch05-http
 state: in_progress
 planning_status: complete
 depends_on_chapters: []
+current_task: "ch05:t01"
 ---
 
 # HTTP, SSE and realtime performance
@@ -21,7 +22,7 @@ depends_on_chapters: []
 
 Acceptance requires No reproducible throughput or tail-latency regression. SSE parsing scales approximately linearly with input size and recovers the previous implementation's performance.
 
-
 ## Tasks
 
-- [~] [ch05:t01](tasks/t01-verify.md) HTTP, SSE and realtime performance
+- [x] [157222a] [ch05:t02](tasks/t02-implementation.md) Reuse SSE frames and bound delimiter scanning
+- [~] [ch05:t01](tasks/t01-verify.md) Verify chapter acceptance and resolve open findings

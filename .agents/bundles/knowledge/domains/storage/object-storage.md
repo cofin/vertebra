@@ -75,7 +75,10 @@ sources:
   title: Type stubs for vertebra.storage._native
 - id: py-store
   resource: repo:src/py/vertebra/storage/_sync.py
-  title: SyncObjectStore and AsyncObjectStore facades
+  title: SyncObjectStore facade
+- id: py-async-store
+  resource: repo:src/py/vertebra/storage/_async.py
+  title: AsyncObjectStore memory and I/O dispatch
 - id: py-signing
   resource: repo:src/py/vertebra/storage/signing.py
   title: SigningConfig and _ObjectStoreSigner multicloud presigning bridge
@@ -135,6 +138,7 @@ sources:
 # Object Storage, Streaming & Presigning
 
 <!-- truth: start -->
+- Memory stores check for cancellation before inline reads, range reads and default immutable byte writes. Checksum validation and conditional writes retain their native async path. Full byte reads still allocate the returned bytes on the event loop [^py-async-store] [^py-store].
 - **Rust Extension (`vertebra.storage._native`)**: Free-threaded (`gil_used = false`, `storage/_native.pyi`) bindings over `object_store 0.13`, streaming OCI REST, and multicloud signing. Sync calls detach the GIL; async calls return `TaskAwaitable` drained via per-loop `AsyncCompletionQueue` and `Notifier` (`loop.add_reader`) [^storage-lib] [^storage-pyi] [^core-notify].
 - **Shared GCP Token Authority**: `SyncGcpTokenCache` / `AsyncGcpTokenCache` (`gcp_auth.rs`) and audience-scoped `SyncGcpIdTokenCache` / `AsyncGcpIdTokenCache` (`gcp_identity.rs`) live in `vertebra._vertebra` (re-exported by `vertebra.storage`). GCS stores pass `token_cache._capsule()` (`vertebra.GcpTokenCacheCapsule`) into `_storage`, sharing one cache across data I/O, server-side `compose`, and keyless IAM `signBlob` (invalidating and retrying once on `401`) [^core-gcp-auth] [^core-gcp-identity] [^py-gcp-auth] [^py-gcp-identity] [^storage-gcp-auth].
 - **Fail-Closed Credentials & HTTP Pooling**: Blank/partial Azure Entra triples, malformed Azure SAS tokens, partial OCI Cavage credentials, and invalid explicit GCS credential options fail with `ImproperConfigurationError`. HTTP clients pool 64 idle connections/host (`object_store`, 10 s connect / 300 s total) or 32 (`reqwest` compose 10 s / 300 s; IAM `signBlob` 10 s / 30 s) [^storage-store] [^storage-signing] [^py-store] [^py-config].
@@ -188,6 +192,7 @@ Rust engine, streaming, and signing tests live in [`tests/it/main.rs`](../../../
 [^storage-r2]: `src/rs/vertebra-storage/src/r2.rs` — Cloudflare R2 uniform multipart chunking.
 [^storage-signing]: `src/rs/vertebra-storage/src/signing.rs` — Multicloud URL and header signing with pooled IAM clients.
 [^storage-pyi]: `src/py/vertebra/storage/_native.pyi` — Type stubs for `vertebra.storage._native`.
+[^py-async-store]: `src/py/vertebra/storage/_async.py` — Memory dispatch and cancellation checkpoints.
 [^py-store]: `src/py/vertebra/storage/_sync.py` — `SyncObjectStore` and `AsyncObjectStore` facades.
 [^py-signing]: `src/py/vertebra/storage/signing.py` — `SigningConfig` and `_ObjectStoreSigner` multicloud presigning bridge.
 [^py-config]: `src/py/vertebra/storage/config.py` — Provider storage config structs, `ObjectMeta`, `PutResult`, and `ArtifactReference`.

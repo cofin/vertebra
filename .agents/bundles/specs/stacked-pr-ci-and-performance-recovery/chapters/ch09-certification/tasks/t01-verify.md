@@ -25,3 +25,7 @@ files: [tools/benchmarks, Makefile]
 ## Verification
 
 Run `make bench-check BASELINE=pre-perf-20261219` and verify each acceptance condition against the approved release gates.
+
+## Evidence and remaining checks
+
+`dac162d3e` · Compare each release workload with the preserved historical inventory and alternating local runs. Retain raw samples, incomplete cases and alarms. Recheck all three remote heads before archive.

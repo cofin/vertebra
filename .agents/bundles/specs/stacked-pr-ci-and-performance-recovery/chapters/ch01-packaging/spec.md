@@ -8,6 +8,7 @@ chapter_id: ch01-packaging
 state: completed
 planning_status: complete
 depends_on_chapters: []
+current_task: null
 ---
 
 # #623 documentation and packaging accuracy
@@ -19,4 +20,4 @@ depends_on_chapters: []
 
 ## Tasks
 
-- [x] [907e561ba] [ch01:t01](tasks/t01-verify.md) #623 documentation and packaging accuracy
+- [x] [907e561] [ch01:t01](tasks/t01-verify.md) #623 documentation and packaging accuracy

@@ -29,3 +29,7 @@ Acceptance requires Preserve existing improvements in storage, DuckDB and SQLSpe
 ## Verification
 
 Run `uv run --no-sync pytest -q src/py/tests/unit/framework/test_queue_worker_and_scheduler.py` and verify each acceptance condition against the approved release gates.
+
+## Evidence and remaining checks
+
+`fb5ae6fd1` · The isolated SQLite release passes 267 tests and stubtest. Storage passes 936 tests. Verify SQLSpec, RESP CPU time, tracking invalidation and storage tails with matching release artifacts.

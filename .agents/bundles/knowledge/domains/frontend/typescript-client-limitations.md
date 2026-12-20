@@ -13,6 +13,9 @@ generated:
   by: agent:executor
   at: "2026-12-15T14:50:00Z"
 verified:
+  - by: agent:flow-learn
+    at: "2026-12-20T17:19:04Z"
+    commit: "797af891a"
   - by: agent:executor
     at: "2026-12-19T17:35:03Z"
     commit: "309c17a5"
@@ -23,6 +26,15 @@ verified:
     at: "2026-12-15T14:50:00Z"
     commit: 0e778744
 sources:
+  - id: react-suspense-tests
+    resource: repo:src/ts/vertebra-client/tests/react-suspense.test.tsx
+    title: "Cancellation with shared Suspense and cache subscribers"
+  - id: sse-parser-tests
+    resource: repo:src/ts/vertebra-client/tests/sse_events.test.ts
+    title: "Response validation and chunk boundaries"
+  - id: sse-cursor-tests
+    resource: repo:src/ts/vertebra-client/tests/sse.test.ts
+    title: "EventSource cursor reset and deduplication"
   - id: pkg-json
     resource: repo:src/ts/vertebra-client/package.json
     title: "Package manifest with version 0.12.0, 24 exports, peer dependencies, and zero runtime dependencies"
@@ -185,8 +197,8 @@ This chapter documents verified remaining support boundaries, intentional design
 
 ### Server-Sent Events (`src/sse.ts`, `src/internal/sse_events.ts`)
 
-- **Listener and deduplication limits**: `SseClient` supports `AbortSignal`, `parseJson`, `pause()`, and `resetReconnect()`, while omitting wildcard listeners (browser `EventSource` limit). Defaults are `maxReconnectAttempts = 20`, `baseDelayMs = 500`, `maxDelayMs = 30_000`, and `MAX_IDEMPOTENCY_KEYS = 1024`. `SseClient` deduplicates only on top-level `parsed.idempotencyKey` rather than `lastEventId` (which remains the stream resume cursor) [^sse-ts].
-- **Fetch SSE parser contract**: `readSseEvents` validates `response.ok`, `content-type: text/event-stream`, and non-null `response.body`, throwing `Error` on non-2xx or non-SSE responses [^sse-events-ts].
+- Browser `SseClient` resumes with `lastEventId`. An empty ID clears the cursor. Messages that inherit the same ID still reach listeners. Only a nonblank, top-level string `idempotencyKey` triggers deduplication in the 1,024-entry LRU. The client supports named listeners, `AbortSignal`, `parseJson`, `pause()`, and `resetReconnect()`. Reconnect defaults are 20 attempts, a 500 ms base delay, and a 30 s cap [^sse-ts] [^sse-cursor-tests].
+- Fetch-based `readSseEvents` checks an already-aborted signal first. It rejects failed responses, missing bodies, and media types other than `text/event-stream` with `TypeError`. Media type matching ignores case and parameters. Validation cancels an unlocked body on rejection, and the reader releases its lock on exit [^sse-events-ts] [^sse-parser-tests].
 
 ### WebSocket (`src/websocket.ts`)
 
@@ -252,6 +264,7 @@ This chapter documents verified remaining support boundaries, intentional design
   - `dehydrate(cache, publicPaths)` and `hydrate(cache, payload, publicPaths)` transfer only fulfilled anonymous public `GET` entries without input/query/custom headers/`requireBearer` whose static slash-led paths appear in both server and client `publicPaths` allowlists, escaping HTML script sequences and rejecting unknown versions, extra fields, disallowed/duplicate paths, prototype keys, and credential-named keys atomically without overwriting active entries. Parameterized, authenticated, private-header, pending, and error entries are never transferred [^query-transfer-ts].
   - Realtime helpers (`bindSubscription`, `bindSse`, `bindLiveState`, `bindACP`) are SSR no-ops when `window` or `document` is undefined, and WebSocket subscription helpers pass `{ autoConnect: false, autoClose: false }` so callers control socket connection lifecycle [^realtime-binding-ts].
 - **React (`src/react/index.tsx`)**:
+  - Suspense retries reuse one consumer per pending cache promise and caller signal. A microtask attaches abort forwarding even when the initial render never commits. Settlement detaches it. Cancelling one caller leaves the shared fetch active for other signals and non-React cache subscribers [^react-ts] [^react-suspense-tests].
   - `ClientProvider` resets its owned `QueryCache` when client identity changes, `useQuery` returns `{ data, refresh }`, `useMutation` supports `invalidatePattern?: QueryFilter | false`, and `useSubscription`, `useSse`, `useLiveState`, and `useACP` clean up on unmount or `AbortSignal`. `useQuery` omits `select`, `placeholderData`/`initialData`, polling, focus/reconnect refetch, and stale-while-revalidate (stale entries re-suspend) [^react-ts] [^react-cache-ts].
 - **Vue (`src/vue/index.ts`)**:
   - `provideClient(configOrClient, cache?)`, `useQueryCache`, `useQuery`, `useSubscription`, `useSse`, `useLiveState`, and `useACP` share the scoped `QueryCache` and clean up on `onScopeDispose`. `useMutation` does not auto-invalidate the query cache (call `useQueryCache().invalidate(...)` in `onSuccess`) [^vue-ts].
@@ -343,3 +356,6 @@ This chapter covers source modules under `src/ts/vertebra-client/src/`, `package
 [^vite-ts]: `src/ts/vertebra-client/src/vite/index.ts`: Vite virtual manifest plugin with abortable polling, route maps, and `generateManifestTypes`.
 [^frontend-assets-py]: `src/py/vertebra/framework/frontend/assets.py`: Authoritative 24-entry `@vertebra/client` subpath export fallback table.
 [^doc-bundler-sdk]: `.agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md`: Frontend domain guide aligned with all 24 `@vertebra/client` exports.
+[^sse-cursor-tests]: `src/ts/vertebra-client/tests/sse.test.ts` — EventSource cursor reset and deduplication.
+[^sse-parser-tests]: `src/ts/vertebra-client/tests/sse_events.test.ts` — Response validation and chunk boundaries.
+[^react-suspense-tests]: `src/ts/vertebra-client/tests/react-suspense.test.tsx` — Cancellation with shared Suspense and cache subscribers.

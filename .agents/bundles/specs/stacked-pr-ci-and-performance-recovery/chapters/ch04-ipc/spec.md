@@ -8,6 +8,7 @@ chapter_id: ch04-ipc
 state: in_progress
 planning_status: complete
 depends_on_chapters: []
+current_task: "ch04:t01"
 ---
 
 # Rust IPC, concurrency and memory safety
@@ -22,7 +23,7 @@ depends_on_chapters: []
 
 Acceptance requires SPSC, MPMC, broker, queue and SHM benchmarks meet or exceed baseline. Fault injection and contention tests pass without missed wakeups, data loss or unsafe borrowing.
 
-
 ## Tasks
 
-- [~] [ch04:t01](tasks/t01-verify.md) Rust IPC, concurrency and memory safety
+- [x] [b12fc4c] [ch04:t02](tasks/t02-implementation.md) Preserve ARM layouts and pin buffer and spill ownership
+- [~] [ch04:t01](tasks/t01-verify.md) Verify chapter acceptance and resolve open findings

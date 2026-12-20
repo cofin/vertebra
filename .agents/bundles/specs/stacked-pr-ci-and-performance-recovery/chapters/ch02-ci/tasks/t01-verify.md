@@ -29,3 +29,7 @@ files: [src/py/tests, src/rs, tools, Makefile]
 ## Verification
 
 Run `uv run --no-sync pytest -q src/py/tests/unit -k conformance` and verify each acceptance condition against the approved release gates.
+
+## Evidence and remaining checks
+
+`7507c651b` · The Oracle, PostgreSQL, Python and wheel jobs pass on c2a1a8abb. Verify the complete run on 7507c651b, including the 70% per-crate coverage gate.

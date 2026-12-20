@@ -12,6 +12,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-learn
+    at: "2026-12-20T17:19:04Z"
+    commit: "797af891a"
   - by: agent:executor
     at: "2026-12-19T17:35:03Z"
     commit: "309c17a5"
@@ -40,6 +43,18 @@ verified:
     at: "2026-11-04T04:33:00Z"
     commit: f741701
 sources:
+  - id: chat-stream
+    resource: repo:src/ts/vertebra-client/src/agent/stream.ts
+    title: "Chat event parsing and final dispatch"
+  - id: built-exports
+    resource: repo:src/ts/vertebra-client/tests/client.test.ts
+    title: "Built module and declaration parity"
+  - id: client-fallback
+    resource: repo:src/py/vertebra/framework/frontend/assets.py
+    title: "Fallback client exports for import maps"
+  - id: server-wheel
+    resource: repo:src/rs/vertebra-http/pyproject.toml
+    title: "Server wheel bundle inclusion"
   - id: client-build
     resource: repo:src/ts/vertebra-client/tsup.config.ts
     title: Bundle output
@@ -126,7 +141,7 @@ sources:
 # Client SDK Root Exports, Subpaths & Build Entries
 
 <!-- truth: start -->
-- `@vertebra/client` is an ESM-only package (`"type": "module"`, `"sideEffects": false`, zero runtime `dependencies`, `24` exports: `.` plus `23` subpaths) shipped in the `vertebra-core` Python wheel under `src/py/vertebra/server/_js/bundle/`.
+- `@vertebra/client` publishes the root and 23 subpaths as ESM with no runtime dependencies. The `vertebra-server` wheel includes the bundle under `vertebra/server/_js/bundle/` [^src-package-json] [^server-wheel].
 - `src/index.ts` re-exports `HttpClient`, `SseClient`, `WebSocketClient`, `SessionStore`/`createSessionStore`, `LiveStateClient`, `HotReloadClient`, `RouteDefinition`/`RouteRegistry`/`createRoutes`/`routeUrl`/`wsUrl`, `registerWebMCPTools`, `ArrowStreamClient`, `WASMClient`, `TraceContext`, `ApexRegion`/`ApexConflictError`, `MCPClient`/`A2AClient`/`A2AClientError`, and `ACPClient`.
 - Subpath exports (`./csrf`, `./react`, `./vue`, `./svelte`, `./angular`, `./htmx`, `./vite`, `./store`, `./hmr`, `./live`, `./apex`, `./telemetry`, `./wasm`, `./arrow`, `./router`, `./webmcp`, `./agent`, `./agent/mcp`, `./agent/a2a`, `./agent/a2ui`, `./agent/stream`, `./agent/workflow`, and `./acp`) stay in lockstep across `package.json` `exports` and `tsup.config.ts` `entry`.
 - Peer framework imports (`react`, `vue`, `svelte`, `@angular/core`, `vite`) are declared in `peerDependencies` with `peerDependenciesMeta` `optional: true`, live strictly in their subpath modules, and are marked `external` in `tsup.config.ts`. All four UI framework adapters (`./react`, `./vue`, `./svelte`, `./angular`) share scoped `QueryCache` (`createQueryCache()`, no global singleton), allowlisted `dehydrate`/`hydrate`, and browser-guarded realtime lifecycle bindings [^src-internal-query-cache-ts] [^src-internal-query-transfer-ts] [^src-internal-realtime-binding-ts].
@@ -200,7 +215,7 @@ Angular applies `Injectable(...)(ClientService)` and scopes its default `QueryCa
 
 ## Rules
 
-- **Add a subpath in three places**: the source module, a `package.json` `exports` key (`types` + `import`), and a tsup `entry` with the exact filename. Re-export it from `src/index.ts` only when root consumers need it.
+- Add the source module, its `package.json` export with `types` and `import`, the matching tsup entry, and the Python `_FALLBACK_CLIENT_SUBPATHS` entry. The built-client test checks all five granular agent exports, both files for each entry, and byte parity with the wheel bundle when present [^src-package-json] [^client-build] [^client-fallback] [^built-exports].
 - **Keep adapters out of the root**: framework adapters import their optional peer (`react`, `vue`, `svelte`, `@angular/core`, `vite`), all of which tsup marks `external`, and `"sideEffects": false` ensures tree-shaking.
 - **TypeScript settings** ([`tsconfig.json`](../../../../../src/ts/vertebra-client/tsconfig.json)[^src-tsconfig-json]): `strict`, `noUncheckedIndexedAccess`, `noUnusedLocals`, `noUnusedParameters`, `noImplicitOverride`, `noFallthroughCasesInSwitch`, `noImplicitReturns`, `target: "ES2022"`, `module: "ESNext"`, `moduleResolution: "Bundler"`, `jsx: "react-jsx"`, `lib: ES2022 + DOM`, declarations, declaration maps, and source maps; `tsconfig.test.json` extends `tsconfig.json` across `src/**/*` and `tests/**/*`.
 - **Lint & tests**: Biome ([`biome.json`](../../../../../src/ts/vertebra-client/biome.json)[^src-biome-json]) enforces `suspicious.noExplicitAny: "error"`, `complexity.noExcessiveCognitiveComplexity` (`<= 25`), `suspicious.noEmptyBlockStatements: "error"`, and `suspicious.noConsole` (allowing `warn`/`error`, disabled under `src/hmr/**` and `src/vite/**`) via `make ts-lint` (`bun run lint:fix`) and `make lint-ts` / `make lint-all` (`bun run lint` + `bun run typecheck` running `tsc --noEmit` and `tsc -p tsconfig.test.json`). Tests run with `make ts-test` (Vitest over `tests/*.test.ts` and `tests/agent/*.test.ts`).
@@ -220,7 +235,8 @@ Provenance sources: [^src-biome-json], [^src-src-index-ts], [^src-src-router-ts]
 - **Topic pruning**: `lastEventIds` holds entries for subscribed topics only. The last unsubscribe for a topic deletes its entry.
 - **Sync ordering**: on connect [`LiveStateClient`](../../../../../src/ts/vertebra-client/src/live/index.ts)[^src-live-index-ts] flushes `OfflineDeltaQueue` and then sends `SyncRequest`, recording a single pending `syncMark` packed HLC. A matching `SyncResponse` clears `syncMark`, keeps the local value of every field stamped after it, and sends one more `SyncRequest` when any local field was preserved. Unsolicited replacement snapshots without a pending `syncMark` are rejected via `onError`, and disconnect clears `syncMark`.
 - **Offline queue**: `OfflineDeltaQueue` holds one delta per field and at most `maxOfflineDeltas` entries (default 256, matching Python `LiveState._max_pending_deltas`). The newest timestamp wins per field, and a new field at capacity evicts the oldest entry.
-- **Event streams**: [`internal/sse_events.ts`](../../../../../src/ts/vertebra-client/src/internal/sse_events.ts)[^src-internal-sse-events-ts] exports `readSseEvents`, which serves `AgentStreamClient.streamChat` and the MCP and A2A JSON-RPC streams. It follows the WHATWG line and field rules, takes an `AbortSignal`, and releases the reader on every exit. Chat passes `flushAtEnd` so a final unterminated event is delivered; JSON-RPC streams discard it. An empty `data:` event reaches chat `onFrame` as `""`.
+- `readSseEvents` scans each decoded chunk for CR, LF, and CRLF. It carries incomplete lines and holds a trailing CR until the next chunk so a split CRLF counts once. Field parsing is synchronous. Dispatch awaits the handler and checks for cancellation before continuing [^src-internal-sse-events-ts].
+- Chat enables `flushAtEnd` and rejects invalid JSON, including an empty data payload. JSON-RPC discards an unterminated final event and rejects streams without a complete event [^chat-stream] [^agent-json].
 - **Per-request work**: `MCPClient` filters reserved headers once and walks each tool schema once. `registerWebMCPTools` keeps one `MCPClient` per resolved endpoint, and `fetchImpl` receives the `Request`'s own signal, which follows the caller's signal. `HttpClient` parses its base URL once.
 
 [^src-package-json]: `src/ts/vertebra-client/package.json` — TypeScript package manifest (src/ts/vertebra-client/package.json).
@@ -250,3 +266,7 @@ Provenance sources: [^src-biome-json], [^src-src-index-ts], [^src-src-router-ts]
 [^src-internal-query-cache-ts]: `src/ts/vertebra-client/src/internal/query_cache.ts::QueryCache` — Shared scoped `QueryCache` with private key isolation and prefix/glob/predicate invalidation.
 [^src-internal-query-transfer-ts]: `src/ts/vertebra-client/src/internal/query_transfer.ts::dehydrate` — Allowlisted public `GET` query transfer `dehydrate` and `hydrate` helpers.
 [^src-internal-realtime-binding-ts]: `src/ts/vertebra-client/src/internal/realtime_binding.ts::bindRealtime` — Browser-guarded realtime binding lifecycle helpers shared across framework adapters.
+[^server-wheel]: `src/rs/vertebra-http/pyproject.toml` — Server wheel bundle inclusion.
+[^client-fallback]: `src/py/vertebra/framework/frontend/assets.py` — Fallback client exports for import maps.
+[^built-exports]: `src/ts/vertebra-client/tests/client.test.ts` — Built module and declaration parity.
+[^chat-stream]: `src/ts/vertebra-client/src/agent/stream.ts` — Chat event parsing and final dispatch.

@@ -28,3 +28,7 @@ Acceptance requires No reproducible throughput or tail-latency regression. SSE p
 ## Verification
 
 Run `make ts-test` and verify each acceptance condition against the approved release gates.
+
+## Evidence and remaining checks
+
+`157222a2e` · The client suite covers fragmented input and cancellation. Compare both fanout sizes and static misses against 924529de8 and c8ff8481f.

@@ -8,6 +8,7 @@ chapter_id: ch06-framework
 state: in_progress
 planning_status: complete
 depends_on_chapters: []
+current_task: "ch06:t01"
 ---
 
 # Python framework and free-threaded runtime
@@ -32,7 +33,7 @@ Use the unrounded historical measurements for comparisons. Retain any statistica
 
 Verify both Python 3.14t and 3.15t with the GIL disabled throughout execution.
 
-
 ## Tasks
 
-- [~] [ch06:t01](tasks/t01-verify.md) Python framework and free-threaded runtime
+- [x] [edeab83] [ch06:t02](tasks/t02-implementation.md) Preserve scalar conversion and reduce cache write costs
+- [~] [ch06:t01](tasks/t01-verify.md) Verify chapter acceptance and resolve open findings

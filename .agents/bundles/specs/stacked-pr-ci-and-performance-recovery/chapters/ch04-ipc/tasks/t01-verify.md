@@ -29,3 +29,7 @@ Acceptance requires SPSC, MPMC, broker, queue and SHM benchmarks meet or exceed 
 ## Verification
 
 Run `cargo test --manifest-path src/rs/Cargo.toml -p vertebra-core --lib` and verify each acceptance condition against the approved release gates.
+
+## Evidence and remaining checks
+
+`b12fc4c25` · Check repeated Criterion measurements for matched SPSC, MPMC, queue, broker and SHM cases. Keep waiter measurements separate from thread startup.

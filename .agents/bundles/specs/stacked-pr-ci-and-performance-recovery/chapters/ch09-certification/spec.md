@@ -8,6 +8,7 @@ chapter_id: ch09-certification
 state: in_progress
 planning_status: complete
 depends_on_chapters: []
+current_task: "ch09:t01"
 ---
 
 # Final performance certification and review
@@ -18,7 +19,7 @@ depends_on_chapters: []
 - Conduct independent correctness review followed by fresh quality and performance review.
 - Produce a machine-readable comparison report and concise human-readable summary covering every workload, including unchanged and inconclusive measurements.
 
-
 ## Tasks
 
-- [~] [ch09:t01](tasks/t01-verify.md) Final performance certification and review
+- [x] [dac162d] [ch09:t02](tasks/t02-implementation.md) Reject stale, missing and incompatible benchmark inputs
+- [~] [ch09:t01](tasks/t01-verify.md) Verify chapter acceptance and resolve open findings

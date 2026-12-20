@@ -39,3 +39,7 @@ Verify both Python 3.14t and 3.15t with the GIL disabled throughout execution.
 ## Verification
 
 Run `uv run --no-sync pytest -q src/py/tests/unit/framework/test_params.py` and verify each acceptance condition against the approved release gates.
+
+## Evidence and remaining checks
+
+`edeab83b1` · 714 focused tests pass. Seven paired samples put parameter extraction at 1322 ns versus 1458 ns and cache access at 836 ns versus 875 ns. Repeat the 3.15t I/O tail measurement after the initial five pairs show a 12% P99 increase.

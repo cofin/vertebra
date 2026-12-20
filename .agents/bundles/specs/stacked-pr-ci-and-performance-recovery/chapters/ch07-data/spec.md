@@ -8,6 +8,7 @@ chapter_id: ch07-data
 state: in_progress
 planning_status: complete
 depends_on_chapters: []
+current_task: "ch07:t01"
 ---
 
 # Database, SQLSpec, queues and storage
@@ -22,7 +23,7 @@ depends_on_chapters: []
 
 Acceptance requires Preserve existing improvements in storage, DuckDB and SQLSpec. Recover every confirmed slower adapter workload without weakening isolation or cleanup.
 
-
 ## Tasks
 
-- [~] [ch07:t01](tasks/t01-verify.md) Database, SQLSpec, queues and storage
+- [x] [fb5ae6f] [ch07:t02](tasks/t02-implementation.md) Project one SQLite dictionary and streamline memory storage
+- [~] [ch07:t01](tasks/t01-verify.md) Verify chapter acceptance and resolve open findings

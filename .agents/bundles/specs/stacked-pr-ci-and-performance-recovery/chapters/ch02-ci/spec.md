@@ -8,6 +8,7 @@ chapter_id: ch02-ci
 state: in_progress
 planning_status: complete
 depends_on_chapters: []
+current_task: "ch02:t01"
 ---
 
 # #626 failing CI and test infrastructure
@@ -22,7 +23,7 @@ depends_on_chapters: []
 - Apply coverage requirements to combined measurements.
 - Validate benchmark arguments and synchronize testing documentation.
 
-
 ## Tasks
 
-- [~] [ch02:t01](tasks/t01-verify.md) #626 failing CI and test infrastructure
+- [x] [7507c65] [ch02:t02](tasks/t02-implementation.md) Isolate conformance checks and allow the Rust coverage rebuild
+- [~] [ch02:t01](tasks/t01-verify.md) Verify chapter acceptance and resolve open findings

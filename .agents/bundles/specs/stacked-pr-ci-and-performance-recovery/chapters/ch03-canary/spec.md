@@ -8,6 +8,7 @@ chapter_id: ch03-canary
 state: in_progress
 planning_status: complete
 depends_on_chapters: []
+current_task: "ch03:t01"
 ---
 
 # #627 immediate CI failures
@@ -17,7 +18,7 @@ depends_on_chapters: []
 - Run documentation, canary and downstream integration checks.
 - Resolve additional failures exposed after the canary succeeds.
 
-
 ## Tasks
 
-- [~] [ch03:t01](tasks/t01-verify.md) #627 immediate CI failures
+- [x] [4cc8cbf] [ch03:t02](tasks/t02-implementation.md) Repair native documentation, credential fixtures and Windows engine setup
+- [~] [ch03:t01](tasks/t01-verify.md) Verify chapter acceptance and resolve open findings

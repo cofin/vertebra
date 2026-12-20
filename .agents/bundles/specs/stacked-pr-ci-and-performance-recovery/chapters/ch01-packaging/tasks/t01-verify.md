@@ -24,3 +24,7 @@ files: [.agents/bundles/knowledge]
 ## Verification
 
 Run `uv run --no-sync python tools/scripts/check_package_metadata.py && uv run --no-sync python tools/scripts/check_extras.py && make review-check && flow okf validate --strict` and verify each acceptance condition against the approved release gates.
+
+## Evidence and remaining checks
+
+`859f30ca3` · All three automatic checks pass on #623. The wheel checks distinguish manifest validation from isolated installation.

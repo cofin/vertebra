@@ -26,3 +26,7 @@ files: [src/ts/vertebra-client, src/py/vertebra/agent]
 ## Verification
 
 Run `make ts-coverage` and verify each acceptance condition against the approved release gates.
+
+## Evidence and remaining checks
+
+`15a7357aa` · 531 TypeScript tests pass with 90% line and 81.39% branch coverage. Check full chunk sizes, streaming and agent workloads. A render abandoned before mount needs explicit cancellation.

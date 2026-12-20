@@ -2,6 +2,8 @@
 
 ## 2026-12-20
 
+- 2026-12-20 `verify` · [Stacked PR recovery](specs/stacked-pr-ci-and-performance-recovery/spec.md) tracks the signed implementation commits through `603ba97a8`. Packaging passes. Rust coverage, full CI and performance certification remain open.
+
 - 2026-12-20 `archive`: `repo-wide-performance-and-debloat` (Repo-Wide Performance, P0 Safety, and Non-Breaking Debloat) — 8 chapters, 79 tasks (`a7e40880..0a712aa6d`) closed, independently reviewed (correctness + quality, 0 P0/P1 defects), benchmarked (`gmake build`, `gmake bench-micro`, `gmake bench-check BASELINE=pre-perf-20261219`, `gmake bench-ft` 60,240 RPS JSON on CPython 3.15t), and verified on the Full Release Gate (`gmake lint-all`, `gmake rs-test`, `gmake ts-test`/`ts-coverage` 525 passed, `gmake py-test` 25,996 passed + 299 integration passed, `gmake coverage` 86.13% line / 72.50% branch / 91.71% `sqlspec/driver` / 98.38% `sqlspec/native.py`, `gmake core-wheel-check`, `gmake server-wheel-check`, `flow okf validate --strict --json`); present-tense knowledge synced across 31 OKF chapters (`ch08:t09`, `ch08:t10`); removed `specs/` and `research/` so both remain lazy.
 - 2026-12-20 `sync`: Reconciled `repo-wide-performance-and-debloat` checklists, task frontmatter, `chapters/index.md`, and snapshots after rebasing onto archived `polyglot-test-suite-overhaul` (`d5489785`): `27/79` tasks committed (`ch01` 8/8 closed, `ch02` 8/10, `ch03` 6/9 including `-5,710` LOC R1 broker consolidation, `ch04` 5/7), `4` tasks active (`ch02:t05`, `ch03:t04`, `ch03:t06`, `ch06:t09`).
 
@@ -1362,3 +1364,4 @@ All 5 chapters and 15 tasks are complete; correctness and fresh quality reviews 
 
 - Adopted the correctness finding that truncated shutdown-drain frames require Protocol rather than Transport classification. Commit `caa4a0fb` passes 49 canonical tests, Clippy, package formatting and diff checks; Red reproduces the original wrong category.
 - 2026-12-20 **sync**: repo-wide-performance-and-debloat (updated 28 file(s).)
+- 2026-12-20 **sync**: stacked-pr-ci-and-performance-recovery (updated 10 file(s).)

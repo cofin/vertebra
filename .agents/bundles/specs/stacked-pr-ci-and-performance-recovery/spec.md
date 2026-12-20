@@ -10,6 +10,7 @@ chapters: ["ch01-packaging", "ch02-ci", "ch03-canary", "ch04-ipc", "ch05-http", 
 current_chapter: ch02-ci
 planning_status: complete
 plan_commit: e522c3c73
+current_task: "ch02:t01"
 ---
 
 # Stacked PR remediation and performance recovery
@@ -42,7 +43,7 @@ The existing 3% throughput and 5% latency thresholds remain automated regression
 
 
 
-- [x] [907e561ba] [#623 documentation and packaging accuracy](chapters/ch01-packaging/spec.md)
+- [x] [#623 documentation and packaging accuracy](chapters/ch01-packaging/spec.md)
 
 - [~] [#626 failing CI and test infrastructure](chapters/ch02-ci/spec.md)
 
@@ -86,7 +87,7 @@ Performance measurements must use release builds. Debug, instrumented coverage a
 
 Preserve the existing stacked branches and propagate corrections from #623 through #626 into #627. Use signed conventional commits and retain Git history.
 
-Once delivery is authorized:
+Delivery is authorized for the existing stack.
 
 1. Update #623 and verify its automatic checks.
 2. Update #626 and verify all automatic checks, including Oracle and complete Rust coverage.
@@ -97,7 +98,11 @@ Once delivery is authorized:
 
 Keep credential-dependent live-cloud jobs opt-in.
 
-## 6. Definition of done
+## 6. Current State & Remaining Plan Snapshot
+
+Packaging checks pass at `859f30ca3`. The active gate is [Rust coverage on #626](chapters/ch02-ci/tasks/t01-verify.md) at `7507c651b`. PR #627 includes that parent at `603ba97a8` and carries the `full-ci` label. Its remaining gates include the macOS MSSQL cancellation test, both free-threaded runtimes, the release benchmark comparison and independent final reviews. Cloud jobs remain opt-in.
+
+## 7. Definition of done
 
 - All identified correctness, safety and testing defects are resolved.
 - All expected GitHub Actions jobs execute and pass.
