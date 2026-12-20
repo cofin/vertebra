@@ -118,15 +118,15 @@ install: destroy clean setup-env                    ## Install everything (Pytho
 clean:                                              ## Remove build artifacts and caches
 	@echo "${INFO} Cleaning..."
 	@# Python caches and artifacts
-	@rm -rf .pytest_cache .ruff_cache .mypy_cache .cache site .hypothesis .coverage coverage.xml coverage.json htmlcov .sqlspec >/dev/null 2>&1
+	@rm -rf .pytest_cache .ruff_cache .mypy_cache .cache site .hypothesis .coverage .coverage.* coverage.xml coverage.json htmlcov .sqlspec >/dev/null 2>&1
 	@find . -name '*.egg-info' -o -name '*.pyc' -o -name '*.pyo' -o -name '__pycache__' | xargs rm -rf 2>/dev/null || true
 	@find src/py -depth -type d -empty -delete 2>/dev/null || true
 	@find . -name '*.so' -path '*/vertebra/*' -exec rm -f {} + >/dev/null 2>&1
 	@rm -rf build/ dist/ >/dev/null 2>&1
 	@# Rust artifacts
-	@rm -rf src/rs/target src/rs/target-ft .profiles tools/pgo/.profiles >/dev/null 2>&1
+	@rm -rf src/rs/target src/rs/target-ft .profiles tools/pgo/.profiles lcov.info >/dev/null 2>&1
 	@# TypeScript/JS artifacts
-	@rm -rf src/ts/vertebra-client/dist .biome src/py/vertebra/server/_js/bundle/ >/dev/null 2>&1
+	@rm -rf src/ts/vertebra-client/dist src/ts/vertebra-client/coverage .biome src/py/vertebra/server/_js/bundle/ >/dev/null 2>&1
 	@echo "${OK} Clean"
 
 .PHONY: destroy
@@ -164,6 +164,14 @@ ts-test:                                            ## Run TS unit tests
 		NODE_OPTIONS="$${NODE_OPTIONS:+$${NODE_OPTIONS} }--localstorage-file=$${TMPDIR:-/tmp}/vertebra-vitest-localstorage" \
 		bun run test
 	@echo "${OK} TS tests passed"
+
+.PHONY: ts-coverage
+ts-coverage:                                        ## Run TS unit tests with V8 coverage thresholds
+	@echo "${INFO} Running TS coverage (Vitest)..."
+	@cd src/ts/vertebra-client && \
+		NODE_OPTIONS="$${NODE_OPTIONS:+$${NODE_OPTIONS} }--localstorage-file=$${TMPDIR:-/tmp}/vertebra-vitest-localstorage" \
+		bun run test:coverage
+	@echo "${OK} TS coverage passed"
 
 .PHONY: ts-lint
 ts-lint:                                            ## Lint TS package with auto-fixes
@@ -452,11 +460,34 @@ test: rs-test py-test ts-test                       ## Run all tests (Rust, Pyth
 	@echo "${OK} All tests passed"
 
 .PHONY: coverage
-coverage:                                           ## Run tests with coverage report
-	@uv run --no-sync pytest $(PYTEST_ARGS) src/py/tests --cov --quiet
+coverage:                                           ## Run Python tests with branch coverage report and enforce thresholds
+	@rm -rf .coverage .coverage.* coverage.xml coverage.json htmlcov
+	@uv run --no-sync pytest -n auto --dist loadscope $(PYTEST_ARGS) src/py/tests --cov --cov-report= --quiet
+	@uv run --no-sync coverage combine
 	@uv run --no-sync coverage xml -i
+	@uv run --no-sync coverage json -o coverage.json
 	@uv run --no-sync coverage html -i
+	@uv run --no-sync coverage report
+	@uv run --no-sync python tools/scripts/check_coverage_thresholds.py \
+		--python-json coverage.json \
+		--min-line 85 \
+		--min-branch 75 \
+		--strict-path src/py/vertebra/extensions/sqlspec/driver:90 \
+		--strict-path src/py/vertebra/extensions/sqlspec/native.py:90
 	@echo "${OK} Coverage report: htmlcov/index.html"
+
+.PHONY: rs-coverage
+rs-coverage:                                        ## Run Rust workspace coverage (cargo-llvm-cov) and enforce crate thresholds
+	@rm -rf /dev/shm/test-* /dev/shm/*vertebra* lcov.info 2>/dev/null || true
+	if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
+	if ! command -v cargo-llvm-cov >/dev/null 2>&1; then
+		echo "${ERROR} rs-coverage requires cargo-llvm-cov (install with 'cargo install cargo-llvm-cov' or use 'taiki-e/install-action' in CI)" >&2
+		exit 1
+	fi
+	$(rust_test_env)
+	cargo llvm-cov --manifest-path src/rs/Cargo.toml --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server --lcov --output-path lcov.info
+	uv run --no-sync python tools/scripts/check_coverage_thresholds.py --rust-lcov lcov.info --min-crate-line $${RS_MIN_CRATE_LINE:-70}
+	echo "${OK} Rust coverage report: lcov.info"
 
 
 # =============================================================================

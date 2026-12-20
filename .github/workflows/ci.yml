@@ -356,11 +356,10 @@ jobs:
         with:
           name: ts-bundle
           path: src
-      - name: Run TypeScript tests
-        working-directory: src/ts/vertebra-client
+      - name: Run TypeScript tests with coverage thresholds
         run: |
-          bun install --frozen-lockfile
-          NODE_OPTIONS="${NODE_OPTIONS:+${NODE_OPTIONS} }--localstorage-file=${TMPDIR:-/tmp}/vertebra-vitest-localstorage" bun run test
+          (cd src/ts/vertebra-client && bun install --frozen-lockfile)
+          make ts-coverage
 
   build-docs:
     runs-on: ubuntu-slim
@@ -536,17 +535,31 @@ jobs:
         run: uv sync --frozen --no-install-local --extra server --group test
       - name: Install prebuilt 3.14 wheels
         run: PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
-      - name: Run Python 3.14 canary tests with sys.monitoring coverage
+      - name: Run Python 3.14 canary tests with sys.monitoring branch coverage
         run: |
+          rm -f .coverage .coverage.* coverage.xml coverage.json
           uv run --no-sync pytest -n auto --dist loadscope src/py/tests/unit --cov --cov-report= -q
-          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework --cov --cov-append --cov-report= -q
-          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings --cov --cov-append --cov-report= -q
+          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework --cov --cov-report= -q
+          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings --cov --cov-report= -q
+          uv run --no-sync coverage combine
           uv run --no-sync coverage xml -i
+          uv run --no-sync coverage json -o coverage.json
+          uv run --no-sync coverage report
+          uv run --no-sync python tools/scripts/check_coverage_thresholds.py \
+            --python-json coverage.json \
+            --min-line 85 \
+            --min-branch 75 \
+            --strict-path src/py/vertebra/extensions/sqlspec/driver:90 \
+            --strict-path src/py/vertebra/extensions/sqlspec/native.py:90
+      - name: Run SQLSpec microbenchmark regression gate
+        run: uv run --no-sync python -m tools.benchmarks.sqlspec_micro --check
       - name: Upload coverage
         uses: actions/upload-artifact@v7
         with:
           name: python-coverage
-          path: coverage.xml
+          path: |
+            coverage.xml
+            coverage.json
           retention-days: 7
 
   build-native-matrix:
@@ -702,11 +715,31 @@ jobs:
           uv sync --frozen --no-install-local --extra server --group test
       - name: Install prebuilt wheels
         run: PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
-      - name: Run Python tests (excluding repo_meta already checked on canary)
+      - name: Run Python tests with branch coverage gate (Python 3.12)
+        if: matrix.python-version == '3.12'
+        run: |
+          rm -f .coverage .coverage.* coverage.xml coverage.json
+          uv run --no-sync pytest -n auto --dist loadscope -m "not repo_meta" src/py/tests/unit --cov --cov-report= -q
+          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework --cov --cov-report= -q
+          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings --cov --cov-report= -q
+          uv run --no-sync coverage combine
+          uv run --no-sync coverage xml -i
+          uv run --no-sync coverage json -o coverage.json
+          uv run --no-sync coverage report
+          uv run --no-sync python tools/scripts/check_coverage_thresholds.py \
+            --python-json coverage.json \
+            --min-line 85 \
+            --min-branch 75 \
+            --strict-path src/py/vertebra/extensions/sqlspec/driver:90 \
+            --strict-path src/py/vertebra/extensions/sqlspec/native.py:90
+      - name: Run Python tests (free-threaded)
+        if: matrix.python-version != '3.12'
         run: |
           uv run --no-sync pytest -n auto --dist loadscope -m "not repo_meta" src/py/tests/unit -q
           uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework -q
           uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings -q
+      - name: Run SQLSpec microbenchmark regression gate
+        run: uv run --no-sync python -m tools.benchmarks.sqlspec_micro --check
 
   verify-wheels:
     runs-on: ubuntu-latest
@@ -775,6 +808,7 @@ jobs:
           persist-credentials: false
       - uses: $/.github/actions/setup-rust-build
         with:
+          components: "llvm-tools-preview"
           targets: "x86_64-pc-windows-msvc"
           shared-key: "vertebra-dev"
           save-cache: false
@@ -782,10 +816,10 @@ jobs:
           sccache-bucket: ${{ vars.SCCACHE_BUCKET }}
           sccache-endpoint: ${{ vars.SCCACHE_ENDPOINT }}
           sccache-region: ${{ vars.SCCACHE_REGION || 'auto' }}
-      - name: Install cargo-nextest
+      - name: Install cargo-nextest and cargo-llvm-cov
         uses: taiki-e/install-action@v2
         with:
-          tool: nextest
+          tool: nextest,cargo-llvm-cov
       - uses: $/.github/actions/setup-python-env
         with:
           python-version: "3.14"
@@ -819,6 +853,14 @@ jobs:
           cargo test --doc --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server
           cargo nextest run -p vertebra-http --features tls,compression --lib config::tests
           cargo nextest run -p vertebra-http --features tls,compression --test it test_run_with_listener_fails_loud_without_http3_feature
+      - name: Run Rust workspace coverage and enforce crate thresholds
+        run: make rs-coverage
+      - name: Upload Rust coverage
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-coverage
+          path: lcov.info
+          retention-days: 7
 
   postgres-conformance:
     runs-on: ubuntu-latest

@@ -560,12 +560,17 @@ filterwarnings = [
 
 [tool.coverage.run]
 source = ["src/py/vertebra"]
+branch = true
+parallel = true
 omit = [
     "src/py/vertebra/server/_js/**",
     "src/py/tests/**",
 ]
 
 [tool.coverage.report]
+fail_under = 80
+show_missing = true
+skip_covered = true
 omit = [
     "src/py/vertebra/server/_js/**",
     "src/py/tests/**",
