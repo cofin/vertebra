@@ -242,6 +242,7 @@ fn start_mock_pg_server() -> LoopbackServer {
                             tokio::pin!(released);
                             ctx.faults.mark_blocked_entered();
                             let was_cancelled = tokio::select! {
+                            () = tokio::time::sleep(Duration::from_secs(10)) => panic!("broker query was neither cancelled nor released"),
                                 () = &mut cancelled => true,
                                 () = &mut released => false,
                             };
@@ -361,6 +362,13 @@ impl CancellableFixture for PgBrokerFixture {
 
     fn release_slow_queries(&self) {
         self.server.faults().release_blocked();
+    }
+
+    fn assert_cancel_error(&self, response: &[u8]) {
+        let outcome = decode_response(response);
+        assert_eq!(outcome.status, 1);
+        assert_eq!(outcome.err_class.as_deref(), Some("QueryCancelledError"));
+        assert_eq!(outcome.sqlstate.as_deref(), Some("57014"));
     }
 
     fn assert_cancel_targeted_only_cancelled_slot(&self) {

@@ -5,12 +5,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import msgspec
+import pytest
 from tools.benchmarks.sqlspec_micro import WORKLOAD_NAMES, SqlSpecMicroReport, main
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    import pytest
 
 
 def test_sqlspec_micro_check_happy_path_and_json_schema(
@@ -125,3 +124,19 @@ def test_sqlspec_micro_rejects_malformed_budget_argument(
     unknown_workload = main(["--budget", "nonexistent=100"])
     assert unknown_workload == 2
     assert "Unknown workload" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("--iterations", "0"),
+        ("--rounds", "-1"),
+        ("--warmup", "-1"),
+        ("--max-median-us", "nan"),
+        ("--max-median-us", "inf"),
+        ("--max-median-us", "0"),
+    ],
+)
+def test_sqlspec_micro_rejects_invalid_measurement_options(option: str, value: str) -> None:
+    """Reject invalid samples and budgets before opening a session."""
+    assert main([option, value]) == 2

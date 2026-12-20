@@ -1927,9 +1927,23 @@ if _src_py not in sys.path:
 
 import importlib.util
 
-if importlib.util.find_spec("pyarrow") is None or importlib.util.find_spec("vertebra._vertebra") is None:
-    raise SystemExit(0)
-
+_available = importlib.util.find_spec("pyarrow") is not None and importlib.util.find_spec("vertebra._vertebra") is not None
+"#
+        );
+        py.run(code, Some(&locals), Some(&locals))
+            .expect("configure embedded Python");
+        if !locals
+            .get_item("_available")
+            .unwrap()
+            .unwrap()
+            .is_truthy()
+            .unwrap()
+        {
+            eprintln!("embedded Arrow test requires pyarrow and vertebra._vertebra");
+            return;
+        }
+        let code = pyo3::ffi::c_str!(
+            r#"
 import pyarrow as pa
 
 from vertebra.db.adapters.postgres.arrow import (
@@ -2147,7 +2161,6 @@ finally:
         );
         py.run(code, Some(&locals), Some(&locals))
             .unwrap_or_else(|err| {
-                err.print(py);
                 panic!("embedded Python Arrow import test failed: {err}");
             });
     });

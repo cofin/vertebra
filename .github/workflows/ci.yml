@@ -538,10 +538,10 @@ jobs:
       - name: Run Python 3.14 canary tests with sys.monitoring branch coverage
         run: |
           rm -f .coverage .coverage.* coverage.xml coverage.json
-          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/unit --cov --cov-report= -q
-          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework --cov --cov-append --cov-report= -q
-          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings --cov --cov-append --cov-report= -q
-          for f in .coverage.*; do if [ -e "$f" ]; then uv run --no-sync coverage combine; break; fi; done
+          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/unit --cov --cov-report= --cov-fail-under=0 -q
+          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework --cov --cov-append --cov-report= --cov-fail-under=0 -q
+          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings --cov --cov-append --cov-report= --cov-fail-under=0 -q
+          for f in .coverage.*; do if [ -e "$f" ]; then uv run --no-sync coverage combine --append; break; fi; done
           uv run --no-sync coverage xml -i
           uv run --no-sync coverage json -o coverage.json
           uv run --no-sync coverage report
@@ -552,7 +552,7 @@ jobs:
             --strict-path src/py/vertebra/extensions/sqlspec/driver:90 \
             --strict-path src/py/vertebra/extensions/sqlspec/native.py:90
       - name: Run SQLSpec microbenchmark regression gate
-        run: uv run --no-sync python -m tools.benchmarks.sqlspec_micro --check
+        run: PYTHONPATH="src/py:." uv run --no-sync python -m tools.benchmarks.sqlspec_micro --check
       - name: Upload coverage
         uses: actions/upload-artifact@v7
         with:
@@ -719,10 +719,10 @@ jobs:
         if: matrix.python-version == '3.12'
         run: |
           rm -f .coverage .coverage.* coverage.xml coverage.json
-          uv run --no-sync pytest -n auto --dist loadscope -m "not repo_meta" src/py/tests/unit --cov --cov-report= -q
-          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework --cov --cov-append --cov-report= -q
-          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings --cov --cov-append --cov-report= -q
-          for f in .coverage.*; do if [ -e "$f" ]; then uv run --no-sync coverage combine; break; fi; done
+          uv run --no-sync pytest -n auto --dist loadscope -m "not repo_meta" src/py/tests/unit --cov --cov-report= --cov-fail-under=0 -q
+          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework --cov --cov-append --cov-report= --cov-fail-under=0 -q
+          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings --cov --cov-append --cov-report= --cov-fail-under=0 -q
+          for f in .coverage.*; do if [ -e "$f" ]; then uv run --no-sync coverage combine --append; break; fi; done
           uv run --no-sync coverage xml -i
           uv run --no-sync coverage json -o coverage.json
           uv run --no-sync coverage report
@@ -739,7 +739,7 @@ jobs:
           uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework -q
           uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings -q
       - name: Run SQLSpec microbenchmark regression gate
-        run: uv run --no-sync python -m tools.benchmarks.sqlspec_micro --check
+        run: PYTHONPATH="src/py:." uv run --no-sync python -m tools.benchmarks.sqlspec_micro --check
 
   verify-wheels:
     runs-on: ubuntu-latest

@@ -1,25 +1,28 @@
 """Unit tests for xdist controller-side ConformanceGate aggregation and worker naming fixtures."""
 
 import contextlib
+import os
 import re
+import subprocess
+import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal, cast
 
 import pytest
 
 from tests.integration.conformance_gate import ConformanceGate
-from tests.integration.conftest import (
+from tests.integration.conformance_plugin import (
     _CONFORMANCE_ENGINES_PROP,
     _CONTROLLER_PLUGIN_NAME,
     _GATE_STASH_KEY,
     _ConformanceGateControllerPlugin,
-    _sanitize_worker_id,
-    make_unique_identifier,
     pytest_configure,
     pytest_runtest_makereport,
     pytest_sessionfinish,
     pytest_terminal_summary,
 )
+from tests.integration.conftest import _sanitize_worker_id, make_unique_identifier
 
 _SQL_IDENTIFIER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 _HEX6_RE = re.compile(r"^[0-9a-fA-F]{6}$")
@@ -39,6 +42,11 @@ class _StubItem:
     nodeid: str
     config: pytest.Config
     engines: tuple[str, ...] = ()
+
+    @property
+    def path(self) -> Path:
+        """Resolve the file portion of the test node identifier."""
+        return Path(self.nodeid.split("::", 1)[0]).resolve()
 
     def iter_markers(self, name: str | None = None) -> list[_StubMarker]:
         """Return matching ``driver_engine`` markers for ``ConformanceGate.item_engines``."""
@@ -329,3 +337,26 @@ def test_make_unique_identifier_rejects_impossible_max_len() -> None:
     """Requesting a max_len smaller than prefix + suffix raises ValueError."""
     with pytest.raises(ValueError, match="too small"):
         make_unique_identifier("vtb_master", "tbl", max_len=10)
+
+
+@pytest.mark.parametrize("workers", ["0", "2"])
+def test_controller_rejects_empty_lane_from_unit_directory(workers: str) -> None:
+    """Require a conformance result even when no integration conftest loads."""
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-n",
+            workers,
+            "src/py/tests/unit/db/test_integration_db_isolation_contract.py",
+        ],
+        env={**os.environ, "VERTEBRA_CONFORMANCE_ENGINES": "mysql"},
+        capture_output=True,
+        text=True,
+        timeout=45,
+        check=False,
+    )
+    assert proc.returncode == pytest.ExitCode.TESTS_FAILED, proc.stdout + proc.stderr
+    assert "engine 'mysql' executed 0 conformance tests" in proc.stdout

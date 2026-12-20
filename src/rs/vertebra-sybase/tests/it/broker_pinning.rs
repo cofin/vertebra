@@ -176,6 +176,7 @@ fn start_mock_sybase_server() -> (LoopbackServer, Arc<Mutex<Vec<usize>>>) {
                     tokio::pin!(notified);
                     ctx.faults.mark_blocked_entered();
                     tokio::select! {
+                            () = tokio::time::sleep(Duration::from_secs(10)) => panic!("broker query was neither cancelled nor released"),
                         msg = pkt.read_full_message(&mut stream, DEFAULT_MAX_MESSAGE_BYTES) => {
                             if matches!(msg, Ok((PacketType::Attention, _, _))) {
                                 ctx.events.push(conn_id, "ATTN");

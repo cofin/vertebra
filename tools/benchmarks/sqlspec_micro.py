@@ -318,6 +318,9 @@ def _parse_budget_overrides(entries: Sequence[str], max_median_us: float | None)
     """Parse ``--budget name=us`` and ``--max-median-us`` CLI overrides."""
     overrides: dict[str, float] = {}
     if max_median_us is not None:
+        if not math.isfinite(max_median_us) or max_median_us <= 0:
+            msg = "--max-median-us must be a positive finite number"
+            raise ValueError(msg)
         for name in WORKLOAD_NAMES:
             overrides[name] = max_median_us
     for raw in entries:
@@ -373,6 +376,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for running and gating SQLSpec microbenchmarks."""
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.iterations <= 0 or args.rounds <= 0 or args.warmup < 0:
+        sys.stderr.write("sqlspec_micro: iterations and rounds must be positive and warmup must be nonnegative\n")
+        return 2
     try:
         overrides = _parse_budget_overrides(args.budget, args.max_median_us)
     except ValueError as exc:

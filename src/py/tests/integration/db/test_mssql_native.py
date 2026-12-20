@@ -29,7 +29,9 @@ def _shm_arrow_segments() -> set[str]:
     shm_dir = Path("/dev/shm")
     if not shm_dir.is_dir():
         return set()
-    return {entry.name for entry in shm_dir.iterdir() if "vtb" in entry.name.lower() or "arrow" in entry.name.lower()}
+    pid = os.getpid()
+    prefixes = (f"vtb-ms-{pid:x}-", f"vtb-arrow-{pid}-")
+    return {entry.name for entry in shm_dir.iterdir() if entry.name.startswith(prefixes)}
 
 
 def _close_arrow_batches(batches: Sequence[Any]) -> None:

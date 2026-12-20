@@ -409,10 +409,9 @@ async def test_oracle_26ai_aq_raw_binary_notification_and_clean_close(
     qtable = unique_table_name("aq_qt", max_len=24, uppercase=True)
     qname = unique_table_name("aq_q", max_len=24, uppercase=True)
     cleanup_plsql = (
-        "BEGIN "
-        f"  BEGIN DBMS_AQADM.STOP_QUEUE(queue_name => '{qname}'); EXCEPTION WHEN OTHERS THEN NULL; END; "
-        f"  BEGIN DBMS_AQADM.DROP_QUEUE(queue_name => '{qname}'); EXCEPTION WHEN OTHERS THEN NULL; END; "
-        f"  BEGIN DBMS_AQADM.DROP_QUEUE_TABLE(queue_table => '{qtable}', force => TRUE); EXCEPTION WHEN OTHERS THEN NULL; END; "
+        "DECLARE n NUMBER; BEGIN "
+        f"SELECT COUNT(*) INTO n FROM USER_QUEUE_TABLES WHERE QUEUE_TABLE = '{qtable}'; "
+        f"IF n > 0 THEN DBMS_AQADM.DROP_QUEUE_TABLE(queue_table => '{qtable}', force => TRUE); END IF; "
         "END;"
     )
     setup_plsql = (
@@ -425,11 +424,10 @@ async def test_oracle_26ai_aq_raw_binary_notification_and_clean_close(
     binary_payload = b"\x00\xff\xfevtb-aq-binary\x00\x80"
 
     async with AsyncOracleDriver(oracle_config) as driver:
-        await driver.execute(cleanup_plsql)
-        await driver.execute(setup_plsql)
-        notify_cfg = OracleNotifyConfig(wait_timeout_seconds=30, poll_timeout=0.5)
+        notify_cfg = OracleNotifyConfig(queue_prefix="", wait_timeout_seconds=30, poll_timeout=0.5)
         source = AsyncOracleNotificationSource(driver, notify_cfg)
         try:
+            await driver.execute(setup_plsql)
             msg_id = await source.publish_aq(qname, binary_payload)
             assert len(msg_id) == 32
 
@@ -462,22 +460,23 @@ async def test_oracle_26ai_aq_raw_binary_notification_and_clean_close(
                     await aq_aclose()
                 assert (time.monotonic() - source_close_start) < 4.0
         finally:
-            await source.close()
-            await driver.execute(cleanup_plsql)
+            try:
+                await source.close()
+            finally:
+                await driver.execute(cleanup_plsql)
 
 
 async def test_oracle_26ai_aq_wait_timeout_seconds_idle_liveness_and_delivery(
     oracle_config: OracleConfig,
     unique_table_name: Callable[..., str],
 ) -> None:
-    """Verify ``OracleNotifyConfig(wait_timeout_seconds=2)`` probes liveness across an idle window and delivers messages."""
+    """Verify ``OracleNotifyConfig(queue_prefix="", wait_timeout_seconds=2)`` probes liveness across an idle window and delivers messages."""
     qtable = unique_table_name("aql_qt", max_len=24, uppercase=True)
     qname = unique_table_name("aql_q", max_len=24, uppercase=True)
     cleanup_plsql = (
-        "BEGIN "
-        f"  BEGIN DBMS_AQADM.STOP_QUEUE(queue_name => '{qname}'); EXCEPTION WHEN OTHERS THEN NULL; END; "
-        f"  BEGIN DBMS_AQADM.DROP_QUEUE(queue_name => '{qname}'); EXCEPTION WHEN OTHERS THEN NULL; END; "
-        f"  BEGIN DBMS_AQADM.DROP_QUEUE_TABLE(queue_table => '{qtable}', force => TRUE); EXCEPTION WHEN OTHERS THEN NULL; END; "
+        "DECLARE n NUMBER; BEGIN "
+        f"SELECT COUNT(*) INTO n FROM USER_QUEUE_TABLES WHERE QUEUE_TABLE = '{qtable}'; "
+        f"IF n > 0 THEN DBMS_AQADM.DROP_QUEUE_TABLE(queue_table => '{qtable}', force => TRUE); END IF; "
         "END;"
     )
     setup_plsql = (
@@ -490,11 +489,10 @@ async def test_oracle_26ai_aq_wait_timeout_seconds_idle_liveness_and_delivery(
     payload = b"vtb-aq-after-idle-liveness-probe"
 
     async with AsyncOracleDriver(oracle_config) as driver:
-        await driver.execute(cleanup_plsql)
-        await driver.execute(setup_plsql)
-        notify_cfg = OracleNotifyConfig(wait_timeout_seconds=2, poll_timeout=0.5)
+        notify_cfg = OracleNotifyConfig(queue_prefix="", wait_timeout_seconds=2, poll_timeout=0.5)
         source = AsyncOracleNotificationSource(driver, notify_cfg)
         try:
+            await driver.execute(setup_plsql)
             stream = source.listen_aq(qname)
             try:
                 await asyncio.sleep(2.4)
@@ -510,8 +508,10 @@ async def test_oracle_26ai_aq_wait_timeout_seconds_idle_liveness_and_delivery(
                     await aclose()
                 assert (time.monotonic() - close_start) < 2.0
         finally:
-            await source.close()
-            await driver.execute(cleanup_plsql)
+            try:
+                await source.close()
+            finally:
+                await driver.execute(cleanup_plsql)
 
 
 def test_sync_single_call_client_matches_cursor(oracle_config: OracleConfig) -> None:

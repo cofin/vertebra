@@ -311,7 +311,7 @@ impl Drop for LoopbackServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.faults.release_blocked();
-        self.notify.notify_waiters();
+        self.notify.notify_one();
         if let Some(handle) = self.thread_handle.take() {
             let _ = handle.join();
         }
