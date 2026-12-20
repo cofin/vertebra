@@ -4,11 +4,16 @@ import dataclasses
 import datetime
 import decimal
 import enum
+import gc
+import io
+import logging
 import sys
 import threading
 import tomllib
 import types
 import uuid
+import weakref
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
@@ -20,6 +25,7 @@ from vertebra import typing as vertebra_typing_mod
 from vertebra._typing import _FallbackBaseModel
 from vertebra.typing import NUMPY_INSTALLED, CamelizedBaseStruct, MissingDependencyError
 from vertebra.utils import module_loader as module_loader_mod
+from vertebra.utils._weak_cache import WeakIdentityCache, callable_cache_target
 from vertebra.utils.config_tools import (
     SingletonMeta,
     find_pyproject_toml,
@@ -30,6 +36,12 @@ from vertebra.utils.config_tools import (
     is_env_set,
     parse_odbc_connection_string,
     read_pyproject_section,
+)
+from vertebra.utils.correlation import (
+    CorrelationContext,
+    CorrelationLoggerAdapter,
+    correlation_context,
+    get_correlation_adapter,
 )
 from vertebra.utils.module_loader import (
     ensure_module,
@@ -1041,3 +1053,195 @@ def test_dataclass_to_dict_exclude_empty() -> None:
     item = Payload(name="ok")
     assert dataclass_to_dict(item, exclude_empty=True) == {"name": "ok", "none_val": None}
     assert "empty_val" in dataclass_to_dict(item, exclude_empty=False)
+
+
+@pytest.fixture
+def _reset_correlation_context() -> Iterator[None]:
+    """Ensure CorrelationContext is clean before and after each test."""
+    CorrelationContext.clear()
+    yield
+    CorrelationContext.clear()
+
+
+@pytest.fixture
+def correlation_logger_adapter() -> CorrelationLoggerAdapter:
+    """Provide a CorrelationLoggerAdapter bound to the test logger."""
+    base_logger = logging.getLogger("vertebra.test.correlation")
+    return get_correlation_adapter(base_logger)
+
+
+@pytest.mark.usefixtures("_reset_correlation_context")
+@pytest.mark.parametrize(
+    ("headers", "expected_id"),
+    [
+        ({"X-Correlation-ID": "corr-123"}, "corr-123"),
+        ({"x-request-id": "req-456"}, "req-456"),
+        (
+            {"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"},
+            "4bf92f3577b34da6a3ce929d0e0e4736",
+        ),
+        ([(b"x-correlation-id", b"bytes-789")], "bytes-789"),
+        ({}, None),
+    ],
+)
+def test_correlation_context_extract_from_headers(
+    headers: Any,
+    expected_id: str | None,
+) -> None:
+    """Verify CorrelationContext.extract_from_headers across mapping and ASGI raw headers."""
+    assert CorrelationContext.extract_from_headers(headers) == expected_id
+
+
+@pytest.mark.usefixtures("_reset_correlation_context")
+def test_correlation_context_lifecycle_and_logger_adapter(
+    correlation_logger_adapter: CorrelationLoggerAdapter,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify CorrelationContext context manager, auto-generation, headers, and logger adapter."""
+    assert CorrelationContext.get() is None
+    assert CorrelationContext.to_headers() == {}
+
+    generated = CorrelationContext.generate()
+    assert len(generated) == 36
+
+    with correlation_context("outer-id") as outer:
+        assert outer == "outer-id"
+        assert CorrelationContext.get() == "outer-id"
+        assert CorrelationContext.to_headers() == {"x-correlation-id": "outer-id"}
+
+        with CorrelationContext.context(auto_generate=True) as inner:
+            assert inner is not None
+            assert inner != "outer-id"
+            assert CorrelationContext.get() == inner
+
+        assert CorrelationContext.get() == "outer-id"
+
+        with caplog.at_level(logging.INFO, logger="vertebra.test.correlation"):
+            correlation_logger_adapter.info("hello correlation")
+        assert len(caplog.records) == 1
+        assert caplog.records[0].getMessage() == "[correlation_id=outer-id] hello correlation"
+        assert getattr(caplog.records[0], "correlation_id", None) == "outer-id"
+
+    assert CorrelationContext.get() is None
+
+
+class _WeakValue:
+    """Weakrefable sentinel value used to verify immediate refcount release without cyclic GC."""
+
+
+class _SlottedCallable:
+    """Non-weakrefable callable without a ``__weakref__`` slot."""
+
+    __slots__ = ()
+
+    def __call__(self) -> None:
+        return None
+
+
+class _MethodHost:
+    """Class providing bound methods that share ``__func__`` identity across instances."""
+
+    def handle(self) -> None:
+        return None
+
+
+def test_weak_identity_cache_evicts_immediately_by_refcount_without_cyclic_gc() -> None:
+    """Deleting a cached callable evicts its entry and releases value references while cyclic GC is disabled."""
+    cache: WeakIdentityCache[str, _WeakValue] = WeakIdentityCache()
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+
+        def _ephemeral() -> None:
+            return None
+
+        val = _WeakValue()
+        target_ref = weakref.ref(_ephemeral)
+        val_ref = weakref.ref(val)
+        key = (id(_ephemeral), "direct")
+
+        assert cache.set(_ephemeral, "direct", val) is True
+        assert cache.get(_ephemeral, "direct") is val
+        assert key in cache
+        assert len(cache) == 1
+
+        del val
+        assert val_ref() is not None
+
+        del _ephemeral
+        assert target_ref() is None
+        assert key not in cache
+        assert len(cache) == 0
+        assert val_ref() is None
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+def test_weak_identity_cache_reentrant_eviction_and_lookup_do_not_deadlock() -> None:
+    """Re-entrant cache access triggered from a finalizer while holding the cache lock completes without deadlock."""
+    cache: WeakIdentityCache[str, object] = WeakIdentityCache()
+    reentered: list[int] = []
+
+    def _primary() -> None:
+        return None
+
+    def _secondary() -> None:
+        return None
+
+    class _ReentrantValue:
+        def __init__(self, victim: object) -> None:
+            self._victim: object | None = victim
+
+        def __del__(self) -> None:
+            self._victim = None
+            reentered.append(len(cache))
+            _ = cache.get(_primary, "tag")
+
+    cache.set(_secondary, "tag", "alive")
+    holder = _ReentrantValue(_secondary)
+    del _secondary
+    assert cache.set(_primary, "tag", holder) is True
+    del holder
+
+    assert cache.set(_primary, "tag", "replaced") is True
+    assert reentered
+    assert cache.get(_primary, "tag") == "replaced"
+    assert len(cache) == 1
+
+
+def test_callable_cache_target_handles_bound_builtin_and_nonweakrefable_callables() -> None:
+    """callable_cache_target normalizes bound/builtin methods and WeakIdentityCache tolerates non-weakrefable targets."""
+    cache: WeakIdentityCache[str, int] = WeakIdentityCache()
+    computes = 0
+
+    def _bump() -> int:
+        nonlocal computes
+        computes += 1
+        return computes
+
+    host_a = _MethodHost()
+    host_b = _MethodHost()
+    target_a, tag_a = callable_cache_target(host_a.handle)
+    target_b, tag_b = callable_cache_target(host_b.handle)
+    assert target_a is target_b
+    assert tag_a == tag_b == "bound"
+    assert cache.get_or_compute(target_a, tag_a, _bump) == 1
+    assert cache.get_or_compute(target_b, tag_b, _bump) == 1
+    assert computes == 1
+
+    buf_a = io.BytesIO(b"a")
+    buf_b = io.BytesIO(b"b")
+    bt_a, btag_a = callable_cache_target(buf_a.read)
+    bt_b, btag_b = callable_cache_target(buf_b.read)
+    assert bt_a is bt_b is io.BytesIO
+    assert btag_a == btag_b == "builtin:read"
+    assert cache.get_or_compute(bt_a, btag_a, _bump) == 2
+    assert cache.get_or_compute(bt_b, btag_b, _bump) == 2
+    assert computes == 2
+
+    slotted = _SlottedCallable()
+    st, stag = callable_cache_target(slotted)
+    assert cache.set(st, stag, 99) is False
+    assert cache.get_or_compute(st, stag, _bump) == 3
+    assert cache.get_or_compute(st, stag, _bump) == 4

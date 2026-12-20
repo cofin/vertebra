@@ -1,6 +1,9 @@
 """Unit tests for vertebra.build.codegen (Valibot, Zod, OpenAPI 3.1.0, Protobuf v3, @procedure, Litestar v2/v3 markers)."""
 
+import copy
+import decimal
 import threading
+from collections.abc import AsyncGenerator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -46,7 +49,9 @@ from vertebra.build.codegen import (
     render_inertia_dts,
     render_page_props_ts,
 )
-from vertebra.build.codegen._ir import ObjectType, PrimitiveType
+from vertebra.build.codegen._ir import AnnotatedType, ArrayType, NamedTypeRef, ObjectType, PrimitiveType
+from vertebra.build.codegen._json_schema import json_schema_to_type_node
+from vertebra.build.codegen.markers import BodyKwarg
 from vertebra.build.codegen.metadata import RouteCollector
 from vertebra.framework.asyncapi import AsyncAPIConfig, AsyncAPIPlugin, AsyncServerDef
 from vertebra.framework.exceptions import RouteNameCollisionError
@@ -834,3 +839,289 @@ def test_protobuf_generator_int_and_float_struct_fields() -> None:
     assert "int64 count = 1;" in proto_text
     assert "double ratio = 2;" in proto_text
     assert "repeated int64 scores = 3;" in proto_text
+
+
+def test_closed_recursive_schema_with_defaults_escaped_pointers_and_bounds() -> None:
+    """Closed recursive JSON Schema preserves defaults, bounds, escaped pointers, and scalar defs."""
+    schema: dict[str, Any] = {
+        "title": "RecursiveItem",
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["price", "tags"],
+        "$defs": {
+            "a/b~c": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 16,
+                "pattern": r"^[a-z]+$",
+            },
+            "Node": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["id"],
+                "properties": {
+                    "id": {"type": "integer", "minimum": 1, "exclusiveMaximum": 100},
+                    "enabled": {"type": "boolean", "default": False},
+                    "count": {"type": "integer", "default": 0},
+                    "label": {"type": "string", "default": ""},
+                    "next": {"$ref": "#/$defs/Node"},
+                },
+            },
+        },
+        "properties": {
+            "price": {"type": "string", "format": "decimal"},
+            "slug": {"$ref": "#/$defs/a~1b~0c"},
+            "node": {"$ref": "#/$defs/Node"},
+            "tags": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 5,
+                "uniqueItems": True,
+                "items": {"type": "string"},
+            },
+        },
+    }
+
+    node = json_schema_to_type_node(schema)
+    assert isinstance(node, ObjectType)
+    assert node.closed is True
+    assert node.optional_fields == {"slug", "node"}
+    assert node.fields["price"] == PrimitiveType("string", format="decimal")
+
+    slug_node = node.fields["slug"]
+    assert isinstance(slug_node, AnnotatedType)
+    assert slug_node.base == PrimitiveType("string")
+    assert ("min_length", 2) in slug_node.metadata
+    assert ("max_length", 16) in slug_node.metadata
+    assert ("pattern", r"^[a-z]+$") in slug_node.metadata
+
+    tags_node = node.fields["tags"]
+    assert isinstance(tags_node, AnnotatedType)
+    assert isinstance(tags_node.base, ArrayType)
+    assert ("min_items", 1) in tags_node.metadata
+    assert ("max_items", 5) in tags_node.metadata
+    assert ("unique_items", True) in tags_node.metadata
+
+    inner_node = node.fields["node"]
+    assert isinstance(inner_node, ObjectType)
+    assert inner_node.closed is True
+    assert inner_node.defaults == {"enabled": False, "count": 0, "label": ""}
+    assert inner_node.fields["next"] == NamedTypeRef("Node")
+    id_node = inner_node.fields["id"]
+    assert isinstance(id_node, AnnotatedType)
+    assert ("ge", 1) in id_node.metadata
+    assert ("lt", 100) in id_node.metadata
+
+
+def test_allof_merges_compatible_objects_and_rejects_conflicts() -> None:
+    """Compatible allOf object branches merge fields and required sets; conflicting properties fail."""
+    merged = json_schema_to_type_node(
+        {
+            "title": "Combined",
+            "allOf": [
+                {
+                    "type": "object",
+                    "required": ["id"],
+                    "properties": {"id": {"type": "integer"}, "note": {"type": "string"}},
+                },
+                {
+                    "type": "object",
+                    "required": ["note"],
+                    "properties": {"note": {"type": "string"}, "active": {"type": "boolean", "default": False}},
+                },
+            ],
+        }
+    )
+    assert isinstance(merged, ObjectType)
+    assert merged.name == "Combined"
+    assert set(merged.fields) == {"id", "note", "active"}
+    assert merged.optional_fields == {"active"}
+    assert merged.defaults == {"active": False}
+
+    with pytest.raises(ValueError, match="Incompatible allOf"):
+        json_schema_to_type_node(
+            {
+                "allOf": [
+                    {"type": "object", "properties": {"id": {"type": "integer"}}},
+                    {"type": "object", "properties": {"id": {"type": "string"}}},
+                ]
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_schema",
+    [
+        {"$ref": "#/$defs/Missing"},
+        {"$ref": "https://example.com/schema.json"},
+        {"type": "object", "if": {"properties": {"a": {"const": 1}}}, "then": {"required": ["b"]}},
+        {"not": {"type": "string"}},
+        {"type": "object", "dependentRequired": {"a": ["b"]}},
+    ],
+)
+def test_json_schema_rejects_missing_external_refs_and_conditionals(bad_schema: dict[str, Any]) -> None:
+    """Missing refs, external refs, and conditional validation keywords raise ValueError."""
+    with pytest.raises(ValueError):
+        json_schema_to_type_node(bad_schema)
+
+
+class ClosedOrder(msgspec.Struct, forbid_unknown_fields=True):
+    total: decimal.Decimal
+    tags: set[str]
+    active: bool = False
+    retries: int = 0
+
+
+def test_openapi_document_extras_handler_metadata_optional_body_and_constraints() -> None:
+    """OpenAPI preserves document extras without mutating input, handler __openapi__, decimals, sets, and streams."""
+    app = Vertebra()
+
+    @app.post("/orders/{order_id:int}")
+    def create_order(
+        order_id: Annotated[int, ParameterKwarg(ge=1)],
+        trace: Annotated[str, ParameterKwarg(param_type="header", name="X-Trace")],
+        body: Annotated[ClosedOrder | None, BodyKwarg(media_type="application/vnd.order+json")] = None,
+    ) -> AsyncGenerator[ClosedOrder, None]:
+        _ = (order_id, trace, body)
+        raise NotImplementedError
+
+    create_order.__openapi__ = {  # type: ignore[attr-defined]
+        "description": "Create an order",
+        "deprecated": True,
+        "tags": ["orders"],
+        "security": [{"bearerAuth": []}],
+        "responses": {"409": {"description": "Order already exists"}},
+    }
+
+    document_in: dict[str, Any] = {
+        "servers": [{"url": "https://api.example.com"}],
+        "security": [{"bearerAuth": []}],
+        "tags": [{"name": "orders", "description": "Order operations"}],
+        "webhooks": {"orderCreated": {"post": {"responses": {"200": {"description": "ok"}}}}},
+        "components": {"securitySchemes": {"bearerAuth": {"type": "http", "scheme": "bearer"}}},
+    }
+    snapshot = copy.deepcopy(document_in)
+
+    raw_json = OpenAPIGenerator().generate_json(
+        RouteCollector().collect(app),
+        title="Shop API",
+        version="2.0.0",
+        document=document_in,
+    )
+    assert document_in == snapshot
+
+    spec = decode_json(raw_json)
+    assert spec["servers"] == document_in["servers"]
+    assert spec["security"] == document_in["security"]
+    assert spec["tags"] == document_in["tags"]
+    assert spec["webhooks"] == document_in["webhooks"]
+    assert spec["components"]["securitySchemes"] == document_in["components"]["securitySchemes"]
+
+    op = spec["paths"]["/orders/{order_id}"]["post"]
+    assert op["description"] == "Create an order"
+    assert op["deprecated"] is True
+    assert op["tags"] == ["orders"]
+    assert op["security"] == [{"bearerAuth": []}]
+    assert "409" in op["responses"]
+    assert op["requestBody"]["required"] is False
+    assert "application/vnd.order+json" in op["requestBody"]["content"]
+
+    params_by_name = {p["name"]: p for p in op["parameters"]}
+    assert params_by_name["order_id"]["required"] is True
+    assert params_by_name["order_id"]["schema"]["minimum"] == 1
+    assert params_by_name["X-Trace"]["in"] == "header"
+
+    resp_schema = op["responses"]["200"]["content"]["application/json"]["schema"]
+    assert resp_schema == {"type": "array", "items": {"$ref": "#/components/schemas/ClosedOrder"}}
+
+    order_schema = spec["components"]["schemas"]["ClosedOrder"]
+    assert order_schema["additionalProperties"] is False
+    assert order_schema["properties"]["total"]["format"] == "decimal"
+    assert order_schema["properties"]["total"]["pattern"].startswith("^[+-]?")
+    assert order_schema["properties"]["tags"] == {
+        "type": "array",
+        "items": {"type": "string"},
+        "uniqueItems": True,
+    }
+    assert order_schema["properties"]["active"]["default"] is False
+    assert order_schema["properties"]["retries"]["default"] == 0
+
+
+def test_openapi_rejects_malformed_metadata_and_duplicate_operations() -> None:
+    """Malformed __openapi__ mappings, bad document sections, and duplicate operations raise ValueError."""
+    app = Vertebra()
+
+    @app.get("/bad")
+    def bad_handler() -> str:
+        return "x"
+
+    bad_handler.__openapi__ = {"deprecated": "yes"}  # type: ignore[attr-defined]
+    with pytest.raises(ValueError, match="deprecated"):
+        OpenAPIGenerator().generate(RouteCollector().collect(app))
+
+    with pytest.raises(ValueError, match="servers"):
+        OpenAPIGenerator().generate([], document={"servers": "not-a-list"})
+
+    def fn() -> str:
+        return "ok"
+
+    dup_routes = [
+        RouteMetadata(
+            operation_id="op.a",
+            handler_fn=fn,
+            source_file=Path("a.py"),
+            params={},
+            return_type=PrimitiveType("string"),
+            path="/items/{id:int}",
+            method="GET",
+            handler_name="fn",
+        ),
+        RouteMetadata(
+            operation_id="op.b",
+            handler_fn=fn,
+            source_file=Path("b.py"),
+            params={},
+            return_type=PrimitiveType("string"),
+            path="/items/<int:id>",
+            method="GET",
+            handler_name="fn",
+        ),
+    ]
+    with pytest.raises(ValueError, match="Duplicate OpenAPI operation"):
+        OpenAPIGenerator().generate(dup_routes)
+
+
+def test_openapi_resolves_colliding_component_names() -> None:
+    """Colliding component names across routes emit distinct $ref pointers and component schemas."""
+
+    def fn() -> None:
+        return None
+
+    r1 = RouteMetadata(
+        operation_id="get.a",
+        handler_fn=fn,
+        source_file=Path("a.py"),
+        params={},
+        return_type=ObjectType(fields={"x": PrimitiveType("string")}, name="Box", origin="pkg_a.Box"),
+        path="/a",
+        method="GET",
+        handler_name="fn",
+    )
+    r2 = RouteMetadata(
+        operation_id="get.b",
+        handler_fn=fn,
+        source_file=Path("b.py"),
+        params={},
+        return_type=ObjectType(fields={"y": PrimitiveType("number")}, name="Box", origin="pkg_b.Box"),
+        path="/b",
+        method="GET",
+        handler_name="fn",
+    )
+
+    spec = OpenAPIGenerator().generate([r1, r2])
+    schemas = spec["components"]["schemas"]
+    assert len(schemas) == 2
+    for path_key in ("/a", "/b"):
+        ref = spec["paths"][path_key]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
+        schema_name = ref.removeprefix("#/components/schemas/")
+        assert schema_name in schemas
