@@ -769,3 +769,106 @@ async def test_mssql_client_reset_session_arms_tds_resetconnection_bit(
 
     with pytest.raises(DatabaseError, match="closed"):
         await settle(mode, client.reset_session())
+
+
+async def test_mssql_repeated_close_direct_executemany_and_incremental_streaming() -> None:
+    """Repeated close() releases lease once, execute_many avoids Sequence copy, and stream_arrow_batches is lazy."""
+    sync_events: list[str] = []
+    async_events: list[str] = []
+    sync_seen_params: list[Any] = []
+    async_seen_params: list[Any] = []
+    sync_emitted = 0
+    async_emitted = 0
+
+    class _FakeSyncCursor:
+        rowcount = 2
+
+        def executemany(self, sql: str, params: Any) -> "_FakeSyncCursor":
+            _ = sql
+            sync_seen_params.append(params)
+            return self
+
+    class _FakeSyncClient:
+        closed = False
+        in_transaction = False
+
+        def cursor(self, *, lazy_begin: bool = False) -> _FakeSyncCursor:
+            _ = lazy_begin
+            return _FakeSyncCursor()
+
+        def stream_arrow_batches(self, sql: str, params: Any, batch_size: int) -> Any:
+            _ = (sql, params, batch_size)
+
+            def _gen() -> Any:
+                nonlocal sync_emitted
+                for idx in range(3):
+                    sync_emitted += 1
+                    yield ArrowCursor(b"", rows=((idx,),), columns=("id",))
+
+            return _gen()
+
+        def release_lease(self) -> None:
+            sync_events.append("release_lease")
+
+        def close(self) -> None:
+            self.closed = True
+            sync_events.append("close")
+
+    class _FakeAsyncCursor:
+        rowcount = 2
+
+        async def executemany(self, sql: str, params: Any) -> "_FakeAsyncCursor":
+            _ = sql
+            async_seen_params.append(params)
+            return self
+
+    class _FakeAsyncClient:
+        closed = False
+        in_transaction = False
+
+        def cursor(self, *, lazy_begin: bool = False) -> _FakeAsyncCursor:
+            _ = lazy_begin
+            return _FakeAsyncCursor()
+
+        async def stream_arrow_batches(self, sql: str, params: Any, batch_size: int) -> Any:
+            _ = (sql, params, batch_size)
+
+            async def _agen() -> Any:
+                nonlocal async_emitted
+                for idx in range(3):
+                    async_emitted += 1
+                    yield ArrowCursor(b"", rows=((idx,),), columns=("id",))
+
+            return _agen()
+
+        def release_lease(self) -> None:
+            async_events.append("release_lease")
+
+        async def close(self) -> None:
+            self.closed = True
+            async_events.append("close")
+
+    cfg = MSSQLConfig(host="127.0.0.1", port=1433, database="master")
+    param_tuple = ((1,), (2,))
+
+    sync_drv = SyncMSSQLDriver(cfg, broker=RecordingBroker(), client=cast("Any", _FakeSyncClient()))
+    assert sync_drv.execute_many("INSERT INTO t VALUES (@p1)", param_tuple) == 2
+    assert sync_seen_params[0] is param_tuple
+    stream = sync_drv.stream_arrow_batches("SELECT id FROM t", batch_size=1)
+    first = next(stream)
+    assert first.to_pylist() == [{"id": 0}]
+    assert sync_emitted == 1
+    sync_drv.close()
+    sync_drv.close()
+    assert sync_events == ["release_lease", "close"]
+
+    async_drv = AsyncMSSQLDriver(cfg, broker=AsyncRecordingBroker(), client=cast("Any", _FakeAsyncClient()))
+    assert await async_drv.execute_many("INSERT INTO t VALUES (@p1)", param_tuple) == 2
+    assert async_seen_params[0] is param_tuple
+    astream = async_drv.stream_arrow_batches("SELECT id FROM t", batch_size=1)
+    afirst = await anext(astream)
+    assert afirst.to_pylist() == [{"id": 0}]
+    assert async_emitted == 1
+    await async_drv.close()
+    await async_drv.close()
+    assert async_events == ["release_lease", "close"]

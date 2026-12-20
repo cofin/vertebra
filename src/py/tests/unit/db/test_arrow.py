@@ -763,3 +763,57 @@ def test_duckdb_arrow_eperm_fallback_in_process_zero_copy(monkeypatch: pytest.Mo
             forced_shm.close()
     finally:
         driver.close()
+
+
+def test_arrow_cursor_from_rows_avoids_triple_buffering_and_concurrent_reads_are_safe() -> None:
+    """`from_rows` retains no duplicate `_rows`/`_buffer` copies and concurrent reads/release never race."""
+    import concurrent.futures
+    import threading
+
+    rows = [(i, f"name-{i}") for i in range(8)]
+    shm_cursor = ArrowCursor.from_rows(rows, columns=("id", "name"), threshold_rows=4)
+    try:
+        assert shm_cursor.used_shm is True
+        assert shm_cursor._rows == []
+        assert shm_cursor._buffer == b""
+        assert len(shm_cursor) == 8
+        assert shm_cursor.columns == ["id", "name"]
+        assert shm_cursor.to_pylist()[0] == {"id": 0, "name": "name-0"}
+        assert shm_cursor.to_arrow_table().num_rows == 8
+        assert len(shm_cursor.buffer_view()) > 0
+    finally:
+        shm_cursor.release()
+
+    inline_cursor = ArrowCursor.from_rows(rows, columns=("id", "name"), threshold_rows=1000)
+    try:
+        assert inline_cursor.used_shm is False
+        assert inline_cursor._rows == []
+        assert len(inline_cursor) == 8
+        assert inline_cursor.columns == ["id", "name"]
+        assert len(inline_cursor.buffer_view()) > 0
+
+        num_threads = 8
+        barrier = threading.Barrier(num_threads)
+
+        def _reader() -> int:
+            barrier.wait()
+            assert inline_cursor.columns == ["id", "name"]
+            assert inline_cursor.to_arrow_table().num_rows == 8
+            return len(inline_cursor.to_pylist())
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=num_threads) as pool:
+            read_counts = list(pool.map(lambda _: _reader(), range(num_threads)))
+        assert read_counts == [8] * num_threads
+
+        release_barrier = threading.Barrier(num_threads)
+
+        def _releaser() -> bool:
+            release_barrier.wait()
+            return inline_cursor.release()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=num_threads) as pool:
+            release_results = list(pool.map(lambda _: _releaser(), range(num_threads)))
+        assert release_results.count(True) == 1
+        assert release_results.count(False) == num_threads - 1
+    finally:
+        inline_cursor.release()

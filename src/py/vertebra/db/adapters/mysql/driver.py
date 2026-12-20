@@ -1,5 +1,6 @@
 """Synchronous and asynchronous MySQL and MariaDB drivers."""
 
+import asyncio
 import contextlib
 import inspect
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Iterator, Mapping, Sequence
@@ -51,6 +52,12 @@ __all__ = (
 )
 
 
+async def _drain_async_close(awaitable: Awaitable[Any]) -> None:
+    """Await a detached client close coroutine while suppressing teardown errors."""
+    with contextlib.suppress(Exception):
+        await awaitable
+
+
 class _MySQLClientShape(Protocol):
     """Minimal native MySQL client attributes inspected by `_MySQLDriverBase`."""
 
@@ -89,6 +96,7 @@ class _MySQLDriverBase[ClientT: _MySQLClientShape](CommonDriverMixin[MySQLConfig
     _savepoint_seq: int
     _lastrowid: int | None
     _has_broker: bool
+    _pending_close_tasks: set[asyncio.Task[Any]] | None
 
     def __init__(
         self,
@@ -121,6 +129,7 @@ class _MySQLDriverBase[ClientT: _MySQLClientShape](CommonDriverMixin[MySQLConfig
         object.__setattr__(self, "_savepoint_seq", 0)
         object.__setattr__(self, "_lastrowid", None)
         object.__setattr__(self, "_has_broker", self._broker is not None)
+        object.__setattr__(self, "_pending_close_tasks", None)
 
     @property
     def dialer(self) -> Any:
@@ -168,6 +177,16 @@ class _MySQLDriverBase[ClientT: _MySQLClientShape](CommonDriverMixin[MySQLConfig
         if self._closed or (self._client is not None and self._client.is_closed):
             msg = f"{type(self).__name__} is closed"
             raise OperationalError(msg)
+
+    @staticmethod
+    def _build_limit_count_sql(sql: str) -> str | None:
+        """Return a `SELECT COUNT(*)` wrapper when `sql` contains a top-level `LIMIT` clause."""
+        cleaned = sql.strip().rstrip(";")
+        upper = cleaned.upper()
+        if " LIMIT " not in upper:
+            return None
+        base_sql = cleaned[: upper.rfind(" LIMIT ")]
+        return f"SELECT COUNT(*) AS total FROM ({base_sql}) AS _vtb_count_subq"
 
 
 class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[MySQLConfig]):
@@ -241,10 +260,28 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
 
     def commit(self) -> None:
         """Commit the active transaction and return the connection to the pool."""
+        if self.config.token_provider is None:
+            client = self._direct_client()
+            try:
+                client.commit()
+            except DatabaseError:
+                raise
+            except Exception as exc:
+                raise MySQLCore.map_exception(exc) from exc
+            return
         self._run_with_client(lambda client: client.commit())
 
     def rollback(self) -> None:
         """Roll back the active transaction and return the connection to the pool."""
+        if self.config.token_provider is None:
+            client = self._direct_client()
+            try:
+                client.rollback()
+            except DatabaseError:
+                raise
+            except Exception as exc:
+                raise MySQLCore.map_exception(exc) from exc
+            return
         self._run_with_client(lambda client: client.rollback())
 
     def savepoint(self, name: str | None = None) -> str:
@@ -253,14 +290,40 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
         if name is None:
             self._savepoint_seq += 1
             name = f"vtb_sp_{self._savepoint_seq}"
+        if self.config.token_provider is None:
+            client = self._direct_client()
+            try:
+                return str(client.savepoint(name))
+            except DatabaseError:
+                raise
+            except Exception as exc:
+                raise MySQLCore.map_exception(exc) from exc
         return str(self._run_with_client(lambda client: client.savepoint(name)))
 
     def rollback_to_savepoint(self, name: str) -> None:
         """Roll back changes to savepoint `name`."""
+        if self.config.token_provider is None:
+            client = self._direct_client()
+            try:
+                client.rollback_to_savepoint(name)
+            except DatabaseError:
+                raise
+            except Exception as exc:
+                raise MySQLCore.map_exception(exc) from exc
+            return
         self._run_with_client(lambda client: client.rollback_to_savepoint(name))
 
     def release_savepoint(self, name: str) -> None:
         """Release savepoint `name`."""
+        if self.config.token_provider is None:
+            client = self._direct_client()
+            try:
+                client.release_savepoint(name)
+            except DatabaseError:
+                raise
+            except Exception as exc:
+                raise MySQLCore.map_exception(exc) from exc
+            return
         self._run_with_client(lambda client: client.release_savepoint(name))
 
     @contextmanager
@@ -301,6 +364,14 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
         """Issue a MySQL `COM_PING` health check."""
         if self._closed:
             return False
+        if self.config.token_provider is None:
+            client = self._direct_client()
+            try:
+                return bool(client.ping())
+            except DatabaseError:
+                raise
+            except Exception as exc:
+                raise MySQLCore.map_exception(exc) from exc
         return bool(self._run_with_client(lambda client: client.ping()))
 
     def cancel_query(self, connection_id: int | None = None) -> bool:
@@ -337,7 +408,11 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
         **kwargs: Any,
     ) -> tuple[int, int | None]:
         """Return the affected row count and this statement's generated ID, if any."""
-        result = self._run_with_client(lambda client: client.execute_dml(sql, parameters or ()), map_errors=False)
+        bound = parameters or ()
+        if self.config.token_provider is None:
+            result = self._direct_client().execute_dml(sql, bound)
+        else:
+            result = self._run_with_client(lambda client: client.execute_dml(sql, bound), map_errors=False)
         self._lastrowid = result[1]
         return result
 
@@ -351,15 +426,26 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
         self._ensure_open()
         if not parameter_sets:
             return 0
-        cur = self._run_with_client(
-            lambda client: client.cursor().executemany(sql, parameter_sets),
-            map_errors=False,
-        )
+        if self.config.token_provider is None:
+            cur = self._direct_client().cursor().executemany(sql, parameter_sets)
+        else:
+            cur = self._run_with_client(
+                lambda client: client.cursor().executemany(sql, parameter_sets),
+                map_errors=False,
+            )
         self._lastrowid = cur.lastrowid
         return max(int(cur.rowcount), 0)
 
     def execute_script(self, sql: str) -> int:
         """Execute a semicolon-delimited SQL script via `COM_QUERY` multi-statement mode."""
+        if self.config.token_provider is None:
+            client = self._direct_client()
+            try:
+                return int(client.execute_script(sql))
+            except DatabaseError:
+                raise
+            except Exception as exc:
+                raise MySQLCore.map_exception(exc) from exc
         return int(self._run_with_client(lambda client: client.execute_script(sql)))
 
     def execute_tuples(
@@ -500,12 +586,8 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
     ) -> tuple[list[Any], int]:
         """Execute a `SELECT` query and return `(rows, total_count)`."""
         rows = self.select(sql, parameters, schema_type=schema_type, **kwargs)
-        cleaned = sql.strip().rstrip(";")
-        upper = cleaned.upper()
-        if " LIMIT " in upper:
-            limit_idx = upper.rfind(" LIMIT ")
-            base_sql = cleaned[:limit_idx]
-            count_sql = f"SELECT COUNT(*) AS total FROM ({base_sql}) AS _vtb_count_subq"
+        count_sql = self._build_limit_count_sql(sql)
+        if count_sql is not None:
             total_val = self.select_value(count_sql, parameters)
             return rows, int(total_val or 0)
         return rows, len(rows)
@@ -519,7 +601,16 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
         self._ensure_open()
         compiled_sql, params = MySQLCore.compile_for_driver(sql, parameters)
         bound = params or None
-        sets = self._run_with_client(lambda client: client.fetch_all_sets(compiled_sql, bound))
+        if self.config.token_provider is None:
+            client = self._direct_client()
+            try:
+                sets = client.fetch_all_sets(compiled_sql, bound)
+            except DatabaseError:
+                raise
+            except Exception as exc:
+                raise MySQLCore.map_exception(exc) from exc
+        else:
+            sets = self._run_with_client(lambda client: client.fetch_all_sets(compiled_sql, bound))
         return [[dict(r) for r in rs] for rs in sets]
 
     def select_to_arrow(
@@ -535,9 +626,18 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
         self._ensure_open()
         compiled_sql, params = MySQLCore.compile_for_driver(sql, parameters)
         bound = params or None
-        native_cursor: Any = self._run_with_client(
-            lambda client: client.select_to_arrow(compiled_sql, bound, batch_size=batch_size)
-        )
+        if self.config.token_provider is None:
+            client = self._direct_client()
+            try:
+                native_cursor: Any = client.select_to_arrow(compiled_sql, bound, batch_size=batch_size)
+            except DatabaseError:
+                raise
+            except Exception as exc:
+                raise MySQLCore.map_exception(exc) from exc
+        else:
+            native_cursor = self._run_with_client(
+                lambda client: client.select_to_arrow(compiled_sql, bound, batch_size=batch_size)
+            )
         if isinstance(native_cursor, ArrowCursor):
             return native_cursor
         return ArrowCursor(native_cursor, used_shm=True, shm_cursor=native_cursor)
@@ -554,9 +654,18 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
         self._ensure_open()
         compiled_sql, params = MySQLCore.compile_for_driver(sql, parameters)
         bound = params or None
-        batches: Any = self._run_with_client(
-            lambda client: client.stream_arrow_batches(compiled_sql, bound, batch_size=batch_size)
-        )
+        if self.config.token_provider is None:
+            client = self._direct_client()
+            try:
+                batches: Any = client.stream_arrow_batches(compiled_sql, bound, batch_size=batch_size)
+            except DatabaseError:
+                raise
+            except Exception as exc:
+                raise MySQLCore.map_exception(exc) from exc
+        else:
+            batches = self._run_with_client(
+                lambda client: client.stream_arrow_batches(compiled_sql, bound, batch_size=batch_size)
+            )
         for batch in batches:
             if isinstance(batch, ArrowCursor):
                 yield batch
@@ -576,6 +685,14 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
         self._ensure_open()
         source = data._shm_cursor if isinstance(data, ArrowCursor) and data._shm_cursor is not None else data
         col_list = list(columns) if columns is not None else None
+        if self.config.token_provider is None:
+            client = self._direct_client()
+            try:
+                return int(client.load_from_arrow(table_name, source, columns=col_list, batch_size=batch_size))
+            except DatabaseError:
+                raise
+            except Exception as exc:
+                raise MySQLCore.map_exception(exc) from exc
         return int(
             self._run_with_client(
                 lambda client: client.load_from_arrow(
@@ -587,6 +704,11 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
             )
         )
 
+    def _direct_client(self) -> "SyncMySQLClient":
+        self._ensure_open()
+        client = self._client
+        return client if client is not None else self._get_client()
+
     def _execute_cursor(
         self,
         sql: str,
@@ -594,10 +716,13 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
     ) -> "SyncMySQLCursor":
         self._ensure_open()
         bound = parameters or ()
-        cur = self._run_with_client(
-            lambda client: client.cursor().execute(sql, bound),
-            map_errors=False,
-        )
+        if self.config.token_provider is None:
+            cur = self._direct_client().cursor().execute(sql, bound)
+        else:
+            cur = self._run_with_client(
+                lambda client: client.cursor().execute(sql, bound),
+                map_errors=False,
+            )
         self._lastrowid = cur.lastrowid
         return cur
 
@@ -645,9 +770,6 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
         if callable(invalidate_fn):
             invalidate_fn()
         if self._owns_client:
-            client = self._client
-            if self._has_broker and client is not None:
-                client.release_lease()
             self._get_client(force_refresh=True)
         else:
             self.config.resolve_iam_password_sync(force_refresh=True)
@@ -730,6 +852,10 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
             if self._has_broker:
                 client.release_lease()
             await client.close()
+        tasks = self._pending_close_tasks
+        if tasks:
+            pending = tuple(tasks)
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def begin(
         self,
@@ -749,10 +875,28 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
 
     async def commit(self) -> None:
         """Commit the active transaction and return the connection to the pool."""
+        if self.config.token_provider is None:
+            client = await self._direct_client_async()
+            try:
+                await client.commit()
+            except DatabaseError:
+                raise
+            except Exception as exc:
+                raise MySQLCore.map_exception(exc) from exc
+            return
         await self._run_with_client(lambda client: client.commit())
 
     async def rollback(self) -> None:
         """Roll back the active transaction and return the connection to the pool."""
+        if self.config.token_provider is None:
+            client = await self._direct_client_async()
+            try:
+                await client.rollback()
+            except DatabaseError:
+                raise
+            except Exception as exc:
+                raise MySQLCore.map_exception(exc) from exc
+            return
         await self._run_with_client(lambda client: client.rollback())
 
     async def savepoint(self, name: str | None = None) -> str:
@@ -761,15 +905,42 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
         if name is None:
             self._savepoint_seq += 1
             name = f"vtb_sp_{self._savepoint_seq}"
+        if self.config.token_provider is None:
+            client = await self._direct_client_async()
+            try:
+                sp = await client.savepoint(name)
+            except DatabaseError:
+                raise
+            except Exception as exc:
+                raise MySQLCore.map_exception(exc) from exc
+            return str(sp)
         sp = await self._run_with_client(lambda client: client.savepoint(name))
         return str(sp)
 
     async def rollback_to_savepoint(self, name: str) -> None:
         """Roll back changes to savepoint `name`."""
+        if self.config.token_provider is None:
+            client = await self._direct_client_async()
+            try:
+                await client.rollback_to_savepoint(name)
+            except DatabaseError:
+                raise
+            except Exception as exc:
+                raise MySQLCore.map_exception(exc) from exc
+            return
         await self._run_with_client(lambda client: client.rollback_to_savepoint(name))
 
     async def release_savepoint(self, name: str) -> None:
         """Release savepoint `name`."""
+        if self.config.token_provider is None:
+            client = await self._direct_client_async()
+            try:
+                await client.release_savepoint(name)
+            except DatabaseError:
+                raise
+            except Exception as exc:
+                raise MySQLCore.map_exception(exc) from exc
+            return
         await self._run_with_client(lambda client: client.release_savepoint(name))
 
     @asynccontextmanager
@@ -816,6 +987,14 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
         """Issue a MySQL `COM_PING` health check."""
         if self._closed:
             return False
+        if self.config.token_provider is None:
+            client = await self._direct_client_async()
+            try:
+                return bool(await client.ping())
+            except DatabaseError:
+                raise
+            except Exception as exc:
+                raise MySQLCore.map_exception(exc) from exc
         return bool(await self._run_with_client(lambda client: client.ping()))
 
     async def cancel_query(self, connection_id: int | None = None) -> bool:
@@ -852,7 +1031,12 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
         **kwargs: Any,
     ) -> tuple[int, int | None]:
         """Return the affected row count and this statement's generated ID, if any."""
-        result = await self._run_with_client(lambda client: client.execute_dml(sql, parameters or ()), map_errors=False)
+        bound = parameters or ()
+        if self.config.token_provider is None:
+            client = await self._direct_client_async()
+            result = await client.execute_dml(sql, bound)
+        else:
+            result = await self._run_with_client(lambda client: client.execute_dml(sql, bound), map_errors=False)
         self._lastrowid = result[1]
         return result
 
@@ -866,15 +1050,27 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
         self._ensure_open()
         if not parameter_sets:
             return 0
-        cur = await self._run_with_client(
-            lambda client: client.cursor().executemany(sql, parameter_sets),
-            map_errors=False,
-        )
+        if self.config.token_provider is None:
+            client = await self._direct_client_async()
+            cur = await client.cursor().executemany(sql, parameter_sets)
+        else:
+            cur = await self._run_with_client(
+                lambda client: client.cursor().executemany(sql, parameter_sets),
+                map_errors=False,
+            )
         self._lastrowid = cur.lastrowid
         return max(int(cur.rowcount), 0)
 
     async def execute_script(self, sql: str) -> int:
         """Execute a semicolon-delimited SQL script via `COM_QUERY` multi-statement mode."""
+        if self.config.token_provider is None:
+            client = await self._direct_client_async()
+            try:
+                return int(await client.execute_script(sql))
+            except DatabaseError:
+                raise
+            except Exception as exc:
+                raise MySQLCore.map_exception(exc) from exc
         return int(await self._run_with_client(lambda client: client.execute_script(sql)))
 
     async def execute_tuples(
@@ -1015,12 +1211,8 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
     ) -> tuple[list[Any], int]:
         """Execute a `SELECT` query and return `(rows, total_count)`."""
         rows = await self.select(sql, parameters, schema_type=schema_type, **kwargs)
-        cleaned = sql.strip().rstrip(";")
-        upper = cleaned.upper()
-        if " LIMIT " in upper:
-            limit_idx = upper.rfind(" LIMIT ")
-            base_sql = cleaned[:limit_idx]
-            count_sql = f"SELECT COUNT(*) AS total FROM ({base_sql}) AS _vtb_count_subq"
+        count_sql = self._build_limit_count_sql(sql)
+        if count_sql is not None:
             total_val = await self.select_value(count_sql, parameters)
             return rows, int(total_val or 0)
         return rows, len(rows)
@@ -1034,7 +1226,16 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
         self._ensure_open()
         compiled_sql, params = MySQLCore.compile_for_driver(sql, parameters)
         bound = params or None
-        sets = await self._run_with_client(lambda client: client.fetch_all_sets(compiled_sql, bound))
+        if self.config.token_provider is None:
+            client = await self._direct_client_async()
+            try:
+                sets = await client.fetch_all_sets(compiled_sql, bound)
+            except DatabaseError:
+                raise
+            except Exception as exc:
+                raise MySQLCore.map_exception(exc) from exc
+        else:
+            sets = await self._run_with_client(lambda client: client.fetch_all_sets(compiled_sql, bound))
         return [[dict(r) for r in rs] for rs in sets]
 
     async def select_to_arrow(
@@ -1050,9 +1251,18 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
         self._ensure_open()
         compiled_sql, params = MySQLCore.compile_for_driver(sql, parameters)
         bound = params or None
-        native_cursor: Any = await self._run_with_client(
-            lambda client: client.select_to_arrow(compiled_sql, bound, batch_size=batch_size)
-        )
+        if self.config.token_provider is None:
+            client = await self._direct_client_async()
+            try:
+                native_cursor: Any = await client.select_to_arrow(compiled_sql, bound, batch_size=batch_size)
+            except DatabaseError:
+                raise
+            except Exception as exc:
+                raise MySQLCore.map_exception(exc) from exc
+        else:
+            native_cursor = await self._run_with_client(
+                lambda client: client.select_to_arrow(compiled_sql, bound, batch_size=batch_size)
+            )
         if isinstance(native_cursor, ArrowCursor):
             return native_cursor
         return ArrowCursor(native_cursor, used_shm=True, shm_cursor=native_cursor)
@@ -1069,9 +1279,25 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
         self._ensure_open()
         compiled_sql, params = MySQLCore.compile_for_driver(sql, parameters)
         bound = params or None
-        batches: Any = await self._run_with_client(
-            lambda client: client.stream_arrow_batches(compiled_sql, bound, batch_size=batch_size)
-        )
+        if self.config.token_provider is None:
+            client = await self._direct_client_async()
+            try:
+                batches: Any = await client.stream_arrow_batches(compiled_sql, bound, batch_size=batch_size)
+            except DatabaseError:
+                raise
+            except Exception as exc:
+                raise MySQLCore.map_exception(exc) from exc
+        else:
+            batches = await self._run_with_client(
+                lambda client: client.stream_arrow_batches(compiled_sql, bound, batch_size=batch_size)
+            )
+        if hasattr(batches, "__aiter__"):
+            async for batch in batches:
+                if isinstance(batch, ArrowCursor):
+                    yield batch
+                else:
+                    yield ArrowCursor(batch, used_shm=True, shm_cursor=batch)
+            return
         for batch in batches:
             if isinstance(batch, ArrowCursor):
                 yield batch
@@ -1091,6 +1317,14 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
         self._ensure_open()
         source = data._shm_cursor if isinstance(data, ArrowCursor) and data._shm_cursor is not None else data
         col_list = list(columns) if columns is not None else None
+        if self.config.token_provider is None:
+            client = await self._direct_client_async()
+            try:
+                return int(await client.load_from_arrow(table_name, source, columns=col_list, batch_size=batch_size))
+            except DatabaseError:
+                raise
+            except Exception as exc:
+                raise MySQLCore.map_exception(exc) from exc
         return int(
             await self._run_with_client(
                 lambda client: client.load_from_arrow(
@@ -1102,6 +1336,11 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
             )
         )
 
+    async def _direct_client_async(self) -> "AsyncMySQLClient":
+        self._ensure_open()
+        client = self._client
+        return client if client is not None else await self._get_client_async()
+
     async def _execute_cursor(
         self,
         sql: str,
@@ -1109,10 +1348,14 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
     ) -> "AsyncMySQLCursor":
         self._ensure_open()
         bound = parameters or ()
-        cur = await self._run_with_client(
-            lambda client: client.cursor().execute(sql, bound),
-            map_errors=False,
-        )
+        if self.config.token_provider is None:
+            client = await self._direct_client_async()
+            cur = await client.cursor().execute(sql, bound)
+        else:
+            cur = await self._run_with_client(
+                lambda client: client.cursor().execute(sql, bound),
+                map_errors=False,
+            )
         self._lastrowid = cur.lastrowid
         return cur
 
@@ -1139,6 +1382,14 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
                 token = self.config.resolve_iam_password_sync(force_refresh=force_refresh)
                 if not force_refresh and token == self._client_token:
                     return self._client
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError as exc:
+                    msg = (
+                        "Cannot synchronously rotate IAM credentials on an active AsyncMySQLDriver "
+                        "without a running event loop; await connect() or use async driver methods"
+                    )
+                    raise OperationalError(msg) from exc
                 stale = self._client
                 self._client = None
                 self._client_token = None
@@ -1146,9 +1397,13 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
                     stale.release_lease()
                 res = stale.close()
                 if inspect.isawaitable(res):
-                    close_coro: Callable[[], Any] | None = getattr(res, "close", None)
-                    if callable(close_coro):
-                        close_coro()
+                    tasks = self._pending_close_tasks
+                    if tasks is None:
+                        tasks = set()
+                        self._pending_close_tasks = tasks
+                    task = loop.create_task(_drain_async_close(res))
+                    tasks.add(task)
+                    task.add_done_callback(tasks.discard)
             else:
                 return self._client
         elif self.config.token_provider is not None:
@@ -1201,9 +1456,6 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
         if callable(invalidate_fn):
             invalidate_fn()
         if self._owns_client:
-            client = self._client
-            if self._has_broker and client is not None:
-                client.release_lease()
             await self._get_client_async(force_refresh=True)
         else:
             await self.config.resolve_iam_password_async(force_refresh=True)

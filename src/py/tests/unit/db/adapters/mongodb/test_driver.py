@@ -668,3 +668,24 @@ async def test_driver_pipeline_error_mid_batch_discards_remaining_operations(mod
                 raise RuntimeError("caller_abort")
 
     assert client.events == []
+
+
+def test_mongodb_validate_raw_command_zero_copy_memoryview_and_bytearray() -> None:
+    """Validate raw BSON frames from memoryview, bytearray, and cast views cleanly."""
+    valid_bytes = b"\x05\x00\x00\x00\x00"
+    SyncMongoDBDriver._validate_raw_command(valid_bytes)
+    SyncMongoDBDriver._validate_raw_command(bytearray(valid_bytes))
+    SyncMongoDBDriver._validate_raw_command(memoryview(valid_bytes))
+
+    six_byte_doc = b"\x06\x00\x00\x00\x00\x00"
+    with memoryview(bytearray(six_byte_doc)).cast("H") as u16_view:
+        SyncMongoDBDriver._validate_raw_command(u16_view)
+
+    with pytest.raises(DataError, match="Malformed raw BSON command length"):
+        SyncMongoDBDriver._validate_raw_command(memoryview(b"\x04\x00\x00\x00"))
+    with pytest.raises(DataError, match="Malformed raw BSON command frame"):
+        SyncMongoDBDriver._validate_raw_command(memoryview(b"\x05\x00\x00\x00\x01"))
+    with pytest.raises(DataError, match="Malformed raw BSON command frame"):
+        SyncMongoDBDriver._validate_raw_command(memoryview(b"\x09\x00\x00\x00\x00"))
+    with pytest.raises(DataError, match="Malformed raw BSON command length"):
+        SyncMongoDBDriver._validate_raw_command(memoryview(bytearray(16 * 1024 * 1024 + 1)))

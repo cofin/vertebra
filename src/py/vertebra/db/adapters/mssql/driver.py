@@ -103,6 +103,14 @@ class _MSSQLDriverBase[ClientT: _MSSQLClientShape, DialerT](CommonDriverMixin[MS
         stats = self._require_client().statement_cache_stats()
         return dict(stats) if stats is not None else None
 
+    @staticmethod
+    def _validate_load_identifiers(table_name: str, columns: Sequence[str] | None) -> None:
+        """Validate target table and optional column identifiers for Arrow bulk loads."""
+        validate_identifier(table_name, "table_name", allow_dots=True)
+        if columns is not None:
+            for col in columns:
+                validate_identifier(str(col), "column", allow_dots=False)
+
     def _ensure_open(self) -> ClientT:
         """Return the open native client or raise `OperationalError` if the driver is closed."""
         client = self._client
@@ -214,18 +222,27 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
 
     def ping(self) -> bool:
         """Execute a lightweight health check against the SQL Server session."""
+        if self.config.token_provider is None:
+            return bool(self._require_client().ping())
         return bool(self._run_with_client(lambda client: client.ping()))
 
     def begin(self, isolation_level: str | None = None) -> None:
         """Begin an explicit SQL Server transaction."""
-
-        def _op(client: "SyncMSSQLClient") -> None:
+        if self.config.token_provider is None:
+            client = self._require_client()
             if isolation_level is not None:
                 client.begin(isolation_level)
             else:
                 client.begin()
+        else:
 
-        self._run_with_client(_op)
+            def _op(client: "SyncMSSQLClient") -> None:
+                if isolation_level is not None:
+                    client.begin(isolation_level)
+                else:
+                    client.begin()
+
+            self._run_with_client(_op)
         self._in_transaction = True
 
     def commit(self) -> None:
@@ -275,6 +292,7 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
         self._closed = True
         self._in_transaction = False
         client = self._client
+        self._client = None
         if client is not None:
             if self._broker is not None:
                 client.release_lease()
@@ -297,8 +315,12 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
         **kwargs: Any,
     ) -> tuple[int, int | None]:
         """Return the affected row count. TDS exposes inserted IDs only in result sets."""
-        self._ensure_open()
-        count = self._run_with_client(lambda client: client.execute(sql, parameters or ()))
+        client = self._ensure_open()
+        bound = parameters or ()
+        if self.config.token_provider is None:
+            count = client.execute(sql, bound)
+        else:
+            count = self._run_with_client(lambda c: c.execute(sql, bound))
         return max(0, count), None
 
     def execute_many(
@@ -308,11 +330,13 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
         **kwargs: Any,
     ) -> int:
         """Execute a statement across multiple parameter sets and return total affected rows."""
-        self._ensure_open()
+        client = self._ensure_open()
         if not parameter_sets:
             return 0
-        param_list = list(parameter_sets)
-        cur = self._run_with_client(lambda client: client.cursor().executemany(sql, param_list))
+        if self.config.token_provider is None:
+            cur = client.cursor().executemany(sql, parameter_sets)
+        else:
+            cur = self._run_with_client(lambda c: c.cursor().executemany(sql, parameter_sets))
         return max(int(cur.rowcount), 0)
 
     def execute_tuples(
@@ -433,7 +457,10 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
         **kwargs: Any,
     ) -> ArrowCursor:
         """Execute a query and materialize the result set as a zero-copy `VTBARROW` `ArrowCursor`."""
-        raw_cursor: Any = self._run_with_client(lambda client: client.select_to_arrow(sql, parameters))
+        if self.config.token_provider is None:
+            raw_cursor: Any = self._require_client().select_to_arrow(sql, parameters)
+        else:
+            raw_cursor = self._run_with_client(lambda client: client.select_to_arrow(sql, parameters))
         if isinstance(raw_cursor, ArrowCursor):
             return raw_cursor
         return ArrowCursor(raw_cursor)
@@ -448,7 +475,10 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
     ) -> Iterator[ArrowCursor]:
         """Execute a query and yield `VTBARROW` `ArrowCursor` chunks of at most `batch_size` rows."""
         chunk = max(1, int(batch_size))
-        raw_batches: Any = self._run_with_client(lambda client: client.stream_arrow_batches(sql, parameters, chunk))
+        if self.config.token_provider is None:
+            raw_batches: Any = self._require_client().stream_arrow_batches(sql, parameters, chunk)
+        else:
+            raw_batches = self._run_with_client(lambda client: client.stream_arrow_batches(sql, parameters, chunk))
         for item in raw_batches:
             yield item if isinstance(item, ArrowCursor) else ArrowCursor(item)
 
@@ -461,13 +491,12 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
         **kwargs: Any,
     ) -> int:
         """Bulk-ingest an Arrow Table, `ArrowCursor`, IPC stream, or row sequence into `table_name` via TDS `BulkLoad`."""
-        validate_identifier(table_name, "table_name", allow_dots=True)
-        if columns is not None:
-            for col in columns:
-                validate_identifier(str(col), "column", allow_dots=False)
+        self._validate_load_identifiers(table_name, columns)
         source, col_list = MSSQLCore.coerce_arrow_source(data, columns)
         if source is None:
             return 0
+        if self.config.token_provider is None:
+            return int(self._require_client().load_from_arrow(table_name, source, col_list))
         return int(self._run_with_client(lambda client: client.load_from_arrow(table_name, source, col_list)))
 
     def _execute_cursor(
@@ -475,9 +504,11 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
     ) -> "SyncMSSQLCursor":
-        self._ensure_open()
+        client = self._ensure_open()
         bound = parameters or ()
-        return self._run_with_client(lambda client: client.cursor().execute(sql, bound))
+        if self.config.token_provider is None:
+            return client.cursor().execute(sql, bound)
+        return self._run_with_client(lambda c: c.cursor().execute(sql, bound))
 
     def _refresh_aad_token(self, *, force_refresh: bool = False) -> None:
         if self.config.token_provider is None or self._client is None:
@@ -617,18 +648,27 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
 
     async def ping(self) -> bool:
         """Execute an asynchronous health check against the SQL Server session."""
+        if self.config.token_provider is None:
+            return bool(await self._require_client().ping())
         return bool(await self._run_with_client(lambda client: client.ping()))
 
     async def begin(self, isolation_level: str | None = None) -> None:
         """Begin an explicit SQL Server transaction."""
-
-        async def _op(client: "AsyncMSSQLClient") -> None:
+        if self.config.token_provider is None:
+            client = self._require_client()
             if isolation_level is not None:
                 await client.begin(isolation_level)
             else:
                 await client.begin()
+        else:
 
-        await self._run_with_client(_op)
+            async def _op(client: "AsyncMSSQLClient") -> None:
+                if isolation_level is not None:
+                    await client.begin(isolation_level)
+                else:
+                    await client.begin()
+
+            await self._run_with_client(_op)
         self._in_transaction = True
 
     async def commit(self) -> None:
@@ -678,6 +718,7 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
         self._closed = True
         self._in_transaction = False
         client = self._client
+        self._client = None
         if client is not None:
             if self._broker is not None:
                 client.release_lease()
@@ -700,8 +741,12 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
         **kwargs: Any,
     ) -> tuple[int, int | None]:
         """Return the affected row count. TDS exposes inserted IDs only in result sets."""
-        self._ensure_open()
-        count = await self._run_with_client(lambda client: client.execute(sql, parameters or ()))
+        client = self._ensure_open()
+        bound = parameters or ()
+        if self.config.token_provider is None:
+            count = await client.execute(sql, bound)
+        else:
+            count = await self._run_with_client(lambda c: c.execute(sql, bound))
         return max(0, count), None
 
     async def execute_many(
@@ -711,11 +756,13 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
         **kwargs: Any,
     ) -> int:
         """Execute a statement across multiple parameter sets asynchronously."""
-        self._ensure_open()
+        client = self._ensure_open()
         if not parameter_sets:
             return 0
-        param_list = list(parameter_sets)
-        cur = await self._run_with_client(lambda client: client.cursor().executemany(sql, param_list))
+        if self.config.token_provider is None:
+            cur = await client.cursor().executemany(sql, parameter_sets)
+        else:
+            cur = await self._run_with_client(lambda c: c.cursor().executemany(sql, parameter_sets))
         return max(int(cur.rowcount), 0)
 
     async def execute_tuples(
@@ -836,7 +883,10 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
         **kwargs: Any,
     ) -> ArrowCursor:
         """Execute a query asynchronously and materialize the result set as a zero-copy `VTBARROW` `ArrowCursor`."""
-        raw_cursor: Any = await self._run_with_client(lambda client: client.select_to_arrow(sql, parameters))
+        if self.config.token_provider is None:
+            raw_cursor: Any = await self._require_client().select_to_arrow(sql, parameters)
+        else:
+            raw_cursor = await self._run_with_client(lambda client: client.select_to_arrow(sql, parameters))
         if isinstance(raw_cursor, ArrowCursor):
             return raw_cursor
         return ArrowCursor(raw_cursor)
@@ -851,9 +901,16 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
     ) -> AsyncIterator[ArrowCursor]:
         """Execute a query asynchronously and yield `VTBARROW` `ArrowCursor` chunks."""
         chunk = max(1, int(batch_size))
-        raw_batches: Any = await self._run_with_client(
-            lambda client: client.stream_arrow_batches(sql, parameters, chunk)
-        )
+        if self.config.token_provider is None:
+            raw_batches: Any = await self._require_client().stream_arrow_batches(sql, parameters, chunk)
+        else:
+            raw_batches = await self._run_with_client(
+                lambda client: client.stream_arrow_batches(sql, parameters, chunk)
+            )
+        if hasattr(raw_batches, "__aiter__"):
+            async for item in raw_batches:
+                yield item if isinstance(item, ArrowCursor) else ArrowCursor(item)
+            return
         for item in raw_batches:
             yield item if isinstance(item, ArrowCursor) else ArrowCursor(item)
 
@@ -866,13 +923,12 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
         **kwargs: Any,
     ) -> int:
         """Bulk-ingest an Arrow Table, `ArrowCursor`, IPC stream, or row sequence into `table_name` via TDS `BulkLoad`."""
-        validate_identifier(table_name, "table_name", allow_dots=True)
-        if columns is not None:
-            for col in columns:
-                validate_identifier(str(col), "column", allow_dots=False)
+        self._validate_load_identifiers(table_name, columns)
         source, col_list = MSSQLCore.coerce_arrow_source(data, columns)
         if source is None:
             return 0
+        if self.config.token_provider is None:
+            return int(await self._require_client().load_from_arrow(table_name, source, col_list))
         return int(await self._run_with_client(lambda client: client.load_from_arrow(table_name, source, col_list)))
 
     async def _execute_cursor(
@@ -880,9 +936,11 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
     ) -> "AsyncMSSQLCursor":
-        self._ensure_open()
+        client = self._ensure_open()
         bound = parameters or ()
-        return await self._run_with_client(lambda client: client.cursor().execute(sql, bound))
+        if self.config.token_provider is None:
+            return await client.cursor().execute(sql, bound)
+        return await self._run_with_client(lambda c: c.cursor().execute(sql, bound))
 
     async def _refresh_aad_token(self, *, force_refresh: bool = False) -> None:
         if self.config.token_provider is None or self._client is None:
