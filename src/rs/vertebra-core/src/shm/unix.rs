@@ -1178,7 +1178,8 @@ mod tests {
         let path = format!("/tmp/vtb-{unique}");
 
         {
-            let mut writer = ShmRegion::create_file_backed(&path, 4096).expect("create_file_backed");
+            let mut writer =
+                ShmRegion::create_file_backed(&path, 4096).expect("create_file_backed");
             assert!(Path::new(&path).exists());
             let sentinel = b"vertebra-file-backed-shm";
             // SAFETY: `writer` is exclusively owned by this test and no concurrent writers exist.
@@ -1216,7 +1217,10 @@ mod tests {
         }
 
         assert!(region.unlink_now(), "first unlink_now must succeed");
-        assert!(!Path::new(&path).exists(), "backing file must be unlinked immediately");
+        assert!(
+            !Path::new(&path).exists(),
+            "backing file must be unlinked immediately"
+        );
         // SAFETY: `region` mapping remains valid until drop and has no concurrent writers.
         let live = unsafe { &region.as_slice()[0..4] };
         assert_eq!(live, b"live");
@@ -1255,10 +1259,7 @@ mod tests {
             !Path::new(&path).exists(),
             "overflow file {path} must be removed by shm_unlink_named"
         );
-        assert!(matches!(
-            shm_unlink_named(&path),
-            Err(ShmError::Sys(_))
-        ));
+        assert!(matches!(shm_unlink_named(&path), Err(ShmError::Sys(_))));
 
         drop(reader);
         drop(writer);

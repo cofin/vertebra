@@ -1,8 +1,9 @@
 """Unit tests for pytest plugin isolation and shared ``tests._support`` primitives."""
 
+import importlib.util
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
-from typing import Protocol, cast, runtime_checkable
+from typing import Any, Protocol, cast, runtime_checkable
 
 import pytest
 
@@ -65,7 +66,7 @@ def test_integration_conftest_registers_plugins_in_configure_without_module_pyte
     def _fake_find_spec(name: str) -> object | None:
         return object() if name in installed else None
 
-    monkeypatch.setattr(integration_conftest.importlib.util, "find_spec", _fake_find_spec)
+    monkeypatch.setattr(importlib.util, "find_spec", _fake_find_spec)
 
     pm = _StubPluginManager(initially_registered={"pytest_databases.docker.redis"})
     stub_config = _StubConfig(pm)
@@ -89,7 +90,7 @@ def test_integration_register_database_plugins_noop_when_package_missing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Plugin registration is a no-op when pytest_databases is not installed."""
-    monkeypatch.setattr(integration_conftest.importlib.util, "find_spec", lambda _name: None)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: None)
     pm = _StubPluginManager()
     stub_config = _StubConfig(pm)
 
@@ -105,13 +106,13 @@ async def test_settle_dispatches_sync_and_async_with_strict_mode_checks() -> Non
         return 99
 
     assert await settle("sync", 42) == 42
-    assert await settle("async", _coro()) == 99
+    assert await settle("async", cast("Any", _coro())) == 99
 
     with pytest.raises(AssertionError, match="Expected awaitable for mode='async'"):
         await settle("async", 42)
 
     with pytest.raises(AssertionError, match="Expected non-awaitable for mode='sync'"):
-        await settle("sync", _coro())
+        await settle("sync", cast("Any", _coro()))
 
 
 async def test_enter_context_handles_sync_async_mismatches_and_preserves_notes() -> None:

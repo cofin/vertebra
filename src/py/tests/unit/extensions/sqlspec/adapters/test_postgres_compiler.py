@@ -889,6 +889,7 @@ async def test_postgres_native_cursor_cache_hit_crud_typed_param_and_dbapi(async
                 err = NativeIntegrityError("duplicate key value violates unique constraint")
                 err.sqlstate = "23505"
                 raise err
+            assert self._inner is not None
             self._inner.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
 
     class _AsyncCountingCursor(CountingAsyncCursor):

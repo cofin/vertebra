@@ -567,7 +567,9 @@ def test_django_mssql_introspection_live(
                 assert wrapper.introspection.get_field_type(desc["token"].type_code, desc["token"]) == "UUIDField"
                 assert wrapper.introspection.get_field_type(desc["payload"].type_code, desc["payload"]) == "BinaryField"
 
-                relations = wrapper.introspection.get_relations(cursor, item_table)
+                relations = cast(
+                    "dict[str, tuple[object, ...]]", wrapper.introspection.get_relations(cursor, item_table)
+                )
                 assert relations["parent_id"] == (
                     "id",
                     parent_table,

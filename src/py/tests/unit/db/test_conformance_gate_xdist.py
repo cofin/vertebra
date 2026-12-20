@@ -3,7 +3,7 @@
 import contextlib
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal, cast
 
 import pytest
 
@@ -83,8 +83,8 @@ class _StubTerminalReporter:
 def _make_report(
     nodeid: str,
     *,
-    when: str = "call",
-    outcome: str = "passed",
+    when: Literal["setup", "call", "teardown"] = "call",
+    outcome: Literal["passed", "failed", "skipped"] = "passed",
     engines: list[str] | None = None,
     longrepr: Any = None,
     wasxfail: str | None = None,
@@ -107,7 +107,7 @@ def _make_report(
 
 def _run_makereport(item: _StubItem, report: pytest.TestReport) -> pytest.TestReport:
     """Drive the ``pytest_runtest_makereport`` hookwrapper against ``item`` and ``report``."""
-    wrapper = pytest_runtest_makereport(item, None)
+    wrapper = pytest_runtest_makereport(cast("pytest.Item", item), cast("pytest.CallInfo[None]", None))
     next(wrapper)
     with contextlib.suppress(StopIteration):
         wrapper.send(_StubOutcome(report))
@@ -117,11 +117,11 @@ def _run_makereport(item: _StubItem, report: pytest.TestReport) -> pytest.TestRe
 def test_empty_worker_shard_exits_ok_while_controller_aggregates_passing_worker() -> None:
     """An xdist worker with zero gated tests exits OK while the controller aggregates gw0."""
     worker_config = pytest.Config.fromdictargs({}, [])
-    worker_config.workerinput = {"workerid": "gw1"}
+    cast("Any", worker_config).workerinput = {"workerid": "gw1"}
     worker_config.stash[_GATE_STASH_KEY] = ConformanceGate(frozenset({"mysql"}))
     worker_session = _StubSession(config=worker_config)
 
-    pytest_sessionfinish(worker_session, pytest.ExitCode.OK)
+    pytest_sessionfinish(cast("pytest.Session", worker_session), pytest.ExitCode.OK)
     assert worker_session.exitstatus == pytest.ExitCode.OK
 
     controller_config = pytest.Config.fromdictargs({}, [])
@@ -136,7 +136,7 @@ def test_empty_worker_shard_exits_ok_while_controller_aggregates_passing_worker(
 
     assert controller_gate.failures() == []
     controller_session = _StubSession(config=controller_config)
-    pytest_sessionfinish(controller_session, pytest.ExitCode.OK)
+    pytest_sessionfinish(cast("pytest.Session", controller_session), pytest.ExitCode.OK)
     assert controller_session.exitstatus == pytest.ExitCode.OK
 
 
@@ -168,8 +168,8 @@ def test_empty_worker_shard_exits_ok_while_controller_aggregates_passing_worker(
     ids=["worker_setup_skip", "worker_call_skip", "worker_call_xfail"],
 )
 def test_controller_fails_on_worker_skip_or_xfail(
-    when: str,
-    outcome: str,
+    when: Literal["setup", "call", "teardown"],
+    outcome: Literal["passed", "failed", "skipped"],
     longrepr: tuple[str, int, str],
     wasxfail: str | None,
     expected_substring: str,
@@ -192,7 +192,7 @@ def test_controller_fails_on_worker_skip_or_xfail(
     assert expected_substring in failures[0]
 
     session = _StubSession(config=controller_config)
-    pytest_sessionfinish(session, pytest.ExitCode.OK)
+    pytest_sessionfinish(cast("pytest.Session", session), pytest.ExitCode.OK)
     assert session.exitstatus == pytest.ExitCode.TESTS_FAILED
 
     summary_session = _StubSession(config=controller_config)
@@ -222,7 +222,7 @@ def test_controller_fails_when_zero_total_gated_tests_execute() -> None:
     assert failures == ["VERTEBRA_CONFORMANCE_ENGINES engine 'mssql' executed 0 conformance tests"]
 
     session = _StubSession(config=controller_config)
-    pytest_sessionfinish(session, pytest.ExitCode.OK)
+    pytest_sessionfinish(cast("pytest.Session", session), pytest.ExitCode.OK)
     assert session.exitstatus == pytest.ExitCode.TESTS_FAILED
 
 
@@ -264,7 +264,7 @@ def test_worker_configure_does_not_register_controller_plugin(monkeypatch: pytes
     """Worker pytest_configure skips registering the controller aggregation plugin."""
     monkeypatch.setenv("VERTEBRA_CONFORMANCE_ENGINES", "mysql")
     worker_config = pytest.Config.fromdictargs({}, [])
-    worker_config.workerinput = {"workerid": "gw0"}
+    cast("Any", worker_config).workerinput = {"workerid": "gw0"}
 
     pytest_configure(worker_config)
 

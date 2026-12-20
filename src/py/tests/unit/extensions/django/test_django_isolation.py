@@ -2,6 +2,7 @@
 
 import ast
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 from django.apps import apps
@@ -63,7 +64,7 @@ def test_isolated_django_settings_restores_databases_and_connections_on_exceptio
 
     assert settings.DATABASES["default"]["NAME"] == original_default_name
     assert "ephemeral_alias" not in settings.DATABASES
-    assert not hasattr(connections._connections, "ephemeral_alias")
+    assert not hasattr(cast("Any", connections)._connections, "ephemeral_alias")
     assert connections["default"].settings_dict["NAME"] == original_default_name
     with pytest.raises(ConnectionDoesNotExist):
         _ = connections["ephemeral_alias"]

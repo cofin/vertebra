@@ -3,7 +3,7 @@
 import contextlib
 import warnings
 from collections.abc import Iterable, Iterator, Mapping
-from typing import Any
+from typing import Any, cast
 
 import django
 from django.apps import apps
@@ -56,13 +56,15 @@ def _reset_django_connections(aliases: Iterable[str] = ()) -> None:
     cached_aliases: set[str] = set(aliases)
     if "settings" in connections.__dict__:
         cached_aliases.update(connections.__dict__["settings"].keys())
+    conn_handler = cast("Any", connections)
+    conn_store = conn_handler._connections
     for alias in cached_aliases:
-        conn = getattr(connections._connections, alias, None)
+        conn = getattr(conn_store, alias, None)
         if conn is not None:
             with contextlib.suppress(Exception):
                 conn.close()
-            delattr(connections._connections, alias)
-    connections._settings = None
+            delattr(conn_store, alias)
+    conn_handler._settings = None
     connections.__dict__.pop("settings", None)
 
 

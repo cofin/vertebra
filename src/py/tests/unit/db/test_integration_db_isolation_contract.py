@@ -147,7 +147,7 @@ def test_drop_conformance_tables_sync_uses_dialect_statements_and_suppresses_err
         def __init__(self) -> None:
             self.ddl_batches: list[list[str]] = []
 
-        def update_ddl(self, statements: Any, *_args: Any, **_kwargs: Any) -> None:
+        def update_ddl(self, statements: Any, *_args: Any, **_kwargs: Any) -> str:
             self.ddl_batches.append(list(statements))
             raise DatabaseError("missing table")
 
@@ -203,7 +203,7 @@ async def test_drop_conformance_tables_async_uses_dialect_statements_and_suppres
         def __init__(self) -> None:
             self.ddl_batches: list[list[str]] = []
 
-        async def update_ddl(self, statements: Any, *_args: Any, **_kwargs: Any) -> None:
+        async def update_ddl(self, statements: Any, *_args: Any, **_kwargs: Any) -> str:
             self.ddl_batches.append(list(statements))
             raise DatabaseError("missing table")
 
