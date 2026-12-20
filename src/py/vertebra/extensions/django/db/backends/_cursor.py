@@ -7,18 +7,19 @@ from typing import Any, ClassVar, Self
 __all__ = (
     "_FormatCursorWrapper",
     "_NamedFormatCursorWrapper",
+    "_QmarkFormatCursorWrapper",
     "bind_named_args",
 )
 
 
-def bind_named_args(args: Any, count: int, prefix: str) -> Any:
-    """Convert positional sequence arguments into ``{<prefix>0: ..., <prefix>1: ...}`` bindings."""
+def bind_named_args(args: Any, count: int, prefix: str, *, start: int = 0) -> Any:
+    """Convert positional sequence arguments into ``{<prefix><start>: ..., ...}`` bindings."""
     if args is None:
         return ()
     if isinstance(args, Mapping) or count == 0:
         return args
     if isinstance(args, Sequence) and not isinstance(args, (str, bytes, bytearray)):
-        keys = _named_param_keys(prefix, len(args))
+        keys = _named_param_keys(prefix, len(args), start)
         return dict(zip(keys, args, strict=True))
     return args
 
@@ -79,29 +80,54 @@ class _FormatCursorWrapper:
         self.cursor.close()
 
 
+class _QmarkFormatCursorWrapper(_FormatCursorWrapper):
+    """Base cursor wrapper translating Django ``%s`` placeholders to ``?`` placeholders."""
+
+    __slots__ = ()
+
+    _pass_empty_args: ClassVar[bool] = False
+
+    def execute(self, query: str, args: Any = None) -> Any:
+        """Execute query with translated ``?`` placeholders when parameters are supplied."""
+        if args is None:
+            return self.cursor.execute(query, ()) if self._pass_empty_args else self.cursor.execute(query)
+        return self.cursor.execute(self._translate_sql(query), args)
+
+    def executemany(self, query: str, args: Any) -> Any:
+        """Execute multiple parameter sets with translated ``?`` placeholders."""
+        return self.cursor.executemany(self._translate_sql(query), args)
+
+    def _translate_sql(self, query: str) -> str:
+        """Translate ``%s`` placeholders to backend ``?`` parameters."""
+        raise NotImplementedError
+
+
 class _NamedFormatCursorWrapper(_FormatCursorWrapper):
     """Base cursor wrapper translating ``%s`` placeholders to indexed named parameter bindings."""
 
     __slots__ = ()
 
     _param_prefix: ClassVar[str]
+    _param_start: ClassVar[int] = 0
 
     def execute(self, query: str, args: Any = None) -> Any:
         """Execute query with translated named placeholders."""
         if args is None:
             return self.cursor.execute(query)
         translated, count = self._translate_sql(query)
-        return self.cursor.execute(translated, bind_named_args(args, count, self._param_prefix))
+        return self.cursor.execute(
+            translated, bind_named_args(args, count, self._param_prefix, start=self._param_start)
+        )
 
     def executemany(self, query: str, args: Any) -> Any:
         """Execute multiple parameter sets with translated named placeholders."""
         translated, count = self._translate_sql(query)
         if count > 0:
-            keys = _named_param_keys(self._param_prefix, count)
+            keys = _named_param_keys(self._param_prefix, count, self._param_start)
             bound = [
                 dict(zip(keys, row, strict=True))
                 if type(row) in (tuple, list) and len(row) == count
-                else bind_named_args(row, count, self._param_prefix)
+                else bind_named_args(row, count, self._param_prefix, start=self._param_start)
                 for row in args
             ]
         else:
@@ -114,6 +140,6 @@ class _NamedFormatCursorWrapper(_FormatCursorWrapper):
 
 
 @functools.lru_cache(maxsize=256)
-def _named_param_keys(prefix: str, length: int) -> tuple[str, ...]:
-    """Return cached ``("<prefix>0", "<prefix>1", ...)`` parameter name tuples."""
-    return tuple(f"{prefix}{i}" for i in range(length))
+def _named_param_keys(prefix: str, length: int, start: int = 0) -> tuple[str, ...]:
+    """Return cached ``("<prefix><start>", ...)`` parameter name tuples."""
+    return tuple(f"{prefix}{i}" for i in range(start, start + length))

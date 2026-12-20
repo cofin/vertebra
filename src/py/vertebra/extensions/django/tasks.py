@@ -1,7 +1,5 @@
 """Django 6.0+ django.tasks compatible TaskBackend."""
 
-import asyncio
-import concurrent.futures
 import inspect
 import threading
 import traceback
@@ -12,8 +10,8 @@ from typing import TYPE_CHECKING, Any
 
 import msgspec
 
+from vertebra.extensions.web.sync_bridge import run_coro_sync
 from vertebra.framework.queues import QueueConfig, QueueService, TaskDef
-from vertebra.utils.concurrency import run_async
 from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:
@@ -178,50 +176,24 @@ class TaskBackend(_BaseTaskBackend):
 
     def update_task_running(self, task_id: str, *, worker_id: str = "worker") -> None:
         """Mark task as running with tracking metadata."""
-        self._ensure_open()
         tasks_mod, _, _ = _ensure_django_tasks()
-        updated: _TaskRecord | None = None
-        with _RESULTS_LOCK:
-            self._ensure_open()
-            results = _SHARED_RESULTS.get(self.alias)
-            record = results.get(task_id) if results is not None else None
-            if results is not None and record is not None:
-                record.status = tasks_mod.TaskResultStatus.RUNNING
-                now = datetime.now(UTC)
-                record.started_at = record.started_at or now
-                record.last_attempted_at = now
-                if worker_id not in record.worker_ids:
-                    record.worker_ids.append(worker_id)
-                results.move_to_end(task_id)
-                _SHARED_RESULTS.move_to_end(self.alias)
-                self._results = results
-                updated = record
-        if updated is not None:
-            self._persist_record(updated)
+
+        def _apply(record: "_TaskRecord", now: datetime) -> None:
+            record.status = tasks_mod.TaskResultStatus.RUNNING
+            record.started_at = record.started_at or now
+
+        self._update_record(task_id, worker_id=worker_id, apply=_apply)
 
     def update_task_success(self, task_id: str, *, result: Any, worker_id: str = "worker") -> None:
         """Mark task as successfully finished with return value."""
-        self._ensure_open()
         tasks_mod, _, _ = _ensure_django_tasks()
-        updated: _TaskRecord | None = None
-        with _RESULTS_LOCK:
-            self._ensure_open()
-            results = _SHARED_RESULTS.get(self.alias)
-            record = results.get(task_id) if results is not None else None
-            if results is not None and record is not None:
-                record.status = tasks_mod.TaskResultStatus.SUCCESSFUL
-                now = datetime.now(UTC)
-                record.finished_at = now
-                record.last_attempted_at = now
-                record.return_value = result
-                if worker_id not in record.worker_ids:
-                    record.worker_ids.append(worker_id)
-                results.move_to_end(task_id)
-                _SHARED_RESULTS.move_to_end(self.alias)
-                self._results = results
-                updated = record
-        if updated is not None:
-            self._persist_record(updated)
+
+        def _apply(record: "_TaskRecord", now: datetime) -> None:
+            record.status = tasks_mod.TaskResultStatus.SUCCESSFUL
+            record.finished_at = now
+            record.return_value = result
+
+        self._update_record(task_id, worker_id=worker_id, apply=_apply)
 
     def update_task_failed(
         self,
@@ -232,28 +204,15 @@ class TaskBackend(_BaseTaskBackend):
         worker_id: str = "worker",
     ) -> None:
         """Mark task as failed with error details."""
-        self._ensure_open()
         tasks_mod, tasks_base_mod, _ = _ensure_django_tasks()
-        updated: _TaskRecord | None = None
-        with _RESULTS_LOCK:
-            self._ensure_open()
-            results = _SHARED_RESULTS.get(self.alias)
-            record = results.get(task_id) if results is not None else None
-            if results is not None and record is not None:
-                record.status = tasks_mod.TaskResultStatus.FAILED
-                now = datetime.now(UTC)
-                record.finished_at = now
-                record.last_attempted_at = now
-                exc_path = f"{type(error).__module__}.{type(error).__qualname__}"
-                record.errors.append(tasks_base_mod.TaskError(exception_class_path=exc_path, traceback=traceback_str))
-                if worker_id not in record.worker_ids:
-                    record.worker_ids.append(worker_id)
-                results.move_to_end(task_id)
-                _SHARED_RESULTS.move_to_end(self.alias)
-                self._results = results
-                updated = record
-        if updated is not None:
-            self._persist_record(updated)
+        exc_path = f"{type(error).__module__}.{type(error).__qualname__}"
+
+        def _apply(record: "_TaskRecord", now: datetime) -> None:
+            record.status = tasks_mod.TaskResultStatus.FAILED
+            record.finished_at = now
+            record.errors.append(tasks_base_mod.TaskError(exception_class_path=exc_path, traceback=traceback_str))
+
+        self._update_record(task_id, worker_id=worker_id, apply=_apply)
 
     def run_next(
         self,
@@ -264,26 +223,13 @@ class TaskBackend(_BaseTaskBackend):
     ) -> Any:
         """Synchronously execute the next queued task and record its result."""
         self._ensure_open()
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            return run_async(
-                self.arun_next(
-                    worker_id=worker_id,
-                    di_registry=di_registry,
-                    app_di_context=app_di_context,
-                )
+        return run_coro_sync(
+            self.arun_next(
+                worker_id=worker_id,
+                di_registry=di_registry,
+                app_di_context=app_di_context,
             )
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(
-                run_async,
-                self.arun_next(
-                    worker_id=worker_id,
-                    di_registry=di_registry,
-                    app_di_context=app_di_context,
-                ),
-            ).result()
+        )
 
     async def arun_next(
         self,
@@ -332,6 +278,33 @@ class TaskBackend(_BaseTaskBackend):
         if self._closed:
             msg = f"TaskBackend {self.alias!r} is closed."
             raise RuntimeError(msg)
+
+    def _update_record(
+        self,
+        task_id: str,
+        *,
+        worker_id: str,
+        apply: "Callable[[_TaskRecord, datetime], None]",
+    ) -> None:
+        """Apply a state mutation to ``task_id`` under lock and persist externally if configured."""
+        self._ensure_open()
+        updated: _TaskRecord | None = None
+        with _RESULTS_LOCK:
+            self._ensure_open()
+            results = _SHARED_RESULTS.get(self.alias)
+            record = results.get(task_id) if results is not None else None
+            if results is not None and record is not None:
+                now = datetime.now(UTC)
+                apply(record, now)
+                record.last_attempted_at = now
+                if worker_id not in record.worker_ids:
+                    record.worker_ids.append(worker_id)
+                results.move_to_end(task_id)
+                _SHARED_RESULTS.move_to_end(self.alias)
+                self._results = results
+                updated = record
+        if updated is not None:
+            self._persist_record(updated)
 
     def _evict_aliases_locked(self, *, protected_alias: str) -> None:
         """Evict least-recently-used aliases until ``_SHARED_RESULTS`` stays within ``self._max_aliases``."""
@@ -611,10 +584,21 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(msg)
 
 
+_DJANGO_TASKS_LOCK = threading.Lock()
+_DJANGO_TASKS_MODULES: tuple[Any, Any, Any] | None = None
+
+
 def _ensure_django_tasks() -> tuple[Any, Any, Any]:
-    """Import and return ``(django.tasks, django.tasks.base, django.tasks.exceptions)``."""
-    return (
-        ensure_module("django.tasks", package="django"),
-        ensure_module("django.tasks.base", package="django"),
-        ensure_module("django.tasks.exceptions", package="django"),
-    )
+    """Import and cache ``(django.tasks, django.tasks.base, django.tasks.exceptions)`` once under lock."""
+    global _DJANGO_TASKS_MODULES
+    cached = _DJANGO_TASKS_MODULES
+    if cached is not None:
+        return cached
+    with _DJANGO_TASKS_LOCK:
+        if _DJANGO_TASKS_MODULES is None:
+            _DJANGO_TASKS_MODULES = (
+                ensure_module("django.tasks", package="django"),
+                ensure_module("django.tasks.base", package="django"),
+                ensure_module("django.tasks.exceptions", package="django"),
+            )
+        return _DJANGO_TASKS_MODULES

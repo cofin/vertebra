@@ -68,39 +68,72 @@ class RouteEntry(msgspec.Struct, frozen=True):
     is_fastpath_eligible: bool = False
     """Whether the callback explicitly opted into direct fastpath dispatch."""
 
+    is_static: bool = False
+    """Whether the route is a literal exact-path pattern without parameters or regex syntax."""
+
+
+class _MatchedParams(dict[str, str]):
+    """Raw matched path parameter dict carrying single-pass coerced values for fastpath reuse."""
+
+    __slots__ = ("coerced",)
+
+    def __init__(self, raw: dict[str, str], coerced: dict[str, Any]) -> None:
+        super().__init__(raw)
+        self.coerced = coerced
+
 
 class CompiledRouter:
     """Compiled route matcher mapping ``(method, path)`` to ``(handler_id, params)``."""
 
-    __slots__ = ("_by_method",)
+    __slots__ = ("_by_method", "_static_by_method")
 
     def __init__(self, entries: dict[int, RouteEntry]) -> None:
         by_method: dict[str, list[RouteEntry]] = {}
+        static_by_method: dict[str, dict[str, int]] = {}
         for entry in entries.values():
             for method in entry.methods:
-                by_method.setdefault(method.upper(), []).append(entry)
+                method_upper = method.upper()
+                dynamic_entries = by_method.setdefault(method_upper, [])
+                if entry.is_static and not any(
+                    dyn.regex_pattern.match(entry.matchit_path) is not None for dyn in dynamic_entries
+                ):
+                    static_by_method.setdefault(method_upper, {}).setdefault(entry.matchit_path, entry.handler_id)
+                else:
+                    dynamic_entries.append(entry)
         self._by_method = by_method
+        self._static_by_method = static_by_method
 
     def match_route(self, method: str, path: str) -> tuple[int, dict[str, str]] | None:
-        """Match ``(method, path)`` and return ``(handler_id, raw_params)``, skipping coercion mismatches."""
-        for entry in self._by_method.get(method.upper(), ()):
+        """Match ``(method, path)`` using O(1) static lookup first, coercing dynamic params once."""
+        method_upper = method.upper()
+        static_map = self._static_by_method.get(method_upper)
+        if static_map is not None:
+            static_id = static_map.get(path)
+            if static_id is not None:
+                return static_id, {}
+        for entry in self._by_method.get(method_upper, ()):
             matched = entry.regex_pattern.match(path)
             if matched is None:
                 continue
             raw_params = matched.groupdict()
             if entry.param_converters:
+                coerced: dict[str, Any] = {}
                 valid = True
                 for param_name, converter_name in entry.param_converters:
                     raw_val = raw_params.get(param_name)
                     if raw_val is None:
                         continue
                     try:
-                        coerce_path_param(raw_val, converter_name)
+                        coerced[param_name] = coerce_path_param(raw_val, converter_name)
                     except (ValueError, TypeError):
                         valid = False
                         break
                 if not valid:
                     continue
+                if len(coerced) < len(raw_params):
+                    for key, value in raw_params.items():
+                        coerced.setdefault(key, value)
+                return entry.handler_id, _MatchedParams(raw_params, coerced)
             return entry.handler_id, raw_params
         return None
 
@@ -189,6 +222,7 @@ class RouteCompiler:
         )
         regex_pattern = _compile_django_regex(matchit_path, converters, regex_overrides)
         is_fast = bool(getattr(callback, "__vertebra_fastpath__", False))
+        is_static = not is_regex and not converters and "{" not in matchit_path and "(?P<" not in pattern_str
         for method in methods:
             method_upper = method.upper()
             handler_id = make_handler_id(method_upper, matchit_path)
@@ -211,6 +245,7 @@ class RouteCompiler:
                 regex_pattern=regex_pattern,
                 param_converters=converters,
                 is_fastpath_eligible=is_fast,
+                is_static=is_static,
             )
 
 

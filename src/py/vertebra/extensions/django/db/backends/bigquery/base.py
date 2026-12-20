@@ -2,36 +2,31 @@
 
 import functools
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from vertebra.db.adapters.bigquery.config import BigQueryConfig
 from vertebra.db.dbapi import SyncDBAPIConnection, SyncDBAPIModule
 from vertebra.extensions.django.db.backends import (
     DatabaseWrapperMixin,
     _NamedFormatCursorWrapper,
+    translate_format_placeholders,
+)
+from vertebra.extensions.django.db.backends._common import (
+    STANDARD_OPERATORS,
+    BaseDatabaseClient,
+    BaseDatabaseCreation,
+    BaseDatabaseFeatures,
+    BaseDatabaseValidation,
+    BaseDatabaseWrapper,
+    extract_typed_options,
 )
 from vertebra.extensions.django.db.backends.bigquery.introspection import BigQueryIntrospection
 from vertebra.extensions.django.db.backends.bigquery.operations import BigQueryOperations
 from vertebra.extensions.django.db.backends.bigquery.schema import BigQuerySchemaEditor
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
-
-    from django.db.backends.base.base import BaseDatabaseWrapper
-    from django.db.backends.base.client import BaseDatabaseClient
-    from django.db.backends.base.creation import BaseDatabaseCreation
-    from django.db.backends.base.features import BaseDatabaseFeatures
-    from django.db.backends.base.validation import BaseDatabaseValidation
-else:
-    BaseDatabaseWrapper = ensure_module("django.db.backends.base.base", package="django").BaseDatabaseWrapper
-    BaseDatabaseClient = ensure_module("django.db.backends.base.client", package="django").BaseDatabaseClient
-    BaseDatabaseCreation = ensure_module("django.db.backends.base.creation", package="django").BaseDatabaseCreation
-    BaseDatabaseFeatures = ensure_module("django.db.backends.base.features", package="django").BaseDatabaseFeatures
-    BaseDatabaseValidation = ensure_module(
-        "django.db.backends.base.validation", package="django"
-    ).BaseDatabaseValidation
+    from collections.abc import Callable, Iterable, Mapping
 
 __all__ = (
     "BigQueryClient",
@@ -41,6 +36,39 @@ __all__ = (
     "BigQueryValidation",
     "DatabaseWrapper",
 )
+
+_BQ_STR_TRUTHY_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "location",
+        "rest_endpoint",
+        "storage_endpoint",
+        "credentials_path",
+        "quota_project_id",
+        "impersonate_service_account",
+        "access_token",
+    }
+)
+_BQ_OPTION_CONVERTERS: Final[dict[str, "Callable[[Any], Any] | None"]] = {
+    "location": str,
+    "rest_endpoint": str,
+    "storage_endpoint": str,
+    "credentials_path": str,
+    "service_account_key": None,
+    "quota_project_id": str,
+    "impersonate_service_account": str,
+    "access_token": str,
+    "use_gcloud_cli": bool,
+    "token_cache": None,
+    "labels": dict,
+    "pool_size": int,
+    "statement_cache_capacity": int,
+    "use_shm_cache": bool,
+    "max_read_streams": int,
+    "ca_pem": None,
+    "tls_profile": lambda v: cast("Literal['compatible', 'strict']", str(v)),
+    "maximum_bytes_billed": int,
+    "job_timeout_ms": int,
+}
 
 
 class BigQueryCursorWrapper(_NamedFormatCursorWrapper):
@@ -68,11 +96,9 @@ class BigQueryClient(BaseDatabaseClient):
         """Build ``bq query`` CLI arguments and optional environment overrides."""
         options = dict(settings_dict.get("OPTIONS") or {})
         args: list[str] = [cls.executable_name or "bq", "query", "--use_legacy_sql=false"]
-        project_id = options.get("project_id") or settings_dict.get("PROJECT")
-        if project_id:
+        if project_id := (options.get("project_id") or settings_dict.get("PROJECT")):
             args.append(f"--project_id={project_id}")
-        dataset_id = settings_dict.get("NAME") or options.get("dataset_id")
-        if dataset_id:
+        if dataset_id := (settings_dict.get("NAME") or options.get("dataset_id")):
             args.append(f"--dataset_id={dataset_id}")
         if options.get("location"):
             args.append(f"--location={options['location']}")
@@ -90,8 +116,7 @@ class BigQueryCreation(BaseDatabaseCreation):
     def _get_test_db_name(self) -> str:
         """Return the test dataset name, preserving any ``project.dataset`` prefix."""
         test_settings = self.connection.settings_dict.get("TEST") or {}
-        explicit_name = test_settings.get("NAME")
-        if explicit_name:
+        if explicit_name := test_settings.get("NAME"):
             return str(explicit_name)
         base_name = str(self.connection.settings_dict.get("NAME") or "").strip()
         if not base_name:
@@ -104,16 +129,14 @@ class BigQueryCreation(BaseDatabaseCreation):
     def _create_test_db(self, verbosity: int, autoclobber: bool, keepdb: bool = False) -> str:
         _ = (verbosity, autoclobber, keepdb)
         test_database_name = self._get_test_db_name()
-        quoted = self.connection.ops.quote_name(test_database_name)
         with self.connection.cursor() as cursor:
-            cursor.execute(f"CREATE SCHEMA IF NOT EXISTS {quoted}")
+            cursor.execute(f"CREATE SCHEMA IF NOT EXISTS {self.connection.ops.quote_name(test_database_name)}")
         return test_database_name
 
     def _destroy_test_db(self, test_database_name: str, verbosity: int) -> None:
         _ = verbosity
-        quoted = self.connection.ops.quote_name(test_database_name)
         with self.connection.cursor() as cursor:
-            cursor.execute(f"DROP SCHEMA IF EXISTS {quoted} CASCADE")
+            cursor.execute(f"DROP SCHEMA IF EXISTS {self.connection.ops.quote_name(test_database_name)} CASCADE")
 
 
 class BigQueryFeatures(BaseDatabaseFeatures):
@@ -185,20 +208,7 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
         "JSONField": "JSON",
         "UUIDField": "STRING",
     }
-    operators: dict[str, str] = {
-        "exact": "= %s",
-        "iexact": "= UPPER(%s)",
-        "contains": "LIKE %s",
-        "icontains": "LIKE UPPER(%s)",
-        "gt": "> %s",
-        "gte": ">= %s",
-        "lt": "< %s",
-        "lte": "<= %s",
-        "startswith": "LIKE %s",
-        "endswith": "LIKE %s",
-        "istartswith": "LIKE UPPER(%s)",
-        "iendswith": "LIKE UPPER(%s)",
-    }
+    operators: dict[str, str] = dict(STANDARD_OPERATORS)
     pattern_esc: str = r"REPLACE(REPLACE(REPLACE({}, '\\', '\\\\'), '%%', '\\%%'), '_', '\\_')"
     pattern_ops: dict[str, str] = {
         "contains": "LIKE CONCAT('%%', {}, '%%')",
@@ -225,47 +235,20 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
         dsn = str(options.get("dsn") or "").strip()
         broker = options.get("broker") if "broker" in options else (self._broker if self._share_pool else None)
 
-        overrides: dict[str, Any] = {"broker": broker}
-        project_id = options.get("project_id") or self.settings_dict.get("PROJECT")
-        if project_id:
+        overrides: dict[str, Any] = {
+            "broker": broker,
+            **extract_typed_options(options, _BQ_OPTION_CONVERTERS, truthy_only=_BQ_STR_TRUTHY_KEYS),
+        }
+        if project_id := (options.get("project_id") or self.settings_dict.get("PROJECT")):
             overrides["project_id"] = str(project_id)
-        dataset_id = self.settings_dict.get("NAME") or options.get("dataset_id")
-        if dataset_id:
+        if dataset_id := (self.settings_dict.get("NAME") or options.get("dataset_id")):
             overrides["dataset_id"] = str(dataset_id)
-        if options.get("location"):
-            overrides["location"] = str(options["location"])
-        if options.get("rest_endpoint"):
-            overrides["rest_endpoint"] = str(options["rest_endpoint"])
-        if options.get("storage_endpoint"):
-            overrides["storage_endpoint"] = str(options["storage_endpoint"])
-        if options.get("credentials_path"):
-            overrides["credentials_path"] = str(options["credentials_path"])
-        if options.get("service_account_key") is not None:
-            overrides["service_account_key"] = options["service_account_key"]
-        if options.get("quota_project_id"):
-            overrides["quota_project_id"] = str(options["quota_project_id"])
-        if options.get("impersonate_service_account"):
-            overrides["impersonate_service_account"] = str(options["impersonate_service_account"])
-        if options.get("access_token"):
-            overrides["access_token"] = str(options["access_token"])
-        if "use_gcloud_cli" in options and options["use_gcloud_cli"] is not None:
-            overrides["use_gcloud_cli"] = bool(options["use_gcloud_cli"])
-        if options.get("token_cache") is not None:
-            overrides["token_cache"] = options["token_cache"]
-        raw_scopes = options.get("scopes")
-        if raw_scopes is not None:
-            if isinstance(raw_scopes, str):
-                overrides["scopes"] = tuple(part.strip() for part in raw_scopes.split(",") if part.strip())
-            else:
-                overrides["scopes"] = tuple(str(scope) for scope in raw_scopes)
-        if options.get("labels") is not None:
-            overrides["labels"] = dict(options["labels"])
-        if options.get("pool_size") is not None:
-            overrides["pool_size"] = int(options["pool_size"])
-        if options.get("statement_cache_capacity") is not None:
-            overrides["statement_cache_capacity"] = int(options["statement_cache_capacity"])
-        if "use_shm_cache" in options and options["use_shm_cache"] is not None:
-            overrides["use_shm_cache"] = bool(options["use_shm_cache"])
+        if (raw_scopes := options.get("scopes")) is not None:
+            overrides["scopes"] = (
+                tuple(part.strip() for part in raw_scopes.split(",") if part.strip())
+                if isinstance(raw_scopes, str)
+                else tuple(str(scope) for scope in raw_scopes)
+            )
         if options.get("arrow_compression") is not None:
             compression = str(options["arrow_compression"]).upper()
             if compression not in {"LZ4_FRAME", "ZSTD", "UNSPECIFIED"}:
@@ -275,16 +258,6 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
                 )
                 raise ImproperConfigurationError(msg)
             overrides["arrow_compression"] = cast("Literal['LZ4_FRAME', 'ZSTD', 'UNSPECIFIED']", compression)
-        if options.get("max_read_streams") is not None:
-            overrides["max_read_streams"] = int(options["max_read_streams"])
-        if options.get("ca_pem") is not None:
-            overrides["ca_pem"] = options["ca_pem"]
-        if options.get("tls_profile") is not None:
-            overrides["tls_profile"] = cast("Literal['compatible', 'strict']", str(options["tls_profile"]))
-        if options.get("maximum_bytes_billed") is not None:
-            overrides["maximum_bytes_billed"] = int(options["maximum_bytes_billed"])
-        if options.get("job_timeout_ms") is not None:
-            overrides["job_timeout_ms"] = int(options["job_timeout_ms"])
         if options.get("priority") is not None:
             prio = str(options["priority"]).upper()
             if prio not in {"INTERACTIVE", "BATCH"}:
@@ -297,89 +270,27 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
 
     def get_new_connection(self, conn_params: "Mapping[str, Any]") -> SyncDBAPIConnection:
         """Open a native ``SyncDBAPIConnection`` using ``BigQueryConfig``."""
-        cfg = conn_params["config"]
-        conn = SyncDBAPIConnection(cfg)
+        conn = SyncDBAPIConnection(conn_params["config"])
         conn.autocommit = True
         return conn
 
     def create_cursor(self, name: str | None = None) -> Any:
         """Create and return a ``BigQueryCursorWrapper`` translating ``%s`` binds to ``@p0``."""
         _ = name
-        if self.connection is None:
-            msg = "Database connection is not open"
-            raise self.Database.InterfaceError(msg)
-        return BigQueryCursorWrapper(self.connection.cursor())
+        return BigQueryCursorWrapper(self._open_cursor())
 
 
 @functools.lru_cache(maxsize=2048)
 def _format_to_bigquery(sql: str) -> tuple[str, int]:
     """Translate unquoted ``%s`` placeholders to BigQuery ``@p0``, ``@p1``, ... and unescape ``%%``."""
-    if "%" not in sql:
-        return sql, 0
-    out: list[str] = []
-    length = len(sql)
-    idx = 0
-    arg_index = 0
-    while idx < length:
-        ch = sql[idx]
-        if ch == "-" and idx + 1 < length and sql[idx + 1] == "-":
-            nl = sql.find("\n", idx + 2)
-            end = length if nl == -1 else nl + 1
-            out.append(sql[idx:end])
-            idx = end
-            continue
-        if ch == "#":
-            nl = sql.find("\n", idx + 1)
-            end = length if nl == -1 else nl + 1
-            out.append(sql[idx:end])
-            idx = end
-            continue
-        if ch == "/" and idx + 1 < length and sql[idx + 1] == "*":
-            close_idx = sql.find("*/", idx + 2)
-            end = length if close_idx == -1 else close_idx + 2
-            out.append(sql[idx:end])
-            idx = end
-            continue
-        if ch in ("'", '"', "`"):
-            quote_ch = ch
-            is_string = quote_ch != "`"
-            out.append(quote_ch)
-            idx += 1
-            while idx < length:
-                c = sql[idx]
-                if c == "\\" and idx + 1 < length:
-                    out.append(c)
-                    idx += 1
-                    out.append(sql[idx])
-                    idx += 1
-                    continue
-                if c == quote_ch:
-                    out.append(c)
-                    if is_string and idx + 1 < length and sql[idx + 1] == quote_ch:
-                        idx += 1
-                        out.append(quote_ch)
-                        idx += 1
-                        continue
-                    idx += 1
-                    break
-                if is_string and c == "%" and idx + 1 < length and sql[idx + 1] == "%":
-                    out.append("%")
-                    idx += 2
-                    continue
-                out.append(c)
-                idx += 1
-            continue
-        if ch == "%" and idx + 1 < length:
-            nxt = sql[idx + 1]
-            if nxt == "s":
-                out.append(f"@p{arg_index}")
-                arg_index += 1
-                idx += 2
-                continue
-            if nxt == "%":
-                out.append("%")
-                idx += 2
-                continue
-        out.append(ch)
-        idx += 1
-    return "".join(out), arg_index
+    return translate_format_placeholders(
+        sql,
+        placeholder="@p",
+        indexed=True,
+        allow_hash_comment=True,
+        string_quotes=("'", '"'),
+        identifier_quotes=("`",),
+        triple_quotes=True,
+        backslash_escape=True,
+        backslash_escape_identifiers=True,
+    )

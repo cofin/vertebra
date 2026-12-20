@@ -220,3 +220,54 @@ async def test_django_cache_batching_serializers_list_location_and_atomic_add() 
 
     with pytest.raises(ImproperConfigurationError, match="Unsupported cache serializer"):
         CacheBackend("memory://", {"OPTIONS": {"SERIALIZER": "yaml"}})
+
+
+async def test_django_cache_incr_rejects_expired_and_raced_keys_without_phantom_counter() -> None:
+    """CacheBackend.incr and aincr reject expired or concurrently deleted keys without synthesizing a counter."""
+    cache = CacheBackend("memory://", {"TIMEOUT": 60, "KEY_PREFIX": "incr_race"})
+    try:
+        cache.set("ephemeral", 10, timeout=0.01)
+        time.sleep(0.03)
+        with pytest.raises(ValueError, match="Key 'ephemeral' not found"):
+            cache.incr("ephemeral", delta=5)
+        assert cache.get("ephemeral") is None
+
+        await cache.aset("async_ephemeral", 10, timeout=0.01)
+        time.sleep(0.03)
+        with pytest.raises(ValueError, match="Key 'async_ephemeral' not found"):
+            await cache.aincr("async_ephemeral", delta=5)
+        assert await cache.aget("async_ephemeral") is None
+
+        class _RacySyncStore:
+            key_prefix = "incr_race"
+
+            def __init__(self) -> None:
+                self.data: dict[str, bytes] = {}
+
+            def get(self, key: str) -> bytes | None:
+                val = self.data.get(key)
+                self.data.pop(key, None)
+                return val
+
+            def incr(self, key: str, delta: int = 1) -> int:
+                cur = int(self.data[key].decode("ascii")) if key in self.data else 0
+                new_val = cur + delta
+                self.data[key] = str(new_val).encode("ascii")
+                return new_val
+
+            def delete(self, key: str) -> bool:
+                return self.data.pop(key, None) is not None
+
+            def close(self) -> None:
+                return None
+
+        racy = _RacySyncStore()
+        cast("Any", cache)._sync_store = racy
+        full_key = cache._store_key("raced")
+        racy.data[full_key] = b"7"
+        with pytest.raises(ValueError, match="Key 'raced' not found"):
+            cache.incr("raced", delta=3)
+        assert full_key not in racy.data
+    finally:
+        cache.close()
+        await cache.aclose()

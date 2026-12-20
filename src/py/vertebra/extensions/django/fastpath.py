@@ -147,7 +147,11 @@ class DirectRouteDispatcher(WsgiDirectRouteBase[RouteCompiler, CompiledRoute]):
 
     def _is_route_eligible(self, compiled: CompiledRoute) -> bool:
         """Return whether ``compiled`` is opted into Django fastpath dispatch."""
-        return _is_fastpath_enabled(compiled)
+        return compiled.is_fastpath_eligible and bool(getattr(compiled.callback, "__vertebra_fastpath__", False))
+
+    def _requires_request_object(self, compiled: CompiledRoute) -> bool:
+        """Skip ``Request`` allocation on ASGI fastpath views that need neither request nor body."""
+        return compiled.accepts_request or compiled.body_param_name is not None
 
     def _dispatch_view(
         self,
@@ -158,7 +162,7 @@ class DirectRouteDispatcher(WsgiDirectRouteBase[RouteCompiler, CompiledRoute]):
         allow_async: bool = False,
     ) -> Response | Awaitable[Response | None] | None:
         """Execute a compiled Django view synchronously or within an ASGI event loop."""
-        if allow_async and isinstance(request_or_environ, Request):
+        if allow_async:
             return _dispatch_django_async(compiled, request_or_environ, path_params)
         return dispatch_django_direct(compiled, request_or_environ, path_params)
 
@@ -257,11 +261,6 @@ def _resolve_max_body_bytes() -> int:
         if isinstance(configured, int) and configured > 0:
             return configured
     return _DEFAULT_MAX_BODY_BYTES
-
-
-def _is_fastpath_enabled(compiled: CompiledRoute) -> bool:
-    """Return True only when a compiled route explicitly opted into direct fastpath dispatch."""
-    return compiled.is_fastpath_eligible and bool(getattr(compiled.callback, "__vertebra_fastpath__", False))
 
 
 def _compile_single_callback(
@@ -468,9 +467,13 @@ def _prepare_django_kwargs(
     request_id = int(getattr(request_or_environ, "request_id", 0))
     kwargs: dict[str, Any] = {}
     if path_params:
-        converter_map = compiled.param_converters_map
-        for k, v in path_params.items():
-            kwargs[k] = coerce_path_param(v, converter_map.get(k, "str"))
+        coerced = getattr(path_params, "coerced", None)
+        if isinstance(coerced, dict):
+            kwargs.update(coerced)
+        else:
+            converter_map = compiled.param_converters_map
+            for k, v in path_params.items():
+                kwargs[k] = coerce_path_param(v, converter_map.get(k, "str"))
 
     req_obj: Request | None = None
     if isinstance(request_or_environ, Request):
@@ -542,11 +545,11 @@ def _invoke_django_view(
 
 async def _dispatch_django_async(
     compiled: CompiledRoute,
-    request_obj: Request,
+    request_or_environ: Request | WsgiEnviron | dict[str, Any],
     path_params: dict[str, str],
 ) -> Response | None:
     """Execute a synchronous or async Django view within an ASGI event loop."""
-    invoked, request_id, result, early_response = _invoke_django_view(compiled, request_obj, path_params)
+    invoked, request_id, result, early_response = _invoke_django_view(compiled, request_or_environ, path_params)
     if not invoked:
         return early_response
     if inspect.isawaitable(result):

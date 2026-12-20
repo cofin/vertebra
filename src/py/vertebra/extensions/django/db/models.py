@@ -27,9 +27,10 @@ class ArrowManager:
         self._records: list[dict[str, Any]] = [dict(r) for r in (records or ())]
 
     def contribute_to_class(self, model: type[Any], name: str) -> None:
-        """Attach this manager to a Django ``Model`` class."""
-        self.model = model
-        setattr(model, name, self)
+        """Attach an independent cloned manager to a Django ``Model`` class."""
+        clone = type(self)(self._records, model=model)
+        clone._db = self._db
+        setattr(model, name, clone)
 
     def get_queryset(self) -> ArrowQuerySet:
         """Return an ``ArrowQuerySet`` for the managed model."""
@@ -60,9 +61,15 @@ class ArrowManager:
 
 
 class ArrowModel:
-    """Mixin/base class pre-configured with ``objects = ArrowManager()``."""
+    """Mixin/base class pre-configured with a per-subclass ``objects = ArrowManager()``."""
 
     objects = ArrowManager()
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Assign each subclass an independent ``ArrowManager`` and ``_records`` list."""
+        super().__init_subclass__(**kwargs)
+        if "objects" not in cls.__dict__:
+            cls.objects = ArrowManager(model=cls)
 
     class Meta:
         """Abstract Django model options."""

@@ -1551,3 +1551,113 @@ def test_django_compiled_route_caches_immutable_param_converters_map(
         cast("Any", compiled.param_converters_map)["mutated"] = "str"
     assert resp is not None
     assert decode_json(bytes(resp.body)) == expected_body
+
+
+def test_django_compiled_router_static_dict_and_precedence() -> None:
+    """CompiledRouter indexes unshadowed static routes in O(1) dict while preserving dynamic precedence."""
+
+    def _noop() -> None:
+        return None
+
+    patterns = [
+        _MockURLPattern("health/", _noop, name="health"),
+        _MockURLPattern("items/<slug:slug>/", _noop, name="by_slug"),
+        _MockURLPattern("items/special/", _noop, name="shadowed_static"),
+        _MockURLPattern("about/", _noop, name="unshadowed_after_dynamic"),
+    ]
+    compiler = RouteCompiler(urlpatterns=patterns)
+    router = compiler.router
+
+    assert "/health/" in router._static_by_method["GET"]
+    assert "/about/" in router._static_by_method["GET"]
+    assert "/items/special/" not in router._static_by_method["GET"]
+
+    matched_health = router.match_route("GET", "/health/")
+    assert matched_health is not None
+    assert compiler.entries_by_id[matched_health[0]].name == "health"
+    assert matched_health[1] == {}
+
+    matched_special = router.match_route("GET", "/items/special/")
+    assert matched_special is not None
+    assert compiler.entries_by_id[matched_special[0]].name == "by_slug"
+    assert matched_special[1] == {"slug": "special"}
+
+    matched_about = router.match_route("GET", "/about/")
+    assert matched_about is not None
+    assert compiler.entries_by_id[matched_about[0]].name == "unshadowed_after_dynamic"
+
+
+def test_django_fastpath_coerces_path_params_once_per_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Parameterized Django fastpath views run coerce_path_param once per request across router and fastpath."""
+    import vertebra.extensions.django.fastpath as fp_mod
+    import vertebra.extensions.django.router as router_mod
+    from vertebra.server.routing.compiled import coerce_path_param as real_coerce
+
+    calls: list[tuple[str, str]] = []
+
+    def _counting_coerce(value: str, converter: str) -> Any:
+        calls.append((value, converter))
+        return real_coerce(value, converter)
+
+    monkeypatch.setattr(router_mod, "coerce_path_param", _counting_coerce)
+    monkeypatch.setattr(fp_mod, "coerce_path_param", _counting_coerce)
+
+    @vertebra_view(methods=("GET",))
+    def item_view(item_id: int, uid: Any) -> dict[str, Any]:
+        return {"item_id": item_id, "uid": str(uid)}
+
+    dispatcher = DirectRouteDispatcher.from_app(
+        SimpleNamespace(urlpatterns=[_MockURLPattern("items/<int:item_id>/<uuid:uid>/", item_view, name="item")])
+    )
+    assert dispatcher is not None
+    uid_str = "550e8400-e29b-41d4-a716-446655440000"
+    resp = dispatcher.dispatch(Request.from_parts(method="GET", path=f"/items/42/{uid_str}/"))
+    assert resp is not None
+    assert decode_json(bytes(resp.body)) == {"item_id": 42, "uid": uid_str}
+    assert calls == [("42", "int"), (uid_str, "uuid")]
+
+
+async def test_django_channel_layer_atomic_capacity_and_idle_slot_eviction() -> None:
+    """ChannelLayer enforces capacity atomically under cross-loop bursts and prunes expired idle slots."""
+    import asyncio
+    import threading
+    import time
+
+    from vertebra.extensions.django.channels import ChannelFull, ChannelLayer
+
+    layer = ChannelLayer(capacity=2, expiry=1)
+    try:
+        ch_active = await layer.new_channel("active")
+        ch_idle = await layer.new_channel("idle")
+
+        await layer.send(ch_active, {"seq": 1})
+        await layer.send(ch_active, {"seq": 2})
+        with pytest.raises(ChannelFull):
+            await layer.send(ch_active, {"seq": 3})
+
+        assert (await layer.receive(ch_active)) == {"seq": 1}
+        assert (await layer.receive(ch_active)) == {"seq": 2}
+
+        errors: list[BaseException] = []
+
+        def _burst_from_thread() -> None:
+            for idx in range(3):
+                try:
+                    layer.publish_sync(ch_active, {"thread_seq": idx})
+                except ChannelFull as exc:
+                    errors.append(exc)
+
+        t = threading.Thread(target=_burst_from_thread)
+        t.start()
+        t.join(timeout=5.0)
+        assert len(errors) == 1
+        await asyncio.sleep(0)
+        assert (await layer.receive(ch_active)) == {"thread_seq": 0}
+        assert (await layer.receive(ch_active)) == {"thread_seq": 1}
+
+        layer._channels[ch_idle].last_active = time.monotonic() - 10.0
+        await layer.send(ch_active, {"trigger_prune": True})
+        assert ch_idle not in layer._channels
+        assert ch_active in layer._channels
+    finally:
+        await layer.aclose()

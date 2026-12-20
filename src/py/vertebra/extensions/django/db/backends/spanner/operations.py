@@ -2,29 +2,21 @@
 
 from typing import TYPE_CHECKING, Any, Final
 
-from vertebra.utils.module_loader import ensure_module
+from vertebra.extensions.django.db.backends._common import (
+    CASE_INSENSITIVE_LOOKUPS,
+    MAX_INT64,
+    BaseDatabaseOperations,
+    quote_backtick,
+    quote_double,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from django.db.backends.base.operations import BaseDatabaseOperations
-else:
-    BaseDatabaseOperations = ensure_module(
-        "django.db.backends.base.operations", package="django"
-    ).BaseDatabaseOperations
-
 __all__ = ("SpannerOperations",)
 
-_GOOGLESQL_EXTRACT_MAP: Final[dict[str, str]] = {
-    "week_day": "DAYOFWEEK",
-    "iso_year": "ISOYEAR",
-    "week": "ISOWEEK",
-}
-_SPANGRES_EXTRACT_MAP: Final[dict[str, str]] = {
-    "week_day": "DOW",
-    "iso_week_day": "ISODOW",
-    "iso_year": "ISOYEAR",
-}
+_GOOGLESQL_EXTRACT_MAP: Final[dict[str, str]] = {"week_day": "DAYOFWEEK", "iso_year": "ISOYEAR", "week": "ISOWEEK"}
+_SPANGRES_EXTRACT_MAP: Final[dict[str, str]] = {"week_day": "DOW", "iso_week_day": "ISODOW", "iso_year": "ISOYEAR"}
 _GOOGLESQL_TRUNC_MAP: Final[dict[str, str]] = {
     "year": "YEAR",
     "quarter": "QUARTER",
@@ -36,25 +28,9 @@ _GOOGLESQL_TRUNC_MAP: Final[dict[str, str]] = {
     "second": "SECOND",
 }
 _VALID_EXTRACT_LOOKUPS: Final[frozenset[str]] = frozenset(
-    {
-        "year",
-        "iso_year",
-        "quarter",
-        "month",
-        "week",
-        "day",
-        "week_day",
-        "iso_week_day",
-        "hour",
-        "minute",
-        "second",
-        "microsecond",
-        "millisecond",
-    }
+    {*_GOOGLESQL_TRUNC_MAP, "iso_year", "week_day", "iso_week_day", "microsecond", "millisecond"}
 )
 _VALID_TRUNC_LOOKUPS: Final[frozenset[str]] = frozenset(_GOOGLESQL_TRUNC_MAP)
-_CASE_INSENSITIVE_LOOKUPS: Final[frozenset[str]] = frozenset({"iexact", "icontains", "istartswith", "iendswith"})
-_MAX_INT64: Final[int] = 9_223_372_036_854_775_807
 
 
 class SpannerOperations(BaseDatabaseOperations):
@@ -68,22 +44,12 @@ class SpannerOperations(BaseDatabaseOperations):
 
     def quote_name(self, name: str) -> str:
         """Quote an identifier with double quotes for Spangres or backticks for GoogleSQL."""
-        if self._is_spangres():
-            if len(name) >= 2 and name.startswith('"') and name.endswith('"'):
-                return name
-            escaped = name.replace('"', '""')
-            return f'"{escaped}"'
-        if len(name) >= 2 and name.startswith("`") and name.endswith("`"):
-            return name
-        escaped = name.replace("\\", "\\\\").replace("`", "\\`")
-        return f"`{escaped}`"
+        return quote_double(name) if self._is_spangres() else quote_backtick(name)
 
     def lookup_cast(self, lookup_type: str, internal_type: str | None = None) -> str:
         """Uppercase the left-hand side for case-insensitive lookups across both Spanner dialects."""
         _ = internal_type
-        if lookup_type in _CASE_INSENSITIVE_LOOKUPS:
-            return "UPPER(%s)"
-        return "%s"
+        return "UPPER(%s)" if lookup_type in CASE_INSENSITIVE_LOOKUPS else "%s"
 
     def no_limit_value(self) -> None:
         """Return None so unbounded queries do not inject a synthetic row cap."""
@@ -97,7 +63,7 @@ class SpannerOperations(BaseDatabaseOperations):
         if limit is not None:
             clauses.append(f"LIMIT {limit}")
         elif offset and not self._is_spangres():
-            clauses.append(f"LIMIT {_MAX_INT64}")
+            clauses.append(f"LIMIT {MAX_INT64}")
         if offset:
             clauses.append(f"OFFSET {offset}")
         return " ".join(clauses)
@@ -111,8 +77,7 @@ class SpannerOperations(BaseDatabaseOperations):
                 f"{self.quote_name(field.model._meta.db_table)}.{self.quote_name(field.column)}" for field in fields
             ]
             return f"RETURNING {', '.join(columns)}", ()
-        columns = [self.quote_name(field.column) for field in fields]
-        return f"THEN RETURN {', '.join(columns)}", ()
+        return f"THEN RETURN {', '.join(self.quote_name(field.column) for field in fields)}", ()
 
     def date_extract_sql(self, lookup_type: str, sql: str, params: "Sequence[Any]") -> tuple[str, tuple[Any, ...]]:
         """Render ``EXTRACT(...)`` SQL for GoogleSQL or Spangres date lookups."""
@@ -120,12 +85,10 @@ class SpannerOperations(BaseDatabaseOperations):
         if self._is_spangres():
             if normalized == "week_day":
                 return f"EXTRACT(DOW FROM {sql}) + 1", tuple(params)
-            mapped = _SPANGRES_EXTRACT_MAP.get(normalized, normalized.upper())
-            return f"EXTRACT({mapped} FROM {sql})", tuple(params)
+            return f"EXTRACT({_SPANGRES_EXTRACT_MAP.get(normalized, normalized.upper())} FROM {sql})", tuple(params)
         if normalized == "iso_week_day":
             return f"MOD(EXTRACT(DAYOFWEEK FROM {sql}) + 5, 7) + 1", tuple(params)
-        mapped = _GOOGLESQL_EXTRACT_MAP.get(normalized, normalized.upper())
-        return f"EXTRACT({mapped} FROM {sql})", tuple(params)
+        return f"EXTRACT({_GOOGLESQL_EXTRACT_MAP.get(normalized, normalized.upper())} FROM {sql})", tuple(params)
 
     def datetime_extract_sql(
         self,
@@ -140,10 +103,7 @@ class SpannerOperations(BaseDatabaseOperations):
             shifted_sql, shifted_params = self._convert_field_to_tz(sql, params, tzname)
             return self.date_extract_sql(normalized, shifted_sql, shifted_params)
         if tzname:
-            if normalized == "iso_week_day":
-                return f"MOD(EXTRACT(DAYOFWEEK FROM {sql} AT TIME ZONE %s) + 5, 7) + 1", (*params, tzname)
-            mapped = _GOOGLESQL_EXTRACT_MAP.get(normalized, normalized.upper())
-            return f"EXTRACT({mapped} FROM {sql} AT TIME ZONE %s)", (*params, tzname)
+            return self.date_extract_sql(normalized, f"{sql} AT TIME ZONE %s", (*params, tzname))
         return self.date_extract_sql(normalized, sql, params)
 
     def date_trunc_sql(
@@ -158,8 +118,7 @@ class SpannerOperations(BaseDatabaseOperations):
         if self._is_spangres():
             shifted_sql, shifted_params = self._convert_field_to_tz(sql, params, tzname)
             return f"DATE_TRUNC(%s, {shifted_sql})", (part, *shifted_params)
-        gsql_part = _GOOGLESQL_TRUNC_MAP[part]
-        return f"DATE_TRUNC({sql}, {gsql_part})", tuple(params)
+        return f"DATE_TRUNC({sql}, {_GOOGLESQL_TRUNC_MAP[part]})", tuple(params)
 
     def datetime_trunc_sql(
         self,
@@ -220,8 +179,6 @@ class SpannerOperations(BaseDatabaseOperations):
     ) -> list[str]:
         """Generate ``DELETE FROM <table> WHERE TRUE;`` statements for each table."""
         _ = reset_sequences, allow_cascade
-        if not tables:
-            return []
         return [
             f"{style.SQL_KEYWORD('DELETE')} {style.SQL_KEYWORD('FROM')} "
             f"{style.SQL_FIELD(self.quote_name(table))} "
@@ -261,7 +218,6 @@ class SpannerOperations(BaseDatabaseOperations):
 
 
 def _validate_date_part(lookup_type: str, allowed: frozenset[str]) -> str:
-    """Validate and normalize a Django date/time extract or truncation lookup type."""
     normalized = lookup_type.strip().lower()
     if normalized not in allowed:
         msg = f"Unsupported date/time lookup type: {lookup_type!r}"

@@ -322,3 +322,38 @@ def test_django_task_backend_rejects_writes_after_close(operation: str) -> None:
         assert alias not in _ALIAS_REFCOUNTS
     finally:
         clear_shared_results()
+
+
+async def test_django_tasks_cached_module_load_and_shared_sync_bridge(monkeypatch: pytest.MonkeyPatch) -> None:
+    """TaskBackend caches _ensure_django_tasks() once and executes run_next() via run_coro_sync inside a loop."""
+    import vertebra.extensions.django.tasks as tasks_mod
+
+    monkeypatch.setattr(tasks_mod, "_DJANGO_TASKS_MODULES", None)
+    real_ensure = tasks_mod.ensure_module
+    ensure_calls: list[str] = []
+
+    def _counting_ensure(name: str, *, package: str | None = None) -> Any:
+        ensure_calls.append(name)
+        return real_ensure(name, package=package)
+
+    monkeypatch.setattr(tasks_mod, "ensure_module", _counting_ensure)
+
+    first = tasks_mod._ensure_django_tasks()
+    second = tasks_mod._ensure_django_tasks()
+    assert first is second
+    assert len(ensure_calls) == 3
+
+    backend = TaskBackend(alias="bridge_test", params={"OPTIONS": {"BACKEND_URL": "memory://"}})
+    try:
+
+        @backend.task("bridge.echo")
+        def _echo(val: int) -> int:
+            return val * 2
+
+        res = await backend.aenqueue("bridge.echo", 21)
+        assert backend.run_next() == 42
+        finished = backend.get_result(res.id)
+        assert finished.return_value == 42
+    finally:
+        backend.close()
+        clear_shared_results("bridge_test")

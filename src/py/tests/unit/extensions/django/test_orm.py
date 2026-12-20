@@ -1514,3 +1514,141 @@ def test_django_oracle_limit_offset_sql_handles_zero_fetch(
     """Oracle limit_offset_sql emits FETCH FIRST 0 ROWS ONLY when fetch == 0."""
     ops = OracleDatabaseWrapper.ops_class(cast("Any", None))
     assert ops.limit_offset_sql(low_mark, high_mark) == expected_sql
+
+
+def test_django_arrow_model_subclasses_own_independent_records() -> None:
+    """ArrowModel subclasses and ArrowManager.contribute_to_class never share _records lists."""
+    from vertebra.extensions.django.db.models import ArrowModel
+
+    class _ModelA(ArrowModel):
+        def __init__(self, **kwargs: Any) -> None:
+            self.attrs = kwargs
+
+    class _ModelB(ArrowModel):
+        def __init__(self, **kwargs: Any) -> None:
+            self.attrs = kwargs
+
+    assert _ModelA.objects is not _ModelB.objects
+    assert _ModelA.objects._records is not _ModelB.objects._records
+
+    _ModelA.objects.from_arrow([{"id": 1, "name": "alpha"}])
+    assert len(_ModelA.objects._records) == 1
+    assert _ModelB.objects._records == []
+
+    shared = ArrowManager([{"id": 99}])
+
+    class _ModelC:
+        def __init__(self, **kwargs: Any) -> None:
+            self.attrs = kwargs
+
+    class _ModelD:
+        def __init__(self, **kwargs: Any) -> None:
+            self.attrs = kwargs
+
+    shared.contribute_to_class(_ModelC, "objects")
+    shared.contribute_to_class(_ModelD, "objects")
+    cast("Any", _ModelC).objects.from_arrow([{"id": 100}])
+    assert len(cast("Any", _ModelC).objects._records) == 2
+    assert len(cast("Any", _ModelD).objects._records) == 1
+
+
+def test_django_wrapper_acquire_lease_releases_prior_and_schema_editor_is_thread_isolated() -> None:
+    """acquire_lease releases any held lease before overwriting, and schema_editor isolates direct settings per thread."""
+    import threading
+
+    pg_wrapper = PostgresDatabaseWrapper(
+        {
+            "NAME": "appdb",
+            "HOST": "10.0.0.5",
+            "PORT": 6432,
+            "OPTIONS": {
+                "pgbouncer": True,
+                "pooler_mode": "transaction",
+                "direct_host": "10.0.0.6",
+                "direct_port": 5432,
+                "share_pool": False,
+                "max_connections": 2,
+            },
+        },
+        alias="lease_and_ddl",
+    )
+    released: list[tuple[int, int]] = []
+    orig_release = pg_wrapper._broker.release
+
+    def _spy_release(slot_index: int, generation: int) -> Any:
+        released.append((slot_index, generation))
+        return orig_release(slot_index, generation)
+
+    real_broker = pg_wrapper._broker
+
+    class _SpyBroker:
+        def acquire(self, worker_pid: int, timeout_ms: int = 5000) -> Any:
+            return real_broker.acquire(worker_pid=worker_pid, timeout_ms=timeout_ms)
+
+        def release(self, slot_index: int, generation: int) -> Any:
+            return _spy_release(slot_index, generation)
+
+    cast("Any", pg_wrapper)._broker = _SpyBroker()
+    try:
+        slot_1 = pg_wrapper.acquire_lease()
+        assert slot_1 >= 0
+        slot_2 = pg_wrapper.acquire_lease()
+        assert slot_2 >= 0
+        assert len(released) == 1
+        pg_wrapper.release_lease()
+        assert len(released) == 2
+    finally:
+        cast("Any", pg_wrapper)._broker = real_broker
+
+    observed_from_other_thread: list[tuple[str, bool]] = []
+    entered = threading.Event()
+    checked = threading.Event()
+
+    def _reader() -> None:
+        entered.wait(timeout=5.0)
+        observed_from_other_thread.append((str(pg_wrapper.settings_dict["HOST"]), pg_wrapper.pooler_config.pgbouncer))
+        checked.set()
+
+    reader_thread = threading.Thread(target=_reader)
+    reader_thread.start()
+    with pg_wrapper.schema_editor(atomic=False):
+        assert pg_wrapper.settings_dict["HOST"] == "10.0.0.6"
+        assert pg_wrapper.pooler_config.pgbouncer is False
+        entered.set()
+        checked.wait(timeout=5.0)
+    reader_thread.join(timeout=5.0)
+    assert observed_from_other_thread == [("10.0.0.5", True)]
+    assert pg_wrapper.settings_dict["HOST"] == "10.0.0.5"
+    assert pg_wrapper.pooler_config.pgbouncer is True
+
+
+def test_django_unified_placeholder_translation_across_four_backends() -> None:
+    """BigQuery, Spanner GoogleSQL, Spangres, and MSSQL scanners handle comments, triple quotes, brackets, and %%."""
+    from vertebra.extensions.django.db.backends.bigquery.base import _format_to_bigquery
+    from vertebra.extensions.django.db.backends.mssql.base import _format_to_qmark_mssql
+    from vertebra.extensions.django.db.backends.spanner.base import _format_to_spangres, _format_to_spanner
+
+    bq_sql = "SELECT '''keep %s and %%''' AS s, `col%s` -- %s\n# %s\n/* %s */ FROM t WHERE a = %s AND b = %s AND c LIKE '%%foo%%'"
+    bq_out, bq_count = _format_to_bigquery(bq_sql)
+    assert bq_count == 2
+    assert "'''keep %s and %'''" in bq_out
+    assert "`col%s`" in bq_out
+    assert "WHERE a = @p0 AND b = @p1 AND c LIKE '%foo%'" in bq_out
+
+    sp_out, sp_count = _format_to_spanner(bq_sql)
+    assert sp_out == bq_out
+    assert sp_count == 2
+
+    pg_sql = "SELECT \"col%s\", 'lit %% %s' /* %s */ -- %s\nFROM t WHERE a = %s AND b = %s"
+    pg_out, pg_count = _format_to_spangres(pg_sql)
+    assert pg_count == 2
+    assert '"col%s"' in pg_out
+    assert "'lit % %s'" in pg_out
+    assert "WHERE a = $1 AND b = $2" in pg_out
+
+    ms_sql = "SELECT [col%s]]name], \"q%s\", 'lit %% %s' /* %s */ -- %s\nFROM t WHERE a = %s AND b = %s"
+    ms_out = _format_to_qmark_mssql(ms_sql)
+    assert "[col%s]]name]" in ms_out
+    assert '"q%s"' in ms_out
+    assert "'lit % %s'" in ms_out
+    assert "WHERE a = ? AND b = ?" in ms_out

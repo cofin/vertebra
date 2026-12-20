@@ -2,26 +2,25 @@
 
 from typing import TYPE_CHECKING, Any, Final
 
+from vertebra.extensions.django.db.backends._common import (
+    CASE_INSENSITIVE_LOOKUPS,
+    BaseDatabaseOperations,
+    NotSupportedError,
+    quote_brackets,
+)
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from django.db.backends.base.operations import BaseDatabaseOperations
     from django.db.models.fields.composite import CompositePrimaryKey
-    from django.db.utils import NotSupportedError
 else:
-    BaseDatabaseOperations = ensure_module(
-        "django.db.backends.base.operations", package="django"
-    ).BaseDatabaseOperations
     CompositePrimaryKey = ensure_module("django.db.models.fields.composite", package="django").CompositePrimaryKey
-    NotSupportedError = ensure_module("django.db.utils", package="django").NotSupportedError
 
 __all__ = ("MSSQLOperations",)
 
 _MAX_QUERY_PARAMS: Final[int] = 2100
 _MAX_VALUES_ROWS: Final[int] = 1000
-_CASE_INSENSITIVE_LOOKUPS: Final[frozenset[str]] = frozenset({"iexact", "icontains", "istartswith", "iendswith"})
 _DATEPART_MAP: Final[dict[str, str]] = {
     "year": "year",
     "quarter": "quarter",
@@ -36,16 +35,9 @@ _DATEPART_MAP: Final[dict[str, str]] = {
     "microsecond": "microsecond",
     "dayofyear": "dayofyear",
 }
-_DATETRUNC_MAP: Final[dict[str, str]] = {
-    "year": "year",
-    "quarter": "quarter",
-    "month": "month",
-    "week": "week",
-    "day": "day",
-    "hour": "hour",
-    "minute": "minute",
-    "second": "second",
-}
+_DATETRUNC_PARTS: Final[frozenset[str]] = frozenset(
+    {"year", "quarter", "month", "week", "day", "hour", "minute", "second"}
+)
 _ON_DELETE_OPERATIONS: Final[frozenset[str]] = frozenset({"CASCADE", "NO ACTION", "SET DEFAULT", "SET NULL"})
 
 
@@ -67,10 +59,7 @@ class MSSQLOperations(BaseDatabaseOperations):
 
     def quote_name(self, name: str) -> str:
         """Wrap an identifier in SQL Server square brackets, escaping embedded ``]`` as ``]]``."""
-        if len(name) >= 2 and name.startswith("[") and name.endswith("]"):
-            return name
-        escaped = name.replace("]", "]]")
-        return f"[{escaped}]"
+        return quote_brackets(name)
 
     def no_limit_value(self) -> None:
         """Return None so unbounded SQL Server OFFSET queries omit a FETCH clause."""
@@ -81,12 +70,8 @@ class MSSQLOperations(BaseDatabaseOperations):
         offset = low_mark or 0
         if high_mark is not None:
             count = high_mark - offset
-            if count <= 0:
-                return ""
-            return f"OFFSET {offset} ROWS FETCH NEXT {count} ROWS ONLY"
-        if offset:
-            return f"OFFSET {offset} ROWS"
-        return ""
+            return f"OFFSET {offset} ROWS FETCH NEXT {count} ROWS ONLY" if count > 0 else ""
+        return f"OFFSET {offset} ROWS" if offset else ""
 
     def start_transaction_sql(self) -> str:
         """Return the T-SQL statement starting an explicit transaction."""
@@ -96,17 +81,15 @@ class MSSQLOperations(BaseDatabaseOperations):
         """Render ``OUTPUT INSERTED.[col], ...`` for T-SQL INSERT statements."""
         if not fields:
             return "", ()
-        columns = ", ".join(f"INSERTED.{self.quote_name(field.column)}" for field in fields)
-        return f"OUTPUT {columns}", ()
+        return f"OUTPUT {', '.join(f'INSERTED.{self.quote_name(field.column)}' for field in fields)}", ()
 
     def fetch_returned_rows(self, cursor: Any, returning_params: Any) -> list[tuple[Any, ...]]:
         """Return rows from ``OUTPUT INSERTED``, skipping leading count-only result sets."""
         _ = returning_params
         nextset = getattr(cursor, "nextset", None)
         if callable(nextset):
-            while getattr(cursor, "description", None) is None:
-                if not nextset():
-                    break
+            while getattr(cursor, "description", None) is None and nextset():
+                pass
         return list(cursor.fetchall())
 
     def last_insert_id(self, cursor: Any, table_name: str, pk_name: str) -> Any:
@@ -155,20 +138,14 @@ class MSSQLOperations(BaseDatabaseOperations):
         return self.date_extract_sql(lookup_type, sql, params)
 
     def datetime_cast_date_sql(
-        self,
-        sql: str,
-        params: "Sequence[Any]",
-        tzname: str | None,
+        self, sql: str, params: "Sequence[Any]", tzname: str | None
     ) -> tuple[str, tuple[Any, ...]]:
         """Cast a datetime SQL expression to T-SQL ``date``."""
         _ = tzname
         return f"CAST({sql} AS date)", tuple(params)
 
     def datetime_cast_time_sql(
-        self,
-        sql: str,
-        params: "Sequence[Any]",
-        tzname: str | None,
+        self, sql: str, params: "Sequence[Any]", tzname: str | None
     ) -> tuple[str, tuple[Any, ...]]:
         """Cast a datetime SQL expression to T-SQL ``time``."""
         _ = tzname
@@ -183,7 +160,7 @@ class MSSQLOperations(BaseDatabaseOperations):
     ) -> tuple[str, tuple[Any, ...]]:
         """Render T-SQL ``DATETRUNC(...)`` expression for date truncation (SQL Server 2022+ / 16.0)."""
         _ = tzname
-        part = _DATETRUNC_MAP.get(lookup_type, "day")
+        part = lookup_type if lookup_type in _DATETRUNC_PARTS else "day"
         return f"DATETRUNC({part}, {sql})", tuple(params)
 
     def datetime_trunc_sql(
@@ -264,9 +241,7 @@ class MSSQLOperations(BaseDatabaseOperations):
     def lookup_cast(self, lookup_type: str, internal_type: str | None = None) -> str:
         """Wrap LHS in ``UPPER(...)`` for case-insensitive lookups so both sides match."""
         _ = internal_type
-        if lookup_type in _CASE_INSENSITIVE_LOOKUPS:
-            return "UPPER(%s)"
-        return "%s"
+        return "UPPER(%s)" if lookup_type in CASE_INSENSITIVE_LOOKUPS else "%s"
 
     def prep_for_like_query(self, x: str) -> str:
         r"""Prepare a literal value for use in a T-SQL ``LIKE ... ESCAPE '\\'`` pattern."""
