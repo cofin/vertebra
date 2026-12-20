@@ -238,6 +238,9 @@ fn resolve_route<'r>(
     method: &Method,
     path: &'r str,
 ) -> RouteResolution<'r> {
+    if state.router.route_count() == 0 && state.router.mount_count() == 0 {
+        return RouteResolution::NotFound;
+    }
     state.router.resolve_method(method, path)
 }
 
