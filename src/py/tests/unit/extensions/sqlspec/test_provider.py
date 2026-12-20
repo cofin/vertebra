@@ -57,6 +57,7 @@ from vertebra.extensions.sqlspec.provider import (
 from vertebra.extensions.sqlspec.provider import (
     _common as _base,
 )
+from vertebra.extensions.sqlspec.provider import arrow as provider_arrow
 from vertebra.extensions.sqlspec.provider.arrow import _ProviderStream
 from vertebra.extensions.sqlspec.proxy import (
     ProxyAsyncDriver,
@@ -1090,6 +1091,59 @@ async def test_provider_keeps_large_rows_inline_without_arrow(
         assert not response.is_arrow_shm
         assert response.columns == ["id"]
         assert response.rows == [[42]]
+    finally:
+        await settle(mode, provider.close())
+        await settle(mode, cfg.close_pool())
+
+
+async def test_provider_eperm_shm_fallback_emits_inline_without_tracking(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify select and select_to_arrow emit inline responses without tracking SHM when write_ipc_to_shm raises EPERM."""
+
+    class _DenyingNativeCursor:
+        @staticmethod
+        def write_ipc_to_shm(name: str, payload: Any, row_count: int) -> Any:
+            _ = (name, payload, row_count)
+            raise PermissionError("EPERM")
+
+    monkeypatch.setattr(provider_arrow, "NativeArrowCursor", _DenyingNativeCursor)
+    seed = [(1, "alpha"), (2, "beta"), (3, "gamma")]
+    cfg: SQLiteSyncConfig | SQLiteAsyncConfig
+    provider: SQLSpecSyncProvider | SQLSpecAsyncProvider
+    if mode == "sync":
+        cfg = make_sync_items_config(seed_rows=seed)
+        provider = SQLSpecSyncProvider(cfg, arrow_threshold_rows=1)
+    else:
+        cfg = await make_async_items_config(seed_rows=seed)
+        provider = SQLSpecAsyncProvider(cfg, arrow_threshold_rows=1)
+    try:
+        sel_resp = await settle(
+            mode,
+            provider.handle_request(
+                BrokerRPCRequest(request_id=1, op="select", sql="SELECT id, name FROM items ORDER BY id")
+            ),
+        )
+        assert sel_resp.ok is True
+        assert sel_resp.is_arrow_shm is False
+        assert sel_resp.columns == ["id", "name"]
+        assert sel_resp.rows == [[1, "alpha"], [2, "beta"], [3, "gamma"]]
+        assert sel_resp.rowcount == 3
+        assert provider.active_arrow_buffers == frozenset()
+
+        arrow_resp = await settle(
+            mode,
+            provider.handle_request(
+                BrokerRPCRequest(request_id=2, op="select_to_arrow", sql="SELECT id, name FROM items ORDER BY id")
+            ),
+        )
+        assert arrow_resp.ok is True
+        assert arrow_resp.is_arrow_shm is False
+        assert arrow_resp.columns == ["id", "name"]
+        assert arrow_resp.rows == [[1, "alpha"], [2, "beta"], [3, "gamma"]]
+        assert arrow_resp.rowcount == 3
+        assert provider.active_arrow_buffers == frozenset()
     finally:
         await settle(mode, provider.close())
         await settle(mode, cfg.close_pool())

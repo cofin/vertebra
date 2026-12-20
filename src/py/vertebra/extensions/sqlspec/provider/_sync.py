@@ -160,18 +160,12 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
         stream = self._remove_stream(key, request.stream_id)
         if stream is not None:
             self._close_stream_handle(stream)
-        return self._ok_response(
-            request,
-            in_tx=self._tx_state_for(key, request.in_tx),
-            stream_id=request.stream_id,
-            has_more=False,
-        )
+        return self._ok_stream_response(request, key, stream_id=request.stream_id, has_more=False)
 
     def _op_stream_fetch(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Fetch the next chunk from an active stream, closing on exhaustion or error."""
         if request.chunk_rows < 0:
-            msg = "chunk_rows must be greater than 0"
-            raise ValueError(msg)
+            raise ValueError("chunk_rows must be greater than 0")
         stream = self._get_stream(key, request.stream_id)
         batch_size = request.chunk_rows if request.chunk_rows > 0 else stream.chunk_rows
         try:
@@ -185,14 +179,8 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
             removed = self._remove_stream(key, request.stream_id)
             if removed is not None:
                 self._close_stream_handle(removed)
-        return self._ok_response(
-            request,
-            in_tx=self._tx_state_for(key, request.in_tx),
-            rows=rows,
-            columns=columns,
-            rowcount=len(rows),
-            stream_id=request.stream_id,
-            has_more=has_more,
+        return self._ok_stream_response(
+            request, key, stream_id=request.stream_id, has_more=has_more, rows=rows, columns=columns
         )
 
     def _op_begin(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
@@ -229,18 +217,15 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
         """Execute a select query synchronously, spilling to Arrow SHM when thresholds are met."""
         session = self._ensure_session(key, request.pool_name)
         args = self._prepare_sql_args(request.sql, request.params)
-        if (
+        raw_json = (
             request.json_projection is not None
             and isinstance(session, SyncProjection)
             and callable(getattr(session.connection, "fetch_raw_json_value", None))
-        ):
-            result = session.execute(*args, json_decode_mode="raw")
-            rows, columns, _ = self._extract_sql_result(result)
-            positions = self._encode_json_cells(rows)
-            return self._build_select_response(request, key, rows, columns, json_positions=positions)
-        result = session.execute(*args)
+        )
+        result = session.execute(*args, json_decode_mode="raw") if raw_json else session.execute(*args)
         rows, columns, _ = self._extract_sql_result(result)
-        return self._build_select_response(request, key, rows, columns)
+        positions = self._encode_json_cells(rows) if raw_json else None
+        return self._build_select_response(request, key, rows, columns, json_positions=positions)
 
     def _op_select_one(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Execute select_one synchronously and return the single row."""
@@ -272,35 +257,19 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
         arrow_res = session.select_to_arrow(*self._prepare_sql_args(request.sql, request.params))
         arrow_data, arrow_columns = self._extract_arrow_data(arrow_res)
         cursor = _write_vtbarrow_cursor(arrow_data, columns=arrow_columns)
-        shm_name, byte_len, columns, rowcount = self._track_arrow_cursor(cursor, key=key)
-        return self._ok_response(
-            request,
-            in_tx=self._tx_state_for(key, request.in_tx),
-            columns=columns,
-            rowcount=rowcount,
-            is_arrow_shm=True,
-            arrow_shm_name=shm_name,
-            arrow_byte_len=byte_len,
+        return self._build_spilled_select_response(
+            request, self._tx_state_for(key, request.in_tx), arrow_columns, None, cursor, key=key
         )
 
     def _op_stream_open(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Validate chunk_rows, open a paged synchronous stream, and return the first chunk."""
         if request.chunk_rows <= 0:
-            msg = "chunk_rows must be greater than 0"
-            raise ValueError(msg)
+            raise ValueError("chunk_rows must be greater than 0")
         session = self._ensure_session(key, request.pool_name)
         stream_id, rows, columns, has_more = self._exec_stream_open(
             session, key, request.sql, request.params, request.chunk_rows
         )
-        return self._ok_response(
-            request,
-            in_tx=self._tx_state_for(key, request.in_tx),
-            rows=rows,
-            columns=columns,
-            rowcount=len(rows),
-            stream_id=stream_id,
-            has_more=has_more,
-        )
+        return self._ok_stream_response(request, key, stream_id=stream_id, has_more=has_more, rows=rows, columns=columns)
 
     def _acquire_slot(self, request: BrokerRPCRequest) -> tuple[int, int]:
         """Acquire a (slot_idx, generation) pair synchronously from broker or internal counter."""
@@ -370,12 +339,9 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
             try:
                 quarantine_lease(self.broker, lease, key=key)
             except BaseException as quarantine_exc:
-                if isinstance(cleanup_exc, Exception) and isinstance(quarantine_exc, Exception):
-                    msg = (
-                        f"quarantine failed ({type(quarantine_exc).__name__}: {quarantine_exc}) "
-                        f"after cleanup error: {cleanup_exc}"
-                    )
-                    raise RuntimeError(msg) from cleanup_exc
+                err = self._format_quarantine_error(cleanup_exc, quarantine_exc)
+                if err is not None:
+                    raise err from cleanup_exc
                 raise
             self._raise_cleanup_error(key, cleanup_exc)
 
@@ -404,7 +370,7 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
         if self._should_spill_select(rows) and import_optional("pyarrow") is not None:
             cursor = _write_vtbarrow_cursor(rows, columns=columns)
             return self._build_spilled_select_response(
-                request, in_tx, columns, len(rows), cursor, key=key, json_positions=json_positions
+                request, in_tx, columns, row_count, cursor, key=key, json_positions=json_positions, rows=rows
             )
         return self._ok_response(
             request, in_tx=in_tx, rows=rows, columns=columns, rowcount=row_count, json_positions=json_positions
