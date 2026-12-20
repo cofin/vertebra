@@ -50,11 +50,12 @@ RUST_ENV := $(HOME)/.cargo/env
 DB_EXTENSIONS := mysql bigquery databricks db2 mssql spanner duckdb oracle postgres sqlite redis valkey mongodb sybase
 EXTENSIONS := bundler storage $(DB_EXTENSIONS)
 STUBTEST_MODULES := vertebra._vertebra vertebra.build._native vertebra.storage._native $(foreach db,$(DB_EXTENSIONS),vertebra.db.adapters.$(db)._native)
-WORKSPACE_EXCLUDES := $(addprefix --exclude vertebra-,py $(EXTENSIONS))
+WORKSPACE_EXCLUDES := $(addprefix --exclude vertebra-,py test-support $(EXTENSIONS))
 DEV_EXT_FLAGS_mysql := --features test-server
 PY_LINT_PATHS := src/py/vertebra src/py/tests tools docs/examples
 NAME ?= pre-refactor
 BASELINE ?= pre-refactor
+RS_TEST_RUNNER ?= auto
 
 define _NL
 
@@ -224,16 +225,54 @@ define rust_test_env
 	export PYTHONPATH="$${py_extra_paths}$${PYTHONPATH:+:$${PYTHONPATH}}"
 endef
 
+define rust_test_run_nextest
+	cargo nextest run --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server --no-fail-fast
+	cargo test --doc --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server
+	cargo nextest run -p vertebra-http --features tls,compression --lib config::tests
+	cargo nextest run -p vertebra-http --features tls,compression --test it test_run_with_listener_fails_loud_without_http3_feature
+endef
+
+define rust_test_run_cargo
+	cargo test --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server
+	cargo test -p vertebra-http --features tls,compression --lib config::tests
+	cargo test -p vertebra-http --features tls,compression --test it test_run_with_listener_fails_loud_without_http3_feature
+endef
+
 .PHONY: rs-test
-rs-test:                                            ## Run Rust tests (all features + non-http3 fail-loud check)
+rs-test:                                            ## Run Rust tests (all features + non-http3 fail-loud check; RS_TEST_RUNNER=auto|nextest|cargo)
+ifeq ($(strip $(RS_TEST_RUNNER)),cargo)
 	@rm -rf /dev/shm/test-* /dev/shm/*vertebra* 2>/dev/null || true
 	if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	$(rust_test_env)
 	cd src/rs
-	cargo test --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server
-	cargo test -p vertebra-http --features tls,compression --lib config::tests
-	cargo test -p vertebra-http --features tls,compression --test it test_run_with_listener_fails_loud_without_http3_feature
+	$(rust_test_run_cargo)
 	echo "${OK} Rust tests passed"
+else ifeq ($(strip $(RS_TEST_RUNNER)),nextest)
+	@rm -rf /dev/shm/test-* /dev/shm/*vertebra* 2>/dev/null || true
+	if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
+	if ! command -v cargo-nextest >/dev/null 2>&1; then
+		echo "${ERROR} RS_TEST_RUNNER=nextest requires cargo-nextest (install with 'cargo install cargo-nextest' or pass RS_TEST_RUNNER=cargo)" >&2
+		exit 1
+	fi
+	$(rust_test_env)
+	cd src/rs
+	$(rust_test_run_nextest)
+	echo "${OK} Rust tests passed"
+else ifeq ($(strip $(RS_TEST_RUNNER)),auto)
+	@rm -rf /dev/shm/test-* /dev/shm/*vertebra* 2>/dev/null || true
+	if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
+	$(rust_test_env)
+	cd src/rs
+	if command -v cargo-nextest >/dev/null 2>&1; then
+		$(rust_test_run_nextest)
+	else
+		$(rust_test_run_cargo)
+	fi
+	echo "${OK} Rust tests passed"
+else
+	@echo "${ERROR} Invalid RS_TEST_RUNNER='$(RS_TEST_RUNNER)'. Expected one of: auto, nextest, cargo" >&2
+	exit 2
+endif
 
 .PHONY: py-test
 py-test:                                            ## Run Python tests in 2 parallel stages against already-built native extensions

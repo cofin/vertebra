@@ -7650,6 +7650,7 @@ dependencies = [
  "url",
  "vertebra-core",
  "vertebra-db",
+ "vertebra-test-support",
 ]
 
 [[package]]
@@ -7666,6 +7667,7 @@ dependencies = [
  "thiserror 2.0.21",
  "vertebra-core",
  "vertebra-db",
+ "vertebra-test-support",
 ]
 
 [[package]]
@@ -7760,6 +7762,7 @@ dependencies = [
  "uuid",
  "vertebra-core",
  "vertebra-db",
+ "vertebra-test-support",
 ]
 
 [[package]]
@@ -7785,6 +7788,7 @@ dependencies = [
  "url",
  "vertebra-core",
  "vertebra-db",
+ "vertebra-test-support",
 ]
 
 [[package]]
@@ -7812,6 +7816,7 @@ dependencies = [
  "url",
  "vertebra-core",
  "vertebra-db",
+ "vertebra-test-support",
  "zeroize",
  "zip",
 ]
@@ -7850,6 +7855,7 @@ dependencies = [
  "url",
  "vertebra-core",
  "vertebra-db",
+ "vertebra-test-support",
  "x509-parser",
 ]
 
@@ -7964,6 +7970,7 @@ dependencies = [
  "thiserror 2.0.21",
  "vertebra-core",
  "vertebra-db",
+ "vertebra-test-support",
 ]
 
 [[package]]
@@ -8025,7 +8032,26 @@ dependencies = [
  "url",
  "vertebra-core",
  "vertebra-db",
+ "vertebra-test-support",
  "webpki-root-certs",
+]
+
+[[package]]
+name = "vertebra-test-support"
+version = "0.12.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "hmac 0.12.1",
+ "proptest",
+ "rcgen",
+ "rustls",
+ "rustls-pemfile",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-rustls",
+ "vertebra-core",
+ "vertebra-db",
 ]
 
 [[package]]
