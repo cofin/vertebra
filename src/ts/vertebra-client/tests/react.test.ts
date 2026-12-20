@@ -36,6 +36,7 @@ const reactRuntime = vi.hoisted(() => {
   let activeSlots: HookSlot[] = [];
   let activeInstance: HookInstance | null = null;
   let hookIndex = 0;
+  let skipEffects = false;
 
   function depsChanged(prev: readonly unknown[] | undefined, next: readonly unknown[] | undefined): boolean {
     if (!prev || !next || prev.length !== next.length) {
@@ -58,7 +59,7 @@ const reactRuntime = vi.hoisted(() => {
         reset() {
           instance.syncNotifications = 0;
           for (const slot of slots) {
-            slot.cleanup?.();
+            slot?.cleanup?.();
           }
           slots.length = 0;
         },
@@ -106,6 +107,10 @@ const reactRuntime = vi.hoisted(() => {
       syncListeners.clear();
       activeSlots = [];
       hookIndex = 0;
+      skipEffects = false;
+    },
+    setSkipEffects(skip: boolean) {
+      skipEffects = skip;
     },
     onSyncStoreChange(listener: () => void): () => void {
       syncListeners.add(listener);
@@ -165,6 +170,7 @@ const reactRuntime = vi.hoisted(() => {
     },
     useEffect(effect: () => (() => void) | undefined, deps?: readonly unknown[]): void {
       const idx = hookIndex++;
+      if (skipEffects) return;
       const existing = activeSlots[idx];
       if (!existing || !deps || depsChanged(existing.deps, deps)) {
         existing?.cleanup?.();
@@ -1118,5 +1124,102 @@ describe("React adapter", () => {
     expect(mocks.sseClient.connectCount).toBe(0);
     expect(mocks.liveClient.closeCount).toBe(0);
     expect(mocks.acpClient.closeCount).toBe(0);
+  });
+
+  it("keeps useQuery render pure under StrictMode double-render, avoids leaked abort listeners, and aborts on unmount", async () => {
+    const client = new (await import("../src/client/client")).HttpClient({
+      baseURL: "http://api.test",
+      retry: { maxAttempts: 0 },
+    });
+    const cache = new reactAdapter.QueryCache();
+    const ctx = reactAdapter.ClientContext as unknown as MockContext<typeof client | null>;
+    const cacheCtx = reactAdapter.QueryCacheContext as unknown as MockContext<reactAdapter.QueryCache>;
+
+    const deferred1 = createDeferred<Response>();
+    const deferred2 = createDeferred<Response>();
+    const signals: AbortSignal[] = [];
+    vi.mocked(fetch)
+      .mockImplementationOnce((_url, init) => {
+        if (init?.signal) signals.push(init.signal);
+        return deferred1.promise;
+      })
+      .mockImplementationOnce((_url, init) => {
+        if (init?.signal) signals.push(init.signal);
+        return deferred2.promise;
+      });
+
+    await withReactContext(ctx, client, async () => {
+      await withReactContext(cacheCtx, cache, async () => {
+        const synthAbort = createSyntheticAbortController();
+
+        // Simulate a discarded concurrent render where useEffect never commits.
+        reactRuntime.setSkipEffects(true);
+        const discarded = reactRuntime.createInstance();
+        expect(() =>
+          discarded.run(() =>
+            reactAdapter.useQuery<undefined, { ok: boolean }>("GET", "/strict", undefined, {
+              signal: synthAbort.signal,
+            }),
+          ),
+        ).toThrow();
+        expect(synthAbort.activeListeners()).toBe(0);
+        expect(signals).toHaveLength(1);
+        expect(signals[0]?.aborted).toBe(false);
+
+        // Second render (StrictMode double-render) dedupes via QueryCache with zero abort listeners.
+        const committed = reactRuntime.createInstance();
+        expect(() =>
+          committed.run(() =>
+            reactAdapter.useQuery<undefined, { ok: boolean }>("GET", "/strict", undefined, {
+              signal: synthAbort.signal,
+            }),
+          ),
+        ).toThrow();
+        expect(synthAbort.activeListeners()).toBe(0);
+        expect(signals).toHaveLength(1);
+        reactRuntime.setSkipEffects(false);
+
+        // Resolve Suspense and simulate StrictMode mount -> cleanup -> remount effect cycle.
+        deferred1.resolve(jsonResponse({ ok: true }));
+        const settled = await committed.renderWithSuspense(() =>
+          reactAdapter.useQuery<undefined, { ok: boolean }>("GET", "/strict", undefined, {
+            signal: synthAbort.signal,
+          }),
+        );
+        expect(settled.result.data).toEqual({ ok: true });
+        expect(signals[0]?.aborted).toBe(false);
+        expect(synthAbort.activeListeners()).toBe(0);
+
+        // Simulate StrictMode effect cleanup + re-run on already-settled query: cache stays intact.
+        for (const slot of committed.slots) {
+          slot.cleanup?.();
+        }
+        const afterStrictRemount = committed.run(() =>
+          reactAdapter.useQuery<undefined, { ok: boolean }>("GET", "/strict", undefined, {
+            signal: synthAbort.signal,
+          }),
+        );
+        expect(afterStrictRemount.data).toEqual({ ok: true });
+        expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+
+        // Unmount while a new fetch is in-flight aborts it and cleans up external abort listeners.
+        const inFlightAbort = createSyntheticAbortController();
+        const inFlightInstance = reactRuntime.createInstance();
+        expect(() =>
+          inFlightInstance.run(() =>
+            reactAdapter.useQuery<undefined, { ok: boolean }>("GET", "/strict-unmount", undefined, {
+              signal: inFlightAbort.signal,
+            }),
+          ),
+        ).toThrow();
+        expect(signals).toHaveLength(2);
+        expect(signals[1]?.aborted).toBe(false);
+        expect(inFlightAbort.activeListeners()).toBe(1);
+
+        inFlightInstance.reset();
+        expect(signals[1]?.aborted).toBe(true);
+        expect(inFlightAbort.activeListeners()).toBe(0);
+      });
+    });
   });
 });

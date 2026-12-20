@@ -32,6 +32,13 @@ import type { PubSubWireFrame, WebSocketClient } from "../websocket";
 
 const noopUnsubscribe = (): void => undefined;
 
+interface QueryFetchState {
+  subscribers: number;
+  settled: boolean;
+}
+
+const inFlightQueryStates = new WeakMap<Promise<unknown>, QueryFetchState>();
+
 export const ClientContext = createContext<HttpClient | null>(null);
 export const QueryCacheContext = createContext<QueryCache | null>(null);
 
@@ -144,67 +151,40 @@ export function useQuery<TInput = unknown, TOutput = unknown>(
   const version = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 
   const inputRef = useRef(input);
-  inputRef.current = input;
   const callMetaRef = useRef({ headers, timeout, retry, retryUnauthorized, requireBearer, signal });
-  callMetaRef.current = { headers, timeout, retry, retryUnauthorized, requireBearer, signal };
 
-  const queryFetch = useMemo(() => {
+  useEffect(() => {
+    inputRef.current = input;
+    callMetaRef.current = { headers, timeout, retry, retryUnauthorized, requireBearer, signal };
+  });
+
+  const signalAborted = Boolean(signal?.aborted);
+
+  const queryPromise = useMemo(() => {
     if (!enabled) return null;
-    const controller = new AbortController();
-    let removeAbortListener: (() => void) | undefined;
-    if (signal) {
-      if (signal.aborted) {
-        controller.abort(signal.reason);
-      } else {
-        const onAbort = () => controller.abort(signal.reason);
-        signal.addEventListener("abort", onAbort, { once: true });
-        removeAbortListener = () => signal.removeEventListener("abort", onAbort);
-      }
-    }
-
-    const callOptions = pickCallOptions(
-      { headers, timeout, retry, retryUnauthorized, requireBearer },
-      controller.signal,
-    );
-
-    let settled = false;
-    let cleanedUp = false;
+    const callOptions = pickCallOptions({ headers, timeout, retry, retryUnauthorized, requireBearer });
+    let createdState: QueryFetchState | undefined;
     const promise = cache.getOrCreate<TOutput>(
       key,
       staleTime,
-      (fetchSignal) =>
-        client.call<TInput, TOutput>(method, path, input, {
-          ...callOptions,
-          signal: fetchSignal,
-        }),
-      { signal: controller.signal, retainError: true },
-    );
-
-    promise.then(
-      () => {
-        settled = true;
-        if (!cleanedUp) {
-          removeAbortListener?.();
-        }
+      (fetchSignal) => {
+        const state: QueryFetchState = { subscribers: 0, settled: false };
+        createdState = state;
+        return client
+          .call<TInput, TOutput>(method, path, input, {
+            ...callOptions,
+            signal: fetchSignal,
+          })
+          .finally(() => {
+            state.settled = true;
+          });
       },
-      () => {
-        settled = true;
-        if (!cleanedUp) {
-          removeAbortListener?.();
-        }
-      },
+      signalAborted ? { signal, retainError: true } : { retainError: true },
     );
-
-    const cleanup = () => {
-      if (cleanedUp) return;
-      cleanedUp = true;
-      removeAbortListener?.();
-      if (!settled) {
-        controller.abort();
-      }
-    };
-
-    return { promise, cleanup };
+    if (createdState) {
+      inFlightQueryStates.set(promise, createdState);
+    }
+    return promise;
   }, [
     client,
     cache,
@@ -213,7 +193,7 @@ export function useQuery<TInput = unknown, TOutput = unknown>(
     enabled,
     staleTime,
     timeout,
-    signal,
+    signalAborted,
     retry,
     retryUnauthorized,
     requireBearer,
@@ -223,10 +203,36 @@ export function useQuery<TInput = unknown, TOutput = unknown>(
   ]);
 
   useEffect(() => {
-    return () => {
-      queryFetch?.cleanup();
+    if (!enabled || !queryPromise || !key) return;
+    const state = inFlightQueryStates.get(queryPromise);
+    if (!state || state.settled) return;
+
+    state.subscribers += 1;
+    let released = false;
+    let removeExternalAbort: (() => void) | undefined;
+
+    const release = () => {
+      if (released) return;
+      released = true;
+      removeExternalAbort?.();
+      state.subscribers -= 1;
+      if (state.subscribers === 0 && !state.settled) {
+        cache.invalidateKey(key);
+      }
     };
-  }, [queryFetch]);
+
+    if (signal) {
+      if (signal.aborted) {
+        release();
+        return;
+      }
+      signal.addEventListener("abort", release, { once: true });
+      removeExternalAbort = () => signal.removeEventListener("abort", release);
+      void queryPromise.then(removeExternalAbort, removeExternalAbort);
+    }
+
+    return release;
+  }, [cache, enabled, key, queryPromise, signal]);
 
   const refresh = useCallback(async (): Promise<void> => {
     if (!enabled || !key) return;
@@ -251,7 +257,7 @@ export function useQuery<TInput = unknown, TOutput = unknown>(
     );
   }, [cache, client, enabled, key, method, path, staleTime]);
 
-  const data = queryFetch ? use(queryFetch.promise) : null;
+  const data = queryPromise ? use(queryPromise) : null;
   return useMemo(() => ({ data, refresh }), [data, refresh]);
 }
 

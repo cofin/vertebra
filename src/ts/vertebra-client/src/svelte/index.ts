@@ -4,9 +4,6 @@ import type { ACPClient } from "../acp/client";
 import type { ACPUpdateHandler } from "../acp/types";
 import { HttpClient } from "../client/client";
 import type { ClientCallOptions, ClientConfig } from "../client/types";
-import { combineSignals } from "../internal/abort";
-import { toError } from "../internal/async_runner";
-import { pickCallOptions } from "../internal/call_options";
 import {
   type CacheEntry,
   createQueryCache,
@@ -15,6 +12,7 @@ import {
   type QueryCacheOptions,
   type QueryFilter,
 } from "../internal/query_cache";
+import { createMutationController, createQueryController } from "../internal/query_controller";
 import { dehydrate, hydrate } from "../internal/query_transfer";
 import { bindACP, bindLiveState, bindSse, bindSubscription, type RealtimeDisposer } from "../internal/realtime_binding";
 import type { LiveStateClient } from "../live/index";
@@ -163,18 +161,11 @@ export function createQuery<TInput = unknown, TOutput = unknown>(
 ): SvelteQueryResult<TOutput> {
   const client = getClient();
   const cache = getQueryCache();
-  const staleTime = options.staleTime ?? 0;
 
   let latestInput: TInput | undefined;
   let latestEnabled = true;
   let initialized = false;
   let destroyed = false;
-  let activeController: AbortController | null = null;
-  let activeKey: string | null = null;
-  let lastObservedVersion = -1;
-  let unsubscribeKey: (() => void) | null = null;
-  let activeReadPromise: Promise<void> | null = null;
-  let readSeq = 0;
   let hasStoreSubscribers = false;
   const inputUnsubscribers: Array<() => void> = [];
 
@@ -190,146 +181,35 @@ export function createQuery<TInput = unknown, TOutput = unknown>(
     return typeof input === "function" ? (input as () => TInput)() : input;
   };
 
-  const buildKey = (currentInput: TInput | undefined): string =>
-    QueryCache.requestKey(method, path, currentInput, {
-      headers: options.headers,
-      requireBearer: options.requireBearer,
-    });
-
-  const detachKeyListener = (): void => {
-    unsubscribeKey?.();
-    unsubscribeKey = null;
-  };
-
-  const abortActive = (): void => {
-    activeController?.abort();
-    activeController = null;
-  };
-
-  const state = writable<SvelteQueryState<TOutput>>(
-    {
-      data: null,
-      loading: false,
-      error: null,
-    },
-    () => {
-      hasStoreSubscribers = true;
-      if (initialized && !destroyed && isEnabled()) {
-        const currentInput = resolveInput();
-        const key = buildKey(currentInput);
-        attachKeyListener(key);
-        const currentVersion = cache.versionOf(key);
-        if (currentVersion !== lastObservedVersion) {
-          lastObservedVersion = currentVersion;
-          void runRead(currentInput, key);
-        }
-      }
-      return () => {
-        hasStoreSubscribers = false;
-        if (!destroyed) {
-          detachKeyListener();
-        }
-      };
-    },
-  );
-
-  const attachKeyListener = (key: string): void => {
-    if (destroyed) return;
-    if (activeKey === key && unsubscribeKey !== null) return;
-    detachKeyListener();
-    activeKey = key;
-    lastObservedVersion = cache.versionOf(key);
-    unsubscribeKey = cache.onKeyChange(key, () => {
-      if (destroyed || !isEnabled() || activeKey !== key) return;
-      lastObservedVersion = cache.versionOf(key);
-      void runRead(resolveInput(), key);
-    });
-  };
-
-  const runRead = (currentInput: TInput | undefined, key: string): Promise<void> => {
-    if (!isEnabled()) return Promise.resolve();
-    const cached = cache.get(key, staleTime);
-    if (cached !== undefined) {
-      readSeq += 1;
-      abortActive();
-      lastObservedVersion = cache.versionOf(key);
-      state.set({ data: cached.data as TOutput, loading: false, error: null });
-      return Promise.resolve();
+  const state = writable<SvelteQueryState<TOutput>>({ data: null, loading: false, error: null }, () => {
+    hasStoreSubscribers = true;
+    if (initialized) {
+      controller.resumeListening();
     }
+    return () => {
+      hasStoreSubscribers = false;
+      controller.pauseListening();
+    };
+  });
 
-    abortActive();
-    const seq = ++readSeq;
-    const controller = new AbortController();
-    activeController = controller;
-    const { signal: consumerSignal, cleanup } = combineSignals(controller.signal, options.signal);
-    state.update((prev) => ({ ...prev, loading: true, error: null }));
-
-    const readPromise = cache
-      .getOrCreate<TOutput>(
-        key,
-        staleTime,
-        (fetchSignal) =>
-          client.call<TInput, TOutput>(method, path, currentInput, pickCallOptions(options, fetchSignal)),
-        { signal: consumerSignal },
-      )
-      .then((result) => {
-        if (destroyed || seq !== readSeq || controller.signal.aborted) return;
-        lastObservedVersion = cache.versionOf(key);
-        state.set({ data: result, loading: false, error: null });
-      })
-      .catch((err: unknown) => {
-        if (destroyed || seq !== readSeq || controller.signal.aborted) return;
-        state.update((prev) => ({ ...prev, loading: false, error: toError(err) }));
-      })
-      .finally(() => {
-        cleanup?.();
-        if (activeController === controller) {
-          activeController = null;
-        }
-        if (activeReadPromise === readPromise) {
-          activeReadPromise = null;
-        }
-        if (seq === readSeq && (destroyed || controller.signal.aborted)) {
-          state.update((prev) => (prev.loading ? { ...prev, loading: false } : prev));
-        }
-      });
-
-    activeReadPromise = readPromise;
-    return readPromise;
-  };
+  const controller = createQueryController<TInput, TOutput>({
+    client,
+    cache,
+    method,
+    path,
+    options,
+    getInput: resolveInput,
+    isEnabled,
+    sink: {
+      onLoading: () => state.update((prev) => ({ ...prev, loading: true, error: null })),
+      onSuccess: (result) => state.set({ data: result, loading: false, error: null }),
+      onError: (err) => state.update((prev) => ({ ...prev, loading: false, error: err })),
+      onIdle: () => state.update((prev) => (prev.loading ? { ...prev, loading: false } : prev)),
+    },
+  });
 
   const syncFromCurrent = (): void => {
-    if (!isEnabled()) {
-      detachKeyListener();
-      abortActive();
-      state.update((prev) => (prev.loading ? { ...prev, loading: false } : prev));
-      return;
-    }
-    const currentInput = resolveInput();
-    const key = buildKey(currentInput);
-    if (hasStoreSubscribers) {
-      attachKeyListener(key);
-    } else {
-      detachKeyListener();
-      activeKey = key;
-      lastObservedVersion = cache.versionOf(key);
-    }
-    void runRead(currentInput, key);
-  };
-
-  const refresh = async (): Promise<void> => {
-    if (!isEnabled()) return;
-    const currentInput = resolveInput();
-    const key = buildKey(currentInput);
-    if (activeKey !== key || unsubscribeKey === null) {
-      attachKeyListener(key);
-    }
-    cache.invalidateKey(key);
-    if (activeReadPromise) {
-      await activeReadPromise;
-    } else {
-      await runRead(currentInput, key);
-    }
+    controller.sync(resolveInput(), isEnabled(), hasStoreSubscribers);
   };
 
   if (isReadable<TInput>(input)) {
@@ -356,10 +236,7 @@ export function createQuery<TInput = unknown, TOutput = unknown>(
 
   initialized = true;
   if (isEnabled()) {
-    const initialInput = resolveInput();
-    const initialKey = buildKey(initialInput);
-    attachKeyListener(initialKey);
-    void runRead(initialInput, initialKey);
+    controller.sync(resolveInput(), true, true);
   }
 
   const destroy = (): void => {
@@ -369,9 +246,7 @@ export function createQuery<TInput = unknown, TOutput = unknown>(
       unsub();
     }
     inputUnsubscribers.length = 0;
-    detachKeyListener();
-    abortActive();
-    state.update((prev) => (prev.loading ? { ...prev, loading: false } : prev));
+    controller.dispose();
   };
 
   registerDestroy(destroy);
@@ -381,7 +256,7 @@ export function createQuery<TInput = unknown, TOutput = unknown>(
     data: selectField(state, (current) => current.data),
     loading: selectField(state, (current) => current.loading),
     error: selectField(state, (current) => current.error),
-    refresh,
+    refresh: controller.refresh,
     destroy,
   };
 }
@@ -395,54 +270,30 @@ export function createMutation<TInput = unknown, TOutput = unknown>(
   options: SvelteMutationOptions<TOutput> = {},
 ): SvelteMutationResult<TInput, TOutput> {
   const client = getClient();
-  const state = writable<SvelteMutationState<TOutput>>({
-    data: null,
-    loading: false,
-    error: null,
+  const state = writable<SvelteMutationState<TOutput>>({ data: null, loading: false, error: null });
+
+  const controller = createMutationController<TInput, TOutput>({
+    client,
+    method,
+    path,
+    options,
+    sink: {
+      onLoading: () => state.update((prev) => ({ ...prev, loading: true, error: null })),
+      onSuccess: (result) => state.set({ data: result, loading: false, error: null }),
+      onError: (err) => state.update((prev) => ({ ...prev, loading: false, error: err })),
+      onReset: () => state.set({ data: null, loading: false, error: null }),
+    },
   });
-  let mutationSeq = 0;
-  let destroyed = false;
-  const callOptions = pickCallOptions(options);
 
-  registerDestroy(() => {
-    destroyed = true;
-  });
-
-  const reset = (): void => {
-    mutationSeq += 1;
-    if (destroyed) return;
-    state.set({ data: null, loading: false, error: null });
-  };
-
-  const mutate = async (input?: TInput): Promise<TOutput> => {
-    const seq = ++mutationSeq;
-    if (!destroyed) {
-      state.update((prev) => ({ ...prev, loading: true, error: null }));
-    }
-    try {
-      const result = await client.call<TInput, TOutput>(method, path, input, callOptions);
-      if (!destroyed && seq === mutationSeq) {
-        state.set({ data: result, loading: false, error: null });
-      }
-      options.onSuccess?.(result);
-      return result;
-    } catch (err: unknown) {
-      const normalized = toError(err);
-      if (!destroyed && seq === mutationSeq) {
-        state.update((prev) => ({ ...prev, loading: false, error: normalized }));
-      }
-      options.onError?.(normalized);
-      throw err;
-    }
-  };
+  registerDestroy(controller.dispose);
 
   return {
     subscribe: state.subscribe,
     data: selectField(state, (current) => current.data),
     loading: selectField(state, (current) => current.loading),
     error: selectField(state, (current) => current.error),
-    mutate,
-    reset,
+    mutate: controller.mutate,
+    reset: controller.reset,
   };
 }
 

@@ -703,4 +703,79 @@ describe("Angular adapter", () => {
     expect(query.data()).toEqual({ page: 2 });
     expect(mockFetch).toHaveBeenCalledTimes(2);
   });
+
+  it("tracks and aborts all overlapping injectMutation calls on destroyRef and reset without stale writes", async () => {
+    const mockFetch = vi.mocked(fetch);
+    angularRuntime.registerProvider(provideVertebra({ baseURL: "http://api.test", retry: { maxAttempts: 0 } }));
+
+    const pending1 = createDeferred<Response>();
+    const pending2 = createDeferred<Response>();
+    const signals: AbortSignal[] = [];
+    mockFetch
+      .mockImplementationOnce((_url, init) => {
+        if (init?.signal) signals.push(init.signal);
+        return pending1.promise;
+      })
+      .mockImplementationOnce((_url, init) => {
+        if (init?.signal) signals.push(init.signal);
+        return pending2.promise;
+      });
+
+    const onSuccess = vi.fn();
+    const onError = vi.fn();
+    const mutation = injectMutation<{ n: number }, { n: number }>("POST", "/overlap", { onSuccess, onError });
+
+    const call1 = mutation.mutate({ n: 1 });
+    const call2 = mutation.mutate({ n: 2 });
+    await vi.waitFor(() => expect(signals).toHaveLength(2));
+    expect(signals[0]?.aborted).toBe(false);
+    expect(signals[1]?.aborted).toBe(false);
+
+    // reset() aborts every in-flight controller and prevents stale writes
+    mutation.reset();
+    expect(signals[0]?.aborted).toBe(true);
+    expect(signals[1]?.aborted).toBe(true);
+    expect(mutation.data()).toBeNull();
+    expect(mutation.loading()).toBe(false);
+    expect(mutation.error()).toBeNull();
+
+    pending1.resolve(jsonResponse({ n: 1 }));
+    pending2.resolve(jsonResponse({ n: 2 }));
+    await Promise.all([call1, call2]);
+    expect(mutation.data()).toBeNull();
+
+    // Launching two overlapping calls then destroying injector aborts both and suppresses callbacks
+    const pending3 = createDeferred<Response>();
+    const pending4 = createDeferred<Response>();
+    const destroySignals: AbortSignal[] = [];
+    mockFetch
+      .mockImplementationOnce((_url, init) => {
+        if (init?.signal) destroySignals.push(init.signal);
+        return pending3.promise;
+      })
+      .mockImplementationOnce((_url, init) => {
+        if (init?.signal) destroySignals.push(init.signal);
+        return pending4.promise;
+      });
+
+    onSuccess.mockClear();
+    onError.mockClear();
+    const call3 = mutation.mutate({ n: 3 });
+    const call4 = mutation.mutate({ n: 4 });
+    await vi.waitFor(() => expect(destroySignals).toHaveLength(2));
+    expect(destroySignals[0]?.aborted).toBe(false);
+    expect(destroySignals[1]?.aborted).toBe(false);
+
+    angularRuntime.destroyScope();
+    expect(destroySignals[0]?.aborted).toBe(true);
+    expect(destroySignals[1]?.aborted).toBe(true);
+
+    pending3.resolve(jsonResponse({ n: 3 }));
+    pending4.reject(new DOMException("Aborted", "AbortError"));
+    await Promise.allSettled([call3, call4]);
+    expect(mutation.data()).toBeNull();
+    expect(mutation.error()).toBeNull();
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+  });
 });

@@ -13,9 +13,6 @@ import type { ACPClient } from "../acp/client";
 import type { ACPUpdateHandler } from "../acp/types";
 import { HttpClient } from "../client/client";
 import type { ClientCallOptions, ClientConfig } from "../client/types";
-import { combineSignals } from "../internal/abort";
-import { toError } from "../internal/async_runner";
-import { pickCallOptions } from "../internal/call_options";
 import {
   type CacheEntry,
   createQueryCache,
@@ -24,6 +21,7 @@ import {
   type QueryCacheOptions,
   type QueryFilter,
 } from "../internal/query_cache";
+import { createMutationController, createQueryController } from "../internal/query_controller";
 import { dehydrate, hydrate } from "../internal/query_transfer";
 import { bindACP, bindLiveState, bindSse, bindSubscription, type RealtimeDisposer } from "../internal/realtime_binding";
 import type { LiveStateClient } from "../live/index";
@@ -163,153 +161,51 @@ export function injectQuery<TInput = unknown, TOutput = unknown>(
   const client = resolveClient();
   const cache = injectQueryCache();
   const destroyRef = inject(DestroyRef, { optional: true });
-  const staleTime = options.staleTime ?? 0;
   const data = signal<TOutput | null>(null);
   const loading = signal(false);
   const error = signal<Error | null>(null);
 
-  let activeController: AbortController | null = null;
-  let activeKey: string | null = null;
-  let unsubscribeKey: (() => void) | null = null;
-  let activeReadPromise: Promise<void> | null = null;
-  let readSeq = 0;
-  let destroyed = false;
-
-  const isEnabled = (): boolean => !destroyed && (!options.enabled || options.enabled());
-
-  const buildKey = (currentInput: TInput | undefined): string =>
-    QueryCache.requestKey(method, path, currentInput, {
-      headers: options.headers,
-      requireBearer: options.requireBearer,
-    });
-
-  const detachKeyListener = (): void => {
-    unsubscribeKey?.();
-    unsubscribeKey = null;
-    activeKey = null;
-  };
-
-  const abortActive = (): void => {
-    activeController?.abort();
-    activeController = null;
-  };
-
-  const runRead = (currentInput: TInput | undefined, key: string): Promise<void> => {
-    if (!isEnabled()) return Promise.resolve();
-    const cached = cache.get(key, staleTime);
-    if (cached !== undefined) {
-      readSeq += 1;
-      abortActive();
-      data.set(cached.data as TOutput);
-      error.set(null);
-      loading.set(false);
-      return Promise.resolve();
-    }
-
-    abortActive();
-    const seq = ++readSeq;
-    const controller = new AbortController();
-    activeController = controller;
-    const { signal: consumerSignal, cleanup } = combineSignals(controller.signal, options.signal);
-    loading.set(true);
-    error.set(null);
-
-    const readPromise = cache
-      .getOrCreate<TOutput>(
-        key,
-        staleTime,
-        (fetchSignal) =>
-          client.call<TInput, TOutput>(method, path, currentInput, pickCallOptions(options, fetchSignal)),
-        { signal: consumerSignal },
-      )
-      .then((result) => {
-        if (destroyed || seq !== readSeq || controller.signal.aborted) return;
+  const controller = createQueryController<TInput, TOutput>({
+    client,
+    cache,
+    method,
+    path,
+    options,
+    getInput: () => untracked(() => input?.()),
+    isEnabled: () => !options.enabled || options.enabled(),
+    sink: {
+      onLoading: () => {
+        loading.set(true);
+        error.set(null);
+      },
+      onSuccess: (result) => {
         data.set(result);
         error.set(null);
         loading.set(false);
-      })
-      .catch((err: unknown) => {
-        if (destroyed || seq !== readSeq || controller.signal.aborted) return;
-        error.set(toError(err));
+      },
+      onError: (err) => {
+        error.set(err);
         loading.set(false);
-      })
-      .finally(() => {
-        cleanup?.();
-        if (activeController === controller) {
-          activeController = null;
-        }
-        if (activeReadPromise === readPromise) {
-          activeReadPromise = null;
-        }
-        if (seq === readSeq && loading()) {
+      },
+      onIdle: () => {
+        if (loading()) {
           loading.set(false);
         }
-      });
-
-    activeReadPromise = readPromise;
-    return readPromise;
-  };
-
-  const attachKeyListener = (key: string): void => {
-    if (destroyed || (activeKey === key && unsubscribeKey !== null)) return;
-    detachKeyListener();
-    activeKey = key;
-    unsubscribeKey = cache.onKeyChange(key, () => {
-      if (!isEnabled() || activeKey !== key) return;
-      void runRead(
-        untracked(() => input?.()),
-        key,
-      );
-    });
-  };
-
-  const bindAndRead = (currentInput: TInput | undefined, enabled: boolean): void => {
-    if (destroyed || !enabled) {
-      detachKeyListener();
-      abortActive();
-      loading.set(false);
-      return;
-    }
-    const key = buildKey(currentInput);
-    const keyChanged = activeKey !== key || unsubscribeKey === null;
-    attachKeyListener(key);
-    if (!keyChanged && activeController !== null) {
-      return;
-    }
-    void runRead(currentInput, key);
-  };
+      },
+    },
+  });
 
   const effectRef = effect((onCleanup) => {
     const currentInput = input?.();
     const enabled = !options.enabled || options.enabled();
-    onCleanup(() => {
-      abortActive();
-    });
+    onCleanup(controller.abort);
     untracked(() => {
-      bindAndRead(currentInput, enabled);
+      controller.sync(currentInput, enabled);
     });
   });
 
-  const refresh = async (): Promise<void> => {
-    if (!isEnabled()) return;
-    const currentInput = untracked(() => input?.());
-    const key = buildKey(currentInput);
-    if (activeKey !== key || unsubscribeKey === null) {
-      attachKeyListener(key);
-    }
-    cache.invalidateKey(key);
-    if (activeReadPromise) {
-      await activeReadPromise;
-    } else {
-      await runRead(currentInput, key);
-    }
-  };
-
   destroyRef?.onDestroy(() => {
-    destroyed = true;
-    detachKeyListener();
-    abortActive();
-    loading.set(false);
+    controller.dispose();
     effectRef.destroy();
   });
 
@@ -317,7 +213,7 @@ export function injectQuery<TInput = unknown, TOutput = unknown>(
     data: data.asReadonly(),
     loading: loading.asReadonly(),
     error: error.asReadonly(),
-    refresh,
+    refresh: controller.refresh,
   };
 }
 
@@ -334,65 +230,43 @@ export function injectMutation<TInput = unknown, TOutput = unknown>(
   const data = signal<TOutput | null>(null);
   const loading = signal(false);
   const error = signal<Error | null>(null);
-  let mutationSeq = 0;
-  let destroyed = false;
-  let activeController: AbortController | null = null;
 
-  destroyRef?.onDestroy(() => {
-    destroyed = true;
-    activeController?.abort();
-    activeController = null;
-  });
-
-  const reset = (): void => {
-    mutationSeq += 1;
-    if (destroyed) return;
-    data.set(null);
-    loading.set(false);
-    error.set(null);
-  };
-
-  const mutate = async (input?: TInput): Promise<TOutput> => {
-    const seq = ++mutationSeq;
-    const controller = new AbortController();
-    activeController = controller;
-    const { signal: callSignal, cleanup } = combineSignals(controller.signal, options.signal);
-    const callOptions = pickCallOptions(options, callSignal);
-    if (!destroyed) {
-      loading.set(true);
-      error.set(null);
-    }
-    try {
-      const result = await client.call<TInput, TOutput>(method, path, input, callOptions);
-      if (!destroyed && seq === mutationSeq) {
+  const controller = createMutationController<TInput, TOutput>({
+    client,
+    method,
+    path,
+    options,
+    abortable: true,
+    sink: {
+      onLoading: () => {
+        loading.set(true);
+        error.set(null);
+      },
+      onSuccess: (result) => {
         data.set(result);
         loading.set(false);
         error.set(null);
-      }
-      options.onSuccess?.(result);
-      return result;
-    } catch (err: unknown) {
-      const normalized = toError(err);
-      if (!destroyed && seq === mutationSeq) {
+      },
+      onError: (err) => {
         loading.set(false);
-        error.set(normalized);
-      }
-      options.onError?.(normalized);
-      throw err;
-    } finally {
-      cleanup?.();
-      if (activeController === controller) {
-        activeController = null;
-      }
-    }
-  };
+        error.set(err);
+      },
+      onReset: () => {
+        data.set(null);
+        loading.set(false);
+        error.set(null);
+      },
+    },
+  });
+
+  destroyRef?.onDestroy(controller.dispose);
 
   return {
-    mutate,
+    mutate: controller.mutate,
     data: data.asReadonly(),
     loading: loading.asReadonly(),
     error: error.asReadonly(),
-    reset,
+    reset: controller.reset,
   };
 }
 
