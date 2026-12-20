@@ -1,5 +1,3 @@
-mod common;
-
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -17,7 +15,7 @@ use _databricks::thrift_types::{
 use _databricks::token::TokenSource;
 use url::Url;
 
-use common::{MockResponse, spawn_loopback, spawn_loopback_async};
+use crate::common::{MockResponse, spawn_loopback, spawn_loopback_async};
 
 const CLUSTER_PATH: &str = "/sql/protocolv1/o/99/cluster-7";
 

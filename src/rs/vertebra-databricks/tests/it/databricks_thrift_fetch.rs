@@ -1,5 +1,3 @@
-mod common;
-
 use std::io::{Cursor, Write as _};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,7 +25,7 @@ use url::Url;
 use vertebra_db::arrow_shm::ShmArrowFrameHeader;
 use vertebra_db::py_errors::resolve_db_exceptions;
 
-use common::{MockResponse, spawn_loopback, spawn_loopback_async};
+use crate::common::{MockResponse, spawn_loopback, spawn_loopback_async};
 
 const CLUSTER_PATH: &str = "/sql/protocolv1/o/99/cluster-fetch";
 

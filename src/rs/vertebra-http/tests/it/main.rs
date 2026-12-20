@@ -50,6 +50,7 @@ mod hmr;
 #[cfg(feature = "http3")]
 mod http3_quic;
 mod ingress_fastpath;
+mod jwks_ingress;
 mod mcp_discovery_bridge;
 mod pubsub_broker;
 mod realtime;

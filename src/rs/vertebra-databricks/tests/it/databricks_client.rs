@@ -1,5 +1,3 @@
-mod common;
-
 use std::io::Cursor;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -22,7 +20,7 @@ use arrow_schema::{DataType, Field, Schema};
 use serde_json::{Value, json};
 use vertebra_db::arrow_shm::ShmArrowFrameHeader;
 
-use common::{MockResponse, spawn_loopback};
+use crate::common::{MockResponse, spawn_loopback};
 
 fn make_int64_ipc(values: Vec<i64>) -> Vec<u8> {
     let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));

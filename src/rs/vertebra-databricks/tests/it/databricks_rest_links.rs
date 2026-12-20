@@ -1,5 +1,3 @@
-mod common;
-
 use std::io::{Cursor, Write as _};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,7 +18,7 @@ use serde_json::json;
 use url::Url;
 use vertebra_db::arrow_shm::ShmArrowFrameHeader;
 
-use common::{MockResponse, spawn_loopback, spawn_loopback_async};
+use crate::common::{MockResponse, spawn_loopback, spawn_loopback_async};
 
 fn make_config(addr: std::net::SocketAddr) -> RestClientConfig {
     RestClientConfig {

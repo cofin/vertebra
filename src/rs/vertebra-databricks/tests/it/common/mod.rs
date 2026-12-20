@@ -1,8 +1,3 @@
-#![allow(
-    dead_code,
-    reason = "shared loopback test harness helpers are selectively used across integration test binaries"
-)]
-
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;

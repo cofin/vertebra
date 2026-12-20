@@ -1,8 +1,4 @@
 //! Outbound address policies ignore environment proxies.
-//!
-//! This binary sets process-wide proxy variables, so it holds one test and runs in its own process.
-
-#![cfg(feature = "outbound-http")]
 
 use http_body_util::Full;
 use hyper::body::Bytes;
@@ -52,22 +48,21 @@ async fn restricted_policies_ignore_env_proxy_and_enforce_addresses() {
     let (proxy, proxy_hits) = counting_server();
     let (target, target_hits) = counting_server();
     let proxy_url = format!("http://{proxy}");
-    // SAFETY: this binary runs a single test, so no other thread reads the environment concurrently.
-    unsafe {
-        for name in [
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-        ] {
-            std::env::set_var(name, &proxy_url);
-        }
-        std::env::remove_var("NO_PROXY");
-        std::env::remove_var("no_proxy");
-        std::env::remove_var("REQUEST_METHOD");
-    }
+    let env_lock = crate::lock_env().await;
+    let _env_guard = crate::EnvVarGuard::set(
+        &env_lock,
+        &[
+            ("HTTP_PROXY", Some(proxy_url.as_str())),
+            ("HTTPS_PROXY", Some(proxy_url.as_str())),
+            ("ALL_PROXY", Some(proxy_url.as_str())),
+            ("http_proxy", Some(proxy_url.as_str())),
+            ("https_proxy", Some(proxy_url.as_str())),
+            ("all_proxy", Some(proxy_url.as_str())),
+            ("NO_PROXY", None),
+            ("no_proxy", None),
+            ("REQUEST_METHOD", None),
+        ],
+    );
 
     let any = client(AddressPolicy::Any)
         .request(OutboundRequest::get("http://upstream.invalid/".into()))

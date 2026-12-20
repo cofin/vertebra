@@ -659,47 +659,6 @@ async fn explicit_login_scopes_passed_to_gcloud_without_unscoped_fallback() {
     assert!(err.contains("adc failed"));
 }
 
-static ENV_MUTATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-struct EnvVarGuard<'a> {
-    _lock: &'a tokio::sync::MutexGuard<'static, ()>,
-    saved: Vec<(&'static str, Option<String>)>,
-}
-
-impl<'a> EnvVarGuard<'a> {
-    fn set(
-        lock: &'a tokio::sync::MutexGuard<'static, ()>,
-        vars: &[(&'static str, Option<&str>)],
-    ) -> Self {
-        let mut saved = Vec::with_capacity(vars.len());
-        for (key, val) in vars {
-            saved.push((*key, std::env::var(key).ok()));
-            // SAFETY: Caller holds `ENV_MUTATION_LOCK` via `lock` for the full lifetime of this guard.
-            unsafe {
-                match val {
-                    Some(v) => std::env::set_var(key, v),
-                    None => std::env::remove_var(key),
-                }
-            }
-        }
-        Self { _lock: lock, saved }
-    }
-}
-
-impl Drop for EnvVarGuard<'_> {
-    fn drop(&mut self) {
-        for (key, prev) in self.saved.iter().rev() {
-            // SAFETY: Caller holds `ENV_MUTATION_LOCK` via `_lock` across construction and drop.
-            unsafe {
-                match prev {
-                    Some(v) => std::env::set_var(key, v),
-                    None => std::env::remove_var(key),
-                }
-            }
-        }
-    }
-}
-
 #[derive(serde::Serialize)]
 struct MockIdTokenJwtClaims<'a> {
     iss: &'a str,
@@ -1251,7 +1210,7 @@ async fn id_token_impersonation_user_adc_cli_and_static_rejection() {
 
 #[test]
 fn canonical_adc_explicit_error_isolation_and_metadata_fallback() {
-    let lock = ENV_MUTATION_LOCK.blocking_lock();
+    let lock = crate::lock_env_blocking();
     let dir = tempfile::tempdir().expect("tempdir");
     let valid_sa_path = dir.path().join("ambient_sa.json");
     std::fs::write(
@@ -1272,7 +1231,7 @@ fn canonical_adc_explicit_error_isolation_and_metadata_fallback() {
     let valid_sa_str = valid_sa_path.to_string_lossy().into_owned();
     let empty_home_str = empty_home.to_string_lossy().into_owned();
 
-    let _guard = EnvVarGuard::set(
+    let _guard = crate::EnvVarGuard::set(
         &lock,
         &[
             (
@@ -1307,7 +1266,7 @@ fn canonical_adc_explicit_error_isolation_and_metadata_fallback() {
     );
 
     drop(_guard);
-    let _no_adc_guard = EnvVarGuard::set(
+    let _no_adc_guard = crate::EnvVarGuard::set(
         &lock,
         &[
             ("GOOGLE_APPLICATION_CREDENTIALS", None),
@@ -1720,8 +1679,8 @@ async fn external_account_aws1_imds_and_env_sigv4_signing_and_errors() {
     .to_string();
 
     {
-        let lock = ENV_MUTATION_LOCK.lock().await;
-        let _guard = EnvVarGuard::set(
+        let lock = crate::lock_env().await;
+        let _guard = crate::EnvVarGuard::set(
             &lock,
             &[
                 ("AWS_REGION", None),
@@ -1743,8 +1702,8 @@ async fn external_account_aws1_imds_and_env_sigv4_signing_and_errors() {
     }
 
     {
-        let lock = ENV_MUTATION_LOCK.lock().await;
-        let _guard = EnvVarGuard::set(
+        let lock = crate::lock_env().await;
+        let _guard = crate::EnvVarGuard::set(
             &lock,
             &[
                 ("AWS_REGION", Some("eu-west-2")),
@@ -2129,9 +2088,9 @@ async fn impersonated_service_account_adc_delegates_collapse_conflict_and_metada
         .to_string(),
     )
     .expect("write malformed ambient adc");
-    let lock = ENV_MUTATION_LOCK.lock().await;
+    let lock = crate::lock_env().await;
     let malformed_str = malformed_ambient.to_string_lossy().into_owned();
-    let _guard = EnvVarGuard::set(
+    let _guard = crate::EnvVarGuard::set(
         &lock,
         &[(
             "GOOGLE_APPLICATION_CREDENTIALS",
@@ -2439,10 +2398,10 @@ async fn external_account_certificate_mtls_sts_exchange_and_validation() {
     .expect("write default certificate_config.json");
 
     {
-        let lock = ENV_MUTATION_LOCK.lock().await;
+        let lock = crate::lock_env().await;
         let ca_path_str = server_ca_path.to_string_lossy().into_owned();
         let default_cfg_str = default_cfg_path.to_string_lossy().into_owned();
-        let _guard = EnvVarGuard::set(
+        let _guard = crate::EnvVarGuard::set(
             &lock,
             &[
                 (
@@ -2829,8 +2788,8 @@ async fn external_account_non_aws1_environment_ids_and_rejections() {
         })
         .to_string();
 
-        let lock = ENV_MUTATION_LOCK.lock().await;
-        let _guard = EnvVarGuard::set(
+        let lock = crate::lock_env().await;
+        let _guard = crate::EnvVarGuard::set(
             &lock,
             &[
                 ("AWS_REGION", Some("us-west-2")),

@@ -1,5 +1,3 @@
-mod common;
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -12,7 +10,7 @@ use _databricks::token::TokenSource;
 use serde_json::{Value, json};
 use url::Url;
 
-use common::{MockResponse, spawn_loopback, spawn_loopback_async};
+use crate::common::{MockResponse, spawn_loopback, spawn_loopback_async};
 
 fn make_config(addr: std::net::SocketAddr) -> RestClientConfig {
     RestClientConfig {
