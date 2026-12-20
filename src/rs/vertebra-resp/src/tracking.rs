@@ -392,7 +392,7 @@ mod tests {
         cache.write_through(before, key.clone(), Bytes::from_static(b"new"), None);
         cache.insert_if_current(before, key.clone(), Bytes::from_static(b"old"), None);
         assert_eq!(cache.get(&key), Some(Bytes::from_static(b"new")));
-        cache.write_through(before, key.clone(), Bytes::from_static(b"other"), None);
+        cache.write_through(before, key, Bytes::from_static(b"other"), None);
         assert!(cache.is_empty());
     }
 
