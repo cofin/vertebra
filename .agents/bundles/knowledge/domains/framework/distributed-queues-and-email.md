@@ -60,9 +60,18 @@ sources:
   - id: src-tests-unit-framework-test-queue-worker-and-scheduler-py
     resource: repo:src/py/tests/unit/framework/test_queue_worker_and_scheduler.py
     title: "Distributed queue workers, retry/DLQ lifecycle, cron scheduler, and Django tasks tests"
-  - id: src-tests-unit-framework-test-queue-backends-and-channels-py
-    resource: repo:src/py/tests/unit/framework/test_queue_backends_and_channels.py
-    title: "Queue backend configuration, stores, Lua promotion, and channel wiring tests"
+  - id: src-tests-unit-framework-test-queue-backends-sql-py
+    resource: repo:src/py/tests/unit/framework/test_queue_backends_sql.py
+    title: "SQL queue backend configuration, stores, and dialect tests"
+  - id: src-tests-unit-framework-test-queue-backends-resp-py
+    resource: repo:src/py/tests/unit/framework/test_queue_backends_resp.py
+    title: "RESP Redis/Valkey queue backend stores and Lua promotion tests"
+  - id: src-tests-unit-framework-test-queue-backends-shm-memory-py
+    resource: repo:src/py/tests/unit/framework/test_queue_backends_shm_memory.py
+    title: "Shared-memory and in-memory queue backend tests"
+  - id: src-tests-unit-framework-test-channels-py
+    resource: repo:src/py/tests/unit/framework/test_channels.py
+    title: "Distributed ChannelBus and channel backend wiring tests"
   - id: src-tests-unit-framework-test-email-providers-py
     resource: repo:src/py/tests/unit/framework/test_email_providers.py
     title: "Python implementation module (src/py/tests/unit/framework/test_email_providers.py)"
@@ -225,14 +234,17 @@ The SQLite, DuckDB, PostgreSQL, MySQL/MariaDB, MSSQL, Oracle, and Spanner stores
 | `BrevoEmailTransport` | Brevo v3 SMTP email REST transport (`/v3/smtp/email`) using `api-key`, `tags`, and base64 `attachment` entries[^src-framework-email-providers-py]. |
 | `SparkPostEmailTransport` | SparkPost v1 transmissions REST transport (`/api/v1/transmissions`) using `authorization`, `cc`/`bcc` `header_to` routing, and base64 `attachments`[^src-framework-email-providers-py]. |
 
-Provenance sources: [^src-vertebra-storage-src-lib-rs], [^src-tests-unit-framework-test-queue-worker-and-scheduler-py], [^src-tests-unit-framework-test-queue-backends-and-channels-py], [^src-tests-unit-framework-test-email-providers-py].
+Provenance sources: [^src-vertebra-storage-src-lib-rs], [^src-tests-unit-framework-test-queue-worker-and-scheduler-py], [^src-tests-unit-framework-test-queue-backends-sql-py], [^src-tests-unit-framework-test-queue-backends-resp-py], [^src-tests-unit-framework-test-queue-backends-shm-memory-py], [^src-tests-unit-framework-test-channels-py], [^src-tests-unit-framework-test-email-providers-py].
 
 [^src-framework-queues-init-py]: `src/py/vertebra/framework/queues/__init__.py` — Python implementation module (src/py/vertebra/framework/queues/__init__.py).
 [^src-framework-email-init-py]: `src/py/vertebra/framework/email/__init__.py` — Python implementation module (src/py/vertebra/framework/email/__init__.py).
 [^src-server-lanes-py]: `src/py/vertebra/server/lanes.py` — Python implementation module (src/py/vertebra/server/lanes.py).
 [^src-vertebra-storage-src-lib-rs]: `src/rs/vertebra-storage/src/lib.rs` — Rust implementation module (src/rs/vertebra-storage/src/lib.rs).
 [^src-tests-unit-framework-test-queue-worker-and-scheduler-py]: `src/py/tests/unit/framework/test_queue_worker_and_scheduler.py` — Distributed queue workers, retry/DLQ lifecycle, cron scheduler, and Django tasks tests.
-[^src-tests-unit-framework-test-queue-backends-and-channels-py]: `src/py/tests/unit/framework/test_queue_backends_and_channels.py` — Queue backend configuration, stores, Lua promotion, and channel wiring tests.
+[^src-tests-unit-framework-test-queue-backends-sql-py]: `src/py/tests/unit/framework/test_queue_backends_sql.py` — SQL queue backend configuration, stores, and dialect tests.
+[^src-tests-unit-framework-test-queue-backends-resp-py]: `src/py/tests/unit/framework/test_queue_backends_resp.py` — RESP Redis/Valkey queue backend stores and Lua promotion tests.
+[^src-tests-unit-framework-test-queue-backends-shm-memory-py]: `src/py/tests/unit/framework/test_queue_backends_shm_memory.py` — Shared-memory and in-memory queue backend tests.
+[^src-tests-unit-framework-test-channels-py]: `src/py/tests/unit/framework/test_channels.py` — Distributed `ChannelBus` and channel backend wiring tests.
 [^src-tests-unit-framework-test-email-providers-py]: `src/py/tests/unit/framework/test_email_providers.py` — Python implementation module (src/py/tests/unit/framework/test_email_providers.py).
 [^src-db-capabilities-py]: `src/py/vertebra/db/driver/capabilities.py` — `SyncQueueStore`, `AsyncQueueStore`, and `QueueEntry` capability contracts.
 [^src-db-pg-queue-py]: `src/py/vertebra/db/adapters/postgres/queue.py` — `SyncPostgresQueueStore` and `AsyncPostgresQueueStore`.
