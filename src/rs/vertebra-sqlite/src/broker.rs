@@ -171,6 +171,55 @@ struct SqliteBrokerPool {
     pool: Arc<SqlitePool>,
     memory_tx_active: AtomicBool,
     memory_gate: Mutex<()>,
+    operations: Mutex<HashMap<(u32, u64, u64), u64>>,
+}
+
+fn cancellation_key(ctx: BrokerRequestContext) -> (u32, u64, u64) {
+    // A pinned lease serializes commands. Unpinned calls share a slot.
+    (
+        ctx.lease_slot,
+        ctx.lease_generation,
+        if ctx.lease_generation == 0 {
+            ctx.request_id
+        } else {
+            0
+        },
+    )
+}
+
+struct BrokerOperation<'a> {
+    owner: &'a SqliteBrokerPool,
+    key: (u32, u64, u64),
+    id: u64,
+}
+
+impl Drop for BrokerOperation<'_> {
+    fn drop(&mut self) {
+        self.owner.operations.lock().remove(&self.key);
+        self.owner.pool.discard_op(self.id);
+    }
+}
+
+impl SqliteBrokerPool {
+    fn register(
+        &self,
+        ctx: BrokerRequestContext,
+    ) -> Result<BrokerOperation<'_>, SqliteClientError> {
+        let key = cancellation_key(ctx);
+        let mut operations = self.operations.lock();
+        let std::collections::hash_map::Entry::Vacant(entry) = operations.entry(key) else {
+            return Err(SqliteClientError::operational(
+                "duplicate active SQLite broker request",
+            ));
+        };
+        let id = self.pool.next_op_id();
+        entry.insert(id);
+        Ok(BrokerOperation {
+            owner: self,
+            key,
+            id,
+        })
+    }
 }
 
 enum SqlitePinnedConn {
@@ -229,6 +278,7 @@ impl BrokerDialect for SqliteBrokerDialect {
             pool,
             memory_tx_active: AtomicBool::new(false),
             memory_gate: Mutex::new(()),
+            operations: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -377,10 +427,11 @@ impl BrokerDialect for SqliteBrokerDialect {
             },
             SqlitePinnedConn::Memory => {
                 let _gate = pool.memory_gate.lock();
+                let operation = pool.register(ctx)?;
                 match op {
                     BrokerPinnedOp::Begin(sql) => {
                         let mode = parse_begin_mode(sql, true);
-                        pool.pool.begin(mode)?;
+                        pool.pool.begin_with_op_id(operation.id, mode)?;
                         Ok(BrokerExecOutcome::Count {
                             rowcount: 0,
                             lastrowid: None,
@@ -393,10 +444,17 @@ impl BrokerDialect for SqliteBrokerDialect {
                     } => {
                         let (exec_sql, bound) = prepare_sql_and_params(sql, params, named_params);
                         if is_select_like(&exec_sql) {
-                            let payload = pool.pool.select_to_arrow(exec_sql, bound, batch_size)?;
+                            let payload = pool.pool.select_to_arrow_with_op_id(
+                                operation.id,
+                                exec_sql,
+                                bound,
+                                batch_size,
+                            )?;
                             arrow_payload_to_outcome(payload, ctx.chunk_rows)
                         } else {
-                            let affected = pool.pool.execute(exec_sql, bound)?;
+                            let affected =
+                                pool.pool
+                                    .execute_with_op_id(operation.id, exec_sql, bound)?;
                             Ok(BrokerExecOutcome::Count {
                                 rowcount: affected as i64,
                                 lastrowid: None,
@@ -409,14 +467,16 @@ impl BrokerDialect for SqliteBrokerDialect {
                         named_params,
                     } => {
                         let (exec_sql, bound) = prepare_sql_and_params(sql, params, named_params);
-                        let affected = pool.pool.execute(exec_sql, bound)?;
+                        let affected =
+                            pool.pool
+                                .execute_with_op_id(operation.id, exec_sql, bound)?;
                         Ok(BrokerExecOutcome::Count {
                             rowcount: affected as i64,
                             lastrowid: None,
                         })
                     }
                     BrokerPinnedOp::Commit => {
-                        let res = pool.pool.commit();
+                        let res = pool.pool.commit_with_op_id(operation.id);
                         if res.is_err() {
                             let _ = pool.pool.rollback();
                         }
@@ -427,22 +487,26 @@ impl BrokerDialect for SqliteBrokerDialect {
                         })
                     }
                     BrokerPinnedOp::Rollback => {
-                        pool.pool.rollback()?;
+                        pool.pool.rollback_with_op_id(operation.id)?;
                         Ok(BrokerExecOutcome::Count {
                             rowcount: 0,
                             lastrowid: None,
                         })
                     }
                     BrokerPinnedOp::Savepoint(ident) => {
-                        pool.pool
-                            .execute(format!("SAVEPOINT \"{ident}\""), BoundParams::Empty)?;
+                        pool.pool.execute_with_op_id(
+                            operation.id,
+                            format!("SAVEPOINT \"{ident}\""),
+                            BoundParams::Empty,
+                        )?;
                         Ok(BrokerExecOutcome::Count {
                             rowcount: 0,
                             lastrowid: None,
                         })
                     }
                     BrokerPinnedOp::ReleaseSavepoint(ident) => {
-                        pool.pool.execute(
+                        pool.pool.execute_with_op_id(
+                            operation.id,
                             format!("RELEASE SAVEPOINT \"{ident}\""),
                             BoundParams::Empty,
                         )?;
@@ -452,7 +516,8 @@ impl BrokerDialect for SqliteBrokerDialect {
                         })
                     }
                     BrokerPinnedOp::RollbackToSavepoint(ident) => {
-                        pool.pool.execute(
+                        pool.pool.execute_with_op_id(
+                            operation.id,
                             format!("ROLLBACK TO SAVEPOINT \"{ident}\""),
                             BoundParams::Empty,
                         )?;
@@ -494,31 +559,29 @@ impl BrokerDialect for SqliteBrokerDialect {
             8192
         };
 
-        if pool.pool.is_plain_in_memory() {
-            let _gate = pool.memory_gate.lock();
-            let is_mutating = !is_query || !pool.pool.statement_facts(&exec_sql).read_only;
-            if is_mutating && pool.memory_tx_active.load(Ordering::Acquire) {
-                return Err(SqliteClientError::operational(
-                    "cannot execute mutating statement on plain :memory: pool while another lease holds an active transaction",
-                ));
-            }
-            return if is_query {
-                let payload = pool.pool.select_to_arrow(exec_sql, bound, batch_size)?;
-                arrow_payload_to_outcome(payload, ctx.chunk_rows)
-            } else {
-                let affected = pool.pool.execute(exec_sql, bound)?;
-                Ok(BrokerExecOutcome::Count {
-                    rowcount: affected as i64,
-                    lastrowid: None,
-                })
-            };
+        let operation = pool.register(ctx)?;
+        let memory_gate = pool
+            .pool
+            .is_plain_in_memory()
+            .then(|| pool.memory_gate.lock());
+        if memory_gate.is_some()
+            && pool.memory_tx_active.load(Ordering::Acquire)
+            && (!is_query || !pool.pool.statement_facts(&exec_sql).read_only)
+        {
+            return Err(SqliteClientError::operational(
+                "cannot execute mutating statement on plain :memory: pool while another lease holds an active transaction",
+            ));
         }
 
         if is_query {
-            let payload = pool.pool.select_to_arrow(exec_sql, bound, batch_size)?;
+            let payload =
+                pool.pool
+                    .select_to_arrow_with_op_id(operation.id, exec_sql, bound, batch_size)?;
             arrow_payload_to_outcome(payload, ctx.chunk_rows)
         } else {
-            let affected = pool.pool.execute(exec_sql, bound)?;
+            let affected = pool
+                .pool
+                .execute_with_op_id(operation.id, exec_sql, bound)?;
             Ok(BrokerExecOutcome::Count {
                 rowcount: affected as i64,
                 lastrowid: None,
@@ -555,8 +618,8 @@ impl BrokerDialect for SqliteBrokerDialect {
         pool: &Arc<Self::Pool>,
         ctx: BrokerRequestContext,
     ) -> Result<(), Self::Error> {
-        if ctx.lease_generation == 0 || pool.pool.is_plain_in_memory() {
-            pool.pool.cancel();
+        if let Some(&id) = pool.operations.lock().get(&cancellation_key(ctx)) {
+            pool.pool.cancel_operation(id);
         }
         Ok(())
     }
@@ -648,6 +711,45 @@ mod tests {
     use vertebra_core::dbrpc::DbRpcOp;
     use vertebra_db::arrow_shm::read_shm_arrow_frame;
     use vertebra_db::dbrpc_test_codec::{decode_response, encode_request_frame};
+
+    #[test]
+    fn broker_cancel_targets_only_the_matching_memory_operation() {
+        let dialect = SqliteBrokerDialect;
+        let pool = dialect.open_pool(":memory:", 1).unwrap();
+        let ctx = BrokerRequestContext {
+            pool_id: 1,
+            lease_slot: 0,
+            lease_generation: 0,
+            request_id: 5,
+            chunk_rows: 0,
+        };
+        let sibling = pool
+            .register(BrokerRequestContext {
+                request_id: 6,
+                ..ctx
+            })
+            .unwrap();
+        let target = pool.register(ctx).unwrap();
+        let pinned = pool
+            .register(BrokerRequestContext {
+                lease_generation: 1,
+                ..ctx
+            })
+            .unwrap();
+        dialect.cancel_request(&pool, ctx).unwrap();
+        let run = |id| {
+            pool.pool
+                .execute_with_op_id(id, format!("CREATE TABLE t{id}(n)"), BoundParams::Empty)
+        };
+        assert!(matches!(
+            run(target.id),
+            Err(SqliteClientError::Cancelled(_))
+        ));
+        run(sibling.id).unwrap();
+        run(pinned.id).unwrap();
+        drop((target, sibling, pinned));
+        assert!(pool.operations.lock().is_empty());
+    }
 
     #[test]
     fn test_sqlite_broker_retains_shm_and_dispatches_control_ops_without_sql() {

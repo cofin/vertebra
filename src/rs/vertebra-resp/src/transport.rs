@@ -23,7 +23,7 @@ use crate::codec::{
 use crate::config::{RespConfig, RespTarget};
 use crate::error::RespError;
 use crate::tracking::{
-    TrackingCache, build_client_tracking_cmd, build_client_tracking_redirect_cmd,
+    TrackingCache, TrackingSession, build_client_tracking_cmd, build_client_tracking_redirect_cmd,
 };
 
 /// Unified async stream supporting plain TCP, Rustls TLS/mTLS TCP, and Unix domain sockets.
@@ -154,6 +154,7 @@ pub struct RespConnection {
     pub resp3_negotiated: bool,
     pub capa_redirect_supported: bool,
     pub tracking_negotiated: bool,
+    pub(crate) tracking_session: Option<TrackingSession>,
     pub is_readonly_replica: bool,
     command_timeout: Duration,
     tracking_cache: Option<Arc<TrackingCache>>,
@@ -179,6 +180,7 @@ impl RespConnection {
             resp3_negotiated: false,
             capa_redirect_supported: false,
             tracking_negotiated: false,
+            tracking_session: None,
             is_readonly_replica: false,
             command_timeout: config.command_timeout,
             tracking_cache,
@@ -264,16 +266,14 @@ impl RespConnection {
             match self.execute_single(&track_cmd).await {
                 Ok(_) => {
                     self.tracking_negotiated = true;
+                    self.tracking_session =
+                        self.tracking_cache.as_ref().map(TrackingCache::session);
                 }
                 Err(err) if is_capa_unsupported(&err) => {
                     self.tracking_negotiated = false;
                 }
                 Err(err) => return Err(err),
             }
-        }
-
-        if let Some(ref cache) = self.tracking_cache {
-            let _ = cache.drain_invalidations();
         }
 
         Ok(())
@@ -292,6 +292,7 @@ impl RespConnection {
         match self.execute_single(&track_cmd).await {
             Ok(_) => {
                 self.tracking_negotiated = true;
+                self.tracking_session = self.tracking_cache.as_ref().map(TrackingCache::session);
                 Ok(true)
             }
             Err(err) if is_capa_unsupported(&err) => {
@@ -513,14 +514,19 @@ impl RespConnection {
         Ok(())
     }
 
+    /// Apply pushes coalesced with the final reply before publishing its cache entry.
+    pub(crate) fn drain_buffered_pushes(&mut self, cache: &TrackingCache) -> Result<(), RespError> {
+        while let Some(frame) = try_decode_frame(&mut self.read_buf)? {
+            let _ = cache.handle_push_frame(&frame);
+        }
+        Ok(())
+    }
+
     /// Await incoming bytes on an idle RESP3 tracking connection and apply `>invalidate` pushes.
     pub(crate) async fn read_and_apply_tracking_push(
         &mut self,
         cache: &TrackingCache,
     ) -> Result<(), RespError> {
-        while let Some(frame) = try_decode_frame(&mut self.read_buf)? {
-            let _ = cache.handle_push_frame(&frame);
-        }
         let mut scratch = [0u8; 4096];
         let n = self.stream.read(&mut scratch).await?;
         if n == 0 {
@@ -529,10 +535,7 @@ impl RespConnection {
             ));
         }
         self.read_buf.put_slice(&scratch[..n]);
-        while let Some(frame) = try_decode_frame(&mut self.read_buf)? {
-            let _ = cache.handle_push_frame(&frame);
-        }
-        Ok(())
+        self.drain_buffered_pushes(cache)
     }
 
     /// Read the next non-invalidation RESP3 reply frame with an optional deadline (`None` = un-timed).

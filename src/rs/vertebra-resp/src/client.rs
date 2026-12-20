@@ -113,7 +113,6 @@ impl PooledConn {
                         }
                         res = conn.read_and_apply_tracking_push(&cache) => {
                             if res.is_err() {
-                                cache.invalidate_key(None);
                                 return;
                             }
                         }
@@ -520,7 +519,7 @@ impl SharedResp3PubSubMux {
 
         let effective_cfg = engine.effective_config();
         let popped = engine.pop_pooled_connection("standalone").await;
-        let conn = if let Some(c) = popped {
+        let mut conn = if let Some(c) = popped {
             c
         } else {
             let target = engine.resolve_standalone_target().await?;
@@ -549,6 +548,7 @@ impl SharedResp3PubSubMux {
             engine.tracking_active.store(true, Ordering::Release);
         }
 
+        let session = conn.tracking_session.take();
         let (reader, writer, initial_buf) = conn.into_split();
         let generation = {
             let mut st = self.state.lock();
@@ -566,6 +566,7 @@ impl SharedResp3PubSubMux {
             let active_clone = Arc::clone(&self.has_active);
             let tracking = engine.tracking_cache.clone();
             let jh = tokio::spawn(async move {
+                let _session = session;
                 run_mux_reader(
                     reader,
                     initial_buf,
@@ -1775,7 +1776,11 @@ impl RespEngine {
     /// Return whether RESP3 `CLIENT TRACKING` was enabled and negotiated on an active connection.
     #[must_use]
     pub fn is_caching_active(&self) -> bool {
-        self.config.client_tracking_enabled && self.tracking_active.load(Ordering::Acquire)
+        self.tracking_active.load(Ordering::Acquire)
+            && self
+                .tracking_cache
+                .as_ref()
+                .is_some_and(|cache| cache.active())
     }
 
     /// Close all pooled connections and the shared Pub/Sub mux asynchronously.
@@ -2161,7 +2166,14 @@ impl RespEngine {
         drop(permit);
     }
 
-    async fn push_pooled_connection(&self, route: PoolRoute, conn: RespConnection) {
+    async fn push_pooled_connection(&self, route: PoolRoute, mut conn: RespConnection) {
+        if conn.tracking_negotiated
+            && conn.resp3_negotiated
+            && let Some(cache) = &self.tracking_cache
+            && conn.drain_buffered_pushes(cache).is_err()
+        {
+            return;
+        }
         if self.is_closed() {
             return;
         }
@@ -2698,10 +2710,29 @@ impl RespEngine {
         }
     }
 
+    fn cache_for_key(&self, key: &[u8]) -> Option<&TrackingCache> {
+        let cache = self.tracking_cache.as_deref()?;
+        if self.config.cluster_enabled && self.config.read_from_replicas {
+            return None;
+        }
+        let prefixes = &self.config.client_tracking_prefixes;
+        if prefixes.iter().any(|prefix| !prefix.is_empty())
+            && !prefixes
+                .iter()
+                .any(|prefix| !prefix.is_empty() && key.starts_with(prefix.as_bytes()))
+        {
+            return None;
+        }
+        Some(cache)
+    }
+
     /// Fetch key honoring L1 client tracking cache if enabled.
     pub async fn get_bytes(&self, key: Vec<u8>) -> Result<Option<Bytes>, RespError> {
         self.ensure_open()?;
-        if let Some(ref cache) = self.tracking_cache
+        let tracking = self
+            .cache_for_key(&key)
+            .map(|cache| (cache, cache.revision()));
+        if let Some((cache, _)) = tracking
             && let Some(hit) = cache.get(&key)
         {
             return Ok(Some(hit));
@@ -2714,8 +2745,8 @@ impl RespEngine {
             RespValue::Null => None,
             val => val.as_bytes().map(Bytes::copy_from_slice),
         };
-        if let (Some(cache), Some(val_bytes)) = (&self.tracking_cache, &out) {
-            cache.insert(Bytes::from(key), val_bytes.clone());
+        if let (Some((cache, revision)), Some(val_bytes)) = (tracking, &out) {
+            cache.insert_if_current(revision, Bytes::from(key), val_bytes.clone(), None);
         }
         Ok(out)
     }
@@ -2761,10 +2792,13 @@ impl RespEngine {
         xx: bool,
     ) -> Result<bool, RespError> {
         let cmd = build_set_cmd(&key, &value, px, ex, nx, xx)?;
+        let tracking = self
+            .cache_for_key(&key)
+            .map(|cache| (cache, cache.revision()));
         let key_refs = [key.as_slice()];
         let resp = self.execute_command_routed(cmd, &key_refs, false).await?;
         let success = resp.as_bool_ok().unwrap_or(false);
-        if let Some(ref cache) = self.tracking_cache {
+        if let Some((cache, revision)) = tracking {
             if success {
                 let ttl_override = px
                     .and_then(|ms| u64::try_from(ms).ok())
@@ -2773,7 +2807,7 @@ impl RespEngine {
                         ex.and_then(|s| u64::try_from(s).ok())
                             .map(Duration::from_secs)
                     });
-                cache.insert_with_ttl(Bytes::from(key), Bytes::from(value), ttl_override);
+                cache.write_through(revision, Bytes::from(key), Bytes::from(value), ttl_override);
             } else {
                 cache.evict_local(&key);
             }
@@ -4502,6 +4536,57 @@ mod tests {
             }
             buf.extend_from_slice(&tmp[..n]);
         }
+    }
+
+    #[test]
+    fn tracking_cache_only_accepts_keys_covered_by_broadcast_prefixes() {
+        let mut config = test_mux_config(6379, 1000);
+        config.client_tracking_enabled = true;
+        config.client_tracking_prefixes = vec![String::new(), "app:".to_owned()];
+        let engine = RespEngine::new(Arc::new(config));
+        assert!(engine.cache_for_key(b"app:key").is_some());
+        assert!(engine.cache_for_key(b"other:key").is_none());
+    }
+
+    #[tokio::test]
+    async fn coalesced_push_prevents_immediate_stale_cache_hit() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = BytesMut::new();
+            let mut reads = 0;
+            while let Some(parts) = read_next_cmd(&mut socket, &mut buf).await {
+                let reply: &[u8] = match parts[0].as_str() {
+                    "HELLO" => b"%1\r\n$5\r\nproto\r\n:3\r\n",
+                    "GET" => {
+                        reads += 1;
+                        if reads == 1 {
+                            b"$3\r\nold\r\n>2\r\n$10\r\ninvalidate\r\n*1\r\n$1\r\nk\r\n"
+                        } else {
+                            b"$3\r\nnew\r\n"
+                        }
+                    }
+                    _ => b"+OK\r\n",
+                };
+                socket.write_all(reply).await.unwrap();
+            }
+        });
+        let mut config = test_mux_config(port, 1000);
+        config.shared_pubsub_socket = false;
+        config.client_tracking_enabled = true;
+        let engine = RespEngine::new(Arc::new(config));
+        assert_eq!(
+            engine.get_bytes(b"k".to_vec()).await.unwrap().as_deref(),
+            Some(b"old".as_slice())
+        );
+        assert_eq!(
+            engine.get_bytes(b"k".to_vec()).await.unwrap().as_deref(),
+            Some(b"new".as_slice())
+        );
+        assert_eq!(engine.cached_keys(), vec!["k"]);
+        engine.close().await;
+        server.abort();
     }
 
     #[tokio::test]

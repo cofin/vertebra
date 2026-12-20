@@ -2,7 +2,8 @@
 
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -26,12 +27,57 @@ pub struct TrackingCache {
     lru: Mutex<LruCache<Bytes, CacheEntry>>,
     invalidated_keys: Mutex<VecDeque<String>>,
     ttl: Option<Duration>,
+    revision: AtomicU64,
+    connections: AtomicUsize,
     hits: AtomicU64,
     misses: AtomicU64,
     invalidations: AtomicU64,
 }
 
+/// The watcher owns this guard across pool checkout, idle reads and cancellation.
+pub(crate) struct TrackingSession(Arc<TrackingCache>);
+
+impl Drop for TrackingSession {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::Release);
+        self.0.invalidate_key(None);
+    }
+}
+
 impl TrackingCache {
+    pub(crate) fn session(self: &Arc<Self>) -> TrackingSession {
+        self.connections.fetch_add(1, Ordering::Release);
+        TrackingSession(Arc::clone(self))
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.connections.load(Ordering::Acquire) != 0
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn insert_if_current(
+        &self,
+        revision: u64,
+        key: Bytes,
+        value: Bytes,
+        ttl: Option<Duration>,
+    ) {
+        self.insert_entry(key, value, ttl, Some(revision), false);
+    }
+
+    pub(crate) fn write_through(
+        &self,
+        revision: u64,
+        key: Bytes,
+        value: Bytes,
+        ttl: Option<Duration>,
+    ) {
+        self.insert_entry(key, value, ttl, Some(revision), true);
+    }
+
     /// Construct an L1 cache with bounded entry capacity and optional per-entry TTL.
     #[must_use]
     pub fn new(capacity: usize, ttl: Option<Duration>) -> Self {
@@ -40,6 +86,8 @@ impl TrackingCache {
             lru: Mutex::new(LruCache::new(cap)),
             invalidated_keys: Mutex::new(VecDeque::new()),
             ttl,
+            revision: AtomicU64::new(0),
+            connections: AtomicUsize::new(0),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             invalidations: AtomicU64::new(0),
@@ -57,7 +105,10 @@ impl TrackingCache {
     #[must_use]
     pub fn get(&self, key: &[u8]) -> Option<Bytes> {
         let mut guard = self.lru.lock();
-        let entry = guard.get(key)?;
+        let Some(entry) = guard.get(key) else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
         if let Some(exp) = entry.expires_at
             && Instant::now() >= exp
         {
@@ -77,6 +128,17 @@ impl TrackingCache {
 
     /// Record a cache entry with an optional per-entry TTL override.
     pub fn insert_with_ttl(&self, key: Bytes, value: Bytes, ttl_override: Option<Duration>) {
+        self.insert_entry(key, value, ttl_override, None, false);
+    }
+
+    fn insert_entry(
+        &self,
+        key: Bytes,
+        value: Bytes,
+        ttl_override: Option<Duration>,
+        revision: Option<u64>,
+        write: bool,
+    ) {
         let effective_ttl = match (ttl_override, self.ttl) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
@@ -85,18 +147,32 @@ impl TrackingCache {
         };
         let expires_at = effective_ttl.map(|d| Instant::now() + d);
         let mut guard = self.lru.lock();
+        // A push or local write may have invalidated this key while GET was waiting.
+        let current = if write {
+            self.revision.fetch_add(1, Ordering::AcqRel)
+        } else {
+            self.revision()
+        };
+        if revision.is_some_and(|expected| !self.active() || expected != current) {
+            if write {
+                guard.pop(&key);
+            }
+            return;
+        }
         guard.put(key, CacheEntry { value, expires_at });
     }
 
     /// Evict a key from the local cache without recording an invalidation event.
     pub fn evict_local(&self, key: &[u8]) {
         let mut guard = self.lru.lock();
+        self.revision.fetch_add(1, Ordering::Release);
         guard.pop(key);
     }
 
     /// Evict `Some(key)` or flush the entire cache when `key` is `None`.
     pub fn invalidate_key(&self, key: Option<&[u8]>) -> usize {
         let mut guard = self.lru.lock();
+        self.revision.fetch_add(1, Ordering::Release);
         let evicted = match key {
             Some(k) => {
                 let s = String::from_utf8_lossy(k).into_owned();
@@ -306,6 +382,52 @@ pub fn build_client_tracking_redirect_cmd(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_through_fences_pending_reads_and_evicts_ambiguous_concurrent_writes() {
+        let cache = Arc::new(TrackingCache::new(4, None));
+        let _session = cache.session();
+        let key = Bytes::from_static(b"k");
+        let before = cache.revision();
+        cache.write_through(before, key.clone(), Bytes::from_static(b"new"), None);
+        cache.insert_if_current(before, key.clone(), Bytes::from_static(b"old"), None);
+        assert_eq!(cache.get(&key), Some(Bytes::from_static(b"new")));
+        cache.write_through(before, key.clone(), Bytes::from_static(b"other"), None);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn delayed_replies_cannot_repopulate_after_invalidation_or_disconnect() {
+        let cache = Arc::new(TrackingCache::new(4, None));
+        let insert = |revision| {
+            cache.insert_if_current(
+                revision,
+                Bytes::from_static(b"k"),
+                Bytes::from_static(b"v"),
+                None,
+            )
+        };
+        insert(cache.revision());
+        assert!(cache.is_empty());
+        let session = cache.session();
+        let before = cache.revision();
+        cache.invalidate_key(Some(b"k"));
+        insert(before);
+        assert!(cache.is_empty());
+        let before = cache.revision();
+        cache.evict_local(b"k");
+        insert(before);
+        assert!(cache.is_empty());
+        insert(cache.revision());
+        assert_eq!(cache.len(), 1);
+        let before = cache.revision();
+        drop(session);
+        let _next = cache.session();
+        insert(before);
+        assert!(cache.is_empty());
+        assert_eq!(cache.get(b"k"), None);
+        assert_eq!(cache.misses(), 1);
+    }
 
     #[test]
     fn build_client_tracking_redirect_cmd_formats_options() {
