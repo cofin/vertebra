@@ -71,6 +71,17 @@ describe("ApexRegion, reactive islands, and offline sync outbox", () => {
       tag: "<em>ok</em>",
       double: "&lt;script&gt; &#39;",
     });
+
+    const quotedGtIslands = ApexRegion.parseIslands(
+      `<vertebra-island data-component="Chart" data-props='{"a": "x>y"}'></vertebra-island>` +
+        `<vertebra-island data-component="Badge" data-region-id="a>b" data-props='{"label":"1>0"}'></vertebra-island>`,
+    );
+    expect(quotedGtIslands).toHaveLength(2);
+    expect(quotedGtIslands[0]?.componentName).toBe("Chart");
+    expect(quotedGtIslands[0]?.props).toEqual({ a: "x>y" });
+    expect(quotedGtIslands[1]?.componentName).toBe("Badge");
+    expect(quotedGtIslands[1]?.regionId).toBe("a>b");
+    expect(quotedGtIslands[1]?.props).toEqual({ label: "1>0" });
   });
 
   it("deduplicates offline item mutations and preserves HLC ordering in ApexOfflineOutbox", () => {

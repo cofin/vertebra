@@ -415,4 +415,34 @@ describe("Vite plugin adapter", () => {
     await vi.advanceTimersByTimeAsync(500);
     expect(mockFetch).toHaveBeenCalledTimes(3);
   });
+
+  it("cancels error response bodies in load() and pollTypes()", async () => {
+    vi.useFakeTimers();
+    const loadCancel = vi.fn();
+    const pollCancel = vi.fn();
+    const mockFetch = vi.mocked(fetch);
+    mockFetch
+      .mockResolvedValueOnce(new Response(new ReadableStream<Uint8Array>({ cancel: loadCancel }), { status: 500 }))
+      .mockResolvedValueOnce(new Response(new ReadableStream<Uint8Array>({ cancel: pollCancel }), { status: 503 }));
+
+    const plugin = vitePlugin({ serverUrl: "http://localhost:8000", failOnError: true, pollIntervalMs: 100 });
+    await expect(
+      callPluginHook(plugin.load as Plugin["load"], {}, "\0virtual:vertebra-types", {
+        attributes: {},
+        rawId: "\0virtual:vertebra-types",
+      }),
+    ).rejects.toThrow("Server returned 500");
+    expect(loadCancel).toHaveBeenCalledTimes(1);
+
+    const server = {
+      moduleGraph: { getModuleById: vi.fn(), invalidateModule: vi.fn() },
+      ws: { send: vi.fn() },
+      httpServer: null,
+      close: vi.fn().mockResolvedValue(undefined),
+    } as unknown as ViteDevServer;
+    callPluginHook(plugin.configureServer as Plugin["configureServer"], {}, server);
+    await vi.advanceTimersByTimeAsync(100);
+    await vi.waitFor(() => expect(pollCancel).toHaveBeenCalledTimes(1));
+    callPluginHook(plugin.closeBundle as Plugin["closeBundle"], {});
+  });
 });

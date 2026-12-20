@@ -231,9 +231,47 @@ describe("WASMClient", () => {
     const borrowed = new WASMClient();
     const borrowedRes = borrowed.callMsgpack(instance, "echoMsgpack", new Uint8Array([10, 11]));
     expect(Array.from(borrowedRes)).toEqual([10, 11]);
-    expect(freed).toHaveLength(0);
+    expect(freed).toHaveLength(1);
 
     const missingExports = { exports: { memory, alloc, echoMsgpack } } as unknown as WebAssembly.Instance;
     expect(() => owned.callMsgpack(missingExports, "echoMsgpack", new Uint8Array([1]))).toThrow(TypeError);
+  });
+
+  it("frees input allocation in owned-v1 even when free(outPtr, outLen) throws and streams parameterized MIME", async () => {
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 4 });
+    let nextPtr = 64;
+    const freedPtrs: number[] = [];
+    const alloc = (size: number) => {
+      const ptr = nextPtr;
+      nextPtr += Math.max(size, 16);
+      return ptr;
+    };
+    const throwingFree = (ptr: number, _size: number) => {
+      freedPtrs.push(ptr);
+      if (freedPtrs.length === 1) {
+        throw new Error("out-free boom");
+      }
+    };
+    const echo = (inPtr: number, inLen: number): bigint => {
+      const outPtr = alloc(inLen);
+      const view = new Uint8Array(memory.buffer);
+      view.set(view.slice(inPtr, inPtr + inLen), outPtr);
+      return (BigInt(outPtr) << 32n) | BigInt(inLen);
+    };
+    const instance = {
+      exports: { memory, alloc, free: throwingFree, echo },
+    } as unknown as WebAssembly.Instance;
+
+    const owned = new WASMClient({ memoryAbi: "owned-v1", maxMemoryPages: 4 });
+    expect(() => owned.callMsgpack(instance, "echo", new Uint8Array([1, 2, 3]))).toThrow("out-free boom");
+    expect(freedPtrs).toHaveLength(2);
+
+    const streamSpy = vi.spyOn(WebAssembly, "instantiateStreaming");
+    const paramResp = new Response(WASM_MAGIC_BYTES, {
+      headers: { "Content-Type": "Application/Wasm; charset=utf-8" },
+    });
+    const result = await new WASMClient().instantiateStreaming(paramResp);
+    expect(result.instance).toBeInstanceOf(WebAssembly.Instance);
+    expect(streamSpy).toHaveBeenCalledOnce();
   });
 });

@@ -66,4 +66,18 @@ describe("W3C Trace Context client propagation", () => {
     expect(child?.spanId).not.toBe("00f067aa0ba902b7");
     expect(child?.traceFlags).toBe(3);
   });
+
+  it("formats child traceparent strings via TraceContext.formatChild without header object allocation", () => {
+    const parent = TraceContext.parse("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+    const childHeader = TraceContext.formatChild(parent);
+    const parsedChild = TraceContext.parse(childHeader);
+    expect(parsedChild?.traceId).toBe("4bf92f3577b34da6a3ce929d0e0e4736");
+    expect(parsedChild?.spanId).not.toBe("00f067aa0ba902b7");
+    expect(parsedChild?.traceFlags).toBe(1);
+
+    const rootHeader = TraceContext.formatChild(null);
+    const parsedRoot = TraceContext.parse(rootHeader);
+    expect(parsedRoot).not.toBeNull();
+    expect(parsedRoot?.version).toBe("00");
+  });
 });

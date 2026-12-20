@@ -47,7 +47,6 @@ export class SseClient {
   private es: EventSource | null = null;
   private connected = false;
   private lastEventId: string | null;
-  private seenNonEmptyIdOnConnection = false;
   private manuallyClosed = false;
   private aborted = false;
   private handlers = new Map<string, Set<SseEventHandler<unknown>>>();
@@ -137,7 +136,6 @@ export class SseClient {
     }
 
     this.manuallyClosed = false;
-    this.seenNonEmptyIdOnConnection = false;
     const targetUrl = this.buildConnectionUrl();
     const es = new EventSource(targetUrl, {
       withCredentials: this.withCredentials,
@@ -223,12 +221,7 @@ export class SseClient {
 
   private dispatchMessageEvent(eventName: string, msgEvent: MessageEvent): void {
     if (typeof msgEvent.lastEventId === "string") {
-      if (msgEvent.lastEventId !== "") {
-        this.seenNonEmptyIdOnConnection = true;
-        this.lastEventId = msgEvent.lastEventId;
-      } else if (this.seenNonEmptyIdOnConnection) {
-        this.lastEventId = null;
-      }
+      this.lastEventId = msgEvent.lastEventId === "" ? null : msgEvent.lastEventId;
     }
     const parsed = this.decodeMessageData(msgEvent.data);
     if (this.isDuplicatePayload(parsed)) {

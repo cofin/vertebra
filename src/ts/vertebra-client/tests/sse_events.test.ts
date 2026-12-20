@@ -70,4 +70,28 @@ describe("readSseEvents", () => {
       { data: "reset", id: "" },
     ]);
   });
+
+  it("parses chunked CRLF, CR, and LF boundaries split across chunks via indexOf carry", async () => {
+    const enc = new TextEncoder();
+    const parts = ["event: ping\r", "\ndata: one\r", "\r", "data: two\r\ndata: three\r\n\r\n"];
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const p of parts) {
+          controller.enqueue(enc.encode(p));
+        }
+        controller.close();
+      },
+    });
+    const resp = new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+    const received: Array<{ event: string; data: string }> = [];
+    const count = await readSseEvents(resp, (data, event) => {
+      received.push({ event, data });
+      return undefined;
+    });
+    expect(count).toBe(2);
+    expect(received).toEqual([
+      { event: "ping", data: "one" },
+      { event: "", data: "two\nthree" },
+    ]);
+  });
 });

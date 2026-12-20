@@ -109,4 +109,24 @@ describe("WebSocketClient connect deadlines, control frames, and borrow mode", (
     expect(socket.readyState).toBe(1);
     client.close();
   });
+
+  it("surfaces invalid negotiated ticket subprotocol errors via onError", async () => {
+    const errors: unknown[] = [];
+    const client = new WebSocketClient("wss://api.test/ws", {
+      getAuthTicket: () => "valid-ticket-123",
+      onError: (err) => errors.push(err),
+    });
+    client.connect();
+    await Promise.resolve();
+    await Promise.resolve();
+    const socket = FakeWebSocket.instances[0];
+    if (!socket) throw new Error("expected WebSocket");
+    socket.protocol = "vertebra.ticket.valid-ticket-123";
+    socket.open();
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBeInstanceOf(Error);
+    expect((errors[0] as Error).message).toContain("Invalid WebSocket negotiated subprotocol");
+    expect(client.isConnected()).toBe(false);
+    client.close();
+  });
 });

@@ -316,6 +316,7 @@ export class WebSocketClient {
         protocol !== LIVESTATE_SUBPROTOCOL &&
         !applicationProtocols(this.options.protocols).includes(protocol);
       if (protocol.startsWith(TICKET_SUBPROTOCOL_PREFIX) || invalidTicketProtocol) {
+        this.options.onError?.(new Error(`Invalid WebSocket negotiated subprotocol: ${protocol || "(none)"}`));
         this.endAttempt(attempt, 1000);
         return;
       }

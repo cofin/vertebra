@@ -62,6 +62,11 @@ _FALLBACK_CLIENT_SUBPATHS: tuple[tuple[str, str, str], ...] = (
     ("./router", "./router.js", "./router.d.ts"),
     ("./webmcp", "./webmcp.js", "./webmcp.d.ts"),
     ("./agent", "./agent/index.js", "./agent/index.d.ts"),
+    ("./agent/mcp", "./agent/mcp.js", "./agent/mcp.d.ts"),
+    ("./agent/a2a", "./agent/a2a.js", "./agent/a2a.d.ts"),
+    ("./agent/a2ui", "./agent/a2ui.js", "./agent/a2ui.d.ts"),
+    ("./agent/stream", "./agent/stream.js", "./agent/stream.d.ts"),
+    ("./agent/workflow", "./agent/workflow.js", "./agent/workflow.d.ts"),
     ("./acp", "./acp.js", "./acp.d.ts"),
 )
 

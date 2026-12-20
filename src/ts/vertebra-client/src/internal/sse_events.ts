@@ -15,7 +15,6 @@ export interface SseEventReadOptions {
   onRetry?: (retryMs: number) => void;
 }
 
-const LINE_END = /\r\n|\r|\n/g;
 const RETRY_DIGITS = /^[0-9]+$/;
 
 function assertSignalNotAborted(signal?: AbortSignal): void {
@@ -66,6 +65,104 @@ function acquireEventStreamReader(response: Response, signal?: AbortSignal): Rea
   return response.body.getReader();
 }
 
+function nextLineBreak(text: string, start: number): { end: number; nextStart: number } | null {
+  const lf = text.indexOf("\n", start);
+  const cr = text.indexOf("\r", start);
+  if (cr !== -1 && (lf === -1 || cr < lf)) {
+    return { end: cr, nextStart: cr + (text.charCodeAt(cr + 1) === 10 ? 2 : 1) };
+  }
+  if (lf !== -1) {
+    return { end: lf, nextStart: lf + 1 };
+  }
+  return null;
+}
+
+interface SseParseState {
+  eventName: string;
+  data: string[];
+  lastEventId: string | undefined;
+  retryMs: number | undefined;
+}
+
+function applySseField(
+  line: string,
+  state: SseParseState,
+  onLastEventId?: (id: string) => void,
+  onRetry?: (retryMs: number) => void,
+): void {
+  if (line.startsWith(":")) return;
+  const colon = line.indexOf(":");
+  const name = colon < 0 ? line : line.slice(0, colon);
+  const raw = colon < 0 ? "" : line.slice(colon + 1);
+  const value = raw.startsWith(" ") ? raw.slice(1) : raw;
+  if (name === "data") {
+    state.data.push(value);
+  } else if (name === "event") {
+    state.eventName = value;
+  } else if (name === "id") {
+    if (!value.includes("\0")) {
+      state.lastEventId = value;
+      onLastEventId?.(value);
+    }
+  } else if (name === "retry" && RETRY_DIGITS.test(value)) {
+    const parsed = Number.parseInt(value, 10);
+    if (Number.isSafeInteger(parsed)) {
+      state.retryMs = parsed;
+      onRetry?.(parsed);
+    }
+  }
+}
+
+async function dispatchSseEvent(
+  state: SseParseState,
+  onEvent: (data: string, eventName: string, meta: SseEventMeta) => boolean | undefined | Promise<boolean | undefined>,
+  signal?: AbortSignal,
+): Promise<{ dispatched: boolean; stop: boolean }> {
+  const payload = state.data;
+  const name = state.eventName;
+  state.data = [];
+  state.eventName = "";
+  if (!payload.length) return { dispatched: false, stop: false };
+  const meta: SseEventMeta = {};
+  if (state.lastEventId !== undefined) meta.id = state.lastEventId;
+  if (state.retryMs !== undefined) meta.retry = state.retryMs;
+  const stop = await onEvent(payload.join("\n"), name, meta);
+  assertSignalNotAborted(signal);
+  return { dispatched: true, stop: stop === true };
+}
+
+async function processChunkText(
+  text: string,
+  carry: string,
+  state: SseParseState,
+  onEvent: (data: string, eventName: string, meta: SseEventMeta) => boolean | undefined | Promise<boolean | undefined>,
+  options: SseEventReadOptions,
+): Promise<{ carry: string; dispatched: number; stopped: boolean }> {
+  let start = 0;
+  let nextCarry = carry;
+  let dispatched = 0;
+  let br = nextLineBreak(text, start);
+  while (br !== null) {
+    const segment = text.slice(start, br.end);
+    const line = nextCarry ? nextCarry + segment : segment;
+    nextCarry = "";
+    start = br.nextStart;
+    if (line !== "") {
+      applySseField(line, state, options.onLastEventId, options.onRetry);
+    } else {
+      const outcome = await dispatchSseEvent(state, onEvent, options.signal);
+      if (outcome.dispatched) dispatched += 1;
+      if (outcome.stop) return { carry: nextCarry, dispatched, stopped: true };
+    }
+    br = nextLineBreak(text, start);
+  }
+  if (start < text.length) {
+    const tail = text.slice(start);
+    nextCarry = nextCarry ? nextCarry + tail : tail;
+  }
+  return { carry: nextCarry, dispatched, stopped: false };
+}
+
 export async function readSseEvents(
   response: Response,
   onEvent: (data: string, eventName: string, meta: SseEventMeta) => boolean | undefined | Promise<boolean | undefined>,
@@ -74,52 +171,10 @@ export async function readSseEvents(
   const { signal, flushAtEnd, onLastEventId, onRetry } = options;
   const reader = acquireEventStreamReader(response, signal);
   const decoder = new TextDecoder();
-  let lineParts: string[] = [];
+  let carry = "";
   let heldCr = false;
-  let eventName = "";
-  let data: string[] = [];
-  let lastEventId: string | undefined;
-  let retryMs: number | undefined;
+  const state: SseParseState = { eventName: "", data: [], lastEventId: undefined, retryMs: undefined };
   let dispatched = 0;
-
-  const field = (line: string): void => {
-    if (line.startsWith(":")) return;
-    const colon = line.indexOf(":");
-    const name = colon < 0 ? line : line.slice(0, colon);
-    const raw = colon < 0 ? "" : line.slice(colon + 1);
-    const value = raw.startsWith(" ") ? raw.slice(1) : raw;
-    if (name === "data") {
-      data.push(value);
-    } else if (name === "event") {
-      eventName = value;
-    } else if (name === "id") {
-      if (!value.includes("\0")) {
-        lastEventId = value;
-        onLastEventId?.(value);
-      }
-    } else if (name === "retry" && RETRY_DIGITS.test(value)) {
-      const parsed = Number.parseInt(value, 10);
-      if (Number.isSafeInteger(parsed)) {
-        retryMs = parsed;
-        onRetry?.(parsed);
-      }
-    }
-  };
-
-  const dispatch = async (): Promise<boolean> => {
-    const payload = data;
-    const name = eventName;
-    data = [];
-    eventName = "";
-    if (!payload.length) return false;
-    dispatched += 1;
-    const meta: SseEventMeta = {};
-    if (lastEventId !== undefined) meta.id = lastEventId;
-    if (retryMs !== undefined) meta.retry = retryMs;
-    const stop = await onEvent(payload.join("\n"), name, meta);
-    assertSignalNotAborted(signal);
-    return stop === true;
-  };
 
   const abort = () => {
     void reader.cancel(signal?.reason).catch(() => undefined);
@@ -133,21 +188,17 @@ export async function readSseEvents(
       const chunk: string = (heldCr ? "\r" : "") + (done ? decoder.decode() : decoder.decode(value, { stream: true }));
       heldCr = !done && chunk.endsWith("\r");
       const text = heldCr ? chunk.slice(0, -1) : chunk;
-      let start = 0;
-      for (const delimiter of text.matchAll(LINE_END)) {
-        lineParts.push(text.slice(start, delimiter.index));
-        start = delimiter.index + delimiter[0].length;
-        const line = lineParts.join("");
-        lineParts = [];
-        if (line !== "") field(line);
-        else if (await dispatch()) return dispatched;
-      }
-      if (start < text.length) lineParts.push(text.slice(start));
+      const step = await processChunkText(text, carry, state, onEvent, options);
+      carry = step.carry;
+      dispatched += step.dispatched;
+      if (step.stopped) return dispatched;
       if (done) break;
     }
-    const last = lineParts.join("");
-    if (last !== "") field(last);
-    if (flushAtEnd) await dispatch();
+    if (carry !== "") applySseField(carry, state, onLastEventId, onRetry);
+    if (flushAtEnd) {
+      const outcome = await dispatchSseEvent(state, onEvent, signal);
+      if (outcome.dispatched) dispatched += 1;
+    }
     return dispatched;
   } finally {
     signal?.removeEventListener("abort", abort);

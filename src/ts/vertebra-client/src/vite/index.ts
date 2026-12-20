@@ -1,4 +1,5 @@
 import type { Plugin, ViteDevServer } from "vite";
+import { combineSignals } from "../internal/abort";
 
 export interface VitePluginOptions {
   /**
@@ -54,6 +55,12 @@ export interface ManifestPayload {
 
 const EMPTY_MANIFEST_MODULE =
   "export const routes = Object.freeze({});\nexport const websocketRoutes = Object.freeze({});\n";
+
+function cancelUnusedBody(response: Response): void {
+  if (response.body && !response.body.locked) {
+    void response.body.cancel().catch(() => undefined);
+  }
+}
 
 function normalizeManifestRoutes(
   rawRoutes: ManifestPayload["routes"],
@@ -151,14 +158,19 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
     }
   };
 
+  const pollTimeoutMs = Math.max(5_000, intervalMs * 2);
+
   const pollTypes = async (session: PollSession | null): Promise<void> => {
     if (!session || session.stopped || session !== activeSession || session.inFlight) return;
     session.inFlight = true;
+    const timeoutSignal = typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(pollTimeoutMs) : undefined;
+    const { signal: pollSignal, cleanup } = combineSignals(session.controller.signal, timeoutSignal);
     try {
       const response = await fetch(`${cleanServerUrl}/__vertebra/types/version`, {
-        signal: session.controller.signal,
+        signal: pollSignal,
       });
       if (session.stopped || session !== activeSession || session.controller.signal.aborted || !response.ok) {
+        cancelUnusedBody(response);
         return;
       }
       const version = await response.text();
@@ -190,6 +202,7 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
     } catch {
       // Server might be down or aborted, ignore
     } finally {
+      cleanup?.();
       session.inFlight = false;
     }
   };
@@ -210,7 +223,10 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
       }
       try {
         const response = await fetch(`${cleanServerUrl}/__vertebra/manifest.json`);
-        if (!response.ok) throw new Error(`Server returned ${response.status}`);
+        if (!response.ok) {
+          cancelUnusedBody(response);
+          throw new Error(`Server returned ${response.status}`);
+        }
         const manifest = (await response.json()) as ManifestPayload;
         hadLoadError = false;
         return buildManifestModule(manifest);

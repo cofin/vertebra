@@ -79,6 +79,26 @@
       "types": "./dist/agent/index.d.ts",
       "import": "./dist/agent/index.js"
     },
+    "./agent/mcp": {
+      "types": "./dist/agent/mcp.d.ts",
+      "import": "./dist/agent/mcp.js"
+    },
+    "./agent/a2a": {
+      "types": "./dist/agent/a2a.d.ts",
+      "import": "./dist/agent/a2a.js"
+    },
+    "./agent/a2ui": {
+      "types": "./dist/agent/a2ui.d.ts",
+      "import": "./dist/agent/a2ui.js"
+    },
+    "./agent/stream": {
+      "types": "./dist/agent/stream.d.ts",
+      "import": "./dist/agent/stream.js"
+    },
+    "./agent/workflow": {
+      "types": "./dist/agent/workflow.d.ts",
+      "import": "./dist/agent/workflow.js"
+    },
     "./acp": {
       "types": "./dist/acp.d.ts",
       "import": "./dist/acp.js"

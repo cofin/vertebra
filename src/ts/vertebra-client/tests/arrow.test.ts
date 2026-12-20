@@ -181,4 +181,57 @@ describe("ArrowStreamClient", () => {
       })(),
     ).rejects.toThrow("Invalid Arrow IPC payload");
   });
+
+  it("cancels error response bodies and supports fetchImpl, tokenProvider, retry, timeoutMs, and csrf hooks", async () => {
+    const continuation = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0x10, 0x00, 0x00, 0x00]);
+    const errCancel = vi.fn();
+    const wrongMimeCancel = vi.fn();
+    let callCount = 0;
+    const seenHeaders: Array<Record<string, string>> = [];
+
+    const customFetch: typeof fetch = vi.fn(async (_input, init) => {
+      callCount += 1;
+      seenHeaders.push(Object.fromEntries(new Headers(init?.headers).entries()));
+      if (callCount === 1) {
+        return new Response(new ReadableStream<Uint8Array>({ cancel: errCancel }), { status: 503 });
+      }
+      if (callCount === 2) {
+        return new Response(continuation, { status: 200, headers: { "content-type": ARROW_STREAM_MIME } });
+      }
+      return new Response(new ReadableStream<Uint8Array>({ cancel: wrongMimeCancel }), {
+        status: 200,
+        headers: { "content-type": "text/plain" },
+      });
+    });
+
+    const client = new ArrowStreamClient({
+      endpoint: "/api/arrow",
+      fetchImpl: customFetch,
+      tokenProvider: async () => "arrow-tok",
+      retry: { maxAttempts: 1, initialDelay: 0 },
+      timeoutMs: 5_000,
+    });
+
+    const bytes = await client.fetchBytes();
+    expect(bytes).toEqual(continuation);
+    expect(errCancel).toHaveBeenCalledTimes(1);
+    expect(seenHeaders[0]?.authorization).toBe("Bearer arrow-tok");
+
+    await expect(client.fetchBytes()).rejects.toThrow("Unexpected Arrow IPC content-type: text/plain");
+    expect(wrongMimeCancel).toHaveBeenCalledTimes(1);
+
+    const slowFetch: typeof fetch = vi.fn(
+      (_input, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")));
+        }),
+    );
+    const timeoutClient = new ArrowStreamClient({
+      endpoint: "/api/slow",
+      fetchImpl: slowFetch,
+      timeoutMs: 10,
+      retry: false,
+    });
+    await expect(timeoutClient.fetchBytes()).rejects.toThrow(/timed out|aborted/i);
+  });
 });

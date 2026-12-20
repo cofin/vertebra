@@ -173,8 +173,7 @@ export class MCPClient {
     const headers = new Headers(this.configuredHeaders);
     const token = await this.tokenProvider?.();
     if (token) headers.set("authorization", `Bearer ${token}`);
-    const { traceparent } = TraceContext.injectHeader({}, this.traceContext);
-    if (traceparent) headers.set("traceparent", traceparent);
+    headers.set("traceparent", TraceContext.formatChild(this.traceContext));
     return headers;
   }
 

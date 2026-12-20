@@ -48,7 +48,7 @@ export class WASMClient {
       throw new Error("Invalid WebAssembly binary magic header");
     }
     const module = await WebAssembly.compile(bytes as unknown as BufferSource);
-    this.validateImportedMemories();
+    this.validateImportedMemories(module);
     const instance = await WebAssembly.instantiate(module, this.baseImports);
     this.validateMemories(Object.values(instance.exports));
     return { module, instance };
@@ -65,19 +65,38 @@ export class WASMClient {
     if (!response.ok) {
       throw new TypeError(`WebAssembly request failed: ${response.status}`);
     }
-    if (
-      typeof WebAssembly.instantiateStreaming !== "function" ||
-      response.headers.get("content-type") !== "application/wasm"
-    ) {
+    const rawContentType = response.headers.get("content-type");
+    const mediaType = rawContentType?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+    if (typeof WebAssembly.instantiateStreaming !== "function" || mediaType !== "application/wasm") {
       return this.instantiateBytes(new Uint8Array(await response.arrayBuffer()));
     }
     this.validateImportedMemories();
-    const result = await WebAssembly.instantiateStreaming(response, this.baseImports);
+    const streamSource =
+      rawContentType === "application/wasm"
+        ? response
+        : new Response(response.body, {
+            status: response.status,
+            statusText: response.statusText,
+            headers: { "content-type": "application/wasm" },
+          });
+    const result = await WebAssembly.instantiateStreaming(streamSource, this.baseImports);
     this.validateMemories(Object.values(result.instance.exports));
     return result;
   }
 
-  private validateImportedMemories(): void {
+  private validateImportedMemories(module?: WebAssembly.Module): void {
+    if (module && typeof WebAssembly.Module.imports === "function") {
+      for (const desc of WebAssembly.Module.imports(module)) {
+        if (desc.kind !== "memory") continue;
+        const modImports = this.baseImports[desc.module];
+        if (typeof modImports === "object" && modImports !== null) {
+          const imported = (modImports as Record<string, unknown>)[desc.name];
+          if (imported instanceof WebAssembly.Memory && imported.buffer.byteLength > this.memoryLimitBytes) {
+            throw new RangeError("WebAssembly memory exceeds configured maxMemoryPages");
+          }
+        }
+      }
+    }
     for (const modImports of Object.values(this.baseImports)) {
       if (typeof modImports === "object" && modImports !== null) {
         this.validateMemories(Object.values(modImports));
@@ -176,11 +195,14 @@ export class WASMClient {
 
       return outLen === 0 ? new Uint8Array(0) : new Uint8Array(outBuffer, outPtr, outLen).slice();
     } finally {
-      if (shouldFreeOut) {
-        freeFn(outPtr, outLen);
-      }
-      if (inputAllocated) {
-        freeFn(inPtr, inLen);
+      try {
+        if (shouldFreeOut) {
+          freeFn(outPtr, outLen);
+        }
+      } finally {
+        if (inputAllocated) {
+          freeFn(inPtr, inLen);
+        }
       }
     }
   }
@@ -188,21 +210,30 @@ export class WASMClient {
   private callLinearMemoryBorrowed(
     memory: WebAssembly.Memory,
     allocFn: (...args: unknown[]) => unknown,
+    freeFn: ((...args: unknown[]) => unknown) | undefined,
     exportName: string,
     fn: (...args: unknown[]) => unknown,
     inputBytes: Uint8Array,
   ): Uint8Array {
     const inLen = inputBytes.byteLength;
     let inPtr = 0;
-    if (inLen > 0) {
-      inPtr = Number(allocFn(inLen));
-      const inBuffer = this.assertMemoryRange(memory, inPtr, inLen, "input");
-      new Uint8Array(inBuffer, inPtr, inLen).set(inputBytes);
+    let inputAllocated = false;
+    try {
+      if (inLen > 0) {
+        inPtr = Number(allocFn(inLen));
+        const inBuffer = this.assertMemoryRange(memory, inPtr, inLen, "input");
+        inputAllocated = true;
+        new Uint8Array(inBuffer, inPtr, inLen).set(inputBytes);
+      }
+      const rawResult = fn(inPtr, inLen);
+      const { ptr: outPtr, len: outLen } = this.unpackResultPointer(rawResult, exportName);
+      const outBuffer = this.assertMemoryRange(memory, outPtr, outLen, "output");
+      return outLen === 0 ? new Uint8Array(0) : new Uint8Array(outBuffer, outPtr, outLen).slice();
+    } finally {
+      if (inputAllocated && freeFn) {
+        freeFn(inPtr, inLen);
+      }
     }
-    const rawResult = fn(inPtr, inLen);
-    const { ptr: outPtr, len: outLen } = this.unpackResultPointer(rawResult, exportName);
-    const outBuffer = this.assertMemoryRange(memory, outPtr, outLen, "output");
-    return outLen === 0 ? new Uint8Array(0) : new Uint8Array(outBuffer, outPtr, outLen).slice();
   }
 
   public callJson<TInput = unknown, TOutput = unknown>(
@@ -228,11 +259,16 @@ export class WASMClient {
     }
 
     const allocFn = instance.exports.alloc ?? instance.exports.malloc;
+    const freeFn =
+      typeof instance.exports.free === "function"
+        ? (instance.exports.free as (...args: unknown[]) => unknown)
+        : undefined;
     const memory = instance.exports.memory;
     if (typeof allocFn === "function" && memory instanceof WebAssembly.Memory) {
       const outputBytes = this.callLinearMemoryBorrowed(
         memory,
         allocFn as (...args: unknown[]) => unknown,
+        freeFn,
         exportName,
         fn as (...args: unknown[]) => unknown,
         encoded,
@@ -259,11 +295,16 @@ export class WASMClient {
     }
 
     const allocFn = instance.exports.alloc ?? instance.exports.malloc;
+    const freeFn =
+      typeof instance.exports.free === "function"
+        ? (instance.exports.free as (...args: unknown[]) => unknown)
+        : undefined;
     const memory = instance.exports.memory;
     if (typeof allocFn === "function" && memory instanceof WebAssembly.Memory) {
       return this.callLinearMemoryBorrowed(
         memory,
         allocFn as (...args: unknown[]) => unknown,
+        freeFn,
         exportName,
         fn as (...args: unknown[]) => unknown,
         payloadBytes,

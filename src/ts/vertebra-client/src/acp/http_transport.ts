@@ -151,6 +151,7 @@ export class ACPHttpTransport {
       });
 
       if (controller.signal.aborted || this.host.isClosedOrManuallyClosed()) {
+        this.cancelUnusedBody(response);
         throw new ACPClientError("ACP HTTP SSE connection aborted", { code: ACP_REQUEST_CANCELLED });
       }
       if (!response.ok) {
@@ -198,6 +199,7 @@ export class ACPHttpTransport {
       if (!response.ok) {
         throw await this.parseHttpErrorResponse(response);
       }
+      this.cancelUnusedBody(response);
     } finally {
       clearTimeout(timer);
     }
@@ -210,7 +212,7 @@ export class ACPHttpTransport {
       controller.abort();
     }, this.host.requestTimeoutMs);
     try {
-      await fetchImpl(this.resolveHttpUrl(), {
+      const response = await fetchImpl(this.resolveHttpUrl(), {
         method: "POST",
         headers: this.buildHttpHeaders({
           "content-type": "application/json",
@@ -219,6 +221,7 @@ export class ACPHttpTransport {
         body: JSON.stringify(payload),
         signal: controller.signal,
       });
+      this.cancelUnusedBody(response);
     } finally {
       clearTimeout(timer);
     }
@@ -232,11 +235,12 @@ export class ACPHttpTransport {
     try {
       const fetchImpl = this.resolveFetch();
       const headers = this.buildHttpHeaders({ "acp-session-id": sessionId });
-      await fetchImpl(this.resolveHttpUrl(), {
+      const response = await fetchImpl(this.resolveHttpUrl(), {
         method: "DELETE",
         headers,
         signal: controller.signal,
       });
+      this.cancelUnusedBody(response);
     } catch {
       // Best-effort HTTP session cleanup on close.
     } finally {
@@ -327,6 +331,12 @@ export class ACPHttpTransport {
     return headers;
   }
 
+  private cancelUnusedBody(response: Response): void {
+    if (response.body && !response.body.locked) {
+      void response.body.cancel().catch(() => undefined);
+    }
+  }
+
   private captureHttpSessionId(response: Response): void {
     const header = response.headers.get("acp-session-id")?.trim();
     if (header) {
@@ -342,6 +352,7 @@ export class ACPHttpTransport {
         this.host.isClosedOrManuallyClosed() ||
         this.httpSseAbortController !== controller
       ) {
+        this.cancelUnusedBody(response);
         return;
       }
       if (!response.ok) {

@@ -64,12 +64,14 @@ export class MCPInputPending extends MCPClientError {
   }
 }
 
+const textEncoder = new TextEncoder();
+
 /** Encode a routing header using the MCP 2026-07-28 UTF-8 Base64 sentinel when needed. */
 export function encodeMcpHeaderValue(value: string): string {
   if (/^[\x20-\x7E\t]*$/.test(value) && value === value.trim() && !value.startsWith("=?base64?")) {
     return value;
   }
-  const bytes = new TextEncoder().encode(value);
+  const bytes = textEncoder.encode(value);
   const binary = Array.from(bytes, (byte) => String.fromCodePoint(byte)).join("");
   const encoded = typeof btoa === "function" ? btoa(binary) : Buffer.from(bytes).toString("base64");
   return `=?base64?${encoded}?=`;
