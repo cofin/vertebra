@@ -1,12 +1,15 @@
 """Zero-copy C-API fastpath dispatcher for opt-in Flask view functions."""
 
 import inspect
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Self, cast, get_type_hints
+
+import msgspec
 
 from vertebra._vertebra import Request, Response, WsgiEnviron, WsgiInput
 from vertebra.extensions.flask.router import RouteCompiler
 from vertebra.extensions.web.wsgi_fastpath import WsgiDirectRouteBase
+from vertebra.extensions.web.wsgi_offload import extract_wsgi_request_headers
 from vertebra.server.routing.compiled import CompiledRouteBase, coerce_path_param
 from vertebra.server.routing.direct import serialize_fastpath_special_result
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -55,6 +58,9 @@ class CompiledRoute(CompiledRouteBase, frozen=True, kw_only=True):
     is_fastpath_eligible: bool = False
     """Whether the view opted into direct fastpath dispatch via ``@vertebra_route``."""
 
+    param_converters_map: Mapping[str, str] = msgspec.field(default_factory=dict)
+    """Pre-built mapping from path parameter name to Werkzeug converter type."""
+
 
 class DirectRouteDispatcher(WsgiDirectRouteBase[RouteCompiler, CompiledRoute]):
     """Fastpath route table and dispatcher for opt-in Flask applications."""
@@ -74,6 +80,10 @@ class DirectRouteDispatcher(WsgiDirectRouteBase[RouteCompiler, CompiledRoute]):
         """Return whether ``compiled`` is opted into Flask fastpath dispatch."""
         return _is_route_opted_in(compiled)
 
+    def _requires_request_object(self, compiled: CompiledRoute) -> bool:
+        """Allocate a native ``Request`` in ASGI dispatch only when the view needs ``request`` or body decoding."""
+        return compiled.accepts_request or compiled.body_param_name is not None
+
     def _dispatch_view(
         self,
         compiled: CompiledRoute,
@@ -83,7 +93,7 @@ class DirectRouteDispatcher(WsgiDirectRouteBase[RouteCompiler, CompiledRoute]):
         allow_async: bool = False,
     ) -> Response | Awaitable[Response | None] | None:
         """Execute a compiled Flask view synchronously or within an ASGI event loop."""
-        if allow_async and isinstance(request_or_environ, Request):
+        if allow_async:
             return _dispatch_flask_async(compiled, request_or_environ, path_params)
         return dispatch_wsgi_direct(compiled, request_or_environ, path_params)
 
@@ -213,6 +223,7 @@ def _compile_single_view(
         body_is_pydantic=body_is_pydantic,
         accepts_request=accepts_request,
         is_fastpath_eligible=bool(getattr(view_func, "__vertebra_fastpath__", is_fastpath_eligible)),
+        param_converters_map=dict(param_converters),
     )
 
 
@@ -283,6 +294,52 @@ def _serialize_flask_result(
     return Response(status=status, body=body_bytes, headers=headers, request_id=request_id)
 
 
+def _decode_native_body(compiled: CompiledRoute, source: Request | WsgiInput) -> Any:
+    if compiled.body_is_pydantic and compiled.body_type is not None:
+        return source.decode_pydantic_json(compiled.body_type)
+    return source.decode_msgspec(compiled.body_type)
+
+
+def _read_plain_wsgi_body(environ: dict[str, Any]) -> bytes:
+    wsgi_inp = environ.get("wsgi.input")
+    if wsgi_inp is not None and hasattr(wsgi_inp, "read"):
+        raw = wsgi_inp.read()
+        if isinstance(raw, bytes):
+            return raw
+        if isinstance(raw, (bytearray, memoryview)):
+            return bytes(raw)
+        return str(raw).encode("utf-8")
+    raw_body = environ.get("body")
+    if isinstance(raw_body, bytes):
+        return raw_body
+    return b""
+
+
+def _build_request_from_plain_wsgi(environ: dict[str, Any], path_params: dict[str, str], raw_body: bytes) -> Request | None:
+    method = str(environ.get("REQUEST_METHOD", environ.get("method", "GET"))).upper()
+    path_info = str(environ.get("PATH_INFO", environ.get("path", "/")) or "/")
+    qs = str(environ.get("QUERY_STRING", "") or "")
+    full_path = f"{path_info}?{qs}" if qs and "?" not in path_info else path_info
+    scheme = str(environ.get("wsgi.url_scheme", environ.get("scheme", "http"))).lower()
+    raw_headers = environ.get("headers")
+    req_headers = (
+        list(raw_headers)
+        if isinstance(raw_headers, (list, tuple)) and "REQUEST_METHOD" not in environ
+        else extract_wsgi_request_headers(environ)
+    )
+    try:
+        return Request.from_parts(
+            method=method,
+            path=full_path,
+            body=raw_body,
+            headers=req_headers,
+            tls=scheme == "https",
+            path_params=path_params,
+        )
+    except (TypeError, ValueError, RuntimeError):
+        return None
+
+
 def _prepare_flask_kwargs(
     compiled: CompiledRoute,
     request_or_environ: Request | WsgiEnviron | dict[str, Any],
@@ -292,61 +349,55 @@ def _prepare_flask_kwargs(
     request_id = int(getattr(request_or_environ, "request_id", 0))
     kwargs: dict[str, Any] = {}
     if path_params:
-        converter_map = dict(compiled.param_converters)
+        converter_map = compiled.param_converters_map or dict(compiled.param_converters)
         for k, v in path_params.items():
             try:
                 kwargs[k] = coerce_path_param(v, converter_map.get(k, "string"))
             except (ValueError, TypeError):
                 return None
 
+    plain_body: bytes | None = None
     if compiled.accepts_request:
         if isinstance(request_or_environ, Request):
             kwargs["request"] = request_or_environ
         elif isinstance(request_or_environ, WsgiEnviron):
             kwargs["request"] = request_or_environ.request()
+        else:
+            plain_body = _read_plain_wsgi_body(request_or_environ)
+            built_request = _build_request_from_plain_wsgi(request_or_environ, path_params, plain_body)
+            if built_request is None:
+                return None
+            kwargs["request"] = built_request
 
     if compiled.body_param_name is not None:
         if isinstance(request_or_environ, Request):
-            if compiled.body_is_pydantic and compiled.body_type is not None:
-                kwargs[compiled.body_param_name] = request_or_environ.decode_pydantic_json(compiled.body_type)
-            else:
-                kwargs[compiled.body_param_name] = request_or_environ.decode_msgspec(compiled.body_type)
+            kwargs[compiled.body_param_name] = _decode_native_body(compiled, request_or_environ)
         elif isinstance(request_or_environ, WsgiEnviron):
             wsgi_inp = request_or_environ["wsgi.input"]
-            if isinstance(wsgi_inp, WsgiInput):
-                if compiled.body_is_pydantic and compiled.body_type is not None:
-                    kwargs[compiled.body_param_name] = wsgi_inp.decode_pydantic_json(compiled.body_type)
-                else:
-                    kwargs[compiled.body_param_name] = wsgi_inp.decode_msgspec(compiled.body_type)
-            else:
-                req = request_or_environ.request()
-                if compiled.body_is_pydantic and compiled.body_type is not None:
-                    kwargs[compiled.body_param_name] = req.decode_pydantic_json(compiled.body_type)
-                else:
-                    kwargs[compiled.body_param_name] = req.decode_msgspec(compiled.body_type)
+            source: Request | WsgiInput = wsgi_inp if isinstance(wsgi_inp, WsgiInput) else request_or_environ.request()
+            kwargs[compiled.body_param_name] = _decode_native_body(compiled, source)
         else:
             wsgi_inp = request_or_environ.get("wsgi.input")
             if isinstance(wsgi_inp, WsgiInput):
-                if compiled.body_is_pydantic and compiled.body_type is not None:
-                    kwargs[compiled.body_param_name] = wsgi_inp.decode_pydantic_json(compiled.body_type)
-                else:
-                    kwargs[compiled.body_param_name] = wsgi_inp.decode_msgspec(compiled.body_type)
-            elif wsgi_inp is not None and hasattr(wsgi_inp, "read"):
-                raw = wsgi_inp.read()
-                if compiled.body_type is not None:
-                    kwargs[compiled.body_param_name] = decode_json(raw, type=compiled.body_type)
-                else:
-                    kwargs[compiled.body_param_name] = decode_json(raw)
+                kwargs[compiled.body_param_name] = _decode_native_body(compiled, wsgi_inp)
+            else:
+                raw = plain_body if plain_body is not None else _read_plain_wsgi_body(request_or_environ)
+                if raw or wsgi_inp is not None:
+                    kwargs[compiled.body_param_name] = (
+                        decode_json(raw, type=compiled.body_type)
+                        if compiled.body_type is not None
+                        else decode_json(raw)
+                    )
     return request_id, kwargs
 
 
 async def _dispatch_flask_async(
     compiled: CompiledRoute,
-    request_obj: Request,
+    request_or_environ: Request | WsgiEnviron | dict[str, Any],
     path_params: dict[str, str],
 ) -> Response | None:
     """Execute a synchronous or async Flask view within an ASGI event loop."""
-    prepared = _prepare_flask_kwargs(compiled, request_obj, path_params)
+    prepared = _prepare_flask_kwargs(compiled, request_or_environ, path_params)
     if prepared is None:
         return None
     request_id, kwargs = prepared

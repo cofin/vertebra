@@ -1262,3 +1262,90 @@ async def test_starlette_fastpath_sync_route_auto_binds_anyio_from_thread(
     assert res is not None
     assert res[0] == 200
     assert decode_json(bytes(res[2])) == {"msg": "hello:starlette", "count": 42}
+
+
+@pytest.mark.parametrize("rust_active", [False, True])
+async def test_starlette_cors_single_injection_and_gated_when_rust_offload_active(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_active: bool,
+) -> None:
+    """StarletteOffloadMiddleware injects CORS once when Python handles it and skips Python CORS when Rust offload is active."""
+    import vertebra.extensions.starlette.plugin as starlette_plugin_mod
+
+    async def _ping(_request: Any) -> StarletteJSONResponse:
+        return StarletteJSONResponse({"ok": True})
+
+    app = Starlette(routes=[Route("/ping", _ping, methods=["GET"])])
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["https://ui.example.com"],
+        allow_methods=["GET"],
+    )
+    plugin = VertebraPlugin(app)
+    plugin._python_middleware_stripped = True
+    monkeypatch.setattr(starlette_plugin_mod, "is_rust_offload_active", lambda: rust_active)
+
+    eval_calls = 0
+    orig_eval = starlette_plugin_mod.evaluate_cors_response_headers
+
+    def _counting_eval(*args: Any, **kwargs: Any) -> Any:
+        nonlocal eval_calls
+        eval_calls += 1
+        return orig_eval(*args, **kwargs)
+
+    monkeypatch.setattr(starlette_plugin_mod, "evaluate_cors_response_headers", _counting_eval)
+
+    async def _downstream(_scope: Any, _receive_fn: Any, send_fn: Any) -> None:
+        await send_fn({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/json")]})
+        await send_fn({"type": "http.response.body", "body": b'{"ok":true}', "more_body": False})
+
+    middleware = StarletteOffloadMiddleware(_downstream, plugin=plugin)
+    sent: list[dict[str, Any]] = []
+
+    async def _receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def _send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    scope: dict[str, Any] = {
+        "type": "http",
+        "method": "GET",
+        "path": "/ping",
+        "query_string": b"",
+        "headers": [(b"origin", b"https://ui.example.com")],
+    }
+    await middleware(scope, _receive, _send)
+
+    start_msg = next(m for m in sent if m["type"] == "http.response.start")
+    acao_headers = [v for k, v in start_msg["headers"] if k.lower() == b"access-control-allow-origin"]
+    if rust_active:
+        assert eval_calls == 0
+        assert acao_headers == []
+    else:
+        assert eval_calls == 1
+        assert acao_headers == [b"https://ui.example.com"]
+
+
+def test_starlette_cache_store_multithreaded_eviction_and_invalidation() -> None:
+    """Starlette ``CacheStore`` handles concurrent get/set/delete/eviction/invalidation without races."""
+    import concurrent.futures
+
+    store = CacheStore(key_prefix="mt-test", max_entries=32)
+
+    def _worker(worker_id: int) -> None:
+        for idx in range(120):
+            key = f"k-{worker_id}-{idx % 40}"
+            store.set_sync(key, f"val-{worker_id}-{idx}", expires_in=30)
+            _ = store.get_sync(key, renew_for=30)
+            if idx % 5 == 0:
+                store._on_driver_invalidate([f"mt-test:{key}".encode()])
+            if idx % 7 == 0:
+                store.delete_sync(key)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(_worker, wid) for wid in range(8)]
+        for fut in futures:
+            fut.result()
+
+    assert len(store._entries) <= 32

@@ -2889,3 +2889,124 @@ async def test_fastapi_asgi_extension_contract() -> None:
             session_close_counter=lambda: closed_sessions,
         )
     )
+
+
+async def test_fastapi_queryless_route_skips_parse_qsl_and_request_param_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FastAPI fastpath skips ``parse_qsl`` and ``resolve_request_param_values`` on queryless routes."""
+    import vertebra.extensions.fastapi.fastpath as fastapi_fastpath
+
+    app = FastAPI()
+
+    @app.get("/items/{item_id}")
+    async def _get_item(item_id: int) -> dict[str, int]:
+        return {"item_id": item_id}
+
+    dispatcher = DirectRouteDispatcher.from_app(app)
+    compiled = next(iter(dispatcher.compiled_routes.values()))
+    assert compiled.needs_query is False
+    assert compiled.has_request_params is False
+
+    def _forbid_parse_qsl(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("parse_qsl should not be called for queryless routes")
+
+    def _forbid_resolve_params(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("resolve_request_param_values should not be called when has_request_params is False")
+
+    monkeypatch.setattr(fastapi_fastpath, "parse_qsl", _forbid_parse_qsl)
+    monkeypatch.setattr(fastapi_fastpath, "resolve_request_param_values", _forbid_resolve_params)
+
+    async def _receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def _send(_msg: dict[str, Any]) -> None:
+        return None
+
+    scope = AsgiScope.from_parts(method="GET", path="/items/42", query_string="unused=1&extra=2")
+    res = await dispatcher.dispatch(scope, _receive, _send)
+    assert res is not None
+    assert res[0] == 200
+    assert decode_json(bytes(res[2])) == {"item_id": 42}
+
+
+def test_fastapi_parse_cookie_header_quoted_repeated_and_malformed() -> None:
+    """``parse_cookie_header`` handles quoted values, escaped quotes, repeated headers, and malformed pairs."""
+    raw_headers = [
+        (b"cookie", b'session="abc def"; theme=dark; broken_token; =missing_key; empty='),
+        (b"Cookie", b'theme=light; quoted="say \\"hi\\""; tail=ok'),
+    ]
+    assert parse_cookie_header(raw_headers) == {
+        "session": "abc def",
+        "theme": "light",
+        "empty": "",
+        "quoted": 'say "hi"',
+        "tail": "ok",
+    }
+
+
+@pytest.mark.parametrize("rust_active", [False, True])
+async def test_fastapi_cors_single_injection_and_gated_when_rust_offload_active(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_active: bool,
+) -> None:
+    """FastAPIOffloadMiddleware injects CORS once when Python handles it and skips Python CORS when Rust offload is active."""
+    import vertebra.extensions.fastapi.plugin as fastapi_plugin_mod
+
+    app = FastAPI()
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["https://ui.example.com"],
+        allow_methods=["GET"],
+    )
+
+    @app.get("/ping")
+    async def _ping() -> dict[str, bool]:
+        return {"ok": True}
+
+    plugin = VertebraPlugin(app)
+    assert plugin.fastpath is not None
+    for route in list(plugin.fastpath.compiled_routes.values()):
+        plugin.fastpath.compiled_routes[route.handler_id] = msgspec.structs.replace(route, has_middleware=False)
+    monkeypatch.setattr(fastapi_plugin_mod, "is_rust_offload_active", lambda: rust_active)
+
+    eval_calls = 0
+    orig_eval = fastapi_plugin_mod.evaluate_cors_response_headers
+
+    def _counting_eval(*args: Any, **kwargs: Any) -> Any:
+        nonlocal eval_calls
+        eval_calls += 1
+        return orig_eval(*args, **kwargs)
+
+    monkeypatch.setattr(fastapi_plugin_mod, "evaluate_cors_response_headers", _counting_eval)
+
+    async def _downstream(_scope: Any, _receive_fn: Any, send_fn: Any) -> None:
+        await send_fn({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/json")]})
+        await send_fn({"type": "http.response.body", "body": b'{"ok":true}', "more_body": False})
+
+    middleware = FastAPIOffloadMiddleware(_downstream, plugin=plugin)
+    sent: list[dict[str, Any]] = []
+
+    async def _receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def _send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/ping",
+        "query_string": b"",
+        "headers": [(b"origin", b"https://ui.example.com")],
+    }
+    await middleware(scope, _receive, _send)
+
+    start_msg = next(m for m in sent if m["type"] == "http.response.start")
+    acao_headers = [v for k, v in start_msg["headers"] if k.lower() == b"access-control-allow-origin"]
+    if rust_active:
+        assert eval_calls == 0
+        assert acao_headers == []
+    else:
+        assert eval_calls == 1
+        assert acao_headers == [b"https://ui.example.com"]

@@ -1440,7 +1440,7 @@ def test_flask_mail_cache_storage_and_channels_hardening(monkeypatch: pytest.Mon
     remote = _BatchRemote()
     cb = CacheBackend(default_timeout=0, key_prefix="ns:", remote_client=remote, serializer="msgpack")
     cb.set("k1", {"v": 1})
-    assert cb._store == {}
+    assert cb._local is None
     cb.set_many({"k2": {"v": 2}, "k3": {"v": 3}})
     assert cb.get_many("k1", "k2", "k3") == [{"v": 1}, {"v": 2}, {"v": 3}]
     cb.delete_many("k1", "k2")
@@ -1535,13 +1535,14 @@ def _build_cli_flask_app(name: str = "cli_demo_app") -> Flask:
 def test_vtb_cli_imports_lazily_without_flask_or_extension(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify ``vertebra.cli`` imports without ``flask``, omits ``vtb flask``, and fails cleanly on bad apps."""
     code_snippet = (
-        "import importlib, sys\n"
+        "import click, importlib, sys\n"
         "for mod in ('flask', 'flask.cli', 'vertebra.extensions.flask', 'vertebra.extensions.flask.plugin'):\n"
         "    sys.modules[mod] = None\n"
         "cli_mod = importlib.import_module('vertebra.cli')\n"
         "assert cli_mod.cli is not None\n"
-        "assert 'flask' not in cli_mod.cli.commands\n"
-        "assert 'shell' in cli_mod.cli.commands\n"
+        "listed = cli_mod.cli.list_commands(click.Context(cli_mod.cli))\n"
+        "assert 'flask' not in listed\n"
+        "assert 'shell' in listed\n"
         "assert sys.modules.get('flask') is None\n"
         "assert sys.modules.get('vertebra.extensions.flask') is None\n"
     )
@@ -1827,3 +1828,100 @@ def test_vertebra_env_restores_sys_modules_on_exec_module_failure(
         assert not hasattr(sys.modules[mod_name], "partial_attr")
     finally:
         sys.path[:] = orig_sys_path
+
+
+def test_flask_fastpath_accepts_request_with_plain_wsgi_dict() -> None:
+    """Flask ``@vertebra_route`` accepting ``request: Request`` dispatches cleanly from a plain WSGI dict."""
+    import io
+
+    app = Flask("plain_wsgi_req_app")
+
+    @app.route("/inspect/<int:item_id>", methods=["POST"])
+    @vertebra_route
+    def _inspect_view(item_id: int, request: Request) -> dict[str, Any]:
+        return {
+            "item_id": item_id,
+            "method": request.method,
+            "body": request.body.decode("utf-8"),
+        }
+
+    dispatcher = DirectRouteDispatcher.from_app(app)
+    compiled = next(iter(dispatcher.routes.values()))
+    assert compiled.param_converters_map == {"item_id": "int"}
+
+    captured_status: list[str] = []
+
+    def _start_response(status: str, _headers: list[tuple[str, str]]) -> None:
+        captured_status.append(status)
+
+    plain_environ: dict[str, Any] = {
+        "REQUEST_METHOD": "POST",
+        "PATH_INFO": "/inspect/7",
+        "QUERY_STRING": "a=1",
+        "wsgi.url_scheme": "http",
+        "wsgi.input": io.BytesIO(b"hello-plain"),
+        "CONTENT_LENGTH": "11",
+    }
+    chunks = dispatcher.dispatch_wsgi(plain_environ, _start_response)
+    assert chunks is not None
+    assert captured_status == ["200 OK"]
+    assert decode_json(b"".join(chunks)) == {
+        "item_id": 7,
+        "method": "POST",
+        "body": "hello-plain",
+    }
+
+
+def test_flask_channels_listen_wakes_immediately_on_close_even_when_full() -> None:
+    """``ChannelsBackend.close()`` wakes a blocked ``listen()`` iterator immediately even if its queue is full."""
+    import threading
+    import time
+
+    backend = ChannelsBackend(maxsize=1)
+    iterator = backend.listen(["alerts"])
+    backend.publish("alerts", b"first-fills-queue")
+
+    done = threading.Event()
+    received: list[bytes] = []
+
+    def _consumer() -> None:
+        received.extend(msg.data for msg in iterator)
+        done.set()
+
+    backend.publish("alerts", b"second-overflow")
+    t0 = time.monotonic()
+    backend.close()
+    worker = threading.Thread(target=_consumer, daemon=True)
+    worker.start()
+    assert done.wait(timeout=1.0)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.5
+    worker.join(timeout=1.0)
+
+
+def test_flask_caching_backend_atomic_add_and_single_rtt_none_caching() -> None:
+    """``FlaskCachingBackend.add()`` is atomic under concurrency and ``cached()`` preserves ``None`` in one RTT."""
+    import concurrent.futures
+
+    fc = FlaskCachingBackend(key_prefix="toctou:")
+
+    def _try_add(worker_id: int) -> bool:
+        return fc.add("race-key", worker_id)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_try_add, range(8)))
+
+    assert results.count(True) == 1
+    assert fc.get("race-key") in range(8)
+
+    calls = 0
+
+    @fc.cached(timeout=60)
+    def _returns_none(tag: str) -> None:
+        nonlocal calls
+        _ = tag
+        calls += 1
+
+    assert _returns_none("x") is None
+    assert _returns_none("x") is None
+    assert calls == 1

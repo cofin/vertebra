@@ -4,6 +4,8 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Self
 
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
+from vertebra.extensions.web.cache_store import ttl_to_milliseconds
+from vertebra.extensions.web.state import set_state_item
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
@@ -153,13 +155,8 @@ class CacheStore:
 
     @staticmethod
     def _ttl_seconds(expires_in: int | timedelta | None) -> float | None:
-        if expires_in is None:
-            return None
-        seconds = expires_in.total_seconds() if isinstance(expires_in, timedelta) else float(expires_in)
-        if seconds <= 0:
-            msg = "expires_in must be a positive duration"
-            raise ValueError(msg)
-        return seconds
+        ttl_ms = ttl_to_milliseconds(expires_in)
+        return None if ttl_ms is None else ttl_ms / 1000.0
 
 
 def attach_cache_store(app: Any, store: CacheStore | None = None) -> CacheStore:
@@ -167,8 +164,5 @@ def attach_cache_store(app: Any, store: CacheStore | None = None) -> CacheStore:
     resolved = store if store is not None else CacheStore()
     state = getattr(app, "state", None)
     if state is not None:
-        if isinstance(state, dict):
-            state["cache"] = resolved
-        else:
-            state.cache = resolved
+        set_state_item(state, "cache", resolved)
     return resolved

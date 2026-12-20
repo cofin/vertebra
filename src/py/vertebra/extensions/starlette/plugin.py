@@ -3,7 +3,6 @@
 import contextlib
 import gzip
 import hashlib
-import inspect
 from typing import TYPE_CHECKING, Any
 
 from vertebra.extensions.starlette.config import VertebraConfig
@@ -16,28 +15,33 @@ from vertebra.extensions.starlette.mcp import mount_mcp_routes
 from vertebra.extensions.starlette.offload import (
     OffloadPlan,
     OpenApiOffloadSpec,
-    evaluate_cors_preflight,
     evaluate_cors_response_headers,
-    evaluate_openapi_cache_request,
     is_rust_offload_active,
     offload_middlewares,
 )
 from vertebra.extensions.starlette.openapi import mount_docs_routes
 from vertebra.extensions.starlette.router import RouterTable, extract_routes
 from vertebra.extensions.web.asgi_headers import (
+    append_missing_byte_headers,
     append_missing_headers,
-    encode_str_headers,
     get_header_value,
     merge_vary_header,
     set_content_length,
 )
+from vertebra.extensions.web.asgi_plugin import (
+    BaseAsgiOffloadMiddleware,
+    TrackedAsgiSend,
+    is_asgi_send_started,
+    wrap_asgi_lifespan,
+)
 from vertebra.extensions.web.docs import mount_starlette_health_endpoint
 from vertebra.extensions.web.state import ensure_app_state, get_state_item, set_state_item
 from vertebra.server.routing.compiled import set_attached_fastpath
+from vertebra.server.routing.direct import send_asgi_direct
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Generator, Sequence
+    from collections.abc import Callable, Generator, Sequence
 
 __all__ = (
     "StarletteOffloadMiddleware",
@@ -46,14 +50,15 @@ __all__ = (
 )
 
 
-class StarletteOffloadMiddleware:
+class StarletteOffloadMiddleware(BaseAsgiOffloadMiddleware):
     """ASGI middleware executing CORS, OpenAPI ETag, compression offload, and fastpath dispatch."""
 
-    __slots__ = ("_plugin", "app")
+    __slots__ = ()
 
-    def __init__(self, app: Any, *, plugin: "VertebraPlugin") -> None:
-        self.app = app
-        self._plugin = plugin
+    @property
+    def app(self) -> Any:
+        """Wrapped downstream Starlette ASGI application."""
+        return self._next_app
 
     async def __call__(
         self,
@@ -63,7 +68,7 @@ class StarletteOffloadMiddleware:
     ) -> None:
         """Handle HTTP offload fast paths before falling back to the Starlette ASGI stack."""
         if scope.get("type") != "http":
-            await self.app(scope, receive, send)
+            await self._next_app(scope, receive, send)
             return
 
         plan = self._plugin.offload_plan
@@ -74,48 +79,34 @@ class StarletteOffloadMiddleware:
         active_cors = plan.cors if (python_offload_active and plan is not None) else None
         active_compression = plan.compression if (python_offload_active and plan is not None) else None
 
-        if active_cors is not None and method == "OPTIONS":
-            preflight = evaluate_cors_preflight(active_cors, headers=req_headers, method=method)
-            if preflight is not None:
-                status, preflight_headers = preflight
-                raw_headers = encode_str_headers(preflight_headers)
-                raw_headers.append((b"content-length", b"0"))
-                await _send_asgi_response(send, status, raw_headers, b"")
-                return
+        if (
+            active_cors is not None
+            and method == "OPTIONS"
+            and await self.handle_cors_preflight(active_cors, req_headers, method=method, send=send)
+        ):
+            return
+
+        cors_headers = evaluate_cors_response_headers(active_cors, headers=req_headers) if active_cors is not None else ()
 
         if method in {"GET", "HEAD"}:
             openapi_spec = self._plugin.resolve_openapi_spec(path, plan)
             if openapi_spec is not None:
-                status, cache_headers, body = evaluate_openapi_cache_request(
+                await self.handle_openapi_request(
                     openapi_spec,
-                    headers=req_headers,
+                    req_headers,
+                    method=method,
+                    send=send,
+                    cors_headers=cors_headers,
                 )
-                raw_headers = encode_str_headers(cache_headers)
-                if active_cors is not None:
-                    cors_hdrs = evaluate_cors_response_headers(active_cors, headers=req_headers)
-                    append_missing_headers(raw_headers, encode_str_headers(cors_hdrs))
-                payload = b"" if method == "HEAD" or status == 304 else body
-                if status != 304:
-                    set_content_length(raw_headers, len(body) if method == "HEAD" else len(payload))
-                await _send_asgi_response(send, status, raw_headers, payload)
                 return
 
         fastpath = self._plugin.fastpath
         if fastpath is not None:
-            send_started = False
-
-            async def _tracked_fast_send(message: Any) -> None:
-                nonlocal send_started
-                send_started = True
-                await send(message)
-
-            fast_res = await fastpath.dispatch(scope, receive, _tracked_fast_send)
+            tracked_send = TrackedAsgiSend(send, cors_headers=cors_headers or None)
+            fast_res = await fastpath.dispatch(scope, receive, tracked_send)
             if fast_res is not None:
                 status, fast_headers, body_view = fast_res
-                out_headers = list(fast_headers)
-                if active_cors is not None:
-                    cors_hdrs = evaluate_cors_response_headers(active_cors, headers=req_headers)
-                    append_missing_headers(out_headers, encode_str_headers(cors_hdrs))
+                out_headers = append_missing_byte_headers(list(fast_headers), cors_headers) if cors_headers else list(fast_headers)
                 if active_compression is not None:
                     out_body, out_headers = _maybe_compress_body(
                         body_view,
@@ -130,16 +121,19 @@ class StarletteOffloadMiddleware:
                 if method == "HEAD":
                     set_content_length(out_headers, len(out_body))
                     out_body = b""
-                await _send_asgi_response(send, status, out_headers, out_body)
+                await send_asgi_direct(send, status, out_headers, out_body)
                 return
-            if send_started:
+            if is_asgi_send_started(tracked_send, send):
                 return
 
         capture_openapi = method == "GET" and self._plugin.should_cache_openapi(path, plan)
-        needs_cors = active_cors is not None
         needs_compression = active_compression is not None and _accepts_gzip(req_headers)
-        if not capture_openapi and not needs_cors and not needs_compression:
-            await self.app(scope, receive, send)
+        if not capture_openapi and not cors_headers and not needs_compression:
+            await self._next_app(scope, receive, send)
+            return
+
+        if not capture_openapi and not needs_compression:
+            await self._next_app(scope, receive, TrackedAsgiSend(send, cors_headers=cors_headers))
             return
 
         start_message: dict[str, Any] | None = None
@@ -150,9 +144,8 @@ class StarletteOffloadMiddleware:
             msg_type = message.get("type")
             if msg_type == "http.response.start":
                 raw_hdrs = [(bytes(k), bytes(v)) for k, v in (message.get("headers") or ())]
-                if active_cors is not None:
-                    cors_hdrs = evaluate_cors_response_headers(active_cors, headers=req_headers)
-                    append_missing_headers(raw_hdrs, encode_str_headers(cors_hdrs))
+                if cors_headers:
+                    raw_hdrs = append_missing_byte_headers(raw_hdrs, cors_headers)
                 status_code = int(message.get("status", 200))
                 can_buffer = (
                     status_code == 200
@@ -237,7 +230,7 @@ class StarletteOffloadMiddleware:
 
             await send(message)
 
-        await self.app(scope, receive, _wrapped_send)
+        await self._next_app(scope, receive, _wrapped_send)
 
 
 class VertebraPlugin:
@@ -340,7 +333,13 @@ class VertebraPlugin:
             if self._config.webmcp_config is not None:
                 mount_mcp_routes(app, webmcp_config=self._config.webmcp_config)
 
-        self._wrap_lifespan(app, state)
+        wrap_asgi_lifespan(
+            app,
+            on_enter=self.ensure_finalized,
+            on_exit=self.release_handles,
+            run_legacy_hooks=True,
+            set_lifespan_active_state=True,
+        )
         self._attach_middleware(app, state)
         self._finalized_app = None
         self._finalize(app, state, strip_python_middleware=self._python_middleware_stripped)
@@ -415,39 +414,6 @@ class VertebraPlugin:
                 return app_url
         return "/openapi.json"
 
-    def _wrap_lifespan(self, app: Any, state: Any) -> None:
-        router = getattr(app, "router", None)
-        if router is None or not hasattr(router, "lifespan_context"):
-            return
-        if get_state_item(state, "_vertebra_lifespan_wrapped"):
-            return
-
-        existing_lifespan = getattr(router, "lifespan_context", None)
-
-        @contextlib.asynccontextmanager
-        async def _vertebra_lifespan(target_app: Any) -> "AsyncGenerator[Any]":
-            self.ensure_finalized(target_app)
-            target_state = ensure_app_state(target_app)
-            set_state_item(target_state, "vertebra_lifespan_active", True)
-            run_legacy_hooks = existing_lifespan is None
-            if run_legacy_hooks:
-                await _run_lifecycle_hooks(target_app, "on_startup")
-            try:
-                if existing_lifespan is not None:
-                    async with existing_lifespan(target_app) as maybe_state:
-                        yield maybe_state
-                else:
-                    yield None
-            finally:
-                try:
-                    if run_legacy_hooks:
-                        await _run_lifecycle_hooks(target_app, "on_shutdown")
-                finally:
-                    self.release_handles(target_app)
-
-        router.lifespan_context = _vertebra_lifespan
-        set_state_item(state, "_vertebra_lifespan_wrapped", True)
-
     def _attach_middleware(self, app: Any, state: Any) -> None:
         if get_state_item(state, "_vertebra_middleware_attached"):
             return
@@ -478,22 +444,6 @@ def enter_starlette_server_lifespan(app: Any) -> "Generator[None]":
             yield
         return
     yield
-
-
-async def _run_lifecycle_hooks(app: Any, attr: str) -> None:
-    targets = (getattr(app, attr, None), getattr(getattr(app, "router", None), attr, None))
-    seen: set[int] = set()
-    for hooks in targets:
-        if not hooks:
-            continue
-        for hook in hooks:
-            hook_id = id(hook)
-            if hook_id in seen or not callable(hook):
-                continue
-            seen.add(hook_id)
-            res = hook()
-            if inspect.isawaitable(res):
-                await res
 
 
 def _is_streaming_response_headers(headers: "Sequence[tuple[bytes, bytes]]") -> bool:
@@ -541,25 +491,3 @@ def _maybe_compress_body(
     updated.append((b"content-length", str(len(compressed)).encode("ascii")))
     merge_vary_header(updated, b"Accept-Encoding")
     return compressed, updated
-
-
-async def _send_asgi_response(
-    send: "Callable[..., Any]",
-    status: int,
-    headers: list[tuple[bytes, bytes]],
-    body: bytes | memoryview,
-) -> None:
-    await send(
-        {
-            "type": "http.response.start",
-            "status": status,
-            "headers": headers,
-        }
-    )
-    await send(
-        {
-            "type": "http.response.body",
-            "body": bytes(body) if isinstance(body, memoryview) else body,
-            "more_body": False,
-        }
-    )
