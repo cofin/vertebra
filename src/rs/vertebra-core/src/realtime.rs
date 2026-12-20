@@ -514,7 +514,13 @@ mod tests {
 
             let brief = record(32, 0, now + 1);
             assert_eq!(table.put(&brief, now), GrantPut::Stored);
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            // The Windows broker clock can advance in increments larger than the TTL.
+            let expires = crate::broker::monotonic_now_ns() + 1_000_000;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while crate::broker::monotonic_now_ns() <= expires {
+                assert!(std::time::Instant::now() < deadline, "broker clock stalled");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
             assert_eq!(table.take(&brief.digest, now), None);
             table.unlink();
         }
