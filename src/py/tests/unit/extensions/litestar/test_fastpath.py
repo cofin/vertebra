@@ -8,7 +8,7 @@ import threading
 import uuid
 import warnings
 import weakref
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Annotated, Any, Generic, TypeVar, cast
@@ -18,6 +18,11 @@ import pydantic
 import pytest
 from pydantic_core import core_schema
 
+from tests.unit.extensions._asgi_extension_contract import (
+    AsgiExtensionContractSpec,
+    assert_asgi_extension_contract,
+    dispatch_asgi_http,
+)
 from vertebra._vertebra import AsgiProtocol, AsgiScope
 from vertebra.extensions.litestar._direct_plan import (
     _LitestarCompiledHandlerPlan,
@@ -1178,30 +1183,13 @@ async def test_litestar_fastpath_wrap_asgi_uses_send_raw_response_and_mount_pref
         raise AssertionError("fallback_app must not be called for matched fastpath route")
 
     wrapped = bypass.wrap_asgi(fallback_app)
-    proto = AsgiProtocol(b"")
-    scope = AsgiScope.from_parts(method="GET", path="/sub/items/99")
-    scope["root_path"] = "/sub"
-
-    raw_calls: list[tuple[int, list[tuple[bytes, bytes]], bytes]] = []
-
-    class _RawSendTracker:
-        async def __call__(self, message: dict[str, Any]) -> None:
-            await proto.send(message)
-
-        async def send_raw_response(
-            self,
-            status: int,
-            headers: list[tuple[bytes, bytes]],
-            body: bytes,
-        ) -> None:
-            raw_calls.append((status, headers, body))
-            await cast("Awaitable[None]", proto.send_raw_response(status, headers, body))
-
-    await wrapped(scope, proto.receive, _RawSendTracker())
-    assert len(raw_calls) == 1
-    assert raw_calls[0][0] == 200
-    assert decode_json(raw_calls[0][2]) == {"item_id": 99}
-    assert proto.complete is True
+    result = await dispatch_asgi_http(
+        wrapped, method="GET", path="/sub/items/99", root_path="/sub", use_raw_sender=True
+    )
+    assert len(result.raw_calls) == 1
+    assert result.raw_calls[0][0] == 200
+    assert decode_json(result.raw_calls[0][2]) == {"item_id": 99}
+    assert result.json() == {"item_id": 99}
     assert getattr(wrapped, "__vertebra_fastpath__", None) is bypass
 
 
@@ -2108,3 +2096,55 @@ def test_litestar_direct_plan_honors_custom_asyncio_executor() -> None:
     finally:
         set_asyncio_executor(previous_executor)
         custom_executor.shutdown(wait=True)
+
+
+async def test_litestar_asgi_extension_contract() -> None:
+    """Verify Litestar satisfies the shared ASGI lifespan, DI session, error, and JSON contract."""
+    lifespan_events: list[str] = []
+    closed_sessions = 0
+
+    def _on_startup() -> None:
+        lifespan_events.append("startup")
+
+    def _on_shutdown() -> None:
+        lifespan_events.append("shutdown")
+
+    async def _provide_session() -> Any:
+        nonlocal closed_sessions
+        try:
+            yield "litestar-session"
+        finally:
+            closed_sessions += 1
+
+    @get("/json", sync_to_thread=False)
+    def _json_route() -> dict[str, str]:
+        return {"framework": "litestar", "status": "ok"}
+
+    @get("/error", sync_to_thread=False)
+    def _error_route() -> dict[str, str]:
+        raise NotAuthorizedException(detail="denied")
+
+    @get("/session")
+    async def _session_route(session: NamedDependency[str]) -> dict[str, str]:
+        return {"session": session}
+
+    app = Litestar(
+        route_handlers=[_json_route, _error_route, _session_route],
+        dependencies={"session": Provide(_provide_session)},
+        on_startup=[_on_startup],
+        on_shutdown=[_on_shutdown],
+    )
+    wrapped = DirectRouteDispatcher.from_app(app).wrap_asgi(app)
+    await assert_asgi_extension_contract(
+        AsgiExtensionContractSpec(
+            framework="litestar",
+            app=wrapped,
+            json_path="/json",
+            expected_json={"framework": "litestar", "status": "ok"},
+            error_path="/error",
+            expected_error_status=401,
+            lifespan_events=lifespan_events,
+            session_path="/session",
+            session_close_counter=lambda: closed_sessions,
+        )
+    )

@@ -355,7 +355,7 @@ jobs:
           uv run --no-sync pytest src/py/tests/unit/extensions/broker/test_lease_broker.py -k "not async_driver_releases_async_broker_transport_lease_without_warnings and not multi_url_pool" -q --tb=short
           uv run --no-sync pytest src/py/tests/unit/extensions/broker/test_shm_broker.py -k "not broker_engine_discovery and not engine_capsules and not duckdb_broker_capsule" -q --tb=short
           uv run --no-sync pytest src/py/tests/unit/db/test_registry.py -k "test_first_process_creates_a_named_segment_and_exports_its_name or test_spawned_process_draws_on_the_parent_segment or test_named_segment_in_the_environment_is_attached or test_size_variables_bound_a_created_segment" -q --tb=short
-          uv run --no-sync pytest src/py/tests/unit/framework/test_queue_backends_and_channels.py -k "shared_queue or default_kind_by_platform" -q --tb=short
+          uv run --no-sync pytest src/py/tests/unit/framework/test_queue_backends_shm_memory.py -k "shared_queue or default_kind_by_platform" -q --tb=short
           uv run --no-sync pytest src/py/tests/unit/cli/test_cli_commands.py -k "windows_auto_topology" -q --tb=short
           uv run --no-sync pytest src/py/tests/unit/server/test_pubsub_bridge.py -q --tb=short
           uv run --no-sync pytest src/py/tests/integration/server/test_vertebra_server.py -k "shm_multi_worker" -q --tb=short
