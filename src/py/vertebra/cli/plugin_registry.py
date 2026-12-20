@@ -1,6 +1,5 @@
 """Pluggable CLI extension registry, VertebraEnv discovery, and CLIPluginProtocol support."""
 
-import ast
 import contextlib
 import copy
 import functools
@@ -10,7 +9,7 @@ import logging
 import os
 import re
 import sys
-import tomllib
+import weakref
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -18,17 +17,6 @@ from typing import TYPE_CHECKING, Any, cast
 import click
 import msgspec
 
-from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
-from vertebra.framework.plugins import CLIPlugin, CLIPluginProtocol
-from vertebra.server.routing.compiled import _is_loaded_instance
-from vertebra.supervisor.integration import (
-    _collect_app_plugins,
-    _is_flask_app,
-    _load_env_app,
-    ensure_vertebra_integration,
-    enter_app_server_lifespan,
-)
-from vertebra.supervisor.integration import _extract_offload_config_json as _extract_offload_config_json
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import (
     ensure_module,
@@ -37,6 +25,16 @@ from vertebra.utils.module_loader import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
+
+    from vertebra.cli.errors import CLIError
+    from vertebra.framework.plugins import CLIPlugin, CLIPluginProtocol
+    from vertebra.supervisor.integration import (
+        _extract_offload_config_json as _extract_offload_config_json,
+    )
+    from vertebra.supervisor.integration import (
+        ensure_vertebra_integration,
+        enter_app_server_lifespan,
+    )
 
 __all__ = (
     "AUTODISCOVER_PATHS",
@@ -75,7 +73,13 @@ _AUTODISCOVER_ATTRS: tuple[str, ...] = (
 )
 
 _APP_SPLIT_RE = re.compile(r":(?![\\/])")
-_DEFERRED_LAUNCH_COMMANDS: frozenset[str] = frozenset({"run", "dev"})
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "CLIPlugin": ("vertebra.framework.plugins", "CLIPlugin"),
+    "CLIPluginProtocol": ("vertebra.framework.plugins", "CLIPluginProtocol"),
+    "ensure_vertebra_integration": ("vertebra.supervisor.integration", "ensure_vertebra_integration"),
+    "enter_app_server_lifespan": ("vertebra.supervisor.integration", "enter_app_server_lifespan"),
+    "_extract_offload_config_json": ("vertebra.supervisor.integration", "_extract_offload_config_json"),
+}
 
 _CLI_PLUGINS_GROUP = "vertebra.cli.plugins"
 _APP_CLI_PLUGIN_SPECS: tuple[tuple[str, str, str, str, str], ...] = (
@@ -146,20 +150,20 @@ class VertebraEnv(msgspec.Struct, frozen=True):
 
         resolved_path = cls.resolve_app_path(app_path, cwd)
         if not resolved_path:
-            raise CLIError(
+            raise _config_cli_error(
                 "Could not resolve application import path.",
                 hint=(
                     "Pass --app MODULE:ATTR, set VERTEBRA_APP, LITESTAR_APP, or FLASK_APP, "
                     "or configure [tool.vertebra] app in pyproject.toml."
                 ),
-                exit_code=EXIT_CONFIG_ERROR,
             )
 
+        integration = ensure_module("vertebra.supervisor.integration")
         try:
-            app, normalized_path, is_factory = _load_env_app(resolved_path, cwd)
+            app, normalized_path, is_factory = integration._load_env_app(resolved_path, cwd)
         except ImproperConfigurationError as exc:
-            raise CLIError(str(exc), exit_code=EXIT_CONFIG_ERROR) from exc
-        ensure_vertebra_integration(app, native=native)
+            raise _config_cli_error(str(exc)) from exc
+        integration.ensure_vertebra_integration(app, native=native)
         debug_flag = bool(getattr(app, "debug", False)) or os.environ.get("LITESTAR_DEBUG") == "1"
         pdb_flag = bool(getattr(app, "pdb_on_exception", False)) or os.environ.get("LITESTAR_PDB") == "1"
         raw_port = os.environ.get("VERTEBRA_PORT") or os.environ.get("LITESTAR_PORT")
@@ -191,6 +195,8 @@ class VertebraGroup(click.Group):
     ) -> None:
         """Initialize the VertebraGroup and wrap any initial commands for argument injection."""
         super().__init__(name=name, commands=commands, **attrs)
+        self._registered_plugins: weakref.WeakSet[Any] = weakref.WeakSet()
+        self._registered_unweakrefable_plugins: list[Any] = []
         self._registered_plugin_ids: set[int] = set()
         self._loaded_entry_point_groups: set[str] = set()
         for cmd in self.commands.values():
@@ -215,20 +221,24 @@ VertebraGroup.group_class = VertebraGroup
 
 
 class VertebraExtensionGroup(VertebraGroup):
-    """Root ``vtb`` Click group that lazily loads ``VertebraEnv`` and activates ``CLIPluginProtocol`` plugins."""
+    """Root ``vtb`` Click group that lazily loads subcommands, ``VertebraEnv``, and ``CLIPluginProtocol`` plugins."""
+
+    _LAZY_SUBCOMMANDS: Mapping[str, tuple[str, str]] = {}
 
     def __init__(
         self,
         name: str | None = None,
         commands: "dict[str, click.Command] | Sequence[click.Command] | None" = None,
+        *,
+        lazy_subcommands: Mapping[str, tuple[str, str]] | None = None,
         **attrs: Any,
     ) -> None:
         """Initialize the root extension group."""
         super().__init__(name=name, commands=commands, **attrs)
-        self._prepared: bool = False
+        self._lazy_subcommands: dict[str, tuple[str, str]] = dict(
+            lazy_subcommands if lazy_subcommands is not None else self._LAZY_SUBCOMMANDS
+        )
         self._entry_points_loaded: bool = False
-        self._app_load_error: Exception | None = None
-        self._app_load_target: str | None = None
 
     def make_context(
         self,
@@ -237,45 +247,58 @@ class VertebraExtensionGroup(VertebraGroup):
         parent: click.Context | None = None,
         **extra: Any,
     ) -> click.Context:
-        """Create the Click context and prepare entry-point and application CLI plugins."""
+        """Create the Click context without eagerly importing user application code."""
         ctx = super().make_context(info_name, args, parent, **extra)
-        if self._should_defer_app_load(ctx):
-            self._ensure_entry_points()
-        else:
-            self._prepare(ctx)
+        self._ensure_entry_points()
         return ctx
 
     def list_commands(self, ctx: click.Context) -> list[str]:
-        """Prepare plugins and return all registered command names, including Flask ``app.cli`` commands."""
-        self._prepare(ctx)
-        names = set(super().list_commands(ctx))
+        """Return all registered, lazy, and context-scoped app plugin command names."""
+        self._ensure_entry_points()
+        names = set(super().list_commands(ctx)) | set(self._lazy_subcommands.keys())
+        app_group = ctx.meta.get("_vertebra_app_group")
+        if isinstance(app_group, click.Group):
+            names.update(app_group.commands.keys())
         env = ctx.obj if isinstance(ctx.obj, VertebraEnv) else None
-        if env is not None and _is_flask_app(env.app):
+        if env is not None and _is_flask_application(env.app):
             names.update(_collect_flask_cli_commands(env.app).keys())
         return sorted(names)
 
     def get_command(self, ctx: click.Context, cmd_name: str) -> click.Command | None:
-        """Prepare plugins and look up ``cmd_name``, falling back to Flask ``app.cli`` / ``Blueprint`` commands."""
-        if cmd_name in _DEFERRED_LAUNCH_COMMANDS:
-            self._ensure_entry_points()
-            deferred = super().get_command(ctx, cmd_name)
-            if deferred is not None:
-                return deferred
-        self._prepare(ctx)
+        """Look up ``cmd_name`` lazily, deferring app loading until an app plugin or Flask command is needed."""
+        self._ensure_entry_points()
         cmd = super().get_command(ctx, cmd_name)
         if cmd is not None:
             return cmd
+
+        lazy_target = self._lazy_subcommands.get(cmd_name)
+        if lazy_target is not None:
+            module_path, attr_name = lazy_target
+            loaded = getattr(ensure_module(module_path), attr_name)
+            self.add_command(loaded, name=cmd_name)
+            return self.commands.get(cmd_name)
+
+        self._prepare(ctx)
+        app_group = ctx.meta.get("_vertebra_app_group")
+        if isinstance(app_group, click.Group):
+            plugin_cmd = app_group.commands.get(cmd_name)
+            if plugin_cmd is not None:
+                return plugin_cmd
+
         env = ctx.obj if isinstance(ctx.obj, VertebraEnv) else None
-        if env is not None and _is_flask_app(env.app):
+        if env is not None and _is_flask_application(env.app):
             flask_cmd = _collect_flask_cli_commands(env.app).get(cmd_name)
             if flask_cmd is not None:
                 return _wrap_flask_command(flask_cmd, env.app)
-        if self._app_load_error is not None:
-            raise _app_load_cli_error(self._app_load_target, self._app_load_error) from self._app_load_error
+
+        app_load_error = ctx.meta.get("_vertebra_app_load_error")
+        if isinstance(app_load_error, Exception):
+            target = cast("str | None", ctx.meta.get("_vertebra_app_load_target"))
+            raise _app_load_cli_error(target, app_load_error) from app_load_error
         return None
 
     def format_help(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
-        """Prepare plugins and format CLI help output."""
+        """Prepare plugins when an application is discoverable and format CLI help output."""
         self._prepare(ctx)
         super().format_help(ctx, formatter)
 
@@ -284,26 +307,29 @@ class VertebraExtensionGroup(VertebraGroup):
             self._entry_points_loaded = True
             discover_entry_point_commands(self)
 
-    def _should_defer_app_load(self, ctx: click.Context) -> bool:
-        return bool(ctx.args) and ctx.args[0] in _DEFERRED_LAUNCH_COMMANDS
+    def _get_or_create_app_group(self, ctx: click.Context) -> VertebraGroup:
+        existing = ctx.meta.get("_vertebra_app_group")
+        if isinstance(existing, VertebraGroup):
+            return existing
+        scoped = VertebraGroup(name=self.name)
+        ctx.meta["_vertebra_app_group"] = scoped
+        return scoped
 
     def _prepare(self, ctx: click.Context) -> None:
         self._ensure_entry_points()
 
         env: VertebraEnv | None = ctx.obj if isinstance(ctx.obj, VertebraEnv) else None
         if env is not None:
-            self._prepared = True
-            self._app_load_error = None
-            self._app_load_target = None
-            register_app_cli_plugins(self, env.app)
+            ctx.meta["_vertebra_app_load_error"] = None
+            ctx.meta["_vertebra_app_load_target"] = None
+            register_app_cli_plugins(self._get_or_create_app_group(ctx), env.app)
             return
 
         if ctx.meta.get("_vertebra_prepared"):
             return
-        self._prepared = True
         ctx.meta["_vertebra_prepared"] = True
-        self._app_load_error = None
-        self._app_load_target = None
+        ctx.meta["_vertebra_app_load_error"] = None
+        ctx.meta["_vertebra_app_load_target"] = None
 
         app_path = cast("str | None", ctx.params.get("app_path"))
         app_dir = cast("Path | None", ctx.params.get("app_dir"))
@@ -313,12 +339,12 @@ class VertebraExtensionGroup(VertebraGroup):
                 env = VertebraEnv.from_env(candidate_path, app_dir)
                 ctx.obj = env
             except Exception as exc:
-                self._app_load_error = exc
-                self._app_load_target = candidate_path
+                ctx.meta["_vertebra_app_load_error"] = exc
+                ctx.meta["_vertebra_app_load_target"] = candidate_path
                 logger.debug("Deferred application load error for %r: %s", candidate_path, exc, exc_info=True)
 
         if env is not None:
-            register_app_cli_plugins(self, env.app)
+            register_app_cli_plugins(self._get_or_create_app_group(ctx), env.app)
 
 
 def discover_entry_point_commands(
@@ -355,7 +381,7 @@ def discover_entry_point_commands(
                 if cmd_name not in cli_group.commands:
                     cli_group.add_command(loaded, name=cmd_name)
                     registered.append(cmd_name)
-            elif isinstance(loaded, CLIPluginProtocol) or hasattr(loaded, "on_cli_init"):
+            elif callable(getattr(loaded, "on_cli_init", None)):
                 loaded.on_cli_init(cli_group)
                 registered.append(ep.name)
             elif callable(loaded):
@@ -371,40 +397,67 @@ def discover_entry_point_commands(
     return registered
 
 
+def _plugin_tracking_containers(cli_group: click.Group) -> tuple[weakref.WeakSet[Any], list[Any]]:
+    if isinstance(cli_group, VertebraGroup):
+        return cli_group._registered_plugins, cli_group._registered_unweakrefable_plugins
+    if hasattr(cli_group, "__dict__"):
+        weak_set = cast(
+            "weakref.WeakSet[Any]",
+            cli_group.__dict__.setdefault("_registered_plugins", weakref.WeakSet()),
+        )
+        fallback = cast(
+            "list[Any]",
+            cli_group.__dict__.setdefault("_registered_unweakrefable_plugins", []),
+        )
+        return weak_set, fallback
+    return weakref.WeakSet(), []
+
+
+def _is_plugin_tracked(plugin: Any, weak_set: weakref.WeakSet[Any], fallback: list[Any]) -> bool:
+    try:
+        if plugin in weak_set:
+            return True
+    except TypeError:
+        pass
+    return any(existing is plugin for existing in fallback)
+
+
+def _track_plugin(plugin: Any, weak_set: weakref.WeakSet[Any], fallback: list[Any]) -> None:
+    try:
+        weak_set.add(plugin)
+    except TypeError:
+        fallback.append(plugin)
+
+
 def register_app_cli_plugins(cli_group: click.Group, app: Any) -> list[str]:
     """Invoke ``on_cli_init(cli_group)`` on any plugin attached to a Vertebra or host-framework application."""
     activated: list[str] = []
     if app is None:
         return activated
 
-    seen_ids: set[int]
-    if isinstance(cli_group, VertebraGroup):
-        seen_ids = cli_group._registered_plugin_ids
-    elif hasattr(cli_group, "__dict__"):
-        seen_ids = cli_group.__dict__.setdefault("_registered_plugin_ids", set())
-    else:
-        seen_ids = set()
+    weak_set, fallback = _plugin_tracking_containers(cli_group)
+    integration = ensure_module("vertebra.supervisor.integration")
 
-    for plugin in _collect_app_plugins(app):
-        plugin_id = id(plugin)
-        if plugin_id in seen_ids:
+    for plugin in integration._collect_app_plugins(app):
+        if _is_plugin_tracked(plugin, weak_set, fallback):
             continue
         handled = _register_builtin_app_cli_plugin(cli_group, plugin)
         hook = getattr(plugin, "on_cli_init", None)
         if callable(hook):
-            seen_ids.add(plugin_id)
+            _track_plugin(plugin, weak_set, fallback)
             hook(cli_group)
             activated.append(type(plugin).__name__)
         elif handled:
-            seen_ids.add(plugin_id)
+            _track_plugin(plugin, weak_set, fallback)
             activated.append(type(plugin).__name__)
     return activated
 
 
 def _register_builtin_app_cli_plugin(cli_group: click.Group, plugin: Any) -> bool:
     """Mount built-in CLI command groups for recognized application plugins."""
+    compiled_mod = ensure_module("vertebra.server.routing.compiled")
     for ep_name, plugin_mod, plugin_cls_name, cli_mod, cli_attr in _APP_CLI_PLUGIN_SPECS:
-        if not _is_loaded_instance(plugin, plugin_mod, plugin_cls_name):
+        if not compiled_mod._is_loaded_instance(plugin, plugin_mod, plugin_cls_name):
             continue
         registrar = _resolve_cli_plugin_entry_point(ep_name)
         if registrar is None:
@@ -412,6 +465,10 @@ def _register_builtin_app_cli_plugin(cli_group: click.Group, plugin: Any) -> boo
         registrar(cli_group)
         return True
     return False
+
+
+def _is_flask_application(app: Any) -> bool:
+    return bool(ensure_module("vertebra.supervisor.integration")._is_flask_app(app))
 
 
 def _resolve_cli_plugin_entry_point(name: str) -> "Callable[[click.Group], Any] | None":
@@ -529,13 +586,12 @@ def resolve_cli_app_path(
         _validate_cli_app_target_syntax(resolved)
         return resolved
 
-    raise CLIError(
+    raise _config_cli_error(
         "Missing application import path.",
         hint=(
             "Pass APP (e.g. 'vtb run myapp:app'), '--app MODULE:ATTR', set VERTEBRA_APP, LITESTAR_APP, or FLASK_APP, "
             "or configure [tool.vertebra] app in pyproject.toml."
         ),
-        exit_code=EXIT_CONFIG_ERROR,
     )
 
 
@@ -619,12 +675,15 @@ def _resolve_context_env(ctx: click.Context) -> VertebraEnv | None:
     return None
 
 
-def _app_load_cli_error(target: str | None, exc: Exception) -> CLIError:
+def _config_cli_error(message: str, *, hint: str | None = None) -> "CLIError":
+    """Build a ``CLIError`` with ``EXIT_CONFIG_ERROR`` without eagerly importing ``vertebra.cli.errors``."""
+    errors_mod = ensure_module("vertebra.cli.errors")
+    return cast("CLIError", errors_mod.CLIError(message, hint=hint, exit_code=errors_mod.EXIT_CONFIG_ERROR))
+
+
+def _app_load_cli_error(target: str | None, exc: Exception) -> "CLIError":
     """Build a consistent ``CLIError`` for application discovery or import failures."""
-    return CLIError(
-        f"Failed to load application {target!r}: {exc}",
-        exit_code=EXIT_CONFIG_ERROR,
-    )
+    return _config_cli_error(f"Failed to load application {target!r}: {exc}")
 
 
 def _require_context_env(ctx: click.Context) -> VertebraEnv:
@@ -634,9 +693,10 @@ def _require_context_env(ctx: click.Context) -> VertebraEnv:
     app_path = cmd_app_path or cast("str | None", root_ctx.params.get("app_path"))
     app_dir = cmd_app_dir or cast("Path | None", root_ctx.params.get("app_dir"))
     resolved = VertebraEnv.resolve_app_path(app_path, app_dir)
+    errors_mod = ensure_module("vertebra.cli.errors")
     try:
         env = VertebraEnv.from_env(app_path, app_dir)
-    except CLIError:
+    except errors_mod.CLIError:
         raise
     except Exception as exc:
         raise _app_load_cli_error(app_path or resolved, exc) from exc
@@ -652,8 +712,9 @@ def _read_pyproject_app_path(project_dir: Path) -> str | None:
     pyproject_path = project_dir / "pyproject.toml"
     if not pyproject_path.is_file():
         return None
-    with contextlib.suppress(OSError, tomllib.TOMLDecodeError):
-        data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    tomllib_mod = ensure_module("tomllib")
+    with contextlib.suppress(OSError, tomllib_mod.TOMLDecodeError):
+        data = tomllib_mod.loads(pyproject_path.read_text(encoding="utf-8"))
         tool = data.get("tool")
         if isinstance(tool, dict):
             for section_key in ("vertebra", "vtb", "litestar", "flask"):
@@ -681,8 +742,9 @@ def _autodiscover_app_path(project_dir: Path) -> str | None:
 
 def _extract_top_level_names(source: str) -> set[str]:
     """Return top-level assigned variable and function names declared in ``source``."""
+    ast_mod = ensure_module("ast")
     try:
-        tree = ast.parse(source)
+        tree = ast_mod.parse(source)
     except SyntaxError:
         fallback: set[str] = set()
         for line in source.splitlines():
@@ -694,13 +756,13 @@ def _extract_top_level_names(source: str) -> set[str]:
         return fallback
     names: set[str] = set()
     for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        if isinstance(node, (ast_mod.FunctionDef, ast_mod.AsyncFunctionDef)):
             names.add(node.name)
-        elif isinstance(node, ast.Assign):
+        elif isinstance(node, ast_mod.Assign):
             for target in node.targets:
-                if isinstance(target, ast.Name):
+                if isinstance(target, ast_mod.Name):
                     names.add(target.id)
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+        elif isinstance(node, ast_mod.AnnAssign) and isinstance(node.target, ast_mod.Name):
             names.add(node.target.id)
     return names
 
@@ -713,9 +775,8 @@ def _validate_cli_app_target_syntax(raw_target: str) -> None:
     try:
         parse_factory_expression(parts[1].strip())
     except ValueError as exc:
-        raise CLIError(
-            f"Unsupported application reference {parts[1].strip()!r} in {raw_target!r}: {exc}",
-            exit_code=EXIT_CONFIG_ERROR,
+        raise _config_cli_error(
+            f"Unsupported application reference {parts[1].strip()!r} in {raw_target!r}: {exc}"
         ) from exc
 
 
@@ -770,3 +831,15 @@ def _wrap_flask_command(cmd: click.Command, app: Any) -> click.Command:
 
     object.__setattr__(wrapped, "invoke", _invoke_with_app_context)
     return wrapped
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily resolve re-exported plugin and supervisor integration symbols."""
+    target = _LAZY_EXPORTS.get(name)
+    if target is not None:
+        module_path, attr_name = target
+        value = getattr(ensure_module(module_path), attr_name)
+        globals()[name] = value
+        return value
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)

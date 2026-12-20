@@ -15,6 +15,8 @@ from vertebra.agent.mcp.client import validate_mcp_server_url
 from vertebra.agent.mcp.server import MCPServer
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.agent.services import AgentServices
+from vertebra.cli.ai._helpers import validate_exclusive_ai_sources
+from vertebra.cli.launch import write_text_atomic
 from vertebra.cli.plugin_registry import (
     app_options,
     command_app_options_provided,
@@ -62,11 +64,12 @@ def install(
 ) -> None:
     """Register a local or remote MCP server into Claude, Cursor, Gemini CLI, or VS Code config."""
     host_key: _InstallHost = _coerce_install_host(host)
-    has_app_opt = command_app_options_provided(ctx)
-    selected_sources = sum(bool(flag) for flag in (url is not None, command is not None, has_app_opt))
-    if selected_sources > 1:
-        msg = "Options '--url', '--command', and '--app'/'--app-dir' are mutually exclusive."
-        raise click.UsageError(msg)
+    validate_exclusive_ai_sources(
+        ctx,
+        has_app_opt=command_app_options_provided(ctx),
+        url=url,
+        command=command,
+    )
 
     entry_name, entry_payload = _build_install_entry(
         ctx,
@@ -86,8 +89,7 @@ def install(
         click.echo(rendered)
         return
 
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    target_path.write_text(rendered + "\n", encoding="utf-8")
+    write_text_atomic(target_path, rendered + "\n")
     click.echo(f"Installed MCP server {entry_name!r} for {host_key} in {target_path}")
 
 

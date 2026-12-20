@@ -808,3 +808,38 @@ def test_vtb_ai_models_pull_rejects_path_traversal_manifest_entries(
     assert res.exit_code != 0
     assert not escaped_file.exists()
     assert not (tmp_path / "evil.txt").exists()
+
+
+def test_ai_install_atomic_write_preserves_existing_config_on_crash(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ``vtb ai install`` leaves existing host config intact and cleans up temp files on write crash."""
+    cfg_path = tmp_path / "mcp.json"
+    original = '{"mcpServers": {"existing": {"command": "echo"}}}\n'
+    cfg_path.write_text(original, encoding="utf-8")
+
+    def _fail_replace(_self: Path, _target: Any) -> Path:
+        msg = "simulated crash"
+        raise OSError(msg)
+
+    monkeypatch.setattr(Path, "replace", _fail_replace)
+    res = runner.invoke(
+        cli,
+        [
+            "ai",
+            "install",
+            "--host",
+            "cursor",
+            "--name",
+            "demo",
+            "--command",
+            "vtb run app:app --stdio",
+            "--config-path",
+            str(cfg_path),
+        ],
+    )
+    assert res.exit_code != 0
+    assert cfg_path.read_text(encoding="utf-8") == original
+    assert list(tmp_path.glob("*.tmp")) == []

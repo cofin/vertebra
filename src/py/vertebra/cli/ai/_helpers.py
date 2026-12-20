@@ -47,6 +47,7 @@ __all__ = (
     "resolve_litestar_mcp_plugin",
     "resolve_mcp_target",
     "run_bot_dev_loops",
+    "validate_exclusive_ai_sources",
     "verify_bot_adapters",
 )
 
@@ -114,6 +115,31 @@ def resolve_litestar_mcp_plugin(target: Any) -> Any | None:
     return None
 
 
+def validate_exclusive_ai_sources(
+    ctx: click.Context,
+    *,
+    has_app_opt: bool,
+    url: str | None = None,
+    command: str | None = None,
+) -> None:
+    """Validate that ``--url``, ``--command``, and ``--app``/``--app-dir`` are mutually exclusive."""
+    _ = ctx
+    selected_sources = sum(bool(flag) for flag in (url is not None, command is not None, has_app_opt))
+    if selected_sources > 1:
+        msg = "Options '--url', '--command', and '--app'/'--app-dir' are mutually exclusive."
+        raise click.UsageError(msg)
+
+
+def _extract_attr_collection(obj: Any, attrs: tuple[str, ...]) -> list[Any] | None:
+    for attr in attrs:
+        raw = getattr(obj, attr, None)
+        if isinstance(raw, Mapping):
+            return list(raw.values())
+        if isinstance(raw, (list, tuple)):
+            return list(raw)
+    return None
+
+
 def collect_mcp_tools(app: Any, app_path: str) -> list[dict[str, Any]]:
     """Collect serialized MCP tool descriptors from ``app`` or raise ``click.ClickException``."""
     target = find_mcp_target(app)
@@ -122,13 +148,8 @@ def collect_mcp_tools(app: Any, app_path: str) -> list[dict[str, Any]]:
         return [_serialize_tool_item(item) for item in core.registry.list_tools()]
     if is_litestar_mcp_app(app):
         plugin = resolve_litestar_mcp_plugin(app)
-        for attr in ("discovered_tools", "tools"):
-            raw = getattr(plugin, attr, None)
-            if isinstance(raw, Mapping):
-                return [_serialize_tool_item(val) for val in raw.values()]
-            if isinstance(raw, (list, tuple)):
-                return [_serialize_tool_item(val) for val in raw]
-        return []
+        values = _extract_attr_collection(plugin, ("discovered_tools", "tools"))
+        return [_serialize_tool_item(val) for val in values] if values is not None else []
     msg = f"Application {app_path!r} does not expose an MCP service."
     raise click.ClickException(msg)
 
@@ -154,25 +175,19 @@ def collect_mcp_resources(app: Any, app_path: str) -> list[dict[str, Any]]:
         ]
     if is_litestar_mcp_app(app):
         plugin = resolve_litestar_mcp_plugin(app)
-        for attr in ("discovered_resources", "resources"):
-            raw = getattr(plugin, attr, None)
-            values = (
-                list(raw.values())
-                if isinstance(raw, Mapping)
-                else (list(raw) if isinstance(raw, (list, tuple)) else None)
-            )
-            if values is not None:
-                return [
-                    dict(item)
-                    if isinstance(item, Mapping)
-                    else {
-                        "uri": str(getattr(item, "uri", "")),
-                        "name": str(getattr(item, "name", "")),
-                        "description": str(getattr(item, "description", "") or ""),
-                        "mimeType": str(getattr(item, "mimeType", None) or getattr(item, "mime_type", "") or ""),
-                    }
-                    for item in values
-                ]
+        values = _extract_attr_collection(plugin, ("discovered_resources", "resources"))
+        if values is not None:
+            return [
+                dict(item)
+                if isinstance(item, Mapping)
+                else {
+                    "uri": str(getattr(item, "uri", "")),
+                    "name": str(getattr(item, "name", "")),
+                    "description": str(getattr(item, "description", "") or ""),
+                    "mimeType": str(getattr(item, "mimeType", None) or getattr(item, "mime_type", "") or ""),
+                }
+                for item in values
+            ]
         return []
     msg = f"Application {app_path!r} does not expose an MCP service."
     raise click.ClickException(msg)
@@ -229,22 +244,18 @@ def collect_litestar_mcp_prompts(target: Any) -> list[dict[str, Any]]:
     plugin = resolve_litestar_mcp_plugin(target)
     if plugin is None:
         return []
-    for attr in ("discovered_prompts", "prompts"):
-        raw = getattr(plugin, attr, None)
-        values = (
-            list(raw.values()) if isinstance(raw, Mapping) else (list(raw) if isinstance(raw, (list, tuple)) else None)
-        )
-        if values is not None:
-            return [
-                dict(item)
-                if isinstance(item, Mapping)
-                else {
-                    "name": str(getattr(item, "name", "")),
-                    "description": str(getattr(item, "description", "") or ""),
-                }
-                for item in values
-            ]
-    return []
+    values = _extract_attr_collection(plugin, ("discovered_prompts", "prompts"))
+    if values is None:
+        return []
+    return [
+        dict(item)
+        if isinstance(item, Mapping)
+        else {
+            "name": str(getattr(item, "name", "")),
+            "description": str(getattr(item, "description", "") or ""),
+        }
+        for item in values
+    ]
 
 
 def adapter_auth_mode(adapter: BotAdapter) -> str:

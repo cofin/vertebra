@@ -666,3 +666,25 @@ def test_shell_command_loads_native_app_locals(
     assert captured["local"]["app"] is app
     assert captured["local"]["env"].app_path == app_path
     assert app_path in captured["banner"]
+
+
+def test_schema_output_atomic_write_preserves_existing_file_on_crash(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify ``vtb schema --output`` leaves the existing file intact and cleans up temp files on write failure."""
+    app = _build_sample_app(with_openapi=True, with_asyncapi=False)
+    app_path = _register_module_app(monkeypatch, "test_inspect_atomic_schema_mod", app)
+    out_file = tmp_path / "openapi.json"
+    out_file.write_text('{"previous": true}\n', encoding="utf-8")
+
+    def _fail_replace(_self: Path, _target: Any) -> Path:
+        msg = "simulated mid-write crash"
+        raise OSError(msg)
+
+    monkeypatch.setattr(Path, "replace", _fail_replace)
+    res = runner.invoke(cli, ["--app", app_path, "schema", "--output", str(out_file)])
+    assert res.exit_code != 0
+    assert out_file.read_text(encoding="utf-8") == '{"previous": true}\n'
+    assert list(tmp_path.glob("*.tmp")) == []

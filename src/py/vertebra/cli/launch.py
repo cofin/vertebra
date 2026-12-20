@@ -1,8 +1,10 @@
 """Server environment assembly for CLI run and dev commands."""
 
+import contextlib
 import os
 import sys
 import sysconfig
+import tempfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Final, cast
@@ -27,10 +29,28 @@ __all__ = (
     "parse_lane_concurrency_map",
     "resolve_worker_lanes",
     "server_options",
+    "write_text_atomic",
 )
 
 TLS_PROFILE_CHOICES: Final = ("compatible", "strict")
 """Values accepted by ``--tls-profile`` and ``VERTEBRA_TLS_PROFILE``."""
+
+
+def write_text_atomic(path: Path, text: str, *, encoding: str = "utf-8") -> None:
+    """Atomically write ``text`` to ``path`` via a same-directory temporary file and ``Path.replace``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding) as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp_path.replace(path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
 
 
 def export_tls_profile(env: dict[str, str], tls_profile: str, *, cert_option: str, key_option: str) -> None:

@@ -301,3 +301,31 @@ def test_format_table_and_console_table() -> None:
     vc.table(["Col"], [["val"]])
     assert "Col" in buf.getvalue()
     assert "val" in buf.getvalue()
+
+
+def test_theme_blocks_and_console_writes_are_thread_safe() -> None:
+    """Verify concurrent registration, rendering, and console writes produce complete uncorrupted lines."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    buf = io.StringIO()
+    vc = Console(file=buf, force_terminal=False)
+    barrier = threading.Barrier(8)
+
+    def _worker(worker_id: int) -> None:
+        barrier.wait()
+        for idx in range(25):
+            register_startup_block(f"w{worker_id}-{idx}", lambda wid=worker_id, i=idx: f"v-{wid}-{i}")
+            vc.info(f"msg-{worker_id}-{idx}")
+        render_startup_blocks(vc)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(_worker, wid) for wid in range(8)]
+        for fut in futures:
+            fut.result()
+
+    assert len(get_startup_blocks()) == 200
+    lines = [line for line in buf.getvalue().splitlines() if "msg-" in line]
+    assert len(lines) == 200
+    for line in lines:
+        assert line.startswith(f"  {SYM_INFO} msg-")

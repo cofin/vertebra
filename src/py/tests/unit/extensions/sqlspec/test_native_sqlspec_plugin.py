@@ -1472,13 +1472,14 @@ def test_vtb_cli_coexistence_between_alchemy_and_sqlspec_plugins(
     db_res = runner.invoke(root_cli, ["--app", f"{mod_name}:app", "db", "show-config"])
     assert db_res.exit_code == 0, db_res.output
     assert "alchemy_primary" in db_res.output
-    assert root_cli.commands["db"] is db_group
+    assert "db" not in root_cli.commands
 
     sqlspec_res = runner.invoke(root_cli, ["--app", f"{mod_name}:app", "sqlspec", "show-config"])
     assert sqlspec_res.exit_code == 0, sqlspec_res.output
     assert "sqlspec_primary" in sqlspec_res.output
-    assert root_cli.commands["sqlspec"] is sqlspec_group
+    assert "sqlspec" not in root_cli.commands
 
+    root_cli.add_command(db_group, name="db")
     register_sqlspec_cli(root_cli)
     assert root_cli.commands["db"] is db_group
     assert root_cli.commands["sqlspec"] is sqlspec_group

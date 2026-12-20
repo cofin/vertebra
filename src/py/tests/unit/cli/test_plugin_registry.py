@@ -241,3 +241,93 @@ async def test_root_mount_stays_on_asgi(monkeypatch: pytest.MonkeyPatch, caplog:
         )
     assert response.status_code == 200
     assert response.json()["ticket"]
+
+
+def test_extension_group_isolates_app_plugins_and_load_errors_across_invocations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify consecutive CliRunner invocations on singleton cli never bleed plugin commands or stale errors."""
+    import sys
+    import types
+
+    import click
+    from click.testing import CliRunner
+
+    from vertebra.cli import _build_cli
+
+    class _PluginA:
+        def on_cli_init(self, cli_group: click.Group) -> None:
+            @cli_group.command("only-a")
+            def only_a() -> None:
+                click.echo("from-a")
+
+    class _PluginB:
+        def on_cli_init(self, cli_group: click.Group) -> None:
+            @cli_group.command("only-b")
+            def only_b() -> None:
+                click.echo("from-b")
+
+    mod_a = types.ModuleType("_test_singleton_bleed_a")
+    mod_a.__dict__["app"] = Vertebra(plugins=[_PluginA()])
+    mod_b = types.ModuleType("_test_singleton_bleed_b")
+    mod_b.__dict__["app"] = Vertebra(plugins=[_PluginB()])
+    monkeypatch.setitem(sys.modules, "_test_singleton_bleed_a", mod_a)
+    monkeypatch.setitem(sys.modules, "_test_singleton_bleed_b", mod_b)
+
+    singleton_cli = _build_cli()
+    runner = CliRunner()
+
+    res_a = runner.invoke(singleton_cli, ["--app", "_test_singleton_bleed_a:app", "only-a"])
+    assert res_a.exit_code == 0, res_a.output
+    assert "from-a" in res_a.output
+    assert "only-a" not in singleton_cli.commands
+
+    res_b_leaked = runner.invoke(singleton_cli, ["--app", "_test_singleton_bleed_b:app", "only-a"])
+    assert res_b_leaked.exit_code != 0
+    assert "No such command" in res_b_leaked.output
+
+    res_b = runner.invoke(singleton_cli, ["--app", "_test_singleton_bleed_b:app", "only-b"])
+    assert res_b.exit_code == 0, res_b.output
+    assert "from-b" in res_b.output
+
+    res_broken = runner.invoke(singleton_cli, ["--app", "nonexistent_bleed_mod_xyz:app", "missing-cmd"])
+    assert res_broken.exit_code == 2
+    assert "Failed to load application" in res_broken.output
+
+    res_clean = runner.invoke(singleton_cli, ["--app", "_test_singleton_bleed_a:app", "truly-missing-cmd"])
+    assert res_clean.exit_code != 0
+    assert "Failed to load application" not in res_clean.output
+    assert "No such command" in res_clean.output
+
+
+def test_register_app_cli_plugins_uses_weakset_not_id_reuse() -> None:
+    """Verify garbage-collected plugins are removed from WeakSet tracking so new instances are never skipped."""
+    import gc
+
+    import click
+
+    from vertebra.cli.plugin_registry import VertebraGroup, register_app_cli_plugins
+
+    calls: list[int] = []
+
+    class _EphemeralPlugin:
+        def __init__(self, marker: int) -> None:
+            self.marker = marker
+
+        def on_cli_init(self, cli_group: click.Group) -> None:
+            _ = cli_group
+            calls.append(self.marker)
+
+    group = VertebraGroup(name="vtb")
+    first = _EphemeralPlugin(1)
+    assert register_app_cli_plugins(group, Vertebra(plugins=[first])) == ["_EphemeralPlugin"]
+    assert register_app_cli_plugins(group, Vertebra(plugins=[first])) == []
+    assert len(group._registered_plugins) == 1
+
+    del first
+    gc.collect()
+    assert len(group._registered_plugins) == 0
+
+    second = _EphemeralPlugin(2)
+    assert register_app_cli_plugins(group, Vertebra(plugins=[second])) == ["_EphemeralPlugin"]
+    assert calls == [1, 2]

@@ -425,7 +425,7 @@ def _collect_app_readiness_issues(app: Any) -> list[DoctorIssue]:
                 )
             )
         else:
-            statuses = run_async(_verify_bots_dry_run(services.bots, services.bot_router))
+            statuses = run_async(verify_bot_adapters(services.bots, services.bot_router, dry_run=True))
             issues.extend(
                 DoctorIssue(
                     check=f"bots:{status.platform}",
@@ -438,11 +438,6 @@ def _collect_app_readiness_issues(app: Any) -> list[DoctorIssue]:
             )
 
     return issues
-
-
-async def _verify_bots_dry_run(adapters: Any, router: Any) -> list[Any]:
-    """Run zero-network chat bot configuration and webhook verification checks."""
-    return await verify_bot_adapters(adapters, router, dry_run=True)
 
 
 def _extract_ssr_bundle_setting(raw_section: dict[str, object]) -> tuple[str | None, bool]:

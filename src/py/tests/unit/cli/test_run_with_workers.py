@@ -1059,3 +1059,60 @@ def test_vtb_run_payload_validation_errors(
     res = runner.invoke(cli, args)
     assert res.exit_code == 2
     assert expected_fragment in res.output
+
+
+@pytest.mark.parametrize("failure_mode", ["stop-raises", "cancelled"], ids=["stop-raises", "cancelled"])
+def test_execute_worker_cli_shields_probe_server_stop_on_runner_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    failure_mode: str,
+) -> None:
+    """Verify probe_server.stop() still executes under shield_cleanup if runner.stop() raises or cancels."""
+    events: list[str] = []
+
+    class _FakeProbeServer:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            self.bound_port = 18080
+
+        async def start(self) -> None:
+            events.append("probe:start")
+
+        async def stop(self) -> None:
+            events.append("probe:stop")
+
+    async def _fake_run(self: WorkerRunner, **_kwargs: Any) -> None:
+        _ = self
+        events.append("runner:run")
+        if failure_mode == "cancelled":
+            raise asyncio.CancelledError
+
+    async def _fake_stop(self: WorkerRunner) -> None:
+        _ = self
+        events.append("runner:stop")
+        if failure_mode == "stop-raises":
+            msg = "runner drain failure"
+            raise RuntimeError(msg)
+
+    qs = QueueService(QueueConfig(backend_url="memory://"))
+    app = Vertebra(dependencies={QueueService: Provider.value(qs, key=QueueService, scope="app")})
+
+    monkeypatch.setattr(cli_workers_mod, "import_app", lambda _path: app)
+    monkeypatch.setattr(cli_workers_mod, "HealthProbeServer", _FakeProbeServer)
+    monkeypatch.setattr(WorkerRunner, "run", _fake_run)
+    monkeypatch.setattr(WorkerRunner, "stop", _fake_stop)
+
+    if failure_mode == "stop-raises":
+        with pytest.raises(RuntimeError, match="runner drain failure"):
+            cli_workers_mod.execute_worker_cli(
+                "demo:app",
+                run_until_stopped=True,
+                health_probe=("127.0.0.1", 0),
+            )
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            cli_workers_mod.execute_worker_cli(
+                "demo:app",
+                run_until_stopped=True,
+                health_probe=("127.0.0.1", 0),
+            )
+
+    assert events == ["probe:start", "runner:run", "runner:stop", "probe:stop"]
