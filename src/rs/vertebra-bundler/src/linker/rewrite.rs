@@ -8,7 +8,6 @@ use super::helpers::{
     make_require_call, make_require_call_named, make_var_stmt, module_export_name_str,
 };
 use super::live_bindings::{LiveBinding, LiveBindingRewriter};
-use super::visit::{MutAstVisitor, walk_expression};
 use crate::errors::{BundlerError, Result};
 use crate::resolver::ModuleFormat;
 use oxc_allocator::{Allocator, ArenaVec, TakeIn};
@@ -17,6 +16,7 @@ use oxc_ast::ast::{
     ImportDeclarationSpecifier, ImportOrExportKind, Program, Statement,
 };
 use oxc_ast::builder::AstBuilder;
+use oxc_ast_visit::{VisitMut, walk_mut};
 use oxc_span::{SPAN, Span};
 use std::collections::HashMap;
 use std::path::Path;
@@ -559,7 +559,7 @@ impl<'a, 'b> RequireRewriter<'a, 'b> {
     }
 }
 
-impl<'a> MutAstVisitor<'a> for RequireRewriter<'a, '_> {
+impl<'a> VisitMut<'a> for RequireRewriter<'a, '_> {
     fn visit_expression(&mut self, expr: &mut Expression<'a>) {
         if let Expression::CallExpression(call) = expr
             && let Some(replacement) = self.try_rewrite_require_call(call)
@@ -585,6 +585,6 @@ impl<'a> MutAstVisitor<'a> for RequireRewriter<'a, '_> {
                 None => {}
             }
         }
-        walk_expression(self, expr);
+        walk_mut::walk_expression(self, expr);
     }
 }

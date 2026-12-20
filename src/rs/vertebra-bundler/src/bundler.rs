@@ -20,7 +20,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyType;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
@@ -323,22 +325,24 @@ impl Bundler {
         let start = Instant::now();
         let warnings = Vec::new();
 
-        let effective_entries: Vec<BundleEntrySpec> = if !config.entries.is_empty() {
-            config.entries.clone()
+        let single_entry;
+        let effective_entries: &[BundleEntrySpec] = if !config.entries.is_empty() {
+            &config.entries
         } else if !config.entry.trim().is_empty() {
-            vec![BundleEntrySpec {
+            single_entry = [BundleEntrySpec {
                 entry: config.entry.clone(),
                 target: "browser".to_string(),
                 output_name: None,
                 hash: false,
-            }]
+            }];
+            &single_entry
         } else {
             return Err(BundlerError::Transform(
                 "BundleConfig requires a non-empty 'entry' or 'entries' list".to_string(),
             ));
         };
 
-        for spec in &effective_entries {
+        for spec in effective_entries {
             validate_entry_target(&spec.target).map_err(BundlerError::Transform)?;
             if let Some(ref name) = spec.output_name {
                 validate_output_name(name).map_err(BundlerError::Transform)?;
@@ -358,7 +362,7 @@ impl Bundler {
         let mut seen_manifest_sources: HashSet<PathBuf> = HashSet::new();
         let mut manifest_entries: BTreeMap<String, ManifestJsonEntry> = BTreeMap::new();
 
-        for spec in &effective_entries {
+        for spec in effective_entries {
             let entry_path = PathBuf::from(&spec.entry);
             let root_dir = project_root_opt.map(Path::to_path_buf).unwrap_or_else(|| {
                 entry_path
@@ -367,9 +371,11 @@ impl Bundler {
                     .map(Path::to_path_buf)
                     .unwrap_or_else(|| PathBuf::from("."))
             });
-            let graph = resolver.build_graph(&entry_path)?;
+            let allocator = Allocator::default();
+            let mut graph = resolver.build_graph(&allocator, &entry_path)?;
             let linked = link_module_graph(
-                &graph,
+                &allocator,
+                &mut graph,
                 config.minify,
                 &config.target,
                 config.sourcemap,
@@ -395,11 +401,11 @@ impl Bundler {
                         "Duplicate bundle sourcemap path detected: '{map_rel}'"
                     )));
                 }
-                let map_basename = Path::new(&map_rel)
+                let map_basename: Cow<'_, str> = Path::new(&map_rel)
                     .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| map_rel.clone());
-                final_code.push_str(&format!("\n//# sourceMappingURL={map_basename}\n"));
+                    .map(|s| s.to_string_lossy())
+                    .unwrap_or(Cow::Borrowed(&map_rel));
+                let _ = writeln!(final_code, "\n//# sourceMappingURL={map_basename}");
                 planned.push(PlannedOutput {
                     rel_path: map_rel,
                     contents: map_str,

@@ -20,6 +20,7 @@ pyo3 = { workspace = true }
 # oxc for parsing/transforming (Rolldown's foundation)
 oxc_allocator = "0.155"
 oxc_ast = "0.155"
+oxc_ast_visit = "0.155"
 oxc_codegen = "0.155"
 oxc_parser = "0.155"
 oxc_semantic = "0.155"

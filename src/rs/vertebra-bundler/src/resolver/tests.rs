@@ -46,9 +46,10 @@ export const out = [helper(), Component(), Widget(), folderVal];
         "export const folderVal = 42;\n",
     );
 
+    let allocator = Allocator::default();
     let resolver = ModuleResolver::new(Some(root), &BTreeMap::new(), &["react".to_string()]);
     let graph = resolver
-        .build_graph(&root.join("src/entry.ts"))
+        .build_graph(&allocator, &root.join("src/entry.ts"))
         .expect("build graph");
 
     assert_eq!(graph.modules.len(), 5);
@@ -109,9 +110,10 @@ export const total = greet() + exact + direct;
     );
     write_file(&root.join("src/direct.ts"), "export const direct = 3;\n");
 
+    let allocator = Allocator::default();
     let resolver = ModuleResolver::new(Some(root), &BTreeMap::new(), &[]);
     let graph = resolver
-        .build_graph(&root.join("src/app.ts"))
+        .build_graph(&allocator, &root.join("src/app.ts"))
         .expect("build graph with tsconfig paths");
 
     assert_eq!(graph.modules.len(), 4);
@@ -193,8 +195,9 @@ export const App = () => [React, jsx, local];
         None
     );
 
+    let allocator = Allocator::default();
     let graph = resolver
-        .build_graph(&root.join("src/entry.tsx"))
+        .build_graph(&allocator, &root.join("src/entry.tsx"))
         .expect("graph with externals");
     assert_eq!(graph.modules.len(), 2);
     let entry = &graph.modules[graph.entry_id];
@@ -271,9 +274,10 @@ export const out = [x, add(1, 2), legacy];
 "#,
     );
 
+    let allocator = Allocator::default();
     let resolver = ModuleResolver::new(Some(root), &BTreeMap::new(), &[]);
     let graph = resolver
-        .build_graph(&root.join("packages/app/src/index.ts"))
+        .build_graph(&allocator, &root.join("packages/app/src/index.ts"))
         .expect("build graph with node_modules");
 
     assert_eq!(graph.modules.len(), 5);
@@ -331,9 +335,10 @@ export const a = b + bAgain;
     write_file(&root.join("src/data.json"), "{\"ok\": true}\n");
     fs::create_dir_all(root.join("src/sub")).expect("create sub dir");
 
+    let allocator = Allocator::default();
     let resolver = ModuleResolver::new(Some(root), &BTreeMap::new(), &[]);
     let graph = resolver
-        .build_graph(&root.join("src/a.ts"))
+        .build_graph(&allocator, &root.join("src/a.ts"))
         .expect("cyclic graph succeeds");
 
     assert_eq!(graph.modules.len(), 4);
@@ -356,9 +361,10 @@ fn test_missing_specifier_returns_transform_error() {
     let entry = root.join("src/entry.ts");
     write_file(&entry, "import './does-not-exist';\n");
 
+    let allocator = Allocator::default();
     let resolver = ModuleResolver::new(Some(root), &BTreeMap::new(), &[]);
     let err = resolver
-        .build_graph(&entry)
+        .build_graph(&allocator, &entry)
         .expect_err("missing module must error");
     let msg = err.to_string();
     assert!(
@@ -399,9 +405,10 @@ import "./side-effect.cjs";
     );
     write_file(&root.join("src/cjs-leaf.js"), "exports.leaf = 'ok';\n");
 
+    let allocator = Allocator::default();
     let resolver = ModuleResolver::new(Some(root), &BTreeMap::new(), &[]);
     let graph = resolver
-        .build_graph(&root.join("src/entry.ts"))
+        .build_graph(&allocator, &root.join("src/entry.ts"))
         .expect("build graph for format and reexport cases");
 
     assert_eq!(graph.modules.len(), 5);
@@ -460,9 +467,10 @@ fn test_scoped_node_modules_and_nested_exports_conditions() {
         "import { ui } from '@acme/ui';\nimport { Button } from '@acme/ui/button';\nexport { ui, Button };\n",
     );
 
+    let allocator = Allocator::default();
     let resolver = ModuleResolver::new(Some(root), &BTreeMap::new(), &[]);
     let graph = resolver
-        .build_graph(&root.join("src/app.ts"))
+        .build_graph(&allocator, &root.join("src/app.ts"))
         .expect("resolve scoped package with nested exports");
 
     assert_eq!(graph.modules.len(), 3);
@@ -517,13 +525,14 @@ export function load(dep = require("./param_dep")) {
 "#,
     );
 
+    let allocator = Allocator::default();
     let resolver = ModuleResolver::new(
         Some(root),
         &BTreeMap::new(),
         &[String::new(), "react".to_string()],
     );
     let graph = resolver
-        .build_graph(&root.join("src/entry.tsx"))
+        .build_graph(&allocator, &root.join("src/entry.tsx"))
         .expect("build graph");
 
     let entry = &graph.modules[graph.entry_id];
@@ -559,7 +568,7 @@ export function load(dep = require("./param_dep")) {
     );
 
     let missing_err = resolver
-        .build_graph(&root.join("src/nonexistent_entry.ts"))
+        .build_graph(&allocator, &root.join("src/nonexistent_entry.ts"))
         .expect_err("missing entry returns Io error");
     assert!(matches!(missing_err, BundlerError::Io(_)));
 }
@@ -797,4 +806,82 @@ fn test_exports_condition_respects_package_definition_order() {
         "expected import condition after skipping unsupported node condition, got {}",
         import_resolved.display()
     );
+}
+
+#[test]
+fn test_tsconfig_and_package_caches_are_per_build_and_isolated() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+
+    write_file(
+        &root.join("tsconfig.json"),
+        r#"{"compilerOptions": {"baseUrl": ".", "paths": {"@/*": ["src/v1/*"]}}}"#,
+    );
+    write_file(&root.join("src/v1/mod.ts"), "export const v = 1;\n");
+    write_file(&root.join("src/v2/mod.ts"), "export const v = 2;\n");
+
+    write_file(
+        &root.join("node_modules/cached-pkg/package.json"),
+        r#"{"name": "cached-pkg", "main": "./v1.js"}"#,
+    );
+    write_file(
+        &root.join("node_modules/cached-pkg/v1.js"),
+        "export const p = 1;\n",
+    );
+    write_file(
+        &root.join("node_modules/cached-pkg/v2.js"),
+        "export const p = 2;\n",
+    );
+
+    let entry = root.join("src/entry.ts");
+    write_file(&entry, "export const x = 1;\n");
+
+    let resolver_build1 = ModuleResolver::new(Some(root), &BTreeMap::new(), &[]);
+    let ts_v1 = resolver_build1
+        .resolve_specifier(&entry, "@/mod")
+        .expect("resolve tsconfig v1")
+        .expect("non-external");
+    assert!(ts_v1.ends_with("src/v1/mod.ts"));
+
+    let pkg_v1 = resolver_build1
+        .resolve_specifier(&entry, "cached-pkg")
+        .expect("resolve pkg v1")
+        .expect("non-external");
+    assert!(pkg_v1.ends_with("v1.js"));
+
+    // Mutate config files on disk mid-build: same resolver serves cached entries.
+    write_file(
+        &root.join("tsconfig.json"),
+        r#"{"compilerOptions": {"baseUrl": ".", "paths": {"@/*": ["src/v2/*"]}}}"#,
+    );
+    write_file(
+        &root.join("node_modules/cached-pkg/package.json"),
+        r#"{"name": "cached-pkg", "main": "./v2.js"}"#,
+    );
+
+    let ts_cached = resolver_build1
+        .resolve_specifier(&entry, "@/mod")
+        .expect("resolve tsconfig cached")
+        .expect("non-external");
+    assert!(ts_cached.ends_with("src/v1/mod.ts"));
+
+    let pkg_cached = resolver_build1
+        .resolve_specifier(&entry, "cached-pkg")
+        .expect("resolve pkg cached")
+        .expect("non-external");
+    assert!(pkg_cached.ends_with("v1.js"));
+
+    // A fresh ModuleResolver (next build) reads updated config files without staleness.
+    let resolver_build2 = ModuleResolver::new(Some(root), &BTreeMap::new(), &[]);
+    let ts_v2 = resolver_build2
+        .resolve_specifier(&entry, "@/mod")
+        .expect("resolve tsconfig v2")
+        .expect("non-external");
+    assert!(ts_v2.ends_with("src/v2/mod.ts"));
+
+    let pkg_v2 = resolver_build2
+        .resolve_specifier(&entry, "cached-pkg")
+        .expect("resolve pkg v2")
+        .expect("non-external");
+    assert!(pkg_v2.ends_with("v2.js"));
 }

@@ -4,13 +4,14 @@ use super::helpers::{
     collect_binding_names, make_default_interop_call, make_external_default_expr, make_ident_ref,
     make_indirect_callee, make_prop_access,
 };
-use super::visit::{MutAstVisitor, walk_expression, walk_for_statement_left, walk_statement};
 use oxc_ast::ast::{
-    ArrowFunctionBody, BindingPattern, ChainElement, Class, ClassElement, Expression,
-    ForStatementInit, ForStatementLeft, FormalParameters, ObjectPropertyKind, Statement,
-    SwitchCase, VariableDeclarationKind,
+    ArrowFunctionExpression, BindingPattern, BlockStatement, ChainElement, Class, ClassType,
+    Expression, ForInStatement, ForOfStatement, ForStatement, ForStatementInit, ForStatementLeft,
+    FormalParameters, FunctionBody, MethodDefinition, ObjectProperty, Statement, StaticBlock,
+    SwitchCase, SwitchStatement, TryStatement, VariableDeclarationKind,
 };
 use oxc_ast::builder::AstBuilder;
+use oxc_ast_visit::{VisitMut, walk_mut};
 use std::collections::HashMap;
 
 #[derive(Clone)]
@@ -236,108 +237,107 @@ impl<'a, 'b> LiveBindingRewriter<'a, 'b> {
     }
 }
 
-impl<'a> MutAstVisitor<'a> for LiveBindingRewriter<'a, '_> {
-    fn visit_statement(&mut self, stmt: &mut Statement<'a>) {
-        match stmt {
-            Statement::BlockStatement(block) => {
-                self.push_scope();
-                self.pre_scan_block_lexicals(&block.body);
-                self.visit_statements(&mut block.body);
-                self.pop_scope();
-            }
-            Statement::ForInStatement(s) => {
-                self.visit_expression(&mut s.right);
-                self.push_scope();
-                self.visit_for_statement_left(&mut s.left);
-                self.visit_statement(&mut s.body);
-                self.pop_scope();
-            }
-            Statement::ForOfStatement(s) => {
-                self.visit_expression(&mut s.right);
-                self.push_scope();
-                self.visit_for_statement_left(&mut s.left);
-                self.visit_statement(&mut s.body);
-                self.pop_scope();
-            }
-            Statement::ForStatement(s) => {
-                self.push_scope();
-                if let Some(init) = &mut s.init {
-                    match init {
-                        ForStatementInit::VariableDeclaration(v) => {
-                            if v.kind != VariableDeclarationKind::Var {
-                                for declarator in &mut v.declarations {
-                                    self.add_pattern_shadows(&declarator.id);
-                                }
-                            }
-                            self.visit_variable_declaration(v);
-                        }
-                        _ => {
-                            if let Some(expr) = init.as_expression_mut() {
-                                self.visit_expression(expr);
-                            }
+impl<'a> VisitMut<'a> for LiveBindingRewriter<'a, '_> {
+    fn visit_block_statement(&mut self, block: &mut BlockStatement<'a>) {
+        self.push_scope();
+        self.pre_scan_block_lexicals(&block.body);
+        self.visit_statements(&mut block.body);
+        self.pop_scope();
+    }
+
+    fn visit_for_in_statement(&mut self, s: &mut ForInStatement<'a>) {
+        self.visit_expression(&mut s.right);
+        self.push_scope();
+        self.visit_for_statement_left(&mut s.left);
+        self.visit_statement(&mut s.body);
+        self.pop_scope();
+    }
+
+    fn visit_for_of_statement(&mut self, s: &mut ForOfStatement<'a>) {
+        self.visit_expression(&mut s.right);
+        self.push_scope();
+        self.visit_for_statement_left(&mut s.left);
+        self.visit_statement(&mut s.body);
+        self.pop_scope();
+    }
+
+    fn visit_for_statement(&mut self, s: &mut ForStatement<'a>) {
+        self.push_scope();
+        if let Some(init) = &mut s.init {
+            match init {
+                ForStatementInit::VariableDeclaration(v) => {
+                    if v.kind != VariableDeclarationKind::Var {
+                        for declarator in &mut v.declarations {
+                            self.add_pattern_shadows(&declarator.id);
                         }
                     }
+                    self.visit_variable_declaration(v);
                 }
-                if let Some(test) = &mut s.test {
-                    self.visit_expression(test);
-                }
-                if let Some(update) = &mut s.update {
-                    self.visit_expression(update);
-                }
-                self.visit_statement(&mut s.body);
-                self.pop_scope();
-            }
-            Statement::SwitchStatement(s) => {
-                self.visit_expression(&mut s.discriminant);
-                self.push_scope();
-                self.pre_scan_switch_lexicals(&s.cases);
-                for case in &mut s.cases {
-                    if let Some(test) = &mut case.test {
-                        self.visit_expression(test);
+                _ => {
+                    if let Some(expr) = init.as_expression_mut() {
+                        self.visit_expression(expr);
                     }
-                    self.visit_statements(&mut case.consequent);
-                }
-                self.pop_scope();
-            }
-            Statement::TryStatement(s) => {
-                self.push_scope();
-                self.pre_scan_block_lexicals(&s.block.body);
-                self.visit_statements(&mut s.block.body);
-                self.pop_scope();
-                if let Some(handler) = &mut s.handler {
-                    self.push_scope();
-                    if let Some(param) = &mut handler.param {
-                        self.visit_binding_pattern(&mut param.pattern);
-                        self.add_pattern_shadows(&param.pattern);
-                    }
-                    self.push_scope();
-                    self.pre_scan_block_lexicals(&handler.body.body);
-                    self.visit_statements(&mut handler.body.body);
-                    self.pop_scope();
-                    self.pop_scope();
-                }
-                if let Some(finalizer) = &mut s.finalizer {
-                    self.push_scope();
-                    self.pre_scan_block_lexicals(&finalizer.body);
-                    self.visit_statements(&mut finalizer.body);
-                    self.pop_scope();
                 }
             }
-            Statement::FunctionDeclaration(f) => {
-                self.push_scope();
-                self.visit_formal_parameters(&mut f.params);
-                if let Some(body) = &mut f.body {
-                    self.push_scope();
-                    self.pre_scan_function_vars(&body.statements);
-                    self.pre_scan_block_lexicals(&body.statements);
-                    self.visit_statements(&mut body.statements);
-                    self.pop_scope();
-                }
-                self.pop_scope();
-            }
-            Statement::ClassDeclaration(c) => self.visit_class(c, false),
-            _ => walk_statement(self, stmt),
         }
+        if let Some(test) = &mut s.test {
+            self.visit_expression(test);
+        }
+        if let Some(update) = &mut s.update {
+            self.visit_expression(update);
+        }
+        self.visit_statement(&mut s.body);
+        self.pop_scope();
+    }
+
+    fn visit_switch_statement(&mut self, s: &mut SwitchStatement<'a>) {
+        self.visit_expression(&mut s.discriminant);
+        self.push_scope();
+        self.pre_scan_switch_lexicals(&s.cases);
+        for case in &mut s.cases {
+            if let Some(test) = &mut case.test {
+                self.visit_expression(test);
+            }
+            self.visit_statements(&mut case.consequent);
+        }
+        self.pop_scope();
+    }
+
+    fn visit_try_statement(&mut self, s: &mut TryStatement<'a>) {
+        self.visit_block_statement(&mut s.block);
+        if let Some(handler) = &mut s.handler {
+            self.push_scope();
+            if let Some(param) = &mut handler.param {
+                self.visit_binding_pattern(&mut param.pattern);
+                self.add_pattern_shadows(&param.pattern);
+            }
+            self.visit_block_statement(&mut handler.body);
+            self.pop_scope();
+        }
+        if let Some(finalizer) = &mut s.finalizer {
+            self.visit_block_statement(finalizer);
+        }
+    }
+
+    fn visit_statement(&mut self, stmt: &mut Statement<'a>) {
+        if let Statement::FunctionDeclaration(f) = stmt {
+            self.push_scope();
+            self.visit_formal_parameters(&mut f.params);
+            if let Some(body) = &mut f.body {
+                self.visit_function_body(body);
+            }
+            self.pop_scope();
+            return;
+        }
+        walk_mut::walk_statement(self, stmt);
+    }
+
+    fn visit_function_body(&mut self, body: &mut FunctionBody<'a>) {
+        self.push_scope();
+        self.pre_scan_function_vars(&body.statements);
+        self.pre_scan_block_lexicals(&body.statements);
+        self.visit_statements(&mut body.statements);
+        self.pop_scope();
     }
 
     fn visit_for_statement_left(&mut self, left: &mut ForStatementLeft<'a>) {
@@ -351,7 +351,7 @@ impl<'a> MutAstVisitor<'a> for LiveBindingRewriter<'a, '_> {
             }
             return;
         }
-        walk_for_statement_left(self, left);
+        walk_mut::walk_for_statement_left(self, left);
     }
 
     fn visit_formal_parameters(&mut self, params: &mut FormalParameters<'a>) {
@@ -368,63 +368,59 @@ impl<'a> MutAstVisitor<'a> for LiveBindingRewriter<'a, '_> {
         }
     }
 
-    fn visit_class(&mut self, class: &mut Class<'a>, is_expression: bool) {
+    fn visit_class(&mut self, class: &mut Class<'a>) {
         if let Some(heritage) = &mut class.heritage {
             self.visit_expression(&mut heritage.expression);
         }
         self.push_scope();
-        if is_expression && let Some(id) = &class.id {
+        if class.r#type == ClassType::ClassExpression
+            && let Some(id) = &class.id
+        {
             self.add_shadow(id.name.as_str());
         }
-        for elem in &mut class.body.body {
-            match elem {
-                ClassElement::StaticBlock(block) => {
-                    self.push_scope();
-                    self.pre_scan_function_vars(&block.body);
-                    self.pre_scan_block_lexicals(&block.body);
-                    self.visit_statements(&mut block.body);
-                    self.pop_scope();
-                }
-                ClassElement::MethodDefinition(method) => {
-                    if method.computed
-                        && let Some(expr) = method.key.as_expression_mut()
-                    {
-                        self.visit_expression(expr);
-                    }
-                    self.push_scope();
-                    self.visit_formal_parameters(&mut method.value.params);
-                    if let Some(body) = &mut method.value.body {
-                        self.push_scope();
-                        self.pre_scan_function_vars(&body.statements);
-                        self.pre_scan_block_lexicals(&body.statements);
-                        self.visit_statements(&mut body.statements);
-                        self.pop_scope();
-                    }
-                    self.pop_scope();
-                }
-                ClassElement::PropertyDefinition(prop) => {
-                    if prop.computed
-                        && let Some(expr) = prop.key.as_expression_mut()
-                    {
-                        self.visit_expression(expr);
-                    }
-                    if let Some(val) = &mut prop.value {
-                        self.visit_expression(val);
-                    }
-                }
-                ClassElement::AccessorProperty(acc) => {
-                    if acc.computed
-                        && let Some(expr) = acc.key.as_expression_mut()
-                    {
-                        self.visit_expression(expr);
-                    }
-                    if let Some(val) = &mut acc.value {
-                        self.visit_expression(val);
-                    }
-                }
-                _ => {}
-            }
+        self.visit_class_body(&mut class.body);
+        self.pop_scope();
+    }
+
+    fn visit_static_block(&mut self, block: &mut StaticBlock<'a>) {
+        self.push_scope();
+        self.pre_scan_function_vars(&block.body);
+        self.pre_scan_block_lexicals(&block.body);
+        self.visit_statements(&mut block.body);
+        self.pop_scope();
+    }
+
+    fn visit_method_definition(&mut self, method: &mut MethodDefinition<'a>) {
+        if method.computed
+            && let Some(expr) = method.key.as_expression_mut()
+        {
+            self.visit_expression(expr);
         }
+        self.push_scope();
+        self.visit_formal_parameters(&mut method.value.params);
+        if let Some(body) = &mut method.value.body {
+            self.visit_function_body(body);
+        }
+        self.pop_scope();
+    }
+
+    fn visit_object_property(&mut self, p: &mut ObjectProperty<'a>) {
+        if p.computed
+            && let Some(key_expr) = p.key.as_expression_mut()
+        {
+            self.visit_expression(key_expr);
+        }
+        let was_shorthand = p.shorthand;
+        self.visit_expression(&mut p.value);
+        if was_shorthand && !matches!(p.value, Expression::Identifier(_)) {
+            p.shorthand = false;
+        }
+    }
+
+    fn visit_arrow_function_expression(&mut self, arrow: &mut ArrowFunctionExpression<'a>) {
+        self.push_scope();
+        self.visit_formal_parameters(&mut arrow.params);
+        walk_mut::walk_arrow_function_body(self, &mut arrow.body);
         self.pop_scope();
     }
 
@@ -456,47 +452,7 @@ impl<'a> MutAstVisitor<'a> for LiveBindingRewriter<'a, '_> {
                     self.visit_arguments(&mut call.arguments);
                     return;
                 }
-                walk_expression(self, expr);
-            }
-            Expression::ObjectExpression(obj) => {
-                for prop in &mut obj.properties {
-                    match prop {
-                        ObjectPropertyKind::ObjectProperty(p) => {
-                            if p.computed
-                                && let Some(key_expr) = p.key.as_expression_mut()
-                            {
-                                self.visit_expression(key_expr);
-                            }
-                            let was_shorthand = p.shorthand;
-                            self.visit_expression(&mut p.value);
-                            if was_shorthand && !matches!(p.value, Expression::Identifier(_)) {
-                                p.shorthand = false;
-                            }
-                        }
-                        ObjectPropertyKind::SpreadProperty(spread) => {
-                            self.visit_expression(&mut spread.argument);
-                        }
-                    }
-                }
-            }
-            Expression::ArrowFunctionExpression(arrow) => {
-                self.push_scope();
-                self.visit_formal_parameters(&mut arrow.params);
-                match &mut arrow.body {
-                    ArrowFunctionBody::FunctionBody(body) => {
-                        self.push_scope();
-                        self.pre_scan_function_vars(&body.statements);
-                        self.pre_scan_block_lexicals(&body.statements);
-                        self.visit_statements(&mut body.statements);
-                        self.pop_scope();
-                    }
-                    body => {
-                        if let Some(inner) = body.as_expression_mut() {
-                            self.visit_expression(inner);
-                        }
-                    }
-                }
-                self.pop_scope();
+                walk_mut::walk_expression(self, expr);
             }
             Expression::FunctionExpression(func) => {
                 self.push_scope();
@@ -505,16 +461,11 @@ impl<'a> MutAstVisitor<'a> for LiveBindingRewriter<'a, '_> {
                 }
                 self.visit_formal_parameters(&mut func.params);
                 if let Some(body) = &mut func.body {
-                    self.push_scope();
-                    self.pre_scan_function_vars(&body.statements);
-                    self.pre_scan_block_lexicals(&body.statements);
-                    self.visit_statements(&mut body.statements);
-                    self.pop_scope();
+                    self.visit_function_body(body);
                 }
                 self.pop_scope();
             }
-            Expression::ClassExpression(class) => self.visit_class(class, true),
-            _ => walk_expression(self, expr),
+            _ => walk_mut::walk_expression(self, expr),
         }
     }
 }
