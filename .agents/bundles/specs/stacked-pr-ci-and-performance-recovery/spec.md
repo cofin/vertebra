@@ -7,7 +7,7 @@ flow_id: stacked-pr-ci-and-performance-recovery
 state: in_progress
 has_chapters: true
 chapters: ["ch01-packaging", "ch02-ci", "ch03-canary", "ch04-ipc", "ch05-http", "ch06-framework", "ch07-data", "ch08-client", "ch09-certification"]
-current_chapter: ch01-packaging
+current_chapter: ch02-ci
 planning_status: complete
 plan_commit: e522c3c73
 ---
@@ -42,7 +42,7 @@ The existing 3% throughput and 5% latency thresholds remain automated regression
 
 
 
-- [ ] [#623 documentation and packaging accuracy](chapters/ch01-packaging/spec.md)
+- [x] [907e561ba] [#623 documentation and packaging accuracy](chapters/ch01-packaging/spec.md)
 
 - [ ] [#626 failing CI and test infrastructure](chapters/ch02-ci/spec.md)
 

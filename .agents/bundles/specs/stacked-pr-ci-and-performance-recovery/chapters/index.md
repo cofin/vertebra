@@ -1,6 +1,6 @@
 # Chapters
 
-- [ ] [#623 documentation and packaging accuracy](ch01-packaging/spec.md)
+- [x] [907e561ba] [#623 documentation and packaging accuracy](ch01-packaging/spec.md)
 
 - [ ] [#626 failing CI and test infrastructure](ch02-ci/spec.md)
 

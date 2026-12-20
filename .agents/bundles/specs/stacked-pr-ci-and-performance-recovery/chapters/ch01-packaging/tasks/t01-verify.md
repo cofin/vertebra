@@ -5,7 +5,8 @@ status: stable
 type: Task
 id: "ch01:t01"
 chapter_id: ch01-packaging
-state: pending
+state: completed
+commit: 907e561ba
 priority: P0
 worksheet_format: compact
 verification_strategy: integration_acceptance

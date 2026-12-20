@@ -5,7 +5,7 @@ status: stable
 type: Spec
 parent_flow: stacked-pr-ci-and-performance-recovery
 chapter_id: ch01-packaging
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters: []
 ---
@@ -19,4 +19,4 @@ depends_on_chapters: []
 
 ## Tasks
 
-- [ ] [ch01:t01](tasks/t01-verify.md) #623 documentation and packaging accuracy
+- [x] [907e561ba] [ch01:t01](tasks/t01-verify.md) #623 documentation and packaging accuracy
