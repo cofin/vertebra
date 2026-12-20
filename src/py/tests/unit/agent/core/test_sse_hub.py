@@ -469,10 +469,7 @@ async def test_hub_broker_burst_writes_flush_via_pipelined_batch(shared_relay_re
             self, key: str, values: list[bytes], *, maxlen: int, ttl: float | None = None, channel: str | None = None
         ) -> list[int]:
             self.batch_sizes.append(len(values))
-            return [
-                await self.append_capped(key, value, maxlen=maxlen, ttl=ttl, channel=channel)
-                for value in values
-            ]
+            return [await self.append_capped(key, value, maxlen=maxlen, ttl=ttl, channel=channel) for value in values]
 
     store = _BatchStore()
     with HubCapture() as hub:

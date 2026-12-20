@@ -29,6 +29,7 @@ def _reset_transport_mode_fixture() -> Any:
     yield
     _reset_transport_mode()
 
+
 _SHM_PUBSUB_CHANNEL: Final[str] = "__vtb_pubsub__"
 _SHM_DISCOVERY_CHANNEL: Final[str] = "__vtb_discovery__"
 _CHAN_MAX_PAYLOAD_BYTES: Final[int] = 256
