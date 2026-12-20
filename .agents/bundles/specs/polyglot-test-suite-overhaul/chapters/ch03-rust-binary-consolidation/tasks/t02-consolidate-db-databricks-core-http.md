@@ -5,7 +5,7 @@ chapter_id: ch03-rust-binary-consolidation
 title: "Consolidate vertebra-db, vertebra-databricks, vertebra-core, and vertebra-http binaries"
 description: "Merge 14 integration test binaries across vertebra-db (5->1), vertebra-databricks (5->1), vertebra-core (2->1), and vertebra-http (2->1) into one tests/it/main.rs each."
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: characterization
 worksheet_format: compact
@@ -46,7 +46,12 @@ tests:
 estimated_loc: 280
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 324e3a13
+last_verified_at: "2026-12-20T01:33:30Z"
+last_verified_commit: 324e3a13
+verification_evidence: "1 binary (it) each via cargo metadata, clippy -D warnings clean, all unit+it tests passed across db/databricks/core/http"
+claimed_by: null
+claimed_at: null
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:50:00Z"

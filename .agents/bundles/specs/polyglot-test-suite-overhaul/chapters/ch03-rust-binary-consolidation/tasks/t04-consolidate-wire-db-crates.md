@@ -5,7 +5,7 @@ chapter_id: ch03-rust-binary-consolidation
 title: "Consolidate wire-database crates (db2, mssql, mysql, sybase) and broker pinning"
 description: "Merge vertebra-db2, vertebra-mssql, vertebra-mysql (keeping test-server feature gate), and vertebra-sybase from 8 integration binaries to 4 and adopt broker_pinning_suite!."
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: characterization
 worksheet_format: compact
@@ -48,7 +48,12 @@ tests:
 estimated_loc: 520
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 6f4823bf
+last_verified_at: "2026-12-20T01:44:00Z"
+last_verified_commit: 6f4823bf
+verification_evidence: "1 binary (it) each for db2/mssql/mysql/sybase, clippy -D warnings clean, all unit+it tests passed, -1007 LOC"
+claimed_by: null
+claimed_at: null
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:50:00Z"

@@ -5,7 +5,7 @@ chapter_id: ch03-rust-binary-consolidation
 title: "Consolidate vertebra-postgres 39 integration binaries into tests/it/main.rs"
 description: "Merge all 39 Cargo integration test binaries in vertebra-postgres into one tests/it/main.rs and migrate Postgres wire/TLS/broker helpers onto vertebra-test-support."
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: characterization
 worksheet_format: compact
@@ -69,7 +69,12 @@ tests:
 estimated_loc: 450
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: dcffdbef
+last_verified_at: "2026-12-20T01:26:30Z"
+last_verified_commit: dcffdbef
+verification_evidence: "1 integration binary (it), cargo test -p vertebra-postgres 293 passed, clippy -D warnings clean, -655 net LOC"
+claimed_by: null
+claimed_at: null
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:50:00Z"

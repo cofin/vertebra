@@ -5,7 +5,7 @@ chapter_id: ch03-rust-binary-consolidation
 title: "Add cargo nextest auto-detection in Makefile rs-test and verify 17-binary gate"
 description: "Update Makefile WORKSPACE_EXCLUDES and rs-test for automatic cargo nextest detection with doctest parity and cargo test fallback, reconcile Cargo.lock, and assert 17 integration binaries."
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: static_validation
 worksheet_format: compact
@@ -26,7 +26,12 @@ tests: []
 estimated_loc: 45
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 16f5a19b
+last_verified_at: "2026-12-20T01:55:30Z"
+last_verified_commit: 16f5a19b
+verification_evidence: "cargo metadata --locked confirms exactly 17 integration binaries, 0 normal/build deps on vertebra-test-support, gmake -n rs-test verified for auto/nextest/cargo/bogus"
+claimed_by: null
+claimed_at: null
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:50:00Z"

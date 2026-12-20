@@ -5,7 +5,7 @@ chapter_id: ch03-rust-binary-consolidation
 title: "Create vertebra-test-support dev-dependency crate and broker-pinning macro"
 description: "Add workspace dev-only crate src/rs/vertebra-test-support/ with shared wire builders, TLS/loopback harnesses, proptest generators, and broker_pinning_suite! macro."
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -37,7 +37,12 @@ tests:
 estimated_loc: 1100
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 2e4ec70e
+last_verified_at: "2026-12-20T01:17:00Z"
+last_verified_commit: 2e4ec70e
+verification_evidence: "cargo test --no-default-features (1 passed), --all-features (9 passed), cargo clippy --all-targets --all-features -D warnings clean"
+claimed_by: null
+claimed_at: null
 generated:
   by: flow/0.30.1
   at: "2026-12-19T20:50:00Z"

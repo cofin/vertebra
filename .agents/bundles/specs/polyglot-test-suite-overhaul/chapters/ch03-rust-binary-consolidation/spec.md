@@ -5,7 +5,7 @@ chapter_id: ch03-rust-binary-consolidation
 title: "Chapter 03: Rust Integration Binary Consolidation and vertebra-test-support"
 description: "Consolidate 71 Cargo integration test binaries into 17, create workspace dev-only crate vertebra-test-support with a generic broker-pinning conformance macro, and align local rs-test with cargo nextest."
 status: stable
-state: planned
+state: active
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -179,12 +179,12 @@ Tracking `[0/2 files documented]` (deferred to chapter completion / archive sync
 
 ## 5. Implementation Plan
 
-- [ ] `ch03:t01` — Create `src/rs/vertebra-test-support/` dev-only crate with wire builders, TLS/loopback harness, `proptest` generators, and `broker_pinning_suite!` macro (`tasks/t01-vertebra-test-support-crate.md`)
-- [ ] `ch03:t02` — Consolidate `vertebra-db` (5->1), `vertebra-databricks` (5->1), `vertebra-core` (2->1), and `vertebra-http` (2->1) into `tests/it/main.rs` (`tasks/t02-consolidate-db-databricks-core-http.md`)
-- [ ] `ch03:t03` — Consolidate `vertebra-postgres` (39->1) into `tests/it/main.rs` and migrate wire/broker helpers to `vertebra-test-support` (`tasks/t03-consolidate-postgres-binaries.md`)
-- [ ] `ch03:t04` — Consolidate `db2`, `mssql`, `mysql`, and `sybase` (8->4) into `tests/it/main.rs` and adopt `broker_pinning_suite!` (`tasks/t04-consolidate-wire-db-crates.md`)
-- [ ] `ch03:t05` — Consolidate `sqlite` and `valkey` (4->2) into `tests/it/main.rs` and migrate `sqlite`, `duckdb`, and `oracle` broker pinning to `vertebra-test-support` (`tasks/t05-consolidate-sqlite-valkey-and-broker-suites.md`)
-- [ ] `ch03:t06` — Add `cargo nextest` auto-detection to `Makefile::rs-test`, add `test-support` to `Makefile::WORKSPACE_EXCLUDES`, reconcile `Cargo.lock`, and assert 17 integration binaries via `cargo metadata` (`tasks/t06-makefile-nextest-and-binary-gate.md`)
+- [x] [2e4ec70e] `ch03:t01` — Create `src/rs/vertebra-test-support/` dev-only crate with wire builders, TLS/loopback harness, `proptest` generators, and `broker_pinning_suite!` macro (`tasks/t01-vertebra-test-support-crate.md`)
+- [x] [324e3a13] `ch03:t02` — Consolidate `vertebra-db` (5->1), `vertebra-databricks` (5->1), `vertebra-core` (2->1), and `vertebra-http` (2->1) into `tests/it/main.rs` (`tasks/t02-consolidate-db-databricks-core-http.md`)
+- [x] [dcffdbef] `ch03:t03` — Consolidate `vertebra-postgres` (39->1) into `tests/it/main.rs` and migrate wire/broker helpers to `vertebra-test-support` (`tasks/t03-consolidate-postgres-binaries.md`)
+- [x] [6f4823bf] `ch03:t04` — Consolidate `db2`, `mssql`, `mysql`, and `sybase` (8->4) into `tests/it/main.rs` and adopt `broker_pinning_suite!` (`tasks/t04-consolidate-wire-db-crates.md`)
+- [x] [7e69539e] `ch03:t05` — Consolidate `sqlite` and `valkey` (4->2) into `tests/it/main.rs` and migrate `sqlite`, `duckdb`, and `oracle` broker pinning to `vertebra-test-support` (`tasks/t05-consolidate-sqlite-valkey-and-broker-suites.md`)
+- [x] [16f5a19b] `ch03:t06` — Add `cargo nextest` auto-detection to `Makefile::rs-test`, add `test-support` to `Makefile::WORKSPACE_EXCLUDES`, reconcile `Cargo.lock`, and assert 17 integration binaries via `cargo metadata` (`tasks/t06-makefile-nextest-and-binary-gate.md`)
 
 ### Fast Chapter Gate (`< 60s`)
 
@@ -195,9 +195,9 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-db -p vertebra-postgres
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `planned` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`).
-- **Completed**: `0 / 6` tasks.
-- **Next step**: Approve chapter plan and begin parallel execution of `ch03:t01` and `ch03:t02` via `/flow implement`.
+- **State**: `active` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`).
+- **Completed**: `6 / 6` tasks (`ch03:t01` through `ch03:t06`), pending independent chapter review.
+- **Next step**: Complete independent chapter review over `2e4ec70e^..HEAD` and stamp `last_reviewed_commit`.
 
 [^root-spec]: `../../spec.md`
 [^test-audit]: `../../research/polyglot-test-suite-overhaul_20261219.md`
