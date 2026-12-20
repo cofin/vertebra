@@ -4,7 +4,7 @@ flow_id: polyglot-test-suite-overhaul
 title: "Polyglot Test Suite Overhaul: Coverage, Isolation, and Maintainability"
 description: "Four-chapter overhaul of Python, Rust, and TypeScript test suites delivering higher line and branch coverage, full pytest-xdist parallelization, 71-to-17 Cargo integration binary consolidation, and 30-40% less sprawl and duplication."
 status: stable
-state: planned
+state: active
 planning_quality: standard
 planning_degraded_reason: null
 has_chapters: true
@@ -181,7 +181,7 @@ Tracking `[0/8 files documented]`:
 
 ## 5. Implementation Plan
 
-- [ ] `ch01-fixtures-and-test-doubles` — Move 22 Docker plugins to integration conftest, extract `Resp3FakeServer`, and unify `tests/_support/` protocol-verified doubles (`chapters/ch01-fixtures-and-test-doubles/spec.md`)
+- [~] `ch01-fixtures-and-test-doubles` — Move 22 Docker plugins to integration conftest, extract `Resp3FakeServer`, and unify `tests/_support/` protocol-verified doubles (`chapters/ch01-fixtures-and-test-doubles/spec.md`)
 - [ ] `ch02-xdist-isolation-and-runners` — Fix `ConformanceGate` xdist aggregation, isolate integration tables/schemas and unit globals, and unify Makefile runners (`chapters/ch02-xdist-isolation-and-runners/spec.md`)
 - [ ] `ch03-rust-binary-consolidation` — Merge 71 Cargo integration binaries into 17, create `vertebra-test-support` + generic broker pinning harness, and add `nextest` auto-detect (`chapters/ch03-rust-binary-consolidation/spec.md`)
 - [ ] `ch04-contracts-monoliths-and-coverage` — Parametrize sync/async & SQLSpec contracts, split monoliths, enable Python/Rust/TS line+branch coverage gates, and close low-coverage blind spots (`chapters/ch04-contracts-monoliths-and-coverage/spec.md`)

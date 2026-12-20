@@ -5,7 +5,7 @@ chapter_id: ch01-fixtures-and-test-doubles
 title: "Retire remaining SQL *_doubles.py modules and enforce _support hygiene gate"
 description: "Delete the 8 remaining legacy SQL/DB/SQLSpec *_doubles.py files after all parallel migrations finish and add test_support_hygiene.py enforcing zero *_doubles.py regression, zero private production imports in _support, and cross-package protocol checks."
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: static_validation
 worksheet_format: compact
@@ -39,7 +39,12 @@ tests:
 estimated_loc: 140
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 571af80a
+last_verified_at: "2026-12-20T00:55:00Z"
+last_verified_commit: 571af80a
+verification_evidence: "0 legacy *_doubles.py remaining, ruff check/format, mypy 14 files clean, pytest 2463 passed"
+claimed_by: null
+claimed_at: null
 generated:
   by: "flow/0.30.1"
   at: "2026-12-19T20:50:00Z"

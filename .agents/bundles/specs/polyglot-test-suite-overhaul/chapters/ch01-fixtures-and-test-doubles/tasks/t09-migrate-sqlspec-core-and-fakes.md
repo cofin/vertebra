@@ -5,7 +5,7 @@ chapter_id: ch01-fixtures-and-test-doubles
 title: "Migrate SQLSpec core suites and collapse inline SQLSpec core fakes"
 description: "Migrate all 9 SQLSpec core unit test modules onto tests._support.{sql,broker} and replace repeated inline session, config, driver, rollback, and broker fake classes without weakening assertions."
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: characterization
 worksheet_format: compact
@@ -43,7 +43,12 @@ tests:
 estimated_loc: 900
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 6435f98d
+last_verified_at: "2026-12-20T00:48:30Z"
+last_verified_commit: 6435f98d
+verification_evidence: "ruff check, pytest 1040 passed across 9 SQLSpec core suites (-584 net LOC)"
+claimed_by: null
+claimed_at: null
 generated:
   by: "flow/0.30.1"
   at: "2026-12-19T20:50:00Z"

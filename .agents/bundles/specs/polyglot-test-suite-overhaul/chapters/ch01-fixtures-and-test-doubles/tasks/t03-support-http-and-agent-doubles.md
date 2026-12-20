@@ -5,7 +5,7 @@ chapter_id: ch01-fixtures-and-test-doubles
 title: "Build tests/_support/http.py and migrate server, agent, and security suites"
 description: "Consolidate 8 server, agent, MCP, A2A, SSE, and security *_doubles.py modules into src/py/tests/_support/http.py, delete the retired modules, and migrate all 50 caller test files."
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: characterization
 worksheet_format: compact
@@ -84,7 +84,12 @@ tests:
 estimated_loc: 700
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 9cf1c0a4
+last_verified_at: "2026-12-20T00:46:00Z"
+last_verified_commit: 9cf1c0a4
+verification_evidence: "ruff check/format, mypy _support/http.py, pytest 4616 passed across 50 suites"
+claimed_by: null
+claimed_at: null
 generated:
   by: "flow/0.30.1"
   at: "2026-12-19T20:50:00Z"

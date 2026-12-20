@@ -5,7 +5,7 @@ chapter_id: ch01-fixtures-and-test-doubles
 title: "Build tests/_support/storage.py and migrate storage and GCS auth suites"
 description: "Consolidate unit/storage/_doubles.py and duplicated inline upload, native store, and IAM handler fakes across storage unit tests into src/py/tests/_support/storage.py, deleting unit/storage/_doubles.py."
 status: stable
-state: pending
+state: completed
 priority: medium
 verification_strategy: characterization
 worksheet_format: compact
@@ -34,7 +34,12 @@ tests:
 estimated_loc: 520
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 6061fbe0
+last_verified_at: "2026-12-20T00:37:00Z"
+last_verified_commit: 6061fbe0
+verification_evidence: "ruff check/format, mypy _support/storage.py, pytest 936 passed"
+claimed_by: null
+claimed_at: null
 generated:
   by: "flow/0.30.1"
   at: "2026-12-19T20:50:00Z"

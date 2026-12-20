@@ -1,5 +1,9 @@
 # Bundle Activity Log
 
+## 2026-12-20
+
+- 2026-12-20 `chapter-complete`: Completed `polyglot-test-suite-overhaul` `ch01-fixtures-and-test-doubles` (`11/11` tasks, `736d7997..571af80a`): isolated 22 `pytest_databases` plugins into `integration/conftest.py::pytest_configure`, extracted `Resp3FakeServer` to `tests/_support/resp_server.py` (deleting `unit/conftest.py`), consolidated all 20 legacy `*_doubles.py` modules and inline fakes into protocol-verified `src/py/tests/_support/`, and added the AST hygiene gate (`test_support_hygiene.py`); verified `ruff`, `mypy` (14 files), and `2,463` passed tests on the fast chapter gate.
+
 ## 2026-12-19
 
 - 2026-12-19 `plan`: Planned and approved `polyglot-test-suite-overhaul` at revision 3 (4 chapters, 35 tasks: `ch01-fixtures-and-test-doubles` 11, `ch02-xdist-isolation-and-runners` 7, `ch03-rust-binary-consolidation` 6, `ch04-contracts-monoliths-and-coverage` 11) atop `f9db7db3` after two independent review rounds; promoted `research/polyglot-test-suite-overhaul_20261219.md`, stamped `status: stable` and `plan_commit: f9db7db3` on branch `feat/polyglot-test-suite-overhaul`.

@@ -5,7 +5,7 @@ chapter_id: ch01-fixtures-and-test-doubles
 title: "Migrate SQLSpec adapter suites and collapse inline adapter fakes"
 description: "Migrate all 19 SQLSpec adapter unit test modules onto tests._support.{sql,sql_adapters} and consolidate duplicated inline cursor, connection, pool, scripted-driver, and data-dictionary fakes."
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: characterization
 worksheet_format: compact
@@ -66,7 +66,12 @@ tests:
 estimated_loc: 1100
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 12c128c2
+last_verified_at: "2026-12-20T00:51:00Z"
+last_verified_commit: 12c128c2
+verification_evidence: "ruff check, pytest 934 passed across 19 SQLSpec adapter suites (-520 net LOC)"
+claimed_by: null
+claimed_at: null
 generated:
   by: "flow/0.30.1"
   at: "2026-12-19T20:50:00Z"

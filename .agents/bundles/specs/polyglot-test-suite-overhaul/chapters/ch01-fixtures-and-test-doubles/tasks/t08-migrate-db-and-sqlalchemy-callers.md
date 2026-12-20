@@ -5,7 +5,7 @@ chapter_id: ch01-fixtures-and-test-doubles
 title: "Migrate DB adapter, dialer, channel, and SQLAlchemy callers onto tests._support"
 description: "Update all 62 database unit/integration tests, mysql/conftest.py, postgres/_doubles/ports.py, framework/test_channels.py, and SQLAlchemy dialect tests to import from tests._support instead of legacy DB *_doubles.py modules."
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: characterization
 worksheet_format: compact
@@ -85,7 +85,12 @@ tests:
 estimated_loc: 280
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 95be5aa1
+last_verified_at: "2026-12-20T00:50:30Z"
+last_verified_commit: 95be5aa1
+verification_evidence: "ruff check, pytest 738 + 6618 passed across 62 files, collect-only 33 passed"
+claimed_by: null
+claimed_at: null
 generated:
   by: "flow/0.30.1"
   at: "2026-12-19T20:50:00Z"

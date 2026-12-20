@@ -5,7 +5,7 @@ chapter_id: ch01-fixtures-and-test-doubles
 title: "Extract Resp3FakeServer into opt-in tests/_support/resp_server.py"
 description: "Move the 601-LOC Resp3FakeServer and resp3_server fixture out of src/py/tests/unit/conftest.py into src/py/tests/_support/resp_server.py, delete unit/conftest.py, and migrate all 7 unit test callers."
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: characterization
 worksheet_format: compact
@@ -35,7 +35,12 @@ tests:
 estimated_loc: 660
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 2fd0e9f4
+last_verified_at: "2026-12-20T00:40:30Z"
+last_verified_commit: 2fd0e9f4
+verification_evidence: "ruff check/format, mypy _support/resp_server.py, pytest 617 passed across 7 suites"
+claimed_by: null
+claimed_at: null
 generated:
   by: "flow/0.30.1"
   at: "2026-12-19T20:50:00Z"

@@ -5,7 +5,7 @@ chapter_id: ch01-fixtures-and-test-doubles
 title: "Chapter 1: Fixture Isolation and Unified Test Doubles"
 description: "Isolate 22 pytest_databases plugins to integration runs, extract Resp3FakeServer into opt-in _support/resp_server.py, and unify 20 *_doubles.py modules plus inline SQLSpec fakes into protocol-verified src/py/tests/_support/."
 status: stable
-state: planned
+state: active
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -184,17 +184,17 @@ Execution spans 4 parallel steps with strictly disjoint `files:` and `tests:` ac
 - Step 3 (4 parallel tasks): `ch01:t06`, `ch01:t08`, `ch01:t09`, `ch01:t10`
 - Step 4: `ch01:t11`
 
-- [ ] `ch01:t01` — Isolate 22 `pytest_databases` plugins in `integration/conftest.py` and scaffold `tests/_support/__init__.py` (`tasks/t01-plugin-isolation-and-support-root.md`)
-- [ ] `ch01:t02` — Build protocol-verified `tests/_support/broker.py` and migrate queue and broker suites (`tasks/t02-support-broker-and-queue-doubles.md`)
-- [ ] `ch01:t03` — Build `tests/_support/http.py` and migrate server, agent, MCP, A2A, SSE, and security suites (`tasks/t03-support-http-and-agent-doubles.md`)
-- [ ] `ch01:t04` — Build `tests/_support/storage.py` and migrate storage and GCS auth suites (`tasks/t04-support-storage-doubles.md`)
-- [ ] `ch01:t05` — Build `tests/_support/wasm.py` and collapse duplicated inline Wasmtime fake stacks (`tasks/t05-support-wasm-doubles.md`)
-- [ ] `ch01:t06` — Extract `Resp3FakeServer` to `tests/_support/resp_server.py`, delete `unit/conftest.py`, and migrate 7 callers (`tasks/t06-extract-resp3-server.md`)
-- [ ] `ch01:t07` — Build protocol-verified `tests/_support/sql.py` and `sql_adapters/` consolidating SQL and SQLSpec doubles (`tasks/t07-support-sql-and-adapters.md`)
-- [ ] `ch01:t08` — Migrate DB adapter, dialer, channel, and SQLAlchemy callers onto `tests._support` (`tasks/t08-migrate-db-and-sqlalchemy-callers.md`)
-- [ ] `ch01:t09` — Migrate SQLSpec core suites and collapse inline SQLSpec core fakes (`tasks/t09-migrate-sqlspec-core-and-fakes.md`)
-- [ ] `ch01:t10` — Migrate SQLSpec adapter suites and collapse inline adapter fakes (`tasks/t10-migrate-sqlspec-adapters-and-fakes.md`)
-- [ ] `ch01:t11` — Delete retired SQL `*_doubles.py` modules and enforce `_support` hygiene gate (`tasks/t11-retire-sql-doubles-and-hygiene-gate.md`)
+- [x] [736d7997] `ch01:t01` — Isolate 22 `pytest_databases` plugins in `integration/conftest.py` and scaffold `tests/_support/__init__.py` (`tasks/t01-plugin-isolation-and-support-root.md`)
+- [x] [faac39d0] `ch01:t02` — Build protocol-verified `tests/_support/broker.py` and migrate queue and broker suites (`tasks/t02-support-broker-and-queue-doubles.md`)
+- [x] [9cf1c0a4] `ch01:t03` — Build `tests/_support/http.py` and migrate server, agent, MCP, A2A, SSE, and security suites (`tasks/t03-support-http-and-agent-doubles.md`)
+- [x] [6061fbe0] `ch01:t04` — Build `tests/_support/storage.py` and migrate storage and GCS auth suites (`tasks/t04-support-storage-doubles.md`)
+- [x] [df0ec91a] `ch01:t05` — Build `tests/_support/wasm.py` and collapse duplicated inline Wasmtime fake stacks (`tasks/t05-support-wasm-doubles.md`)
+- [x] [2fd0e9f4] `ch01:t06` — Extract `Resp3FakeServer` to `tests/_support/resp_server.py`, delete `unit/conftest.py`, and migrate 7 callers (`tasks/t06-extract-resp3-server.md`)
+- [x] [9768fa9a] `ch01:t07` — Build protocol-verified `tests/_support/sql.py` and `sql_adapters/` consolidating SQL and SQLSpec doubles (`tasks/t07-support-sql-and-adapters.md`)
+- [x] [95be5aa1] `ch01:t08` — Migrate DB adapter, dialer, channel, and SQLAlchemy callers onto `tests._support` (`tasks/t08-migrate-db-and-sqlalchemy-callers.md`)
+- [x] [6435f98d] `ch01:t09` — Migrate SQLSpec core suites and collapse inline SQLSpec core fakes (`tasks/t09-migrate-sqlspec-core-and-fakes.md`)
+- [x] [12c128c2] `ch01:t10` — Migrate SQLSpec adapter suites and collapse inline adapter fakes (`tasks/t10-migrate-sqlspec-adapters-and-fakes.md`)
+- [x] [571af80a] `ch01:t11` — Delete retired SQL `*_doubles.py` modules and enforce `_support` hygiene gate (`tasks/t11-retire-sql-doubles-and-hygiene-gate.md`)
 
 ### Fast Chapter Gate (`< 60s`)
 
@@ -204,9 +204,9 @@ uv run --no-sync ruff check src/py/tests/conftest.py src/py/tests/integration/co
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `planned` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`).
-- **Remaining tasks**: `11/11` pending (`ch01:t01` through `ch01:t11`).
-- **Next step**: Approve chapter plan, then execute Step 1 (`ch01:t01`) followed by Steps 2–4 in parallel batches.
+- **State**: `active` (`status: stable`, `plan_revision: 3`, `plan_commit: f9db7db3`).
+- **Completed tasks**: `11/11` completed (`ch01:t01` through `ch01:t11`), pending independent chapter review.
+- **Next step**: Complete independent chapter review over `7b949847..HEAD` and stamp `last_reviewed_commit`.
 
 [^test-audit]: `../../research/polyglot-test-suite-overhaul_20261219.md`
 [^root-conftest]: `src/py/tests/conftest.py`

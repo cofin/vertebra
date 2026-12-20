@@ -5,7 +5,7 @@ chapter_id: ch01-fixtures-and-test-doubles
 title: "Build tests/_support/broker.py and migrate queue and broker suites"
 description: "Consolidate broker lease doubles, queue RESP/store doubles, and inline broker fakes into protocol-verified src/py/tests/_support/broker.py, delete the 3 legacy framework queue double files, and migrate all 8 queue and broker test modules."
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: characterization
 worksheet_format: compact
@@ -38,7 +38,12 @@ tests:
 estimated_loc: 1350
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: faac39d0
+last_verified_at: "2026-12-20T00:35:00Z"
+last_verified_commit: faac39d0
+verification_evidence: "ruff check/format, mypy _support/broker.py, pytest 613 passed across 8 suites"
+claimed_by: null
+claimed_at: null
 generated:
   by: "flow/0.30.1"
   at: "2026-12-19T20:50:00Z"

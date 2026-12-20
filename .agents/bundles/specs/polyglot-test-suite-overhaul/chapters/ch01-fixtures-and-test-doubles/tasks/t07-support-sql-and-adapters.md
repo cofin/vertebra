@@ -5,7 +5,7 @@ chapter_id: ch01-fixtures-and-test-doubles
 title: "Build protocol-verified tests/_support/sql.py and sql_adapters modules"
 description: "Unify shared SQL, DB, and SQLSpec doubles plus reusable SQLSpec base fakes into src/py/tests/_support/sql.py and migrate the 5 vendor wire/client simulators into src/py/tests/_support/sql_adapters/, verified by test_support_sql_contracts.py."
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -34,7 +34,12 @@ tests:
 estimated_loc: 2800
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 9768fa9a
+last_verified_at: "2026-12-20T00:43:30Z"
+last_verified_commit: 9768fa9a
+verification_evidence: "ruff check, mypy 8 files clean, pytest test_support_sql_contracts.py 7 passed"
+claimed_by: null
+claimed_at: null
 generated:
   by: "flow/0.30.1"
   at: "2026-12-19T20:50:00Z"

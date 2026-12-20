@@ -5,7 +5,7 @@ chapter_id: ch01-fixtures-and-test-doubles
 title: "Isolate 22 pytest_databases plugins and scaffold tests/_support root"
 description: "Move the 22 pytest_databases plugin registrations from root conftest.py into integration/conftest.py::pytest_configure and create tests/_support/__init__.py with shared settle, enter_context, and protocol verification helpers."
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -25,7 +25,12 @@ tests:
 estimated_loc: 180
 plan_revision: 3
 plan_commit: f9db7db3
-commit: null
+commit: 736d7997
+last_verified_at: "2026-12-20T00:28:00Z"
+last_verified_commit: 736d7997
+verification_evidence: "ruff check/format, mypy _support/__init__.py, pytest 34 passed, collect-only 657 passed"
+claimed_by: null
+claimed_at: null
 generated:
   by: "flow/0.30.1"
   at: "2026-12-19T20:50:00Z"
