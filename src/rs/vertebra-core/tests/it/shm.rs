@@ -452,7 +452,7 @@ fn tiered_ring_set_default_absorbs_256_burst_active_mask_and_zero_copy_drain() {
 }
 
 #[test]
-fn tiered_ring_set_drains_non_small_tier_even_when_active_mask_is_cleared() {
+fn tiered_ring_set_active_mask_tracks_non_small_tiers_across_drain_and_recv() {
     use std::sync::atomic::Ordering;
     use vertebra_core::TieredRingSet;
     use vertebra_core::tiered_ring::TieredRingConfig;
@@ -462,7 +462,7 @@ fn tiered_ring_set_drains_non_small_tier_even_when_active_mask_is_cleared() {
 
     set.send_response(41, 200, b"", &medium_body)
         .expect("send medium response 1");
-    set.small.active_flags().store(0, Ordering::SeqCst);
+    assert_ne!(set.small.active_flags().load(Ordering::SeqCst), 0);
 
     let mut seen_ids = Vec::new();
     let drained = set
@@ -471,18 +471,20 @@ fn tiered_ring_set_drains_non_small_tier_even_when_active_mask_is_cleared() {
             assert_eq!(body.len(), 6000);
             seen_ids.push(corr_id);
         })
-        .expect("drain_with fallback to has_data_acquire");
+        .expect("drain_with medium tier");
     assert_eq!(drained, 1);
     assert_eq!(seen_ids, vec![41]);
+    assert_eq!(set.small.active_flags().load(Ordering::SeqCst), 0);
 
     set.send_response(42, 201, b"", &medium_body)
         .expect("send medium response 2");
-    set.small.active_flags().store(0, Ordering::SeqCst);
+    assert_ne!(set.small.active_flags().load(Ordering::SeqCst), 0);
     let resp = set
         .try_recv_response()
         .expect("try_recv_response")
-        .expect("medium response must be discovered via has_data_acquire");
+        .expect("medium response must be discovered via active_tier_mask");
     assert_eq!(resp.correlation_id, 42);
+    assert_eq!(set.small.active_flags().load(Ordering::SeqCst), 0);
     assert_eq!(resp.status, 201);
     assert_eq!(resp.body.len(), 6000);
 
