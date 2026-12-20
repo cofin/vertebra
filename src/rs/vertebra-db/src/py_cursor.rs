@@ -551,10 +551,10 @@ macro_rules! impl_sync_buffered_cursor_methods {
                 $crate::py_cursor::lock_state($state_expr).close();
             }
 
-            pub fn __enter__(
-                slf: ::pyo3::PyRef<'_, Self>,
-                py: ::pyo3::Python<'_>,
-            ) -> ::pyo3::PyResult<::pyo3::PyRef<'_, Self>> {
+            pub fn __enter__<'py>(
+                slf: ::pyo3::PyRef<'py, Self>,
+                py: ::pyo3::Python<'py>,
+            ) -> ::pyo3::PyResult<::pyo3::PyRef<'py, Self>> {
                 {
                     let $slf = &*slf;
                     $crate::py_cursor::lock_state($state_expr).ensure_open(py)?;
@@ -574,10 +574,10 @@ macro_rules! impl_sync_buffered_cursor_methods {
                 false
             }
 
-            pub fn __iter__(
-                slf: ::pyo3::PyRef<'_, Self>,
-                py: ::pyo3::Python<'_>,
-            ) -> ::pyo3::PyResult<::pyo3::PyRef<'_, Self>> {
+            pub fn __iter__<'py>(
+                slf: ::pyo3::PyRef<'py, Self>,
+                py: ::pyo3::Python<'py>,
+            ) -> ::pyo3::PyResult<::pyo3::PyRef<'py, Self>> {
                 {
                     let $slf = &*slf;
                     $crate::py_cursor::lock_state($state_expr).ensure_open(py)?;
