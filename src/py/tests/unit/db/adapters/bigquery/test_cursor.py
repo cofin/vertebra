@@ -527,8 +527,8 @@ def test_async_cursor_ready_methods_complete_without_loop(method: str) -> None:
         server.close()
 
 
-async def test_async_cursor_state_errors_raise_at_call() -> None:
-    """Verify AsyncBigQueryCursor state errors are raised when calling fetch methods before awaiting."""
+async def test_async_cursor_state_errors_raise_on_await() -> None:
+    """Verify AsyncBigQueryCursor state errors are raised when awaiting fetch methods."""
     server = _CursorBigQueryRestServer()
     try:
         client = AsyncBigQueryClient(
@@ -538,14 +538,14 @@ async def test_async_cursor_state_errors_raise_at_call() -> None:
         )
         cur = client.cursor()
         with pytest.raises(ProgrammingError):
-            cur.fetchmany(-1)
+            await cur.fetchmany(-1)
         await cur.close()
         with pytest.raises(InterfaceError):
-            cur.fetchone()
+            await cur.fetchone()
         with pytest.raises(InterfaceError):
-            cur.fetchmany()
+            await cur.fetchmany()
         with pytest.raises(InterfaceError):
-            cur.fetchall()
+            await cur.fetchall()
     finally:
         server.close()
 
