@@ -4,6 +4,7 @@ import asyncio
 import math
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from vertebra.agent.workflow._runner import RunSession, node_worker
@@ -27,6 +28,7 @@ from vertebra.agent.workflow.graph import (
     RouteResult,
     Workflow,
     WorkflowContext,
+    _FrameStore,
     route_token,
 )
 from vertebra.agent.workflow.nodes import JoinNode
@@ -91,23 +93,24 @@ class _GraphDriver:
     def initialize(self) -> list[NodeCompletion]:
         """Populate initial or resumed work items and return any immediately resolved completions."""
         resolved_completions: list[NodeCompletion] = []
-        existing_at_path = [
-            key
-            for key in self.ctx.frames
-            if isinstance((decoded := decode_json(key)), list) and len(decoded) == 4 and decoded[0] == list(self.path)
-        ]
+        if isinstance(self.ctx.frames, _FrameStore):
+            has_existing_at_path = self.ctx.frames.has_path(self.path)
+        else:
+            target_path = list(self.path)
+            has_existing_at_path = any(
+                isinstance((decoded := decode_json(key)), list) and len(decoded) == 4 and decoded[0] == target_path
+                for key in self.ctx.frames
+            )
 
-        if not existing_at_path:
+        if not has_existing_at_path:
             if self.ctx.completed_nodes or self.ctx.skipped_nodes:
                 for node_name in self.workflow.nodes:
                     if node_name in self.ctx.completed_nodes:
                         visit = max(1, self.session.root_ctx.node_visits.get(visit_key(self.path, node_name), 1))
-                        f_key = frame_key(self.path, node_name, visit, None)
-                        self.ctx.frames[f_key] = empty_frame(status="completed")
+                        self.ctx.set_frame(self.path, node_name, visit, empty_frame(status="completed"))
                     elif node_name in self.ctx.skipped_nodes:
                         visit = max(1, self.session.root_ctx.node_visits.get(visit_key(self.path, node_name), 1))
-                        f_key = frame_key(self.path, node_name, visit, None)
-                        self.ctx.frames[f_key] = empty_frame(status="skipped")
+                        self.ctx.set_frame(self.path, node_name, visit, empty_frame(status="skipped"))
                 for node_name in self.workflow.nodes:
                     if node_name in self.ctx.completed_nodes:
                         self._route_outputs(node_name, self.ctx.node_outputs.get(node_name))
@@ -115,8 +118,7 @@ class _GraphDriver:
                     if start_name in self.ctx.completed_nodes or start_name in self.ctx.skipped_nodes:
                         continue
                     visit = self._next_visit(start_name)
-                    f_key = frame_key(self.path, start_name, visit, None)
-                    self.ctx.frames[f_key] = empty_frame(self.ctx.input, status="ready")
+                    self.ctx.set_frame(self.path, start_name, visit, empty_frame(self.ctx.input, status="ready"))
                     self.ready_queue.append(
                         ReadyWork(node_name=start_name, node_input=self.ctx.input, visit=visit, resumed=False)
                     )
@@ -125,8 +127,7 @@ class _GraphDriver:
                 if start_name in self.ctx.completed_nodes:
                     continue
                 visit = self._next_visit(start_name)
-                f_key = frame_key(self.path, start_name, visit, None)
-                self.ctx.frames[f_key] = empty_frame(self.ctx.input, status="ready")
+                self.ctx.set_frame(self.path, start_name, visit, empty_frame(self.ctx.input, status="ready"))
                 self.ready_queue.append(
                     ReadyWork(node_name=start_name, node_input=self.ctx.input, visit=visit, resumed=False)
                 )
@@ -190,8 +191,7 @@ class _GraphDriver:
             if self.ctx is not self.session.root_ctx:
                 self.ctx.node_visits.update(item.visit_updates)
 
-            f_key = frame_key(self.path, item.node_name, item.visit, None)
-            frame = self.ctx.frames.setdefault(f_key, empty_frame())
+            _f_key, frame = self.ctx.get_or_create_frame(self.path, item.node_name, item.visit, empty_frame)
 
             if item.status == "completed":
                 apply_state_delta(self.ctx.state, item.state_delta)
@@ -240,9 +240,8 @@ class _GraphDriver:
         if latest is not None:
             return latest
         next_visit = self._next_visit(node_name)
-        f_key = frame_key(self.path, node_name, next_visit, None)
         frame = empty_frame(status="collecting")
-        self.ctx.frames[f_key] = frame
+        f_key = self.ctx.set_frame(self.path, node_name, next_visit, frame)
         return (next_visit, f_key, frame)
 
     def _reset_loop_subgraph(self, back_source: str, back_target: str) -> None:
@@ -250,8 +249,7 @@ class _GraphDriver:
         for c_node in cycle_nodes:
             self.ctx.skipped_nodes.discard(c_node)
             next_visit = self._next_visit(c_node)
-            next_key = frame_key(self.path, c_node, next_visit, None)
-            self.ctx.frames[next_key] = empty_frame(status="collecting")
+            self.ctx.set_frame(self.path, c_node, next_visit, empty_frame(status="collecting"))
 
         for tgt_name, edges in self.topology.incoming.items():
             if tgt_name in cycle_nodes:
@@ -332,7 +330,7 @@ class _GraphDriver:
                 tgt_name, in_idx = self.topology.outgoing_targets[(curr, out_idx)]
                 if (tgt_name, in_idx) in self.topology.back_edges:
                     continue
-                _, tgt_f_key, tgt_frame = self._get_collecting_frame(tgt_name)
+                tgt_visit, tgt_f_key, tgt_frame = self._get_collecting_frame(tgt_name)
                 if tgt_frame.get("status") != "collecting":
                     continue
                 unreach = tgt_frame.setdefault("unreachable", [])
@@ -358,7 +356,7 @@ class _GraphDriver:
                         tgt_frame["status"] = "ready"
                         self.ctx.skipped_nodes.discard(tgt_name)
                         self.ready_queue.append(
-                            ReadyWork(node_name=tgt_name, node_input=node_input, visit=decode_json(tgt_f_key)[2])
+                            ReadyWork(node_name=tgt_name, node_input=node_input, visit=tgt_visit)
                         )
                     else:
                         tgt_frame["status"] = "skipped"
@@ -516,8 +514,12 @@ async def _drive_graph(
                         dispatched_failures: list[NodeCompletion] = []
                         for item in batch:
                             node_obj = workflow.nodes[item.node_name]
-                            f_key = frame_key(path, item.node_name, item.visit, None)
-                            frame = ctx.frames.setdefault(f_key, empty_frame(item.node_input))
+                            f_key, frame = ctx.get_or_create_frame(
+                                path,
+                                item.node_name,
+                                item.visit,
+                                partial(empty_frame, item.node_input),
+                            )
                             if not item.resumed:
                                 node_visit_key = visit_key(path, item.node_name)
                                 try:
@@ -546,8 +548,12 @@ async def _drive_graph(
                                         visit=actual_visit,
                                         resumed=False,
                                     )
-                                    f_key = frame_key(path, work_item.node_name, work_item.visit, None)
-                                    frame = ctx.frames.setdefault(f_key, empty_frame(work_item.node_input))
+                                    f_key, frame = ctx.get_or_create_frame(
+                                        path,
+                                        work_item.node_name,
+                                        work_item.visit,
+                                        partial(empty_frame, work_item.node_input),
+                                    )
                             else:
                                 work_item = item
                             frame["status"] = "running"

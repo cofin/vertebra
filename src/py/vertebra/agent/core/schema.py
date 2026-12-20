@@ -724,6 +724,123 @@ class SchemaBuilder:
         return {"type": "object", "title": name}
 
 
+class _ToolParamSpec(msgspec.Struct, frozen=True, gc=False):
+    """Precompiled parameter dispatch metadata for hot-path Tool.call execution."""
+
+    name: str
+    kind: Literal["context", "di", "arg"]
+    has_default: bool
+    default_dep: Callable[[], Any] | None
+    annotation: Any
+    needs_convert: bool
+
+
+type _ConfirmationMode = Literal["pos2", "pos1_kw_ctx", "pos1", "kw_both", "kw_args", "kw_ctx", "kw_none"]
+
+
+def _compile_tool_params(
+    sig: inspect.Signature,
+    all_hints: Mapping[str, Any],
+    param_hints: Mapping[str, Any],
+) -> tuple[tuple[_ToolParamSpec, ...], bool]:
+    """Precompile signature parameters into a flat dispatch table for ``Tool.call``."""
+    specs: list[_ToolParamSpec] = []
+    has_var_keyword = False
+    for param_name, param in sig.parameters.items():
+        if param_name in ("self", "cls"):
+            continue
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            has_var_keyword = True
+            continue
+        if param.kind == inspect.Parameter.VAR_POSITIONAL:
+            continue
+        ann = all_hints.get(param_name, param.annotation)
+        default_dep_obj = getattr(param.default, "dependency", None)
+        has_dep_default = hasattr(param.default, "dependency")
+        default_dep = default_dep_obj if callable(default_dep_obj) else None
+        has_default = param.default is not inspect.Parameter.empty
+        kind: Literal["context", "di", "arg"]
+        if param_name not in param_hints:
+            if param_name == "context" or (
+                not has_dep_default
+                and not SchemaBuilder._is_di_annotation(ann)
+                and SchemaBuilder.is_stripped_annotation(ann)
+            ):
+                kind = "context"
+            elif SchemaBuilder._is_di_annotation(ann):
+                kind = "di"
+            else:
+                kind = "arg"
+        elif param_name == "context":
+            kind = "context"
+        else:
+            kind = "arg"
+        needs_convert = kind == "arg" and ann is not inspect.Parameter.empty and ann is not Any
+        specs.append(
+            _ToolParamSpec(
+                name=param_name,
+                kind=kind,
+                has_default=has_default,
+                default_dep=default_dep,
+                annotation=ann,
+                needs_convert=needs_convert,
+            )
+        )
+    return (tuple(specs), has_var_keyword)
+
+
+def _compile_confirmation_mode(predicate: ConfirmationPredicate) -> _ConfirmationMode:
+    """Inspect a confirmation predicate once and return its call-dispatch mode."""
+    try:
+        sig = inspect.signature(predicate)
+    except (TypeError, ValueError):
+        return "pos1"
+    positional = [
+        param
+        for param in sig.parameters.values()
+        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    has_varargs = any(param.kind is inspect.Parameter.VAR_POSITIONAL for param in sig.parameters.values())
+    kw_only = {
+        param.name for param in sig.parameters.values() if param.kind is inspect.Parameter.KEYWORD_ONLY
+    }
+    if has_varargs or len(positional) >= 2:
+        return "pos2"
+    if len(positional) == 1:
+        return "pos1_kw_ctx" if "context" in kw_only else "pos1"
+    has_args_kw = "arguments" in kw_only
+    has_ctx_kw = "context" in kw_only
+    if has_args_kw and has_ctx_kw:
+        return "kw_both"
+    if has_args_kw:
+        return "kw_args"
+    if has_ctx_kw:
+        return "kw_ctx"
+    return "kw_none"
+
+
+def _dispatch_confirmation_predicate(
+    predicate: ConfirmationPredicate,
+    mode: _ConfirmationMode,
+    arguments: dict[str, Any],
+    context: Any,
+) -> Any:
+    """Invoke ``predicate`` using its precompiled arity ``mode``."""
+    if mode == "pos2":
+        return predicate(arguments, context)
+    if mode == "pos1":
+        return predicate(arguments)
+    if mode == "pos1_kw_ctx":
+        return predicate(arguments, context=context)
+    if mode == "kw_both":
+        return predicate(arguments=arguments, context=context)
+    if mode == "kw_args":
+        return predicate(arguments=arguments)
+    if mode == "kw_ctx":
+        return predicate(context=context)
+    return predicate()
+
+
 class Tool:
     """Method and function descriptor encapsulating callable logic and a frozen ToolSpec."""
 
@@ -772,6 +889,9 @@ class Tool:
             if param_name not in ("self", "cls")
         )
         self._cached_elicit_parameters: tuple[Any, ...] | None = None
+        self._param_plan, self._has_var_keyword = _compile_tool_params(
+            self._signature, self._all_hints, self._param_hints
+        )
 
         if spec is not None:
             resolved_predicate = confirmation_predicate
@@ -803,6 +923,9 @@ class Tool:
             self.output_schema = self.spec.output_schema
             self.requires_confirmation = self.spec.requires_confirmation
             self.confirmation_predicate: ConfirmationPredicate | None = resolved_predicate
+            self._confirmation_mode: _ConfirmationMode | None = (
+                _compile_confirmation_mode(resolved_predicate) if resolved_predicate is not None else None
+            )
             self.skip_summarization = self.spec.skip_summarization
             self.timeout_seconds = self.spec.timeout_seconds
             self.exposure = self.spec.exposure
@@ -901,6 +1024,9 @@ class Tool:
         self.output_schema = self.spec.output_schema
         self.requires_confirmation = self.spec.requires_confirmation
         self.confirmation_predicate = resolved_predicate
+        self._confirmation_mode = (
+            _compile_confirmation_mode(resolved_predicate) if resolved_predicate is not None else None
+        )
         self.skip_summarization = self.spec.skip_summarization
         self.timeout_seconds = self.spec.timeout_seconds
         self.exposure = self.spec.exposure
@@ -924,14 +1050,37 @@ class Tool:
         """Bind tool to an instance when accessed as an attribute on an object."""
         if instance is None:
             return self
-        return Tool(
-            self.fn,
-            annotations=self.annotations,
-            spec=self.spec,
-            instance=instance,
-            confirmation_predicate=self.confirmation_predicate,
-            sync_to_thread=self._sync_to_thread,
-        )
+        bound = object.__new__(Tool)
+        bound.fn = self.fn
+        bound._instance = instance
+        bound._sync_to_thread = self._sync_to_thread
+        bound._is_async = self._is_async
+        bound._signature = self._signature
+        bound._all_hints = self._all_hints
+        bound._param_hints = self._param_hints
+        bound._injected_params = self._injected_params
+        bound._expects_mcp_context = self._expects_mcp_context
+        bound._cached_elicit_parameters = self._cached_elicit_parameters
+        bound._param_plan = self._param_plan
+        bound._has_var_keyword = self._has_var_keyword
+        bound.spec = self.spec
+        bound.name = self.name
+        bound.title = self.title
+        bound.description = self.description
+        bound.input_schema = self.input_schema
+        bound.output_schema = self.output_schema
+        bound.requires_confirmation = self.requires_confirmation
+        bound.confirmation_predicate = self.confirmation_predicate
+        bound._confirmation_mode = self._confirmation_mode
+        bound.skip_summarization = self.skip_summarization
+        bound.timeout_seconds = self.timeout_seconds
+        bound.exposure = self.exposure
+        bound.webmcp = self.webmcp
+        bound.annotations = self.annotations
+        bound.guards = self.guards
+        bound.icons = self.icons
+        bound.meta = self.meta
+        return bound
 
     async def should_confirm(
         self,
@@ -950,7 +1099,11 @@ class Tool:
         predicate = self.confirmation_predicate
         if predicate is None:
             return bool(self.requires_confirmation)
-        outcome = self._invoke_confirmation_predicate(predicate, arguments, context)
+        mode = self._confirmation_mode
+        if mode is None:
+            mode = _compile_confirmation_mode(predicate)
+            self._confirmation_mode = mode
+        outcome = _dispatch_confirmation_predicate(predicate, mode, arguments, context)
         if inspect.isawaitable(outcome):
             outcome = await outcome
         if not isinstance(outcome, bool):
@@ -1003,55 +1156,36 @@ class Tool:
                     pointer=f"/{arg_name}",
                 )
 
-        sig = self._signature
         call_kwargs: dict[str, Any] = {}
-        has_var_keyword = False
 
-        for param_name, param in sig.parameters.items():
-            if param_name in ("self", "cls"):
-                continue
-
-            if param.kind == inspect.Parameter.VAR_KEYWORD:
-                has_var_keyword = True
-                continue
-            if param.kind == inspect.Parameter.VAR_POSITIONAL:
-                continue
-
+        for param_spec in self._param_plan:
+            param_name = param_spec.name
             if resolved_dependencies is not None and param_name in resolved_dependencies:
                 call_kwargs[param_name] = resolved_dependencies[param_name]
                 continue
 
-            ann = self._all_hints.get(param_name, param.annotation)
-            if param_name not in self._param_hints:
-                if param_name == "context" or (
-                    not hasattr(param.default, "dependency")
-                    and not SchemaBuilder._is_di_annotation(ann)
-                    and SchemaBuilder.is_stripped_annotation(ann)
-                ):
-                    if context is not None:
-                        call_kwargs[param_name] = context
-                    continue
-                if SchemaBuilder._is_di_annotation(ann):
-                    if param.default is not inspect.Parameter.empty:
-                        continue
-                    raise ToolArgumentError(
-                        param_name=param_name,
-                        message=f"Missing required dependency: {param_name}",
-                        pointer=f"/{param_name}",
-                    )
-            elif param_name == "context":
+            if param_spec.kind == "context":
                 if context is not None:
                     call_kwargs[param_name] = context
                 continue
 
+            if param_spec.kind == "di":
+                if param_spec.has_default:
+                    continue
+                raise ToolArgumentError(
+                    param_name=param_name,
+                    message=f"Missing required dependency: {param_name}",
+                    pointer=f"/{param_name}",
+                )
+
             if param_name not in arguments:
-                if hasattr(param.default, "dependency") and callable(param.default.dependency):
-                    dep_res = param.default.dependency()
+                if param_spec.default_dep is not None:
+                    dep_res = param_spec.default_dep()
                     if inspect.isawaitable(dep_res):
                         dep_res = await dep_res
                     call_kwargs[param_name] = dep_res
                     continue
-                if param.default is inspect.Parameter.empty:
+                if not param_spec.has_default:
                     raise ToolArgumentError(
                         param_name=param_name,
                         message=f"Missing required parameter: {param_name}",
@@ -1060,9 +1194,13 @@ class Tool:
                 continue
 
             raw_val = arguments[param_name]
-            call_kwargs[param_name] = self._convert_argument(param_name, raw_val, ann)
+            call_kwargs[param_name] = (
+                self._convert_argument(param_name, raw_val, param_spec.annotation)
+                if param_spec.needs_convert
+                else raw_val
+            )
 
-        if has_var_keyword:
+        if self._has_var_keyword:
             if resolved_dependencies is not None:
                 for k, v in resolved_dependencies.items():
                     if k not in call_kwargs:
@@ -1103,31 +1241,8 @@ class Tool:
         context: Any,
     ) -> Any:
         """Invoke a 1-arg ``(arguments)`` or 2-arg ``(arguments, context)`` confirmation predicate."""
-        try:
-            sig = inspect.signature(predicate)
-        except (TypeError, ValueError):
-            return predicate(arguments)
-        positional = [
-            param
-            for param in sig.parameters.values()
-            if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        ]
-        has_varargs = any(param.kind is inspect.Parameter.VAR_POSITIONAL for param in sig.parameters.values())
-        kw_only = {
-            param.name: param for param in sig.parameters.values() if param.kind is inspect.Parameter.KEYWORD_ONLY
-        }
-        if has_varargs or len(positional) >= 2:
-            return predicate(arguments, context)
-        if len(positional) == 1:
-            if "context" in kw_only:
-                return predicate(arguments, context=context)
-            return predicate(arguments)
-        kw_args: dict[str, Any] = {}
-        if "arguments" in kw_only:
-            kw_args["arguments"] = arguments
-        if "context" in kw_only:
-            kw_args["context"] = context
-        return predicate(**kw_args)
+        mode = _compile_confirmation_mode(predicate)
+        return _dispatch_confirmation_predicate(predicate, mode, arguments, context)
 
     def _convert_argument(self, param_name: str, value: Any, annotation: Any) -> Any:
         """Convert and validate a single argument against its resolved parameter type hint."""

@@ -34,6 +34,7 @@ from vertebra.agent.workflow.graph import (
     RetryConfig,
     Workflow,
     WorkflowContext,
+    _FrameStore,
 )
 from vertebra.utils.concurrency import CapacityLimiter, MemorySendStream, TaskGroup, checkpoint, fail_after
 from vertebra.utils.serializers import decode_json
@@ -188,14 +189,32 @@ class _AttemptScope:
                     if use_as_output:
                         self.last_use_as_output = (True, answer)
                     return answer
-                decoded_paused = decode_json(paused_key)
-                if isinstance(decoded_paused, list) and len(decoded_paused) == 4 and isinstance(decoded_paused[2], int):
-                    resumed_child_visit = decoded_paused[2]
+                if isinstance(self.session.root_ctx.frames, _FrameStore):
+                    parsed_paused = self.session.root_ctx.frames.parsed_key(paused_key)
+                    if parsed_paused is not None:
+                        resumed_child_visit = parsed_paused[2]
+                else:
+                    decoded_paused = decode_json(paused_key)
+                    if (
+                        isinstance(decoded_paused, list)
+                        and len(decoded_paused) == 4
+                        and isinstance(decoded_paused[2], int)
+                    ):
+                        resumed_child_visit = decoded_paused[2]
                 self.session.root_ctx.frames.pop(paused_key, None)
             elif isinstance(resolved_target, Workflow):
-                decoded_paused = decode_json(paused_key)
-                if isinstance(decoded_paused, list) and len(decoded_paused) == 4 and isinstance(decoded_paused[2], int):
-                    resumed_child_visit = decoded_paused[2]
+                if isinstance(self.session.root_ctx.frames, _FrameStore):
+                    parsed_paused = self.session.root_ctx.frames.parsed_key(paused_key)
+                    if parsed_paused is not None:
+                        resumed_child_visit = parsed_paused[2]
+                else:
+                    decoded_paused = decode_json(paused_key)
+                    if (
+                        isinstance(decoded_paused, list)
+                        and len(decoded_paused) == 4
+                        and isinstance(decoded_paused[2], int)
+                    ):
+                        resumed_child_visit = decoded_paused[2]
                 self.session.root_ctx.frames.pop(paused_key, None)
 
         childvisit_key = visit_key(self.path, resolved_target.name)
@@ -306,28 +325,51 @@ class _AttemptScope:
         child_ctx.last_output = None
         child_ctx.ready = ()
 
-        has_paused_child = any(
-            isinstance((decoded := decode_json(k)), list)
-            and len(decoded) == 4
-            and isinstance(decoded[0], list)
-            and decoded[0][: len(child_path)] == list(child_path)
-            and frame.get("status") in ("paused", "ready", "running")
-            for k, frame in self.session.root_ctx.frames.items()
-        )
+        root_frames = self.session.root_ctx.frames
+        if isinstance(root_frames, _FrameStore):
+            has_paused_child = any(
+                frame.get("status") in ("paused", "ready", "running")
+                for _k, _parsed, frame in root_frames.iter_prefix(child_path)
+            )
+        else:
+            child_path_list = list(child_path)
+            has_paused_child = any(
+                isinstance((decoded := decode_json(k)), list)
+                and len(decoded) == 4
+                and isinstance(decoded[0], list)
+                and decoded[0][: len(child_path)] == child_path_list
+                and frame.get("status") in ("paused", "ready", "running")
+                for k, frame in root_frames.items()
+            )
         child_ctx.completed_nodes = set()
         child_ctx.failed_nodes = set()
         child_ctx.skipped_nodes = set()
         child_ctx.active_routes = {}
         child_ctx.node_errors = {}
         if not has_paused_child:
-            clear_frames_for_prefix(self.session.root_ctx.frames, child_path)
+            clear_frames_for_prefix(root_frames, child_path)
+        elif isinstance(root_frames, _FrameStore):
+            for _key, parsed, frame in root_frames.iter_path(child_path):
+                if parsed[3] is not None:
+                    continue
+                node_name = parsed[1]
+                frame_status = frame.get("status")
+                if frame_status == "completed":
+                    child_ctx.completed_nodes.add(node_name)
+                    if "output" in frame:
+                        child_ctx.node_outputs[node_name] = frame["output"]
+                elif frame_status == "skipped":
+                    child_ctx.skipped_nodes.add(node_name)
+                elif frame_status == "failed":
+                    child_ctx.failed_nodes.add(node_name)
         else:
-            for key, frame in self.session.root_ctx.frames.items():
+            child_path_list = list(child_path)
+            for key, frame in root_frames.items():
                 decoded = decode_json(key)
                 if (
                     isinstance(decoded, list)
                     and len(decoded) == 4
-                    and decoded[0] == list(child_path)
+                    and decoded[0] == child_path_list
                     and isinstance(decoded[1], str)
                     and decoded[3] is None
                 ):
@@ -341,12 +383,13 @@ class _AttemptScope:
                         child_ctx.skipped_nodes.add(node_name)
                     elif frame_status == "failed":
                         child_ctx.failed_nodes.add(node_name)
-        child_ctx.frames = self.session.root_ctx.frames
+        child_ctx.frames = root_frames
 
         async def _child_commit(updated_child_ctx: WorkflowContext, changed: tuple[str, ...]) -> None:
             _ = changed
             async with self.session.commit_lock:
-                self.session.root_ctx.frames.update(updated_child_ctx.frames)
+                if updated_child_ctx.frames is not self.session.root_ctx.frames:
+                    self.session.root_ctx.frames.update(updated_child_ctx.frames)
                 self.session.root_ctx.replay_log.update(updated_child_ctx.replay_log)
                 self.session.root_ctx.pending_interrupts.update(updated_child_ctx.pending_interrupts)
                 await self.session.commit_fn(self.session.root_ctx, ())
@@ -371,14 +414,18 @@ class _AttemptScope:
         apply_state_delta(self.local_ctx.state, child_state_delta)
 
         if child_ctx.status == "paused":
-            child_keys = tuple(
-                k
-                for k in child_ctx.frames
-                if isinstance((decoded := decode_json(k)), list)
-                and len(decoded) == 4
-                and isinstance(decoded[0], list)
-                and decoded[0][: len(child_path)] == list(child_path)
-            )
+            if isinstance(child_ctx.frames, _FrameStore):
+                child_keys = tuple(k for k, _parsed, _frame in child_ctx.frames.iter_prefix(child_path))
+            else:
+                child_path_list = list(child_path)
+                child_keys = tuple(
+                    k
+                    for k in child_ctx.frames
+                    if isinstance((decoded := decode_json(k)), list)
+                    and len(decoded) == 4
+                    and isinstance(decoded[0], list)
+                    and decoded[0][: len(child_path)] == child_path_list
+                )
             new_interrupts = tuple(
                 intr
                 for iid, intr in child_ctx.pending_interrupts.items()
@@ -475,10 +522,10 @@ async def _run_node_attempt(
 ) -> tuple[Any, StateDelta, dict[str, DynamicRunRecord], dict[str, int]]:
     local_ctx = build_local_context(
         session.root_ctx,
-        state=dict(base_state),
-        node_outputs=dict(base_outputs),
+        state=base_state,
+        node_outputs=base_outputs,
+        replay_log=base_replay,
     )
-    local_ctx.replay_log.update(base_replay)
     scope = _AttemptScope(
         session,
         workflow,
@@ -574,7 +621,7 @@ async def _execute_node_with_retries(
     limiters: list[CapacityLimiter] = [] if isinstance(node, Workflow) else list(session.limiters)
 
     last_exc: Exception | None = None
-    attempt_replay = dict(base_replay)
+    attempt_replay = base_replay if max_attempts == 1 else dict(base_replay)
 
     async with _held_limiters(limiters) as held_tokens:
         for attempt in range(1, max_attempts + 1):

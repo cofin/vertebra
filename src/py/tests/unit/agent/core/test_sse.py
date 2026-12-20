@@ -715,3 +715,10 @@ async def test_attach_on_detach_runs_once_and_evicts() -> None:
     await stream.aclose()
     assert detached == ["s"]
     assert broker.replay_after_checked("s", "") == []
+
+
+def test_sse_frame_encode_emits_single_id_line_with_event_and_retry() -> None:
+    """SseFrame.encode emits exactly one id line when custom event or retry_ms is set."""
+    encoded = SseFrame(id="1", event="custom", retry_ms=500, data="payload").encode()
+    assert encoded == b"id: 1\nevent: custom\nretry: 500\ndata: payload\n\n"
+    assert encoded.count(b"id: 1\n") == 1

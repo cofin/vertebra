@@ -425,3 +425,79 @@ def test_extract_principal_identifier_prefers_iam_principal_over_sub() -> None:
     human = CallerIdentity(user_id="user-123")
     assert extract_principal_identifier(human) == "user-123"
     assert is_agent_caller(human) is False
+
+
+def test_mtls_and_iap_identity_sources_cache_networks_and_jwks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """MtlsIdentitySource caches ip_network objects and IapIdentitySource caches parsed PyJWK keys."""
+    import ipaddress
+    import time
+
+    import jwt
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from vertebra.agent.core import identity as identity_mod
+    from vertebra.agent.core.context import LoweredHeaders
+
+    network_calls = 0
+    real_ip_network = ipaddress.ip_network
+
+    def counting_ip_network(address: Any, strict: bool = True) -> Any:
+        nonlocal network_calls
+        network_calls += 1
+        return real_ip_network(address, strict=strict)
+
+    monkeypatch.setattr(identity_mod.ipaddress, "ip_network", counting_ip_network)
+    mtls = MtlsIdentitySource(trusted_proxies=("10.20.0.0/16",))
+    assert network_calls == 1
+    req = IdentityRequest(
+        headers=LoweredHeaders.from_pairs([("x-vertebra-mtls-subject", "CN=svc")], lowered=True),
+        peer="10.20.1.5",
+    )
+    for _ in range(5):
+        resolved = mtls.resolve(req)
+        assert resolved is not None
+        assert resolved.client_cert_subject == "CN=svc"
+    assert network_calls == 1
+
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    jwk_dict = jwt.PyJWK.from_json(jwt.algorithms.ECAlgorithm.to_jwk(private_key.public_key()))._jwk_data
+    jwk_dict["kid"] = "k-cache"
+    jwk_dict["alg"] = "ES256"
+
+    from_dict_calls = 0
+    real_from_dict = jwt.PyJWK.from_dict
+
+    def counting_from_dict(obj: dict[str, Any], algorithm: str | None = None) -> Any:
+        nonlocal from_dict_calls
+        from_dict_calls += 1
+        return real_from_dict(obj, algorithm=algorithm)
+
+    monkeypatch.setattr(jwt.PyJWK, "from_dict", staticmethod(counting_from_dict))
+    iap = IapIdentitySource(
+        audience="/projects/123456/global/backendServices/789",
+        jwks={"keys": [jwk_dict]},
+    )
+    assert from_dict_calls == 1
+
+    now = int(time.time())
+    token = jwt.encode(
+        {
+            "iss": IAP_ISSUER,
+            "aud": "/projects/123456/global/backendServices/789",
+            "sub": "user-1",
+            "email": "user@example.com",
+            "iat": now,
+            "exp": now + 120,
+        },
+        private_key,
+        algorithm="ES256",
+        headers={"kid": "k-cache"},
+    )
+    iap_req = IdentityRequest(
+        headers=LoweredHeaders.from_pairs([(IAP_ASSERTION_HEADER, token)], lowered=True),
+    )
+    for _ in range(5):
+        caller = iap.resolve(iap_req)
+        assert caller is not None
+        assert caller.user_id == "user-1"
+    assert from_dict_calls == 1

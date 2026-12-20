@@ -5,9 +5,10 @@ controller, and tool boundaries, supporting both native AgentContext guards and 
 """
 
 import inspect
+import threading
 import time
 from collections.abc import Callable, Coroutine, Mapping, Sequence
-from typing import Any, Protocol, cast
+from typing import Any, Final, Protocol, cast
 
 import msgspec
 
@@ -296,12 +297,24 @@ class GuardChain:
     """Hierarchical chain of guards executed sequentially in parent-to-child order."""
 
     def __init__(self, guards: Sequence[GuardCallable] = ()) -> None:
-        self._guards: list[GuardCallable] = list(guards)
+        self._guards: tuple[GuardCallable, ...] = tuple(guards)
+        compiled: list[tuple[Callable[..., Any], bool]] = []
+        for guard in self._guards:
+            check_fn = getattr(guard, "check", None)
+            target = check_fn if callable(check_fn) else guard
+            sig = inspect.signature(target)
+            positional_count = sum(
+                1
+                for param in sig.parameters.values()
+                if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            )
+            compiled.append((target, positional_count == 2))
+        self._compiled: tuple[tuple[Callable[..., Any], bool], ...] = tuple(compiled)
 
     @property
     def guards(self) -> tuple[GuardCallable, ...]:
         """Return the immutable sequence of guards in this chain."""
-        return tuple(self._guards)
+        return self._guards
 
     @classmethod
     def merge(cls, *layers: Sequence[GuardCallable]) -> "GuardChain":
@@ -327,17 +340,8 @@ class GuardChain:
         Raises:
             PermissionDeniedError: If any guard denies access or requires a missing HTTP connection.
         """
-        for guard in self._guards:
-            check_fn = getattr(guard, "check", None)
-            target = check_fn if callable(check_fn) else guard
-            sig = inspect.signature(target)
-            positional_params = [
-                param
-                for param in sig.parameters.values()
-                if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-            ]
-
-            if len(positional_params) == 2:
+        for target, takes_conn_pair in self._compiled:
+            if takes_conn_pair:
                 if connection is None:
                     msg = "Guard requires an HTTP connection"
                     raise PermissionDeniedError(msg)
@@ -346,6 +350,30 @@ class GuardChain:
                 res = target(ctx)
 
             await maybe_await(res)
+
+
+_GUARD_CHAIN_CACHE_MAX: Final[int] = 1024
+_guard_chain_cache: dict[tuple[GuardCallable, ...], GuardChain] = {}
+_guard_chain_lock = threading.Lock()
+
+
+def _get_guard_chain(raw_guards: Sequence[GuardCallable]) -> GuardChain:
+    key = raw_guards if isinstance(raw_guards, tuple) else tuple(raw_guards)
+    try:
+        cached = _guard_chain_cache.get(key)
+    except TypeError:
+        return GuardChain(key)
+    if cached is not None:
+        return cached
+    chain = GuardChain(key)
+    with _guard_chain_lock:
+        existing = _guard_chain_cache.get(key)
+        if existing is not None:
+            return existing
+        if len(_guard_chain_cache) >= _GUARD_CHAIN_CACHE_MAX:
+            _guard_chain_cache.clear()
+        _guard_chain_cache[key] = chain
+    return chain
 
 
 async def authorize(
@@ -360,5 +388,5 @@ async def authorize(
     if not raw_guards:
         return
     active_ctx = ctx if ctx is not None else AgentContext()
-    chain = GuardChain(raw_guards)
+    chain = _get_guard_chain(raw_guards)
     await chain.execute(active_ctx, connection=connection, route_handler=route_handler)

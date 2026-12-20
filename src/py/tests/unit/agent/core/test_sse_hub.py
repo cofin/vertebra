@@ -435,3 +435,57 @@ def test_resolve_stream_broker_falls_back_to_cache_for_non_redis_shared_stores(
         if isinstance(broker, CacheSseStreamBroker):
             broker.close()
         store.close()
+
+
+async def test_hub_broker_outbox_bounds_overflow_and_increments_dropped(shared_relay_reset: Any) -> None:
+    """HubStreamBroker bounds _outbox to max_outbox_size, dropping oldest entries and incrementing dropped."""
+    from vertebra.agent.core.sse_hub import HubStreamBroker
+
+    store = FakeSharedStore()
+    broker = HubStreamBroker(
+        namespace="bounded",
+        shared_store=cast("Any", store),
+        key_prefix=f"b{time.monotonic_ns()}:",
+        max_outbox_size=3,
+    )
+    broker._closed = True
+    for index in range(5):
+        broker.publish("s", SseFrame(id=f"e{index}", data=b"x"))
+    assert len(broker._outbox) == 3
+    assert broker.dropped == 2
+    assert [entry.event_id for _topic, entry in broker._outbox] == ["e2", "e3", "e4"]
+
+
+async def test_hub_broker_burst_writes_flush_via_pipelined_batch(shared_relay_reset: Any) -> None:
+    """Burst publishes on one topic flush concurrently in a single pipelined batch turn."""
+    from vertebra.agent.core.sse_hub import HubStreamBroker
+
+    class _PipelinedStore(FakeSharedStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.in_flight = 0
+            self.max_in_flight = 0
+
+        async def append_capped(
+            self, key: str, value: bytes, *, maxlen: int, ttl: float | None = None, channel: str | None = None
+        ) -> int:
+            self.in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self.in_flight)
+            seq = await super().append_capped(key, value, maxlen=maxlen, ttl=ttl, channel=channel)
+            await asyncio.sleep(0.01)
+            self.in_flight -= 1
+            return seq
+
+    store = _PipelinedStore()
+    with HubCapture() as hub:
+        broker = HubStreamBroker(
+            namespace="pipe",
+            shared_store=cast("Any", store),
+            key_prefix=f"p{time.monotonic_ns()}:",
+        )
+        for index in range(8):
+            broker.publish("s", SseFrame(id=f"e{index}", data=b"x"))
+        frames = [f for f in await _settle(hub, 8) if f["op"] == "event"]
+        await broker.aclose()
+    assert store.max_in_flight == 8
+    assert [(f["id"], f["seq"]) for f in frames[:8]] == [(f"e{i}", i + 1) for i in range(8)]

@@ -1100,3 +1100,171 @@ def test_validate_json_schema_rejects_non_finite_floats_without_type(
 
     with pytest.raises(ValueError, match="finite"):
         validate_json_schema(bad_value, schema)
+
+
+async def test_hundred_node_dag_zero_frame_key_json_decodes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """100-node DAG executes with zero frame-key JSON decodes and resumed snapshots rebuild latest_by_node."""
+    from vertebra.agent.workflow import _runner, _topology, scheduler
+    from vertebra.agent.workflow import engine as engine_mod
+    from vertebra.agent.workflow import graph as graph_mod
+
+    decode_calls = 0
+    real_decode = _topology.decode_json
+
+    def counting_decode(data: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal decode_calls
+        decode_calls += 1
+        return real_decode(data, *args, **kwargs)
+
+    monkeypatch.setattr(_topology, "decode_json", counting_decode)
+    monkeypatch.setattr(scheduler, "decode_json", counting_decode)
+    monkeypatch.setattr(_runner, "decode_json", counting_decode)
+    monkeypatch.setattr(engine_mod, "decode_json", counting_decode)
+    monkeypatch.setattr(graph_mod, "decode_json", counting_decode)
+
+    async def inc(ctx: WorkflowContext, val: int) -> int:
+        return val + 1
+
+    nodes = tuple(FunctionNode(inc, name=f"n{i}") for i in range(100))
+    edges = tuple(Edge(source=f"n{i}", target=f"n{i + 1}") for i in range(99))
+    wf = Workflow(name="dag_100", nodes=nodes, edges=edges)
+    engine = WorkflowEngine()
+
+    ctx = await engine.run(wf, input=0)
+    assert ctx.status == "completed"
+    assert ctx.last_output == 100
+    assert decode_calls == 0
+
+    checkpoint = engine.to_checkpoint(ctx)
+    plain_frames = {k: dict(v) for k, v in checkpoint.frames.items()}
+    rebuilt = WorkflowContext(
+        run_id=checkpoint.run_id,
+        workflow_name=checkpoint.workflow_name,
+        frames=plain_frames,
+    )
+    assert ((), "n99") in rebuilt.latest_by_node
+    latest = _topology.find_latest_node_frame(rebuilt.frames, (), "n99")
+    assert latest is not None
+    assert latest[0] == 1
+
+
+def test_build_local_context_copy_on_write_branch_isolation() -> None:
+    """Sibling local contexts share parent state until mutated and never bleed writes across branches."""
+    from vertebra.agent.workflow._topology import build_local_context
+
+    parent = WorkflowContext(
+        run_id="run-cow",
+        workflow_name="wf-cow",
+        state={"shared": 1},
+        node_outputs={"start": "ok"},
+        completed_nodes={"start"},
+        active_routes={"start": ["branch_a", "branch_b"]},
+    )
+    branch_a = build_local_context(parent)
+    branch_b = build_local_context(parent)
+
+    assert branch_a.get("shared") == 1
+    assert branch_b.get("shared") == 1
+    assert "start" in branch_a.completed_nodes
+
+    branch_a.set("only_a", True)
+    branch_a.set("shared", 2)
+    branch_a.completed_nodes.add("a_done")
+    branch_a.active_routes["start"].append("extra")
+
+    assert parent.state == {"shared": 1}
+    assert branch_b.state == {"shared": 1}
+    assert "only_a" not in branch_b.state
+    assert "a_done" not in parent.completed_nodes
+    assert "a_done" not in branch_b.completed_nodes
+    assert parent.active_routes["start"] == ["branch_a", "branch_b"]
+    assert branch_b.active_routes["start"] == ["branch_a", "branch_b"]
+
+
+async def test_concurrent_live_room_runs_preserve_per_run_state() -> None:
+    """Two concurrent runs sharing one live_room keep isolated per-run WorkflowLiveState snapshots."""
+    room = LiveStateRoom(channel="workflow:concurrent", state=WorkflowLiveState())
+    engine = WorkflowEngine(live_room=room)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    seen: list[str] = []
+
+    async def slow_step(ctx: WorkflowContext, tag: str) -> str:
+        seen.append(tag)
+        if len(seen) == 2:
+            entered.set()
+        await release.wait()
+        return f"done:{tag}"
+
+    wf = Workflow(name="concurrent_live", nodes=(FunctionNode(slow_step, name="step"),))
+
+    async def release_when_ready() -> None:
+        await entered.wait()
+        release.set()
+
+    res_a, res_b, _ = await asyncio.gather(
+        engine.run(wf, input="A", run_id="run-a"),
+        engine.run(wf, input="B", run_id="run-b"),
+        release_when_ready(),
+    )
+    assert res_a.status == "completed"
+    assert res_b.status == "completed"
+    state_a = engine.live_state_for("run-a")
+    state_b = engine.live_state_for("run-b")
+    assert state_a is not None
+    assert state_b is not None
+    assert state_a is not state_b
+    assert state_a.run_id == "run-a"
+    assert state_b.run_id == "run-b"
+    assert state_a.node_outputs == {"step": "done:A"}
+    assert state_b.node_outputs == {"step": "done:B"}
+
+
+async def test_cancelled_run_cas_conflict_re_raises_cancelled_error() -> None:
+    """A CAS conflict while committing cancellation cleanup never masks asyncio.CancelledError."""
+    started = asyncio.Event()
+
+    async def hang_step(ctx: WorkflowContext) -> str:
+        started.set()
+        await asyncio.sleep(10)
+        return "never"
+
+    class _ConflictOnCancelStore(MemoryWorkflowCheckpointStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_cas = False
+
+        async def compare_and_swap(
+            self,
+            owner_id: str,
+            run_id: str,
+            expected_revision: int | None,
+            state: bytes,
+            outputs: Mapping[str, bytes] | None,
+            plan: bytes | None,
+            *,
+            ttl_seconds: int | None = None,
+        ) -> bool:
+            if self.fail_cas:
+                return False
+            return await super().compare_and_swap(
+                owner_id,
+                run_id,
+                expected_revision,
+                state,
+                outputs,
+                plan,
+                ttl_seconds=ttl_seconds,
+            )
+
+    store = _ConflictOnCancelStore()
+    engine = WorkflowEngine(store=store)
+    wf = Workflow(name="cancel_cas", nodes=(FunctionNode(hang_step, name="hang"),))
+    caller_ctx = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="acme"))
+
+    task = asyncio.create_task(engine.run(wf, run_id="run-cancel-cas", context=caller_ctx))
+    await started.wait()
+    store.fail_cas = True
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
