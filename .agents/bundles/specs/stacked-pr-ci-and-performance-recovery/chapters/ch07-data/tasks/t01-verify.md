@@ -33,3 +33,7 @@ Run `uv run --no-sync pytest -q src/py/tests/unit/framework/test_queue_worker_an
 ## Evidence and remaining checks
 
 `fb5ae6fd1` · The isolated SQLite release passes 267 tests and stubtest. Storage passes 936 tests. Verify SQLSpec, RESP CPU time, tracking invalidation and storage tails with matching release artifacts.
+
+## Open issues at handoff
+
+Live Valkey sync CPU time including warmup rises about 18% for GET/SET, 16% for pipeline and 21% for PubSub. Redis async PubSub throughput falls 5.7% and median latency rises 7.9%. Repeat on an idle host while retaining invalidation guarantees. DuckDB P99 and async SQLite results vary with load. Repeat with the final native first-row projection and storage changes. SQLite still buffers all native rows. Memory reads still copy bytes on the event loop.

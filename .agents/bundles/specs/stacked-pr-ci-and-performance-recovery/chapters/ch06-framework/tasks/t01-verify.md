@@ -43,3 +43,7 @@ Run `uv run --no-sync pytest -q src/py/tests/unit/framework/test_params.py` and 
 ## Evidence and remaining checks
 
 `edeab83b1` · 714 focused tests pass. Seven paired samples put parameter extraction at 1322 ns versus 1458 ns and cache access at 836 ns versus 875 ns. Repeat the 3.15t I/O tail measurement after the initial five pairs show a 12% P99 increase.
+
+## Open issues at handoff
+
+Five GIL-disabled rounds per runtime report zero request errors. All four 3.14t scenarios stay within paired alarms. On 3.15t the 10 ms I/O P99 rises 11.98% in the paired median, slower in four of five pairs, with throughput down 0.61%. Other work overlaps some samples. The nine isolated repeat pairs have not run. Profile scheduling and compare unrounded historical targets before classifying the result.

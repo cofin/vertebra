@@ -20,6 +20,10 @@ current_task: "ch08:t01"
 - Measure generated bundle sizes, including dynamically imported chunks, and retain tree-shaking improvements.
 - Investigate any remaining regression across the complete optimization diff.
 
+## Open issues at handoff
+
+React cannot run effect cleanup for a render abandoned before mount. Explicit abort remains necessary for that case. The Arrow header timing does not measure full decoding. Verify decoding, bundler, SSR, WASM, MCP, workflow and provider streaming costs. The measured JS total including chunks is 234,260 bytes versus 228,504 historical and 234,247 before remediation.
+
 ## Tasks
 
 - [x] [15a7357] [ch08:t02](tasks/t02-implementation.md) Share React request ownership and scan SSE incrementally

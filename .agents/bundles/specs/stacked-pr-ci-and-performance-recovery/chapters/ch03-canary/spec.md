@@ -18,6 +18,10 @@ current_task: "ch03:t01"
 - Run documentation, canary and downstream integration checks.
 - Resolve additional failures exposed after the canary succeeds.
 
+## Open issues at handoff
+
+The macOS MSSQL test reproduces zero ATTENTION packets for two concurrent requests before `797af891a`. The fix passes 56 local tests. The storage test typing correction at `dd643ffa9` passes targeted Mypy and pytest. Verify both on the new GitHub head, including Windows, macOS, Linux, every configured Python version and database. Nine checks pass at `01507dece`, with native builds and platform jobs still running at handoff.
+
 ## Tasks
 
 - [x] [4cc8cbf] [ch03:t02](tasks/t02-implementation.md) Repair native documentation, credential fixtures and Windows engine setup

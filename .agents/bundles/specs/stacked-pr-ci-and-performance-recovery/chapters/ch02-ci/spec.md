@@ -23,6 +23,10 @@ current_task: "ch02:t01"
 - Apply coverage requirements to combined measurements.
 - Validate benchmark arguments and synchronize testing documentation.
 
+## Open issues at handoff
+
+At `7507c651b`, 21 checks pass. Oracle, Rust and the 3.12 and 3.14t matrix builds are active at handoff. The previous 30-minute limit stopped the LLVM rebuild before covered tests. Confirm completion under the 60-minute limit, including the original SIGSEGV reproducer and 70% coverage in each measured crate.
+
 ## Tasks
 
 - [x] [7507c65] [ch02:t02](tasks/t02-implementation.md) Isolate conformance checks and allow the Rust coverage rebuild

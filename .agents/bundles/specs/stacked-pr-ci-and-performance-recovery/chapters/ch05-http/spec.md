@@ -22,6 +22,10 @@ current_task: "ch05:t01"
 
 Acceptance requires No reproducible throughput or tail-latency regression. SSE parsing scales approximately linearly with input size and recovers the previous implementation's performance.
 
+## Open issues at handoff
+
+The TypeScript SSE diagnostic improves at all four sizes. Rust fanout at one and 100 subscribers, static misses and the protocol matrix still require comparable release measurements. Earlier measurements overlapping builds cannot establish parity.
+
 ## Tasks
 
 - [x] [157222a] [ch05:t02](tasks/t02-implementation.md) Reuse SSE frames and bound delimiter scanning

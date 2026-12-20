@@ -33,6 +33,10 @@ Use the unrounded historical measurements for comparisons. Retain any statistica
 
 Verify both Python 3.14t and 3.15t with the GIL disabled throughout execution.
 
+## Open issues at handoff
+
+Five GIL-disabled rounds per runtime report zero request errors. All four 3.14t scenarios stay within paired alarms. On 3.15t the 10 ms I/O P99 rises 11.98% in the paired median, slower in four of five pairs, with throughput down 0.61%. Other work overlaps some samples. The nine isolated repeat pairs have not run. Profile scheduling and compare unrounded historical targets before classifying the result.
+
 ## Tasks
 
 - [x] [edeab83] [ch06:t02](tasks/t02-implementation.md) Preserve scalar conversion and reduce cache write costs

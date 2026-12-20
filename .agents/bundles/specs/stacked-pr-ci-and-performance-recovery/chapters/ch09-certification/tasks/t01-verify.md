@@ -29,3 +29,7 @@ Run `make bench-check BASELINE=pre-perf-20261219` and verify each acceptance con
 ## Evidence and remaining checks
 
 `dac162d3e` · Compare each release workload with the preserved historical inventory and alternating local runs. Retain raw samples, incomplete cases and alarms. Recheck all three remote heads before archive.
+
+## Open issues at handoff
+
+Local measurements stop at user request. The final combined adapter and microbenchmark runs, isolated I/O repeats and release bench-check are outstanding. Rebuild the final head, retain the original reference and thresholds, and record machine-readable and human-readable results including inconclusive cases. Verify full lint, docs, tests, coverage, wheels and all remote jobs against the final revisions. Run independent correctness review followed by fresh quality and performance review before archive.

@@ -100,7 +100,11 @@ Keep credential-dependent live-cloud jobs opt-in.
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Packaging checks pass at `859f30ca3`. The active gate is [Rust coverage on #626](chapters/ch02-ci/tasks/t01-verify.md) at `7507c651b`. PR #627 includes that parent at `603ba97a8` and carries the `full-ci` label. Its remaining gates include the macOS MSSQL cancellation test, both free-threaded runtimes, the release benchmark comparison and independent final reviews. Cloud jobs remain opt-in.
+Work is paused at user request. The implementation is pushed through `01507dece`. The local benchmark processes and queued repeats are stopped. Keep the recovery spec open.
+
+- #623 passes all three automatic checks at `859f30ca3`. #626 at `7507c651b` still needs [coverage and matrix confirmation](chapters/ch02-ci/spec.md). The [full #627 matrix](chapters/ch03-canary/spec.md) remains enabled. Verify the latest head after this handoff.
+- The [3.15t I/O tail](chapters/ch06-framework/spec.md) and [Redis and Valkey results](chapters/ch07-data/spec.md) show unresolved slowdowns. The initial measurements overlap other activity. No noise classification is justified yet.
+- [Rust IPC](chapters/ch04-ipc/spec.md), [HTTP](chapters/ch05-http/spec.md) and [frontend and agent](chapters/ch08-client/spec.md) comparisons remain incomplete. The [certification worksheet](chapters/ch09-certification/tasks/t01-verify.md) lists remaining gates. No final performance certification or archive is complete.
 
 ## 7. Definition of done
 

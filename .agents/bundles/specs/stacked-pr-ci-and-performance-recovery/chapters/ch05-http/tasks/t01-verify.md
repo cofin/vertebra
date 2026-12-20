@@ -32,3 +32,7 @@ Run `make ts-test` and verify each acceptance condition against the approved rel
 ## Evidence and remaining checks
 
 `157222a2e` · The client suite covers fragmented input and cancellation. Compare both fanout sizes and static misses against 924529de8 and c8ff8481f.
+
+## Open issues at handoff
+
+The TypeScript SSE diagnostic improves at all four sizes. Rust fanout at one and 100 subscribers, static misses and the protocol matrix still require comparable release measurements. Earlier measurements overlapping builds cannot establish parity.

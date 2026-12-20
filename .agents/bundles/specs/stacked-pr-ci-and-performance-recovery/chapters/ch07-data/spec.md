@@ -23,6 +23,10 @@ current_task: "ch07:t01"
 
 Acceptance requires Preserve existing improvements in storage, DuckDB and SQLSpec. Recover every confirmed slower adapter workload without weakening isolation or cleanup.
 
+## Open issues at handoff
+
+Live Valkey sync CPU time including warmup rises about 18% for GET/SET, 16% for pipeline and 21% for PubSub. Redis async PubSub throughput falls 5.7% and median latency rises 7.9%. Repeat on an idle host while retaining invalidation guarantees. DuckDB P99 and async SQLite results vary with load. Repeat with the final native first-row projection and storage changes. SQLite still buffers all native rows. Memory reads still copy bytes on the event loop.
+
 ## Tasks
 
 - [x] [fb5ae6f] [ch07:t02](tasks/t02-implementation.md) Project one SQLite dictionary and streamline memory storage

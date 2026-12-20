@@ -33,3 +33,7 @@ Run `uv run --no-sync pytest -q src/py/tests/unit -k conformance` and verify eac
 ## Evidence and remaining checks
 
 `7507c651b` · The Oracle, PostgreSQL, Python and wheel jobs pass on c2a1a8abb. Verify the complete run on 7507c651b, including the 70% per-crate coverage gate.
+
+## Open issues at handoff
+
+At `7507c651b`, 21 checks pass. Oracle, Rust and the 3.12 and 3.14t matrix builds are active at handoff. The previous 30-minute limit stopped the LLVM rebuild before covered tests. Confirm completion under the 60-minute limit, including the original SIGSEGV reproducer and 70% coverage in each measured crate.

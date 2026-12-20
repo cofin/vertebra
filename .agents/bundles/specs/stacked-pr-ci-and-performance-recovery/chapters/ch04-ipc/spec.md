@@ -23,6 +23,10 @@ current_task: "ch04:t01"
 
 Acceptance requires SPSC, MPMC, broker, queue and SHM benchmarks meet or exceed baseline. Fault injection and contention tests pass without missed wakeups, data loss or unsafe borrowing.
 
+## Open issues at handoff
+
+Only one fresh Criterion reference round completes before the stop, with 80 estimates. No paired Criterion inventory is available for acceptance. Repeat the five alternating rounds, separating waiter costs from thread creation, and match all 78 historical cases by name.
+
 ## Tasks
 
 - [x] [b12fc4c] [ch04:t02](tasks/t02-implementation.md) Preserve ARM layouts and pin buffer and spill ownership

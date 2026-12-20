@@ -33,3 +33,7 @@ Run `cargo test --manifest-path src/rs/Cargo.toml -p vertebra-core --lib` and ve
 ## Evidence and remaining checks
 
 `b12fc4c25` · Check repeated Criterion measurements for matched SPSC, MPMC, queue, broker and SHM cases. Keep waiter measurements separate from thread startup.
+
+## Open issues at handoff
+
+Only one fresh Criterion reference round completes before the stop, with 80 estimates. No paired Criterion inventory is available for acceptance. Repeat the five alternating rounds, separating waiter costs from thread creation, and match all 78 historical cases by name.
