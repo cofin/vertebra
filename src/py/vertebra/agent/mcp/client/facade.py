@@ -172,13 +172,16 @@ class MCPClient:
         """Probe liveness of the connected MCP server."""
         return await self._transport.ping()
 
+    def _require_transport_method(self, name: str) -> Callable[..., Any]:
+        method = getattr(self._transport, name, None)
+        if not callable(method):
+            msg = f"Transport {type(self._transport).__name__} does not support {name}"
+            raise MCPClientError(msg)
+        return cast("Callable[..., Any]", method)
+
     async def set_logging_level(self, level: str) -> dict[str, Any]:
         """Set the minimum MCP log severity emitted by the connected server."""
-        setter: Callable[[str], Awaitable[dict[str, Any]]] | None = getattr(self._transport, "set_logging_level", None)
-        if not callable(setter):
-            msg = f"Transport {type(self._transport).__name__} does not support set_logging_level"
-            raise MCPClientError(msg)
-        return await setter(level)
+        return cast("dict[str, Any]", await self._require_transport_method("set_logging_level")(level))
 
     async def subscriptions_listen(
         self,
@@ -203,11 +206,7 @@ class MCPClient:
 
     async def list_events(self, cursor: str | None = None) -> dict[str, Any]:
         """List available MCP event types and their delivery modes."""
-        caller: Callable[..., Awaitable[dict[str, Any]]] | None = getattr(self._transport, "list_events", None)
-        if not callable(caller):
-            msg = f"Transport {type(self._transport).__name__} does not support list_events"
-            raise MCPClientError(msg)
-        return await caller(cursor=cursor)
+        return cast("dict[str, Any]", await self._require_transport_method("list_events")(cursor=cursor))
 
     async def poll_events(
         self,
@@ -219,16 +218,15 @@ class MCPClient:
         max_age_ms: int | None = None,
     ) -> dict[str, Any]:
         """Poll for event occurrences after an optional signed cursor."""
-        caller: Callable[..., Awaitable[dict[str, Any]]] | None = getattr(self._transport, "poll_events", None)
-        if not callable(caller):
-            msg = f"Transport {type(self._transport).__name__} does not support poll_events"
-            raise MCPClientError(msg)
-        return await caller(
-            name,
-            arguments=arguments,
-            cursor=cursor,
-            max_events=max_events,
-            max_age_ms=max_age_ms,
+        return cast(
+            "dict[str, Any]",
+            await self._require_transport_method("poll_events")(
+                name,
+                arguments=arguments,
+                cursor=cursor,
+                max_events=max_events,
+                max_age_ms=max_age_ms,
+            ),
         )
 
     async def subscribe_events(
@@ -240,19 +238,16 @@ class MCPClient:
         max_age_ms: int | None = None,
     ) -> dict[str, Any]:
         """Subscribe to push delivery for ``name``."""
-        caller: Callable[..., Awaitable[dict[str, Any]]] | None = getattr(self._transport, "subscribe_events", None)
-        if not callable(caller):
-            msg = f"Transport {type(self._transport).__name__} does not support subscribe_events"
-            raise MCPClientError(msg)
-        return await caller(name, arguments=arguments, cursor=cursor, max_age_ms=max_age_ms)
+        return cast(
+            "dict[str, Any]",
+            await self._require_transport_method("subscribe_events")(
+                name, arguments=arguments, cursor=cursor, max_age_ms=max_age_ms
+            ),
+        )
 
     async def unsubscribe_events(self, subscription_id: str) -> dict[str, Any]:
         """Unsubscribe from an active push event subscription."""
-        caller: Callable[..., Awaitable[dict[str, Any]]] | None = getattr(self._transport, "unsubscribe_events", None)
-        if not callable(caller):
-            msg = f"Transport {type(self._transport).__name__} does not support unsubscribe_events"
-            raise MCPClientError(msg)
-        return await caller(subscription_id)
+        return cast("dict[str, Any]", await self._require_transport_method("unsubscribe_events")(subscription_id))
 
     async def stream_events(
         self,
@@ -264,10 +259,7 @@ class MCPClient:
         max_age_ms: int | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream pushed MCP event notifications from ``events/stream``."""
-        caller: Callable[..., AsyncIterator[dict[str, Any]]] | None = getattr(self._transport, "stream_events", None)
-        if not callable(caller):
-            msg = f"Transport {type(self._transport).__name__} does not support stream_events"
-            raise MCPClientError(msg)
+        caller = self._require_transport_method("stream_events")
         async for frame in caller(
             name,
             subscription_id=subscription_id,

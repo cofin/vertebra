@@ -24,8 +24,8 @@ from vertebra.agent.mcp.client import (
     _invoke_server_request_handler,
     _Observer,
 )
-from vertebra.agent.mcp.client.models import sanitize_tools_list_result
-from vertebra.agent.mcp.models import MCP_LOG_LEVELS, MCP_SESSION_PROTOCOL_VERSION
+from vertebra.agent.mcp.models import MCP_SESSION_PROTOCOL_VERSION
+from vertebra.agent.mcp.transports._mixin import _MCPTransportMethodsMixin
 from vertebra.utils.concurrency import (
     BrokenResourceError,
     ClosedResourceError,
@@ -93,10 +93,11 @@ class StdioServerConfig(msgspec.Struct, frozen=True, kw_only=True):
         return (self.command, *self.args)
 
 
-class StdioMCPTransport:
+class StdioMCPTransport(_MCPTransportMethodsMixin):
     """Subprocess stdio ``MCPTransport`` using explicit argv, bounded buffering, and SIGTERM -> SIGKILL teardown."""
 
     _STDERR_BUFFER_LIMIT = 65_536
+    _NOTIFICATION_QUEUE_LIMIT = 256
 
     def __init__(
         self,
@@ -175,6 +176,10 @@ class StdioMCPTransport:
         self._proc: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
+        self._notification_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
+            maxsize=self._NOTIFICATION_QUEUE_LIMIT
+        )
+        self._notification_task: asyncio.Task[None] | None = None
         self._callback_tasks: set[asyncio.Task[None]] = set()
         self._stderr_chunks: deque[bytes] = deque()
         self._stderr_bytes = 0
@@ -233,6 +238,10 @@ class StdioMCPTransport:
         )
         assert self._proc.stdout is not None
         self._reader_task = asyncio.create_task(self._read_stdout_loop(self._proc.stdout))
+        if (
+            self._log_handler is not None or self._progress_handler is not None or self._on_notification is not None
+        ) and (self._notification_task is None or self._notification_task.done()):
+            self._notification_task = asyncio.create_task(self._notification_worker_loop())
         if self._capture_stderr and self._proc.stderr is not None:
             self._stderr_task = asyncio.create_task(self._drain_stderr(self._proc.stderr))
 
@@ -260,74 +269,21 @@ class StdioMCPTransport:
             self._initial_result = result
             return result
 
-    async def list_tools(
+    async def _transport_rpc(
         self,
-        cursor: str | None = None,
+        method: str,
+        params: dict[str, Any],
         *,
-        include_output_schema: bool | None = None,
+        enable_progress: bool = False,
     ) -> dict[str, Any]:
-        """List available tools from the stdio subprocess."""
-        result = await self._rpc("tools/list", {"cursor": cursor} if cursor else {})
-        if include_output_schema is None:
-            return result
-        return sanitize_tools_list_result(result, include_output_schema=include_output_schema)
+        return await self._rpc(method, params)
 
-    async def call_tool(
-        self,
-        name: str,
-        arguments: dict[str, Any] | None = None,
-        _meta: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Invoke a named tool on the stdio subprocess and return the raw MCP result mapping."""
-        params: dict[str, Any] = {"name": name, "arguments": arguments or {}}
+    def _prepare_tool_call_meta(self, _meta: dict[str, Any] | None) -> dict[str, Any] | None:
         if _meta is not None:
-            params["_meta"] = dict(_meta)
-        elif self._progress_handler is not None or self._on_notification is not None:
-            params["_meta"] = {"progressToken": f"stdio-prog-{next(self._id_counter)}"}
-        return await self._rpc("tools/call", params)
-
-    async def list_resources(self, cursor: str | None = None) -> dict[str, Any]:
-        """List available static resources from the stdio subprocess."""
-        return await self._rpc("resources/list", {"cursor": cursor} if cursor else {})
-
-    async def read_resource(self, uri: str) -> dict[str, Any]:
-        """Read a resource by URI from the stdio subprocess."""
-        return await self._rpc("resources/read", {"uri": uri})
-
-    async def list_resource_templates(self, cursor: str | None = None) -> dict[str, Any]:
-        """List available resource URI templates from the stdio subprocess."""
-        return await self._rpc("resources/templates/list", {"cursor": cursor} if cursor else {})
-
-    async def subscribe_resource(self, uri: str) -> dict[str, Any]:
-        """Subscribe to resource updates for ``uri`` on the stdio subprocess."""
-        return await self._rpc("resources/subscribe", {"uri": uri})
-
-    async def unsubscribe_resource(self, uri: str) -> dict[str, Any]:
-        """Unsubscribe from resource updates for ``uri`` on the stdio subprocess."""
-        return await self._rpc("resources/unsubscribe", {"uri": uri})
-
-    async def list_prompts(self, cursor: str | None = None) -> dict[str, Any]:
-        """List available prompt templates from the stdio subprocess."""
-        return await self._rpc("prompts/list", {"cursor": cursor} if cursor else {})
-
-    async def get_prompt(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Render a named prompt template on the stdio subprocess."""
-        return await self._rpc("prompts/get", {"name": name, "arguments": arguments or {}})
-
-    async def complete(self, ref: Mapping[str, Any], argument: Mapping[str, Any]) -> dict[str, Any]:
-        """Request argument completion suggestions via ``completion/complete``."""
-        return await self._rpc("completion/complete", {"ref": dict(ref), "argument": dict(argument)})
-
-    async def ping(self) -> dict[str, Any]:
-        """Probe liveness of the stdio subprocess via ``ping``."""
-        return await self._rpc("ping", {})
-
-    async def set_logging_level(self, level: str) -> dict[str, Any]:
-        """Set the minimum MCP log severity emitted by the stdio subprocess."""
-        if level not in MCP_LOG_LEVELS:
-            msg = f"Invalid MCP log level {level!r}; expected one of {', '.join(MCP_LOG_LEVELS)}"
-            raise ValueError(msg)
-        return await self._rpc("logging/setLevel", {"level": level})
+            return dict(_meta)
+        if self._progress_handler is not None or self._on_notification is not None:
+            return {"progressToken": f"stdio-prog-{next(self._id_counter)}"}
+        return None
 
     async def subscriptions_listen(
         self,
@@ -411,6 +367,7 @@ class StdioMCPTransport:
         proc, self._proc = self._proc, None
         reader_task, self._reader_task = self._reader_task, None
         stderr_task, self._stderr_task = self._stderr_task, None
+        notification_task, self._notification_task = self._notification_task, None
         self._initial_result = None
 
         if proc is not None:
@@ -428,7 +385,7 @@ class StdioMCPTransport:
                     with contextlib.suppress(OSError, ProcessLookupError):
                         await shield_cleanup(proc.wait())
 
-        for bg_task in (reader_task, stderr_task):
+        for bg_task in (reader_task, stderr_task, notification_task):
             if bg_task is not None and not bg_task.done():
                 bg_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, OSError):
@@ -517,7 +474,7 @@ class StdioMCPTransport:
                         self._callback_tasks.add(task)
                         task.add_done_callback(self._callback_tasks.discard)
                     else:
-                        await self._handle_notification(frame)
+                        self._enqueue_notification(frame)
                     continue
                 self._resolve_response(frame)
         except asyncio.CancelledError:
@@ -571,16 +528,33 @@ class StdioMCPTransport:
                 on_notification=self._on_notification,
             )
 
-    async def _handle_notification(self, frame: dict[str, Any]) -> None:
+    def _enqueue_notification(self, frame: dict[str, Any]) -> None:
         for queue in tuple(self._listen_queues):
             with contextlib.suppress(WouldBlock, ClosedResourceError, BrokenResourceError):
                 queue.send_nowait(dict(frame))
-        await _dispatch_client_notification(
-            frame,
-            log_handler=self._log_handler,
-            progress_handler=self._progress_handler,
-            on_notification=self._on_notification,
-        )
+        if self._log_handler is None and self._progress_handler is None and self._on_notification is None:
+            return
+        if self._notification_task is None or self._notification_task.done():
+            self._notification_task = asyncio.create_task(self._notification_worker_loop())
+        try:
+            self._notification_queue.put_nowait(frame)
+        except asyncio.QueueFull:
+            logger.debug("MCP stdio notification queue full; dropping notification %s", frame.get("method"))
+
+    async def _notification_worker_loop(self) -> None:
+        while not self._closed:
+            frame = await self._notification_queue.get()
+            try:
+                await _dispatch_client_notification(
+                    frame,
+                    log_handler=self._log_handler,
+                    progress_handler=self._progress_handler,
+                    on_notification=self._on_notification,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("MCP stdio notification callback failed", exc_info=True)
 
     def _fail_all_pending(self, error: Exception) -> None:
         pending = list(self._pending.values())

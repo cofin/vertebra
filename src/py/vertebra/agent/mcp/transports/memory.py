@@ -5,7 +5,7 @@ import contextlib
 import itertools
 import logging
 import secrets
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Coroutine, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Self, cast
 
 import msgspec
@@ -27,15 +27,14 @@ from vertebra.agent.mcp.client import (
     _response_envelope,
     mcp_request_headers,
 )
-from vertebra.agent.mcp.client.models import sanitize_tools_list_result
 from vertebra.agent.mcp.models import (
-    MCP_LOG_LEVELS,
     MCP_PROTOCOL_VERSION,
     MCP_SESSION_PROTOCOL_VERSION,
     MCPHttpRequest,
 )
 from vertebra.agent.mcp.protocol import stateless_request_meta
 from vertebra.agent.mcp.service import MCPCore
+from vertebra.agent.mcp.transports._mixin import _MCPTransportMethodsMixin
 from vertebra.utils.concurrency import fail_after, shield_cleanup
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -62,8 +61,10 @@ def is_in_memory_target(target: Any) -> bool:
     return isinstance(service, MCPCore)
 
 
-class InMemoryMCPTransport:
+class InMemoryMCPTransport(_MCPTransportMethodsMixin):
     """Zero-socket in-process ``MCPTransport`` driving ``MCPServer``, ``MCPCore``, or ``MCPHttpHandler`` directly."""
+
+    _NOTIFICATION_QUEUE_LIMIT = 256
 
     def __init__(
         self,
@@ -105,6 +106,11 @@ class InMemoryMCPTransport:
         self._started_server = False
         self._relay_task: asyncio.Task[None] | None = None
         self._relay_ready: asyncio.Event | None = None
+        self._relay_callback_tasks: set[asyncio.Task[None]] = set()
+        self._notification_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
+            maxsize=self._NOTIFICATION_QUEUE_LIMIT
+        )
+        self._notification_task: asyncio.Task[None] | None = None
         self._closed = False
 
     @property
@@ -186,75 +192,18 @@ class InMemoryMCPTransport:
                 await self._ensure_session_relay()
             return result
 
-    async def list_tools(
+    async def _transport_rpc(
         self,
-        cursor: str | None = None,
+        method: str,
+        params: dict[str, Any],
         *,
-        include_output_schema: bool | None = None,
+        enable_progress: bool = False,
     ) -> dict[str, Any]:
-        """List registered tools directly from the in-process server."""
-        result = await self._rpc("tools/list", {"cursor": cursor} if cursor else {})
-        if include_output_schema is None:
-            return result
-        return sanitize_tools_list_result(result, include_output_schema=include_output_schema)
+        return await self._rpc(method, params, enable_progress=enable_progress)
 
-    async def call_tool(
-        self,
-        name: str,
-        arguments: dict[str, Any] | None = None,
-        _meta: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Invoke a named tool directly in-process and return the raw MCP result mapping."""
-        params: dict[str, Any] = {"name": name, "arguments": arguments or {}}
-        if _meta:
-            params["_meta"] = dict(_meta)
-        return await self._rpc("tools/call", params, enable_progress=True)
-
-    async def list_resources(self, cursor: str | None = None) -> dict[str, Any]:
-        """List static resources directly from the in-process server."""
-        return await self._rpc("resources/list", {"cursor": cursor} if cursor else {})
-
-    async def read_resource(self, uri: str) -> dict[str, Any]:
-        """Read a resource URI directly from the in-process server."""
-        return await self._rpc("resources/read", {"uri": uri}, enable_progress=True)
-
-    async def list_resource_templates(self, cursor: str | None = None) -> dict[str, Any]:
-        """List resource URI templates directly from the in-process server."""
-        return await self._rpc("resources/templates/list", {"cursor": cursor} if cursor else {})
-
-    async def subscribe_resource(self, uri: str) -> dict[str, Any]:
-        """Subscribe the active in-memory session to updates for ``uri``."""
-        result = await self._rpc("resources/subscribe", {"uri": uri})
+    async def _after_subscribe_resource(self) -> None:
         if self._on_notification is not None or self._log_handler is not None or self._progress_handler is not None:
             await self._ensure_session_relay()
-        return result
-
-    async def unsubscribe_resource(self, uri: str) -> dict[str, Any]:
-        """Unsubscribe the active in-memory session from updates for ``uri``."""
-        return await self._rpc("resources/unsubscribe", {"uri": uri})
-
-    async def list_prompts(self, cursor: str | None = None) -> dict[str, Any]:
-        """List prompt templates directly from the in-process server."""
-        return await self._rpc("prompts/list", {"cursor": cursor} if cursor else {})
-
-    async def get_prompt(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Render a named prompt directly from the in-process server."""
-        return await self._rpc("prompts/get", {"name": name, "arguments": arguments or {}}, enable_progress=True)
-
-    async def complete(self, ref: Mapping[str, Any], argument: Mapping[str, Any]) -> dict[str, Any]:
-        """Request argument completion suggestions via ``completion/complete``."""
-        return await self._rpc("completion/complete", {"ref": dict(ref), "argument": dict(argument)})
-
-    async def ping(self) -> dict[str, Any]:
-        """Probe liveness of the in-process MCP server."""
-        return await self._rpc("ping", {})
-
-    async def set_logging_level(self, level: str) -> dict[str, Any]:
-        """Set the minimum MCP log severity emitted by the in-process server."""
-        if level not in MCP_LOG_LEVELS:
-            msg = f"Invalid MCP log level {level!r}; expected one of {', '.join(MCP_LOG_LEVELS)}"
-            raise ValueError(msg)
-        return await self._rpc("logging/setLevel", {"level": level})
 
     async def subscriptions_listen(
         self,
@@ -326,11 +275,20 @@ class InMemoryMCPTransport:
             return
         self._closed = True
         relay_task, self._relay_task = self._relay_task, None
+        notification_task, self._notification_task = self._notification_task, None
         self._relay_ready = None
-        if relay_task is not None and not relay_task.done():
-            relay_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await shield_cleanup(relay_task)
+        for bg_task in (relay_task, notification_task):
+            if bg_task is not None and not bg_task.done():
+                bg_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await shield_cleanup(bg_task)
+        callbacks = tuple(self._relay_callback_tasks)
+        self._relay_callback_tasks.clear()
+        for cb_task in callbacks:
+            if not cb_task.done():
+                cb_task.cancel()
+        if callbacks:
+            await shield_cleanup(asyncio.gather(*callbacks, return_exceptions=True))
         session_id, self._session_id = self._session_id, None
         ctx, self._context = self._context, None
         self._initial_result = None
@@ -420,6 +378,36 @@ class InMemoryMCPTransport:
         async with fail_after(self._timeout_s):
             await self._relay_ready.wait()
 
+    def _spawn_relay_callback(self, coro: Coroutine[Any, Any, None]) -> None:
+        task = asyncio.create_task(coro)
+        self._relay_callback_tasks.add(task)
+        task.add_done_callback(self._relay_callback_tasks.discard)
+
+    def _enqueue_relay_notification(self, frame: dict[str, Any]) -> None:
+        if self._log_handler is None and self._progress_handler is None and self._on_notification is None:
+            return
+        if self._notification_task is None or self._notification_task.done():
+            self._notification_task = asyncio.create_task(self._notification_worker_loop())
+        try:
+            self._notification_queue.put_nowait(frame)
+        except asyncio.QueueFull:
+            logger.debug("InMemoryMCPTransport notification queue full; dropping notification %s", frame.get("method"))
+
+    async def _notification_worker_loop(self) -> None:
+        while not self._closed:
+            frame = await self._notification_queue.get()
+            try:
+                await _dispatch_client_notification(
+                    frame,
+                    log_handler=self._log_handler,
+                    progress_handler=self._progress_handler,
+                    on_notification=self._on_notification,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("InMemoryMCPTransport notification callback failed", exc_info=True)
+
     async def _run_session_relay(self, session_id: str) -> None:
         ready = self._relay_ready
         stream: AsyncIterator[bytes] | None = None
@@ -437,14 +425,9 @@ class InMemoryMCPTransport:
                     continue
                 if isinstance(frame, dict) and "method" in frame:
                     if "id" in frame:
-                        await self._handle_server_request(frame)
+                        self._spawn_relay_callback(self._handle_relay_server_request(frame))
                     else:
-                        await _dispatch_client_notification(
-                            frame,
-                            log_handler=self._log_handler,
-                            progress_handler=self._progress_handler,
-                            on_notification=self._on_notification,
-                        )
+                        self._enqueue_relay_notification(frame)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -454,6 +437,14 @@ class InMemoryMCPTransport:
                 ready.set()
             if stream is not None:
                 await aclose_quietly(stream)
+
+    async def _handle_relay_server_request(self, frame: dict[str, Any]) -> None:
+        try:
+            await self._handle_server_request(frame)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("InMemoryMCPTransport relay server-request callback failed", exc_info=True)
 
     async def _handle_outbound_server_frame(self, encoded: bytes) -> None:
         try:

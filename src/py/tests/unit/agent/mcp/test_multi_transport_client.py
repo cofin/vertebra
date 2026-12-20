@@ -1272,3 +1272,109 @@ async def test_mcp_stdio_tool_elicitation_continuation_does_not_leak_across_sequ
         "scratch:scratch:True",
     ]
     await core.aclose()
+
+
+async def test_multi_server_transport_paginates_with_cursor_and_fans_out_concurrently() -> None:
+    """Verify MultiServerMCPTransport honors cursor pagination and runs child list_tools concurrently."""
+    entered = 0
+    both_entered = asyncio.Event()
+
+    class _PagedTransport:
+        def __init__(self, prefix: str, count: int) -> None:
+            self._prefix = prefix
+            self._count = count
+
+        async def __aenter__(self) -> "_PagedTransport":
+            return self
+
+        async def __aexit__(self, *exc_info: object) -> None:
+            return None
+
+        async def initialize(self) -> dict[str, Any]:
+            return {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}}
+
+        async def list_tools(
+            self,
+            cursor: str | None = None,
+            *,
+            include_output_schema: bool | None = None,
+        ) -> dict[str, Any]:
+            nonlocal entered
+            if cursor is None:
+                entered += 1
+                if entered == 2:
+                    both_entered.set()
+                async with asyncio.timeout(2.0):
+                    await both_entered.wait()
+            return {
+                "tools": [
+                    {"name": f"{self._prefix}_{idx:02d}", "inputSchema": {"type": "object", "properties": {}}}
+                    for idx in range(self._count)
+                ]
+            }
+
+        async def call_tool(
+            self,
+            name: str,
+            arguments: dict[str, Any] | None = None,
+            _meta: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            return {"content": [{"type": "text", "text": name}], "isError": False}
+
+        async def list_resources(self, cursor: str | None = None) -> dict[str, Any]:
+            return {"resources": []}
+
+        async def read_resource(self, uri: str) -> dict[str, Any]:
+            return {"contents": []}
+
+        async def list_resource_templates(self, cursor: str | None = None) -> dict[str, Any]:
+            return {"resourceTemplates": []}
+
+        async def subscribe_resource(self, uri: str) -> dict[str, Any]:
+            return {}
+
+        async def unsubscribe_resource(self, uri: str) -> dict[str, Any]:
+            return {}
+
+        async def list_prompts(self, cursor: str | None = None) -> dict[str, Any]:
+            return {"prompts": []}
+
+        async def get_prompt(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+            return {"messages": []}
+
+        async def complete(self, ref: Mapping[str, Any], argument: Mapping[str, Any]) -> dict[str, Any]:
+            return {"completion": {"values": []}}
+
+        async def ping(self) -> dict[str, Any]:
+            return {}
+
+        async def subscriptions_listen(self, *_args: Any, **_kwargs: Any) -> AsyncIterator[dict[str, Any]]:
+            if False:
+                yield {}
+
+        async def aclose(self) -> None:
+            return None
+
+    transport = MultiServerMCPTransport(
+        {"mcpServers": {"alpha": _PagedTransport("t", 35), "beta": _PagedTransport("t", 30)}}
+    )
+    async with transport:
+        page1 = await transport.list_tools()
+        assert len(page1["tools"]) == 50
+        assert "nextCursor" in page1
+
+        entered = 0
+        both_entered.clear()
+        page2 = await transport.list_tools(cursor=page1["nextCursor"])
+        assert len(page2["tools"]) == 15
+        assert "nextCursor" not in page2
+
+        all_names = [t["name"] for t in (*page1["tools"], *page2["tools"])]
+        assert len(set(all_names)) == 65
+        assert "alpha_t_00" in all_names
+        assert "beta_t_29" in all_names
+
+        entered = 0
+        both_entered.clear()
+        with pytest.raises(MCPClientError):
+            await transport.list_tools(cursor="not-a-valid-cursor!!!")

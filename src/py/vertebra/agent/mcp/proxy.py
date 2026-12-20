@@ -6,20 +6,24 @@ requests to an upstream ``MCPServer``, ``MCPCore``, ``MCPStreamableHttpClient``,
 HTTP URL string, or any duck-typed client implementing ``list_tools`` / ``call_tool``.
 """
 
+import asyncio
 import base64
 import inspect
 import secrets
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 from urllib.parse import urlsplit
 
-from vertebra.agent.core.context import AgentContext, current_agent_context
+import msgspec
+
+from vertebra.agent.core.context import AgentContext, bind_agent_context, current_agent_context, reset_agent_context
 from vertebra.agent.core.cursor import paginate_sequence
 from vertebra.agent.core.jsonrpc import (
     INTERNAL_ERROR,
     INVALID_PARAMS,
     JSONRPCError,
     JSONRPCException,
+    JSONRPCRequest,
 )
 from vertebra.agent.core.schema import Tool, ToolExposure, ToolSpec
 from vertebra.agent.mcp.client import MCPClientError, MCPMode, MCPStreamableHttpClient
@@ -200,12 +204,26 @@ class _CoreProxyBackend:
         context: AgentContext | None,
     ) -> dict[str, Any]:
         req_id = f"px-{secrets.token_hex(6)}"
-        frame = encode_json_bytes({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
         fwd_ctx = _fork_upstream_context(context)
-        raw_reply = await self._core.handle_payload(frame, context=fwd_ctx)
-        if raw_reply is None:
-            return {}
-        decoded = decode_json(raw_reply)
+        dispatch_request = cast(
+            "Callable[..., Awaitable[dict[str, Any] | None]] | None",
+            getattr(self._core, "_dispatch_request", None),
+        )
+        if dispatch_request is not None:
+            req = JSONRPCRequest(id=req_id, method=method, params=params, has_id=True)
+            token = bind_agent_context(fwd_ctx)
+            try:
+                decoded: Any = await dispatch_request(req, fwd_ctx, stateless=False)
+            finally:
+                reset_agent_context(token)
+            if decoded is None:
+                return {}
+        else:
+            frame = encode_json_bytes({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+            raw_reply = await self._core.handle_payload(frame, context=fwd_ctx)
+            if raw_reply is None:
+                return {}
+            decoded = decode_json(raw_reply)
         if not isinstance(decoded, Mapping):
             raise JSONRPCException(JSONRPCError(code=INTERNAL_ERROR, message="Invalid upstream MCP JSON-RPC response"))
         if "error" in decoded:
@@ -221,6 +239,9 @@ class _CoreProxyBackend:
                 )
             raise JSONRPCException(JSONRPCError(code=INTERNAL_ERROR, message=str(err)))
         result = decoded.get("result")
+        if isinstance(result, msgspec.Raw):
+            parsed = decode_json(bytes(result))
+            return dict(parsed) if isinstance(parsed, Mapping) else {}
         return dict(result) if isinstance(result, Mapping) else {}
 
 
@@ -491,6 +512,83 @@ class ProxyDispatcher:
         for mount in reversed(self._mounts):
             await mount.backend.aclose()
 
+    async def _merge_catalog(
+        self,
+        core: _ComposableMCPCore,
+        params: dict[str, Any] | None,
+        context: AgentContext,
+        *,
+        method: str,
+        field: str,
+        key_field: str,
+        kind: ComponentKind,
+        local_lister: Callable[[dict[str, Any], AgentContext], Awaitable[dict[str, Any]]],
+        upstream_lister: Callable[[_ProxyBackend, AgentContext], Awaitable[list[dict[str, Any]]]],
+        is_uri: bool = False,
+    ) -> dict[str, Any]:
+        cursor = params.get("cursor") if params is not None else None
+
+        async def _collect_local() -> list[dict[str, Any]]:
+            collected: list[dict[str, Any]] = []
+            local_cursor: str | None = None
+            seen_cursors: set[str] = set()
+            for _ in range(_MAX_PROXY_PAGES):
+                local_params: dict[str, Any] = {"cursor": local_cursor} if local_cursor is not None else {}
+                page_result = await local_lister(local_params, context)
+                raw_items = page_result.get(field, ())
+                if isinstance(raw_items, Sequence) and not isinstance(raw_items, (str, bytes)):
+                    collected.extend(
+                        dict(item)
+                        for item in raw_items
+                        if isinstance(item, Mapping) and isinstance(item.get(key_field), str)
+                    )
+                next_cursor = page_result.get("nextCursor")
+                if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+                    break
+                seen_cursors.add(next_cursor)
+                local_cursor = next_cursor
+            return collected
+
+        async def _collect_mount(backend: _ProxyBackend) -> list[dict[str, Any]]:
+            return await upstream_lister(backend, context)
+
+        mount_tasks: list[asyncio.Task[list[dict[str, Any]]]]
+        try:
+            async with asyncio.TaskGroup() as tg:
+                local_task = tg.create_task(_collect_local())
+                mount_tasks = [tg.create_task(_collect_mount(mount.backend)) for mount in self._mounts]
+        except ExceptionGroup as eg:
+            if len(eg.exceptions) == 1:
+                raise eg.exceptions[0] from None
+            raise
+
+        merged: dict[str, dict[str, Any]] = {}
+        for item in local_task.result():
+            merged[item[key_field]] = item
+
+        for mount, task in zip(self._mounts, mount_tasks, strict=True):
+            for item in task.result():
+                raw_key = item.get(key_field)
+                if not isinstance(raw_key, str) or not raw_key:
+                    continue
+                if not mount.allows(kind, raw_key, item):
+                    continue
+                exposed_key = mount.external_uri(raw_key) if is_uri else mount.external_name(raw_key)
+                if exposed_key in merged:
+                    continue
+                projected = dict(item)
+                projected[key_field] = exposed_key
+                if is_uri and isinstance(projected.get("name"), str) and projected["name"]:
+                    projected["name"] = mount.external_name(projected["name"])
+                merged[exposed_key] = projected
+
+        ordered = [merged[key] for key in sorted(merged)]
+        page = paginate_sequence(ordered, cursor=cursor, page_size=50)
+        res: dict[str, Any] = {field: list(page.items)}
+        if page.next_cursor is not None:
+            res["nextCursor"] = page.next_cursor
+        return core._with_meta(method, res, cacheable=True, context=context)
+
     async def list_tools(
         self,
         core: _ComposableMCPCore,
@@ -498,34 +596,17 @@ class ProxyDispatcher:
         context: AgentContext,
     ) -> dict[str, Any]:
         """Merge local tools and live upstream tools with deterministic sorting and cursor pagination."""
-        cursor = params.get("cursor") if params is not None else None
-        local_result = await core._local_tools_list({}, context)
-        merged: dict[str, dict[str, Any]] = {}
-        for item in local_result.get("tools", ()):
-            if isinstance(item, Mapping) and isinstance(item.get("name"), str):
-                merged[item["name"]] = dict(item)
-
-        for mount in self._mounts:
-            upstream_items = await mount.backend.list_tools(context)
-            for item in upstream_items:
-                raw_name = item.get("name")
-                if not isinstance(raw_name, str) or not raw_name:
-                    continue
-                if not mount.allows("tool", raw_name, item):
-                    continue
-                exposed_name = mount.external_name(raw_name)
-                if exposed_name in merged:
-                    continue
-                projected = dict(item)
-                projected["name"] = exposed_name
-                merged[exposed_name] = projected
-
-        ordered = [merged[key] for key in sorted(merged)]
-        page = paginate_sequence(ordered, cursor=cursor, page_size=50)
-        res: dict[str, Any] = {"tools": list(page.items)}
-        if page.next_cursor is not None:
-            res["nextCursor"] = page.next_cursor
-        return core._with_meta("tools/list", res, cacheable=True, context=context)
+        return await self._merge_catalog(
+            core,
+            params,
+            context,
+            method="tools/list",
+            field="tools",
+            key_field="name",
+            kind="tool",
+            local_lister=core._local_tools_list,
+            upstream_lister=lambda backend, ctx: backend.list_tools(ctx),
+        )
 
     async def call_tool(
         self,
@@ -583,36 +664,18 @@ class ProxyDispatcher:
         context: AgentContext,
     ) -> dict[str, Any]:
         """Merge local and upstream static resources with optional URI namespacing."""
-        cursor = params.get("cursor") if params is not None else None
-        local_result = await core._local_resources_list({}, context)
-        merged: dict[str, dict[str, Any]] = {}
-        for item in local_result.get("resources", ()):
-            if isinstance(item, Mapping) and isinstance(item.get("uri"), str):
-                merged[item["uri"]] = dict(item)
-
-        for mount in self._mounts:
-            upstream_items = await mount.backend.list_resources(context)
-            for item in upstream_items:
-                raw_uri = item.get("uri")
-                if not isinstance(raw_uri, str) or not raw_uri:
-                    continue
-                if not mount.allows("resource", raw_uri, item):
-                    continue
-                exposed_uri = mount.external_uri(raw_uri)
-                if exposed_uri in merged:
-                    continue
-                projected = dict(item)
-                projected["uri"] = exposed_uri
-                if isinstance(projected.get("name"), str) and projected["name"]:
-                    projected["name"] = mount.external_name(projected["name"])
-                merged[exposed_uri] = projected
-
-        ordered = [merged[key] for key in sorted(merged)]
-        page = paginate_sequence(ordered, cursor=cursor, page_size=50)
-        res: dict[str, Any] = {"resources": list(page.items)}
-        if page.next_cursor is not None:
-            res["nextCursor"] = page.next_cursor
-        return core._with_meta("resources/list", res, cacheable=True, context=context)
+        return await self._merge_catalog(
+            core,
+            params,
+            context,
+            method="resources/list",
+            field="resources",
+            key_field="uri",
+            kind="resource",
+            local_lister=core._local_resources_list,
+            upstream_lister=lambda backend, ctx: backend.list_resources(ctx),
+            is_uri=True,
+        )
 
     async def list_resource_templates(
         self,
@@ -621,36 +684,18 @@ class ProxyDispatcher:
         context: AgentContext,
     ) -> dict[str, Any]:
         """Merge local and upstream resource URI templates with optional URI namespacing."""
-        cursor = params.get("cursor") if params is not None else None
-        local_result = await core._local_resources_templates_list({}, context)
-        merged: dict[str, dict[str, Any]] = {}
-        for item in local_result.get("resourceTemplates", ()):
-            if isinstance(item, Mapping) and isinstance(item.get("uriTemplate"), str):
-                merged[item["uriTemplate"]] = dict(item)
-
-        for mount in self._mounts:
-            upstream_items = await mount.backend.list_resource_templates(context)
-            for item in upstream_items:
-                raw_uri_t = item.get("uriTemplate")
-                if not isinstance(raw_uri_t, str) or not raw_uri_t:
-                    continue
-                if not mount.allows("resource_template", raw_uri_t, item):
-                    continue
-                exposed_uri_t = mount.external_uri(raw_uri_t)
-                if exposed_uri_t in merged:
-                    continue
-                projected = dict(item)
-                projected["uriTemplate"] = exposed_uri_t
-                if isinstance(projected.get("name"), str) and projected["name"]:
-                    projected["name"] = mount.external_name(projected["name"])
-                merged[exposed_uri_t] = projected
-
-        ordered = [merged[key] for key in sorted(merged)]
-        page = paginate_sequence(ordered, cursor=cursor, page_size=50)
-        res: dict[str, Any] = {"resourceTemplates": list(page.items)}
-        if page.next_cursor is not None:
-            res["nextCursor"] = page.next_cursor
-        return core._with_meta("resources/templates/list", res, cacheable=True, context=context)
+        return await self._merge_catalog(
+            core,
+            params,
+            context,
+            method="resources/templates/list",
+            field="resourceTemplates",
+            key_field="uriTemplate",
+            kind="resource_template",
+            local_lister=core._local_resources_templates_list,
+            upstream_lister=lambda backend, ctx: backend.list_resource_templates(ctx),
+            is_uri=True,
+        )
 
     async def read_resource(
         self,
@@ -695,34 +740,17 @@ class ProxyDispatcher:
         context: AgentContext,
     ) -> dict[str, Any]:
         """Merge local and upstream prompts with optional namespace prefixing."""
-        cursor = params.get("cursor") if params is not None else None
-        local_result = await core._local_prompts_list({}, context)
-        merged: dict[str, dict[str, Any]] = {}
-        for item in local_result.get("prompts", ()):
-            if isinstance(item, Mapping) and isinstance(item.get("name"), str):
-                merged[item["name"]] = dict(item)
-
-        for mount in self._mounts:
-            upstream_items = await mount.backend.list_prompts(context)
-            for item in upstream_items:
-                raw_name = item.get("name")
-                if not isinstance(raw_name, str) or not raw_name:
-                    continue
-                if not mount.allows("prompt", raw_name, item):
-                    continue
-                exposed_name = mount.external_name(raw_name)
-                if exposed_name in merged:
-                    continue
-                projected = dict(item)
-                projected["name"] = exposed_name
-                merged[exposed_name] = projected
-
-        ordered = [merged[key] for key in sorted(merged)]
-        page = paginate_sequence(ordered, cursor=cursor, page_size=50)
-        res: dict[str, Any] = {"prompts": list(page.items)}
-        if page.next_cursor is not None:
-            res["nextCursor"] = page.next_cursor
-        return core._with_meta("prompts/list", res, cacheable=True, context=context)
+        return await self._merge_catalog(
+            core,
+            params,
+            context,
+            method="prompts/list",
+            field="prompts",
+            key_field="name",
+            kind="prompt",
+            local_lister=core._local_prompts_list,
+            upstream_lister=lambda backend, ctx: backend.list_prompts(ctx),
+        )
 
     async def get_prompt(
         self,
