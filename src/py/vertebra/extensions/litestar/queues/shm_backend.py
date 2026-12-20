@@ -10,7 +10,19 @@ from uuid import UUID
 import msgspec
 
 from vertebra._vertebra import SharedQueue
-from vertebra.extensions.litestar.queues._time import _ensure_utc, _parse_dt
+from vertebra.extensions.litestar.queues._time import (
+    _build_task_record,
+    _bytes_to_record,
+    _filter_completed_by_task,
+    _filter_due_pending_records,
+    _fmt_dt,
+    _lq_base,
+    _lq_models,
+    _paginate_task_records,
+    _parse_dt,
+    _record_to_bytes,
+    _utc_now,
+)
 from vertebra.extensions.web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.framework.queues.backends.shm import (
     cas_delete_fenced_record,
@@ -49,9 +61,6 @@ __all__ = (
 )
 
 _MIN_DATETIME = datetime(1, 1, 1, tzinfo=UTC)
-_VALID_STATUSES: frozenset[str] = frozenset(
-    {"pending", "scheduled", "running", "completed", "failed", "cancelled", "expired"}
-)
 _SHARED_QUEUE_SLOTS: tuple[str, ...] = (
     "_adaptive_clamping",
     "_capacity",
@@ -133,8 +142,7 @@ class _SharedQueueBackendImpl:
         slot_bytes: int = 8192,
     ) -> None:
         """Initialize the shared-memory queue backend with adaptive wakeup clamping bounds."""
-        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
-        base_mod.BaseQueueBackend.__init__(self, config=config)
+        _lq_base().BaseQueueBackend.__init__(self, config=config)
         if backend_config is not None:
             min_wakeup_timeout = backend_config.min_wakeup_timeout
             max_wakeup_timeout = backend_config.max_wakeup_timeout
@@ -157,9 +165,7 @@ class _SharedQueueBackendImpl:
         self._control_event = asyncio.Event()
         self._control_epoch = 0
         self._ring: SharedQueue | None = SharedQueue(
-            self._segment_name,
-            capacity=self._capacity,
-            slot_bytes=self._slot_bytes,
+            self._segment_name, capacity=self._capacity, slot_bytes=self._slot_bytes
         )
 
     @property
@@ -191,20 +197,15 @@ class _SharedQueueBackendImpl:
     def ring(self) -> SharedQueue:
         """Active SharedQueue instance, reopening if closed."""
         if self._ring is None:
-            self._ring = SharedQueue(
-                self._segment_name,
-                capacity=self._capacity,
-                slot_bytes=self._slot_bytes,
-            )
+            self._ring = SharedQueue(self._segment_name, capacity=self._capacity, slot_bytes=self._slot_bytes)
         return self._ring
 
     @property
     def capabilities(self) -> "QueueBackendCapabilities":
         """Shared-memory backend capabilities."""
-        models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
         return cast(
             "QueueBackendCapabilities",
-            models_mod.QueueBackendCapabilities(
+            _lq_models().QueueBackendCapabilities(
                 supports_worker_wakeups=True,
                 wakeup_backend="vertebra-shm",
                 wakeups_durable=False,
@@ -242,91 +243,46 @@ class _SharedQueueBackendImpl:
         id: UUID | None = None,
     ) -> "QueuedTaskRecord":
         """Persist a queued task in SHM and wake waiting workers when due."""
-        models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
-        ring = self.ring
-        if key is not None:
-            key_ref = ring.get_record(f"key:{key}")
-            if key_ref is not None:
-                existing_raw = ring.get_record(f"task:{key_ref.decode('utf-8')}")
-                if existing_raw is not None:
-                    existing = _bytes_to_record(existing_raw)
-                    if not existing.is_terminal:
-                        return existing
-
-        now = _utc_now()
-        record = cast(
-            "QueuedTaskRecord",
-            models_mod.QueuedTaskRecord(
-                task_name=task_name,
-                args=args,
-                kwargs=dict(kwargs or {}),
-                queue=queue,
-                execution_backend=execution_backend,
-                execution_profile=execution_profile,
-                status="scheduled" if scheduled_at is not None and scheduled_at > now else "pending",
-                priority=priority,
-                max_retries=max_retries,
-                scheduled_at=scheduled_at,
-                expires_at=expires_at,
-                key=key,
-                metadata=dict(metadata or {}),
-                created_at=now,
-                queued_at=now,
-            ),
+        record, created = self._persist_enqueue(
+            task_name,
+            args=args,
+            kwargs=kwargs,
+            queue=queue,
+            priority=priority,
+            max_retries=max_retries,
+            scheduled_at=scheduled_at,
+            expires_at=expires_at,
+            key=key,
+            execution_backend=execution_backend,
+            execution_profile=execution_profile,
+            metadata=metadata,
+            record_id=id,
         )
-        if id is not None:
-            record.id = id
-        ring.put_record(f"task:{record.id}", _record_to_bytes(record))
-        if key is not None:
-            ring.put_record(f"key:{key}", str(record.id).encode("utf-8"))
-        await self.notify_new_task(record)
+        if created:
+            await self.notify_new_task(record)
         return record
 
     async def enqueue_many(self, requests: "Sequence[TaskRequest]") -> "list[QueuedTaskRecord]":
         """Persist multiple queued tasks in SHM and emit a coalesced wakeup."""
         if not requests:
             return []
-        models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
-        ring = self.ring
-        records: list[QueuedTaskRecord] = []
-        now = _utc_now()
-        for request in requests:
-            if request.key is not None:
-                key_ref = ring.get_record(f"key:{request.key}")
-                if key_ref is not None:
-                    existing_raw = ring.get_record(f"task:{key_ref.decode('utf-8')}")
-                    if existing_raw is not None:
-                        existing = _bytes_to_record(existing_raw)
-                        if not existing.is_terminal:
-                            records.append(existing)
-                            continue
-            record_now = _utc_now()
-            record = cast(
-                "QueuedTaskRecord",
-                models_mod.QueuedTaskRecord(
-                    task_name=request.task_name,
-                    args=request.args,
-                    kwargs=dict(request.kwargs or {}),
-                    queue=request.queue,
-                    execution_backend=request.execution_backend,
-                    execution_profile=request.execution_profile,
-                    status="scheduled"
-                    if request.scheduled_at is not None and request.scheduled_at > now
-                    else "pending",
-                    priority=request.priority,
-                    max_retries=request.max_retries,
-                    scheduled_at=request.scheduled_at,
-                    expires_at=request.expires_at,
-                    key=request.key,
-                    metadata=dict(request.metadata or {}),
-                    created_at=record_now,
-                    queued_at=record_now,
-                ),
-            )
-            ring.put_record(f"task:{record.id}", _record_to_bytes(record))
-            if request.key is not None:
-                ring.put_record(f"key:{request.key}", str(record.id).encode("utf-8"))
-            records.append(record)
+        records = [
+            self._persist_enqueue(
+                req.task_name,
+                args=req.args,
+                kwargs=req.kwargs,
+                queue=req.queue,
+                priority=req.priority,
+                max_retries=req.max_retries,
+                scheduled_at=req.scheduled_at,
+                expires_at=req.expires_at,
+                key=req.key,
+                execution_backend=req.execution_backend,
+                execution_profile=req.execution_profile,
+                metadata=req.metadata,
+            )[0]
+            for req in requests
+        ]
         await self.notify_new_tasks(records)
         cast("Any", self)._record_enqueue_batch(len(requests))
         return records
@@ -334,9 +290,7 @@ class _SharedQueueBackendImpl:
     async def get_task(self, task_id: UUID) -> "QueuedTaskRecord | None":
         """Return a queued task record by UUID from SHM."""
         raw = self.ring.get_record(f"task:{task_id}")
-        if raw is None:
-            return None
-        return _bytes_to_record(raw)
+        return _bytes_to_record(raw) if raw is not None else None
 
     async def get_task_by_key(self, key: str) -> "QueuedTaskRecord | None":
         """Return a queued task record by deduplication key from SHM."""
@@ -344,9 +298,7 @@ class _SharedQueueBackendImpl:
         if key_ref is None:
             return None
         raw = self.ring.get_record(f"task:{key_ref.decode('utf-8')}")
-        if raw is None:
-            return None
-        return _bytes_to_record(raw)
+        return _bytes_to_record(raw) if raw is not None else None
 
     async def get_tasks(self, task_ids: "Sequence[UUID]") -> "list[QueuedTaskRecord]":
         """Return existing queued task records matching task_ids."""
@@ -368,41 +320,24 @@ class _SharedQueueBackendImpl:
         offset: int = 0,
     ) -> "TaskListPage":
         """Return a paginated slice of SHM task records ordered newest first."""
-        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
-        models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
+        base_mod = _lq_base()
         statuses, resolved_limit, resolved_offset = base_mod.normalize_task_list_query(
-            status=status,
-            limit=limit,
-            offset=offset,
+            status=status, limit=limit, offset=offset
         )
         if statuses == ():
             return cast(
                 "TaskListPage",
-                models_mod.TaskListPage(items=[], limit=resolved_limit, offset=resolved_offset, total=0),
+                _lq_models().TaskListPage(items=[], limit=resolved_limit, offset=resolved_offset, total=0),
             )
         status_set = set(statuses) if statuses is not None else None
         matched = [
             record
             for _, _, record in self._all_records_with_raw()
             if base_mod.record_matches_filters(
-                record,
-                statuses=status_set,
-                queue=queue,
-                task_name=task_name,
-                key=key,
+                record, statuses=status_set, queue=queue, task_name=task_name, key=key
             )
         ]
-        matched.sort(key=lambda record: (record.created_at, str(record.id)), reverse=True)
-        page_items = matched[resolved_offset : resolved_offset + resolved_limit]
-        return cast(
-            "TaskListPage",
-            models_mod.TaskListPage(
-                items=page_items,
-                limit=resolved_limit,
-                offset=resolved_offset,
-                total=len(matched),
-            ),
-        )
+        return _paginate_task_records(matched, limit=resolved_limit, offset=resolved_offset)
 
     async def notify_worker_control(self, worker_id: str | None) -> None:
         """Publish a cross-process worker-control hint via SHM."""
@@ -420,34 +355,20 @@ class _SharedQueueBackendImpl:
         """Wait for a local or cross-process worker-control hint."""
         del worker_id
         ring = self.ring
-        raw = ring.get_record("ctrl:epoch")
-        current_epoch = int(raw.decode("utf-8")) if raw is not None else 0
-        if current_epoch > self._control_epoch:
-            self._control_epoch = current_epoch
-            self._control_event.clear()
-            return True
-        if self._control_event.is_set():
-            self._control_event.clear()
-            return True
-        if timeout is not None and timeout <= 0.0:
-            return False
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
+            raw = ring.get_record("ctrl:epoch")
+            latest_epoch = int(raw.decode("utf-8")) if raw is not None else 0
+            if latest_epoch > self._control_epoch:
+                self._control_epoch = latest_epoch
+                self._control_event.clear()
+                return True
             if self._control_event.is_set():
                 self._control_event.clear()
                 return True
-            latest_raw = ring.get_record("ctrl:epoch")
-            latest_epoch = int(latest_raw.decode("utf-8")) if latest_raw is not None else 0
-            if latest_epoch > self._control_epoch:
-                self._control_epoch = latest_epoch
-                return True
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    return False
-                sleep_s = min(remaining, 0.05)
-            else:
-                sleep_s = 0.05
+            sleep_s = _remaining_slice_s(deadline)
+            if sleep_s is None:
+                return False
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._control_event.wait(), timeout=sleep_s)
                 self._control_event.clear()
@@ -478,19 +399,12 @@ class _SharedQueueBackendImpl:
         execution_backend: str | None = None,
     ) -> "list[QueuedTaskRecord]":
         """Return due pending or scheduled tasks ordered for execution."""
-        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
-        due_records = [
-            record
-            for _, _, record in self._all_records_with_raw()
-            if record.status in {"pending", "scheduled"}
-            and record.is_due
-            and not record.is_expired
-            and not base_mod.is_external_dispatch_reservation(record.execution_ref)
-            and (queue is None or record.queue == queue)
-            and (execution_backend is None or record.execution_backend == execution_backend)
-        ]
-        due_records.sort(key=lambda record: (-record.priority, record.queued_at, record.created_at, record.id.int))
-        return due_records[:limit]
+        return _filter_due_pending_records(
+            (record for _, _, record in self._all_records_with_raw()),
+            queue=queue,
+            execution_backend=execution_backend,
+            limit=limit,
+        )
 
     async def claim_task(
         self,
@@ -501,9 +415,7 @@ class _SharedQueueBackendImpl:
     ) -> "QueuedTaskRecord | None":
         """Atomically claim a pending or scheduled task in SHM."""
         claimed, _ = await self.claim_task_with_expired(
-            task_id,
-            expected_retry_count=expected_retry_count,
-            expected_execution_ref=expected_execution_ref,
+            task_id, expected_retry_count=expected_retry_count, expected_execution_ref=expected_execution_ref
         )
         return claimed
 
@@ -515,7 +427,6 @@ class _SharedQueueBackendImpl:
         expected_execution_ref: str | None = None,
     ) -> "tuple[QueuedTaskRecord | None, QueuedTaskRecord | None]":
         """Claim one task or transition it to expired under atomic CAS."""
-        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
         ring = self.ring
         rec_key = f"task:{task_id}"
         raw = ring.get_record(rec_key)
@@ -525,7 +436,7 @@ class _SharedQueueBackendImpl:
         if (
             record.status not in {"pending", "scheduled"}
             or not record.is_due
-            or base_mod.is_external_dispatch_reservation(record.execution_ref)
+            or _lq_base().is_external_dispatch_reservation(record.execution_ref)
             or (expected_retry_count is not None and record.retry_count != expected_retry_count)
             or (expected_execution_ref is not None and record.execution_ref != expected_execution_ref)
         ):
@@ -540,9 +451,7 @@ class _SharedQueueBackendImpl:
         record.status = "running"
         record.started_at = now
         record.heartbeat_at = now
-        if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
-            return record, None
-        return None, None
+        return (record, None) if ring.cas_record(rec_key, raw, _record_to_bytes(record)) else (None, None)
 
     async def claim_next(
         self,
@@ -564,10 +473,7 @@ class _SharedQueueBackendImpl:
     ) -> "list[QueuedTaskRecord]":
         """Claim up to limit due tasks atomically across worker processes."""
         claimed, _ = await self.claim_many_with_expired(
-            limit=limit,
-            queues=queues,
-            execution_backend=execution_backend,
-            queue_limits=queue_limits,
+            limit=limit, queues=queues, execution_backend=execution_backend, queue_limits=queue_limits
         )
         return claimed
 
@@ -582,38 +488,29 @@ class _SharedQueueBackendImpl:
         """Claim records and expire overdue tasks using per-record SHM CAS."""
         if limit <= 0:
             return [], []
-        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
+        is_ext_res = _lq_base().is_external_dispatch_reservation
         ring = self.ring
         now = _utc_now()
         eligible: list[tuple[str, bytes, QueuedTaskRecord]] = []
         expired: list[QueuedTaskRecord] = []
 
         for rec_key, raw, record in self._all_records_with_raw():
-            if record.status not in {"pending", "scheduled"}:
-                continue
-            if queues and record.queue not in queues:
-                continue
-            if execution_backend is not None and record.execution_backend != execution_backend:
-                continue
-            if base_mod.is_external_dispatch_reservation(record.execution_ref):
+            if (
+                record.status not in {"pending", "scheduled"}
+                or (queues and record.queue not in queues)
+                or (execution_backend is not None and record.execution_backend != execution_backend)
+                or is_ext_res(record.execution_ref)
+            ):
                 continue
             if record.expires_at is not None and record.expires_at <= now:
                 _expire_record(record, now)
                 if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
                     expired.append(record)
                 continue
-            if record.scheduled_at is not None and record.scheduled_at > now:
-                continue
-            eligible.append((rec_key, raw, record))
+            if record.scheduled_at is None or record.scheduled_at <= now:
+                eligible.append((rec_key, raw, record))
 
-        eligible.sort(
-            key=lambda item: (
-                -item[2].priority,
-                item[2].queued_at,
-                item[2].created_at,
-                item[2].id.int,
-            )
-        )
+        eligible.sort(key=lambda item: (-item[2].priority, item[2].queued_at, item[2].created_at, item[2].id.int))
         claimed: list[QueuedTaskRecord] = []
         remaining = dict(queue_limits or {})
         for rec_key, raw, record in eligible:
@@ -640,27 +537,20 @@ class _SharedQueueBackendImpl:
         expected_retry_count: int | None = None,
     ) -> "QueuedTaskRecord | None":
         """Transition a running task attempt to completed via SHM CAS."""
-        ring = self.ring
-        rec_key = f"task:{task_id}"
-        for _ in range(4):
-            raw = ring.get_record(rec_key)
-            if raw is None:
-                return None
-            record = _bytes_to_record(raw)
+
+        def _mutate(record: "QueuedTaskRecord") -> bool:
             if expected_retry_count is not None and (
                 record.status != "running" or record.retry_count != expected_retry_count
             ):
-                return None
-            now = _utc_now()
+                return False
             record.status = "completed"
-            record.completed_at = now
+            record.completed_at = _utc_now()
             record.heartbeat_at = None
             record.result = result
             record.error = None
-            if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
-                ring.wake(True)
-                return record
-        return None
+            return True
+
+        return await self._cas_task_record(task_id, _mutate, max_attempts=4, wake=True)
 
     async def fail_task(
         self,
@@ -673,41 +563,37 @@ class _SharedQueueBackendImpl:
         queued_at: datetime | None = None,
     ) -> "QueuedTaskRecord | None":
         """Record a task failure in SHM and either schedule retry or mark failed."""
-        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
-        ring = self.ring
-        rec_key = f"task:{task_id}"
-        for _ in range(4):
-            raw = ring.get_record(rec_key)
-            if raw is None:
-                return None
-            record = _bytes_to_record(raw)
+        attempts_consumed = _lq_base().attempts_consumed
+        retried = False
+
+        def _mutate(record: "QueuedTaskRecord") -> bool:
+            nonlocal retried
             if expected_retry_count is not None and (
                 record.status != "running" or record.retry_count != expected_retry_count
             ):
-                return None
+                return False
             record.error = error
-            should_retry = retry and base_mod.attempts_consumed(record) < record.max_retries
-            if should_retry:
+            record.heartbeat_at = None
+            retried = retry and attempts_consumed(record) < record.max_retries
+            if retried:
                 now = queued_at or _utc_now()
                 record.retry_count += 1
                 record.queued_at = now
                 record.scheduled_at = retry_at
                 record.status = "scheduled" if retry_at is not None and retry_at > now else "pending"
                 record.started_at = None
-                record.heartbeat_at = None
-                if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
-                    await self.notify_new_task(record)
-                    return record
-                continue
+            else:
+                record.status = "failed"
+                record.completed_at = _utc_now()
+            return True
 
-            now = _utc_now()
-            record.status = "failed"
-            record.completed_at = now
-            record.heartbeat_at = None
-            if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
-                ring.wake(True)
-                return record
-        return None
+        updated = await self._cas_task_record(task_id, _mutate, max_attempts=4)
+        if updated is not None:
+            if retried:
+                await self.notify_new_task(updated)
+            else:
+                self.ring.wake(True)
+        return updated
 
     async def cancel_task(
         self,
@@ -717,14 +603,9 @@ class _SharedQueueBackendImpl:
         expected_retry_count: int | None = None,
     ) -> bool:
         """Cancel a pending, scheduled, or optionally running task via SHM CAS."""
-        ring = self.ring
-        rec_key = f"task:{task_id}"
         cancellable = {"pending", "scheduled", "running"} if include_running else {"pending", "scheduled"}
-        for _ in range(4):
-            raw = ring.get_record(rec_key)
-            if raw is None:
-                return False
-            record = _bytes_to_record(raw)
+
+        def _mutate(record: "QueuedTaskRecord") -> bool:
             if record.status not in cancellable or (
                 expected_retry_count is not None and record.retry_count != expected_retry_count
             ):
@@ -732,10 +613,9 @@ class _SharedQueueBackendImpl:
             record.status = "cancelled"
             record.completed_at = _utc_now()
             record.heartbeat_at = None
-            if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
-                ring.wake(True)
-                return True
-        return False
+            return True
+
+        return await self._cas_task_record(task_id, _mutate, max_attempts=4, wake=True) is not None
 
     async def interrupt_task(
         self,
@@ -746,7 +626,7 @@ class _SharedQueueBackendImpl:
         queued_at: datetime,
     ) -> "QueuedTaskRecord | None":
         """Return an owned running task interrupted during worker shutdown to pending."""
-        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
+        interruption_count = _lq_base().interruption_count
 
         def _mutate(record: "QueuedTaskRecord") -> bool:
             if (
@@ -763,7 +643,7 @@ class _SharedQueueBackendImpl:
             record.completed_at = None
             record.execution_ref = None
             record.worker_id = None
-            record.metadata["interruptions"] = base_mod.interruption_count(record) + 1
+            record.metadata["interruptions"] = interruption_count(record) + 1
             record.retry_count += 1
             return True
 
@@ -779,20 +659,14 @@ class _SharedQueueBackendImpl:
         include_running: bool = False,
     ) -> int:
         """Cancel all tasks matching the provided filter predicates."""
-        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
+        matches = _lq_base().record_matches_filters
         ring = self.ring
         cancellable = {"pending", "scheduled", "running"} if include_running else {"pending", "scheduled"}
         cancelled = 0
         now = _utc_now()
         for rec_key, raw, record in self._all_records_with_raw():
-            if record.status not in cancellable:
-                continue
-            if not base_mod.record_matches_filters(
-                record,
-                task_name=task_name,
-                queue=queue,
-                kwargs=kwargs,
-                metadata=metadata,
+            if record.status not in cancellable or not matches(
+                record, task_name=task_name, queue=queue, kwargs=kwargs, metadata=metadata
             ):
                 continue
             record.status = "cancelled"
@@ -806,8 +680,7 @@ class _SharedQueueBackendImpl:
 
     async def touch_heartbeats(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
         """Refresh heartbeat_at for active fenced running task attempts."""
-        models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
-        result = cast("HeartbeatTouchResult", models_mod.HeartbeatTouchResult())
+        result = cast("HeartbeatTouchResult", _lq_models().HeartbeatTouchResult())
         if not touches:
             return result
         ring = self.ring
@@ -819,36 +692,33 @@ class _SharedQueueBackendImpl:
                 result.missed_task_ids.add(touch.task_id)
                 continue
             record = _bytes_to_record(raw)
-            if record.status != "running":
-                result.missed_task_ids.add(touch.task_id)
-                continue
-            if touch.expected_retry_count is not None and record.retry_count != touch.expected_retry_count:
+            if record.status != "running" or (
+                touch.expected_retry_count is not None and record.retry_count != touch.expected_retry_count
+            ):
                 result.missed_task_ids.add(touch.task_id)
                 continue
             record.heartbeat_at = now
             if touch.metadata_patch:
                 record.metadata.update(touch.metadata_patch)
-            if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
-                result.touched_task_ids.add(touch.task_id)
-            else:
-                result.missed_task_ids.add(touch.task_id)
+            target = (
+                result.touched_task_ids
+                if ring.cas_record(rec_key, raw, _record_to_bytes(record))
+                else result.missed_task_ids
+            )
+            target.add(touch.task_id)
         return result
 
     async def null_heartbeats(self, task_ids: list[UUID], *, expected_retry_count: int | None = None) -> None:
         """Clear heartbeat_at for the given task IDs."""
-        ring = self.ring
+
+        def _mutate(record: "QueuedTaskRecord") -> bool:
+            if expected_retry_count is not None and record.retry_count != expected_retry_count:
+                return False
+            record.heartbeat_at = None
+            return True
+
         for task_id in task_ids:
-            rec_key = f"task:{task_id}"
-            for _ in range(4):
-                raw = ring.get_record(rec_key)
-                if raw is None:
-                    break
-                record = _bytes_to_record(raw)
-                if expected_retry_count is not None and record.retry_count != expected_retry_count:
-                    break
-                record.heartbeat_at = None
-                if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
-                    break
+            await self._cas_task_record(task_id, _mutate, max_attempts=4)
 
     async def requeue_stale_running(
         self,
@@ -857,17 +727,16 @@ class _SharedQueueBackendImpl:
         limit: int | None = None,
     ) -> "StaleTaskRecoveryResult":
         """Recover running tasks whose heartbeats are older than stale_after."""
-        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
-        models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
+        base_mod = _lq_base()
         ring = self.ring
         cutoff = _utc_now() - stale_after
-        result = cast("StaleTaskRecoveryResult", models_mod.StaleTaskRecoveryResult())
+        result = cast("StaleTaskRecoveryResult", _lq_models().StaleTaskRecoveryResult())
         candidates = [
             (rec_key, raw, record)
             for rec_key, raw, record in self._all_records_with_raw()
             if record.status == "running" and (record.heartbeat_at is None or record.heartbeat_at < cutoff)
         ]
-        candidates.sort(key=lambda item: _stale_sort_key(item[2]))
+        candidates.sort(key=lambda item: (item[2].heartbeat_at or _MIN_DATETIME, str(item[2].id)))
         if limit is not None:
             candidates = candidates[:limit]
 
@@ -911,11 +780,12 @@ class _SharedQueueBackendImpl:
         for rec_key, raw, record in self._all_records_with_raw():
             if limit is not None and len(expired) >= limit:
                 break
-            if record.status not in {"pending", "scheduled"}:
-                continue
-            if record.execution_ref is not None:
-                continue
-            if record.expires_at is None or record.expires_at > now:
+            if (
+                record.status not in {"pending", "scheduled"}
+                or record.execution_ref is not None
+                or record.expires_at is None
+                or record.expires_at > now
+            ):
                 continue
             _expire_record(record, now)
             if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
@@ -937,8 +807,7 @@ class _SharedQueueBackendImpl:
                     exp = _parse_dt(existing.get("expires_at"))
                     if exp is not None and exp > now and existing.get("token") != token:
                         return False
-            payload = encode_json_bytes({"token": token, "expires_at": _fmt_dt(now + ttl)})
-            if ring.cas_record(rec_key, raw, payload):
+            if ring.cas_record(rec_key, raw, encode_json_bytes({"token": token, "expires_at": _fmt_dt(now + ttl)})):
                 return True
         return False
 
@@ -961,11 +830,10 @@ class _SharedQueueBackendImpl:
         limit: int,
     ) -> "DispatchRepairCandidates":
         """Select and mark a bounded, fair page of pending external deliveries."""
-        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
-        exc_mod = ensure_module("litestar_queues.exceptions", package="litestar-queues")
+        base_mod = _lq_base()
         if limit < 0:
-            msg = "Dispatch repair limit must be non-negative."
-            raise exc_mod.QueueConfigurationError(msg)
+            exc_mod = ensure_module("litestar_queues.exceptions", package="litestar-queues")
+            raise exc_mod.QueueConfigurationError("Dispatch repair limit must be non-negative.")
         if limit == 0:
             return cast("DispatchRepairCandidates", base_mod.DispatchRepairCandidates())
         ring = self.ring
@@ -1043,12 +911,8 @@ class _SharedQueueBackendImpl:
             _expire_record(record, now)
             ring.cas_record(rec_key, raw, _record_to_bytes(record))
             return None
-        record.execution_backend = execution_backend
-        record.execution_profile = execution_profile
-        record.execution_ref = reservation_ref
-        if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
-            return record
-        return None
+        _set_execution_fields(record, execution_backend, execution_profile, reservation_ref)
+        return record if ring.cas_record(rec_key, raw, _record_to_bytes(record)) else None
 
     async def clear_execution_ref(
         self,
@@ -1157,12 +1021,10 @@ class _SharedQueueBackendImpl:
 
     async def get_statistics(self, *, queue: str | None = None) -> "QueueStatistics":
         """Return aggregate task counts grouped by lifecycle status."""
-        models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
-        statistics = cast("QueueStatistics", models_mod.QueueStatistics())
+        statistics = cast("QueueStatistics", _lq_models().QueueStatistics())
         for _, _, record in self._all_records_with_raw():
-            if queue is not None and record.queue != queue:
-                continue
-            setattr(statistics, record.status, getattr(statistics, record.status) + 1)
+            if queue is None or record.queue == queue:
+                setattr(statistics, record.status, getattr(statistics, record.status) + 1)
         return statistics
 
     async def list_completed_by_task(
@@ -1173,16 +1035,12 @@ class _SharedQueueBackendImpl:
         limit: int = 10,
     ) -> "list[QueuedTaskRecord]":
         """Return recent completed records for task_name ordered newest first."""
-        records = [
-            record
-            for _, _, record in self._all_records_with_raw()
-            if record.task_name == task_name
-            and record.status == "completed"
-            and record.completed_at is not None
-            and (since is None or record.completed_at >= since)
-        ]
-        records.sort(key=lambda record: record.completed_at or record.created_at, reverse=True)
-        return records[:limit]
+        return _filter_completed_by_task(
+            (record for _, _, record in self._all_records_with_raw() if record.completed_at is not None),
+            task_name,
+            since=since,
+            limit=limit,
+        )
 
     async def cleanup_terminal(self, before: datetime, *, limit: int | None = None) -> int:
         """Delete terminal task records completed strictly before cutoff."""
@@ -1213,31 +1071,21 @@ class _SharedQueueBackendImpl:
         task_name: str,
     ) -> "TaskReservation | None":
         """Atomically reserve a forever identity in SHM."""
-        models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
         ring = self.ring
         res_key = f"res:{key}"
         reservation = cast(
             "TaskReservation",
-            models_mod.TaskReservation(
-                key=key,
-                task_id=task_id,
-                task_name=task_name,
-                created_at=_utc_now(),
-            ),
+            _lq_models().TaskReservation(key=key, task_id=task_id, task_name=task_name, created_at=_utc_now()),
         )
         if ring.cas_record(res_key, None, _reservation_to_bytes(reservation)):
             return None
         existing_raw = ring.get_record(res_key)
-        if existing_raw is None:
-            return None
-        return _bytes_to_reservation(existing_raw)
+        return _bytes_to_reservation(existing_raw) if existing_raw is not None else None
 
     async def has_identity(self, key: str) -> "TaskReservation | None":
         """Return the reservation owning a reserved forever identity, if any."""
         raw = self.ring.get_record(f"res:{key}")
-        if raw is None:
-            return None
-        return _bytes_to_reservation(raw)
+        return _bytes_to_reservation(raw) if raw is not None else None
 
     async def reset_identity(self, key: str, *, expected_task_id: UUID | None = None) -> bool:
         """Delete a forever identity reservation, optionally fenced by expected_task_id."""
@@ -1253,7 +1101,7 @@ class _SharedQueueBackendImpl:
         """Signal local and cross-process worker waiters when record is due."""
         if record.status in {"pending", "scheduled"} and record.is_due:
             self._notification_event.set()
-            self._emit_wakeup()
+            emit_ring_wakeup(self.ring)
             cast("Any", self)._record_wakeup_emitted()
 
     async def notify_new_tasks(self, records: "Sequence[QueuedTaskRecord]") -> None:
@@ -1265,54 +1113,39 @@ class _SharedQueueBackendImpl:
 
     async def wait_for_wakeups(self, timeout: float | None = None) -> bool:
         """Wait for local or cross-process task notifications with adaptive clamping."""
-        if self._notification_event.is_set():
-            self._notification_event.clear()
-            self._drain_wakeups()
-            return True
         ring = self.ring
-        if ring.pop() is not None:
-            self._drain_wakeups()
+        if self._consume_wakeup(ring):
             return True
-
         if self._adaptive_clamping:
             requested = self._max_wakeup_timeout if timeout is None else timeout
             effective_timeout = min(max(requested, self._min_wakeup_timeout), self._max_wakeup_timeout)
         else:
             effective_timeout = self._max_wakeup_timeout if timeout is None else max(0.0, timeout)
-
         if effective_timeout <= 0.0:
             return False
 
         deadline = time.monotonic() + effective_timeout
         while True:
-            if self._notification_event.is_set():
-                self._notification_event.clear()
-                self._drain_wakeups()
+            if self._consume_wakeup(ring):
                 return True
-            if ring.pop() is not None:
-                self._drain_wakeups()
-                return True
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.0:
+            sleep_s = _remaining_slice_s(deadline)
+            if sleep_s is None:
                 return False
-            slice_ms = max(1, int(min(remaining, 0.05) * 1000))
+            slice_ms = max(1, int(sleep_s * 1000))
             event_task = asyncio.create_task(self._notification_event.wait())
             ring_task = asyncio.create_task(asyncio.to_thread(ring.wait, slice_ms))
             try:
-                done, pending = await asyncio.wait(
-                    {event_task, ring_task},
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
+                done, pending = await asyncio.wait({event_task, ring_task}, return_when=asyncio.FIRST_COMPLETED)
                 for task in pending:
                     task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await task
                 if event_task in done:
                     self._notification_event.clear()
-                    self._drain_wakeups()
+                    drain_ring_wakeups(ring)
                     return True
                 if ring_task in done and ring_task.result():
-                    self._drain_wakeups()
+                    drain_ring_wakeups(ring)
                     return True
             except BaseException:
                 for task in (event_task, ring_task):
@@ -1333,41 +1166,79 @@ class _SharedQueueBackendImpl:
             and record.scheduled_at > now
             and (not queues or record.queue in queues)
         ]
-        if not upcoming:
-            return None
-        return max((min(upcoming) - _utc_now()).total_seconds(), 0.0)
+        return max((min(upcoming) - _utc_now()).total_seconds(), 0.0) if upcoming else None
 
     async def wait_for_completion(self, task_id: UUID, *, timeout: float | None = None) -> bool:
         """Wait until task_id reaches a terminal status or timeout elapses."""
-        current = await self.get_task(task_id)
-        if current is not None and current.is_terminal:
-            return True
         deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
         ring = self.ring
         while True:
             current = await self.get_task(task_id)
             if current is not None and current.is_terminal:
                 return True
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    return False
-                slice_ms = max(1, int(min(remaining, 0.05) * 1000))
-            else:
-                slice_ms = 50
-            await asyncio.to_thread(ring.wait, slice_ms)
+            sleep_s = _remaining_slice_s(deadline)
+            if sleep_s is None:
+                return False
+            await asyncio.to_thread(ring.wait, max(1, int(sleep_s * 1000)))
 
-    def _emit_wakeup(self) -> None:
-        emit_ring_wakeup(self.ring)
+    def _persist_enqueue(
+        self,
+        task_name: str,
+        *,
+        args: tuple[Any, ...] = (),
+        kwargs: "Mapping[str, Any] | None" = None,
+        queue: str = "default",
+        priority: int = 0,
+        max_retries: int = 0,
+        scheduled_at: datetime | None = None,
+        expires_at: datetime | None = None,
+        key: str | None = None,
+        execution_backend: str = "local",
+        execution_profile: str | None = None,
+        metadata: "Mapping[str, Any] | None" = None,
+        record_id: UUID | None = None,
+    ) -> "tuple[QueuedTaskRecord, bool]":
+        ring = self.ring
+        if key is not None:
+            key_ref = ring.get_record(f"key:{key}")
+            if key_ref is not None:
+                existing_raw = ring.get_record(f"task:{key_ref.decode('utf-8')}")
+                if existing_raw is not None:
+                    existing = _bytes_to_record(existing_raw)
+                    if not existing.is_terminal:
+                        return existing, False
+        record = _build_task_record(
+            task_name,
+            args=args,
+            kwargs=kwargs,
+            queue=queue,
+            priority=priority,
+            max_retries=max_retries,
+            scheduled_at=scheduled_at,
+            expires_at=expires_at,
+            key=key,
+            execution_backend=execution_backend,
+            execution_profile=execution_profile,
+            metadata=metadata,
+            record_id=record_id,
+        )
+        ring.put_record(f"task:{record.id}", _record_to_bytes(record))
+        if key is not None:
+            ring.put_record(f"key:{key}", str(record.id).encode("utf-8"))
+        return record, True
 
-    def _drain_wakeups(self) -> None:
-        drain_ring_wakeups(self.ring)
+    def _consume_wakeup(self, ring: SharedQueue) -> bool:
+        if self._notification_event.is_set():
+            self._notification_event.clear()
+            drain_ring_wakeups(ring)
+            return True
+        if ring.pop() is not None:
+            drain_ring_wakeups(ring)
+            return True
+        return False
 
     def _all_records_with_raw(self) -> "list[tuple[str, bytes, QueuedTaskRecord]]":
-        items: list[tuple[str, bytes, QueuedTaskRecord]] = []
-        for rec_key, raw in self.ring.list_records("task:"):
-            items.append((rec_key, raw, _bytes_to_record(raw)))
-        return items
+        return [(rec_key, raw, _bytes_to_record(raw)) for rec_key, raw in self.ring.list_records("task:")]
 
     async def _cas_task_record(
         self,
@@ -1376,6 +1247,7 @@ class _SharedQueueBackendImpl:
         *,
         max_attempts: int = 1,
         notify: bool = False,
+        wake: bool = False,
     ) -> "QueuedTaskRecord | None":
         record = cas_record_update(
             self.ring,
@@ -1385,8 +1257,11 @@ class _SharedQueueBackendImpl:
             mutate=mutator,
             max_attempts=max_attempts,
         )
-        if record is not None and notify:
-            await self.notify_new_task(record)
+        if record is not None:
+            if notify:
+                await self.notify_new_task(record)
+            if wake:
+                self.ring.wake(True)
         return record
 
 
@@ -1410,104 +1285,24 @@ class _SharedExecutionBackendImpl:
         return await service.execute_record(record, worker_id=worker_id)
 
 
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
-
-
-def _fmt_dt(value: datetime | None) -> str | None:
-    if value is None:
-        return None
-    return _ensure_utc(value).astimezone(UTC).isoformat()
-
-
-def _record_to_bytes(record: "QueuedTaskRecord") -> bytes:
-    payload = {
-        "id": str(record.id),
-        "task_name": record.task_name,
-        "args": list(record.args),
-        "kwargs": dict(record.kwargs),
-        "queue": record.queue,
-        "execution_backend": record.execution_backend,
-        "execution_profile": record.execution_profile,
-        "execution_ref": record.execution_ref,
-        "worker_id": record.worker_id,
-        "status": record.status,
-        "priority": record.priority,
-        "max_retries": record.max_retries,
-        "retry_count": record.retry_count,
-        "scheduled_at": _fmt_dt(record.scheduled_at),
-        "expires_at": _fmt_dt(record.expires_at),
-        "created_at": _fmt_dt(record.created_at),
-        "queued_at": _fmt_dt(record.queued_at),
-        "started_at": _fmt_dt(record.started_at),
-        "completed_at": _fmt_dt(record.completed_at),
-        "heartbeat_at": _fmt_dt(record.heartbeat_at),
-        "result": record.result,
-        "error": record.error,
-        "key": record.key,
-        "metadata": dict(record.metadata),
-        "dispatch_checked_at": _fmt_dt(record.dispatch_checked_at),
-    }
-    return encode_json_bytes(payload)
-
-
-def _bytes_to_record(raw: bytes) -> "QueuedTaskRecord":
-    models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
-    data = decode_json(raw)
-    if not isinstance(data, dict):
-        msg = "Corrupt SHM queue task payload"
-        raise ValueError(msg)
-    status_raw = str(data.get("status", "pending"))
-    status: TaskStatus = cast("TaskStatus", status_raw if status_raw in _VALID_STATUSES else "pending")
-    return cast(
-        "QueuedTaskRecord",
-        models_mod.QueuedTaskRecord(
-            task_name=str(data["task_name"]),
-            id=UUID(str(data["id"])),
-            args=tuple(data.get("args", ())),
-            kwargs=dict(data.get("kwargs", {})),
-            queue=str(data.get("queue", "default")),
-            execution_backend=str(data.get("execution_backend", "local")),
-            execution_profile=data.get("execution_profile"),
-            execution_ref=data.get("execution_ref"),
-            worker_id=data.get("worker_id"),
-            status=status,
-            priority=int(data.get("priority", 0)),
-            max_retries=int(data.get("max_retries", 0)),
-            retry_count=int(data.get("retry_count", 0)),
-            scheduled_at=_parse_dt(data.get("scheduled_at")),
-            expires_at=_parse_dt(data.get("expires_at")),
-            created_at=_parse_dt(data.get("created_at")) or _utc_now(),
-            queued_at=_parse_dt(data.get("queued_at")) or _utc_now(),
-            started_at=_parse_dt(data.get("started_at")),
-            completed_at=_parse_dt(data.get("completed_at")),
-            heartbeat_at=_parse_dt(data.get("heartbeat_at")),
-            result=data.get("result"),
-            error=data.get("error"),
-            key=data.get("key"),
-            metadata=dict(data.get("metadata", {})),
-            dispatch_checked_at=_parse_dt(data.get("dispatch_checked_at")),
-        ),
-    )
+def _remaining_slice_s(deadline: float | None) -> float | None:
+    if deadline is None:
+        return 0.05
+    remaining = deadline - time.monotonic()
+    return None if remaining <= 0.0 else min(remaining, 0.05)
 
 
 def _reservation_to_bytes(res: "TaskReservation") -> bytes:
     return encode_json_bytes(
-        {
-            "key": res.key,
-            "task_id": str(res.task_id),
-            "task_name": res.task_name,
-            "created_at": _fmt_dt(res.created_at),
-        }
+        {"key": res.key, "task_id": str(res.task_id), "task_name": res.task_name, "created_at": _fmt_dt(res.created_at)}
     )
 
 
 def _bytes_to_reservation(raw: bytes) -> "TaskReservation":
-    models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
     data = decode_json(raw)
     return cast(
         "TaskReservation",
-        models_mod.TaskReservation(
+        _lq_models().TaskReservation(
             key=str(data["key"]),
             task_id=UUID(str(data["task_id"])),
             task_name=str(data["task_name"]),
@@ -1548,10 +1343,6 @@ def _mutate_fenced_execution_ref(
         return False
     record.execution_ref = execution_ref
     return True
-
-
-def _stale_sort_key(record: "QueuedTaskRecord") -> tuple[datetime, str]:
-    return (record.heartbeat_at or _MIN_DATETIME, str(record.id))
 
 
 def _register_shm_queue_backend(cls: type[Any]) -> None:

@@ -278,48 +278,43 @@ def _matches_trusted_san_prefix(identity: str, prefix: str) -> bool:
 def _split_quoted(text: str, delimiter: str) -> list[str]:
     parts: list[str] = []
     buf: list[str] = []
-    in_quotes = False
-    escaped = False
+    in_quotes = escaped = False
     for ch in text:
         if escaped:
             buf.append(ch)
             escaped = False
-            continue
-        if in_quotes and ch == "\\":
-            escaped = True
+        elif in_quotes and ch == "\\":
             buf.append(ch)
-            continue
-        if ch == '"':
+            escaped = True
+        elif ch == '"':
             in_quotes = not in_quotes
             buf.append(ch)
-            continue
-        if ch == delimiter and not in_quotes:
+        elif ch == delimiter and not in_quotes:
             parts.append("".join(buf))
-            buf = []
-            continue
-        buf.append(ch)
+            buf.clear()
+        else:
+            buf.append(ch)
     parts.append("".join(buf))
     return parts
 
 
 def _unquote_xfcc_value(raw: str) -> str:
     stripped = raw.strip()
-    if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
-        inner = stripped[1:-1]
-        out: list[str] = []
-        escaped = False
-        for ch in inner:
-            if escaped:
-                out.append(ch)
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            else:
-                out.append(ch)
+    if len(stripped) < 2 or stripped[0] != '"' or stripped[-1] != '"':
+        return stripped
+    out: list[str] = []
+    escaped = False
+    for ch in stripped[1:-1]:
         if escaped:
-            out.append("\\")
-        return "".join(out)
-    return stripped
+            out.append(ch)
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        else:
+            out.append(ch)
+    if escaped:
+        out.append("\\")
+    return "".join(out)
 
 
 if TYPE_CHECKING:

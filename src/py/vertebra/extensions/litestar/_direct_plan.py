@@ -64,6 +64,9 @@ _RESERVED_CONNECTION_KWARGS: frozenset[str] = frozenset(
 _CUSTOM_RESPONSE_RETURN_NAMES: frozenset[str] = frozenset(
     {"Response", "Redirect", "File", "Stream", "Template", "ServerSentEvent", "ASGIResponse"}
 )
+_PLAIN_JSON_TYPES: frozenset[type[Any]] = frozenset({dict, list, int, float, bool})
+_UNRESOLVED: Any = object()
+_CACHED_GET_ASYNCIO_EXECUTOR: Any = _UNRESOLVED
 
 
 def compile_direct_signature_plan(
@@ -330,6 +333,13 @@ async def execute_direct_signature_plan(
 
     if out is None or plan.status_code == 204:
         return (plan.status_code, (), b"")
+    if type(out) in _PLAIN_JSON_TYPES or isinstance(out, msgspec.Struct):
+        out_headers: Sequence[tuple[bytes, bytes]] = plan.json_headers
+        response_encoder = plan.response_encoder if isinstance(plan, _LitestarCompiledHandlerPlan) else None
+        out_body: bytes | memoryview = response_encoder(out) if response_encoder is not None else encode_json_bytes(out)
+        if method == "HEAD":
+            return (plan.status_code, ensure_content_length_header(list(out_headers), len(out_body)), b"")
+        return (plan.status_code, out_headers, out_body)
     special = serialize_fastpath_special_result(out, default_status=plan.status_code)
     if special is not None:
         if method == "HEAD":
@@ -345,8 +355,8 @@ async def execute_direct_signature_plan(
             return (r_code, ensure_content_length_header(r_headers, len(r_body)), b"")
         return litestar_resp
     if isinstance(out, bytes):
-        out_headers: Sequence[tuple[bytes, bytes]] = plan.raw_bytes_headers
-        out_body: bytes | memoryview = out
+        out_headers = plan.raw_bytes_headers
+        out_body = out
     elif isinstance(out, bytearray | memoryview):
         out_headers = plan.raw_bytes_headers
         out_body = bytes(out)
@@ -470,16 +480,28 @@ def _unwrap_direct_param_annotation(ann: Any, expected_marker_cls: str) -> tuple
     return True, args[0]
 
 
-async def _run_litestar_sync(fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
-    """Execute a sync Litestar handler honoring ``litestar.concurrency.get_asyncio_executor()``."""
+def _resolve_litestar_get_executor() -> Callable[[], Any] | None:
+    """Resolve and cache ``litestar.concurrency.get_asyncio_executor`` once."""
+    global _CACHED_GET_ASYNCIO_EXECUTOR
+    cached = _CACHED_GET_ASYNCIO_EXECUTOR
+    if cached is not _UNRESOLVED:
+        return cast("Callable[[], Any] | None", cached)
     conc_mod = import_optional("litestar.concurrency")
     get_executor = getattr(conc_mod, "get_asyncio_executor", None) if conc_mod is not None else None
-    executor = get_executor() if callable(get_executor) else None
+    resolved = cast("Callable[[], Any] | None", get_executor if callable(get_executor) else None)
+    _CACHED_GET_ASYNCIO_EXECUTOR = resolved
+    return resolved
+
+
+async def _run_litestar_sync(fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
+    """Execute a sync Litestar handler honoring ``litestar.concurrency.get_asyncio_executor()``."""
+    get_executor = _resolve_litestar_get_executor()
+    executor = get_executor() if get_executor is not None else None
     bound = functools.partial(fn, **kwargs) if kwargs else fn
     if executor is not None:
         ctx = contextvars.copy_context()
         return await asyncio.get_running_loop().run_in_executor(
-            cast("Any", executor),
+            executor,
             functools.partial(ctx.run, bound),
         )
     return await run_sync(bound)

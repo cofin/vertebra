@@ -299,28 +299,25 @@ def enter_litestar_server_lifespan(app: Any, *, app_path: str | None = None) -> 
             os.environ["VERTEBRA_APP"] = app_path
 
         plugins = getattr(app, "plugins", None)
-        cli_plugins: list[Any] = []
-        seen: set[int] = set()
+        state = getattr(app, "state", None)
+        candidates: list[Any] = []
         if plugins is not None:
-            raw_cli = getattr(plugins, "cli", None) or ()
-            for p in raw_cli:
-                if id(p) not in seen and hasattr(p, "server_lifespan"):
-                    seen.add(id(p))
-                    cli_plugins.append(p)
+            candidates.extend(getattr(plugins, "cli", None) or ())
             raw_list = getattr(plugins, "plugins", None)
             if raw_list is None and hasattr(plugins, "__iter__"):
                 raw_list = list(plugins)
-            for p in raw_list or ():
-                if id(p) not in seen and hasattr(p, "server_lifespan"):
-                    seen.add(id(p))
-                    cli_plugins.append(p)
-
-        state = getattr(app, "state", None)
+            candidates.extend(raw_list or ())
         if state is not None and hasattr(state, "get"):
             state_plugin = state.get("vertebra_plugin")
-            if state_plugin is not None and id(state_plugin) not in seen and hasattr(state_plugin, "server_lifespan"):
-                seen.add(id(state_plugin))
-                cli_plugins.append(state_plugin)
+            if state_plugin is not None:
+                candidates.append(state_plugin)
+
+        cli_plugins: list[Any] = []
+        seen: set[int] = set()
+        for p in candidates:
+            if id(p) not in seen and hasattr(p, "server_lifespan"):
+                seen.add(id(p))
+                cli_plugins.append(p)
 
         with contextlib.ExitStack() as stack:
             for plugin in cli_plugins:

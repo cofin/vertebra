@@ -2148,3 +2148,211 @@ async def test_litestar_asgi_extension_contract() -> None:
             session_close_counter=lambda: closed_sessions,
         )
     )
+
+
+async def test_litestar_sync_to_thread_caches_concurrency_import(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sync Litestar direct plans with sync_to_thread=True resolve litestar.concurrency at most once."""
+    import vertebra.extensions.litestar._direct_plan as direct_plan_mod
+    from vertebra.server.routing.compiled import CompiledHandlerPlan
+
+    calls = 0
+    real_import_optional = direct_plan_mod.import_optional
+
+    def _counting_import(name: str) -> Any:
+        nonlocal calls
+        if name == "litestar.concurrency":
+            calls += 1
+        return real_import_optional(name)
+
+    monkeypatch.setattr(direct_plan_mod, "_CACHED_GET_ASYNCIO_EXECUTOR", direct_plan_mod._UNRESOLVED)
+    monkeypatch.setattr(direct_plan_mod, "import_optional", _counting_import)
+
+    def sync_cached() -> dict[str, int]:
+        return {"ok": 1}
+
+    plan = CompiledHandlerPlan(
+        fn=sync_cached,
+        is_async=False,
+        status_code=200,
+        media_type="application/json",
+        path_param_names=(),
+        query_params=(),
+        body_param=None,
+        body_type=Any,
+        json_headers=((b"content-type", b"application/json"),),
+        text_headers=((b"content-type", b"text/plain; charset=utf-8"),),
+        raw_bytes_headers=((b"content-type", b"application/octet-stream"),),
+        max_body_size=None,
+        body_decoder=None,
+        sync_to_thread=True,
+    )
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    for _ in range(3):
+        res = await direct_plan_mod.execute_direct_signature_plan(
+            plan,
+            scope=AsgiScope.from_parts(method="GET", path="/sync-cached"),
+            method="GET",
+            path_params={},
+            receive=noop_receive,
+            body=b"",
+        )
+        assert res is not None
+        assert res[0] == 200
+        assert decode_json(bytes(res[2])) == {"ok": 1}
+
+    assert calls == 1
+
+
+class _PlainStructOut(msgspec.Struct):
+    value: int
+
+
+async def test_litestar_direct_plan_plain_json_bypasses_special_result_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Plain JSON types and msgspec.Struct bypass special-result scanning and preserve HEAD Content-Length."""
+    from litestar import route
+
+    import vertebra.extensions.litestar._direct_plan as direct_plan_mod
+
+    special_calls = 0
+    real_special = direct_plan_mod.serialize_fastpath_special_result
+
+    def _spy_special(out: Any, *, default_status: int = 200) -> Any:
+        nonlocal special_calls
+        special_calls += 1
+        return real_special(out, default_status=default_status)
+
+    monkeypatch.setattr(direct_plan_mod, "serialize_fastpath_special_result", _spy_special)
+
+    @route("/dict", http_method=["GET", "HEAD"], sync_to_thread=False)
+    def dict_route() -> dict[str, str]:
+        return {"k": "v"}
+
+    @get("/list", sync_to_thread=False)
+    def list_route() -> list[int]:
+        return [1, 2, 3]
+
+    @get("/struct", sync_to_thread=False)
+    def struct_route() -> _PlainStructOut:
+        return _PlainStructOut(value=42)
+
+    @get("/dynamic-resp", sync_to_thread=False)
+    def dynamic_resp_route() -> Any:
+        return Response(content={"custom": True}, status_code=202)
+
+    app = Litestar(route_handlers=[dict_route, list_route, struct_route, dynamic_resp_route])
+    fp = DirectRouteDispatcher.from_app(app)
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def noop_send(_msg: dict[str, Any]) -> None:
+        return None
+
+    for path, expected in (
+        ("/dict", {"k": "v"}),
+        ("/list", [1, 2, 3]),
+        ("/struct", {"value": 42}),
+    ):
+        res = await fp.dispatch(AsgiScope.from_parts(method="GET", path=path), noop_receive, noop_send)
+        assert res is not None
+        assert res[0] == 200
+        assert decode_json(bytes(res[2])) == expected
+
+    head_res = await fp.dispatch(AsgiScope.from_parts(method="HEAD", path="/dict"), noop_receive, noop_send)
+    assert head_res is not None
+    assert head_res[0] == 200
+    assert bytes(head_res[2]) == b""
+    assert dict(head_res[1])[b"content-length"] == str(len(b'{"k":"v"}')).encode("latin-1")
+    assert special_calls == 0
+
+    dyn_res = await fp.dispatch(AsgiScope.from_parts(method="GET", path="/dynamic-resp"), noop_receive, noop_send)
+    assert dyn_res is not None
+    assert dyn_res[0] == 202
+    assert decode_json(bytes(dyn_res[2])) == {"custom": True}
+    assert special_calls == 1
+
+
+async def test_dispatch_handler_direct_skips_exit_stack_and_upload_cleanup_when_unused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """dispatch_handler_direct skips AsyncExitStack and close_scope_upload_files when unused, and still closes uploads."""
+    import contextlib
+
+    import vertebra.extensions.litestar.fastpath as fastpath_mod
+
+    @get("/plain-direct", sync_to_thread=False)
+    def plain_direct() -> dict[str, str]:
+        return {"direct": "ok"}
+
+    app = Litestar(route_handlers=[plain_direct])
+    table = extract_routes(app)
+    entry = table.match("GET", "/plain-direct")
+    assert entry is not None
+    compiled = compile_fastpath_routes(app, router_table=table)[entry.handler_id]
+    assert compiled.has_injection_setup is False
+
+    exit_stack_calls = 0
+    real_exit_stack = contextlib.AsyncExitStack
+
+    def _spy_exit_stack() -> contextlib.AsyncExitStack:
+        nonlocal exit_stack_calls
+        exit_stack_calls += 1
+        return real_exit_stack()
+
+    cleanup_calls = 0
+    real_cleanup = fastpath_mod.close_scope_upload_files
+
+    async def _spy_cleanup(scope: Any) -> None:
+        nonlocal cleanup_calls
+        cleanup_calls += 1
+        await real_cleanup(scope)
+
+    monkeypatch.setattr(fastpath_mod, "contextlib", SimpleNamespace(AsyncExitStack=_spy_exit_stack))
+    monkeypatch.setattr(fastpath_mod, "close_scope_upload_files", _spy_cleanup)
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def noop_send(_msg: dict[str, Any]) -> None:
+        return None
+
+    scope: dict[str, Any] = {
+        "type": "http",
+        "method": "GET",
+        "path": "/plain-direct",
+        "raw_path": b"/plain-direct",
+        "query_string": b"",
+        "headers": [],
+        "state": {},
+        "app": app,
+        "litestar_app": app,
+        "path_params": {},
+        "route_handler": compiled.route_handler,
+        "path_template": compiled.path_template,
+    }
+    res = await dispatch_handler_direct(compiled, scope=scope, body=b"", receive=noop_receive, send=noop_send)
+    assert res is not None
+    assert res[0] == 200
+    assert decode_json(res[2]) == {"direct": "ok"}
+    assert exit_stack_calls == 0
+    assert cleanup_calls == 0
+
+    closed_uploads = 0
+
+    class _FakeUpload:
+        async def close(self) -> None:
+            nonlocal closed_uploads
+            closed_uploads += 1
+
+    conn_state = scope["state"]["_ls_connection_state"]
+    conn_state.form = {"file": _FakeUpload()}
+    res_with_upload = await dispatch_handler_direct(
+        compiled, scope=scope, body=b"", receive=noop_receive, send=noop_send
+    )
+    assert res_with_upload is not None
+    assert res_with_upload[0] == 200
+    assert cleanup_calls == 1
+    assert closed_uploads == 1
