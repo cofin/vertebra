@@ -5,38 +5,39 @@ import os
 import re
 import subprocess
 import sys
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
 
+import msgspec
 import pytest
 
+from tests._identifiers import _sanitize_worker_id, make_unique_identifier
 from tests.integration.conformance_gate import ConformanceGate
 from tests.integration.conformance_plugin import (
     _CONFORMANCE_ENGINES_PROP,
     _CONTROLLER_PLUGIN_NAME,
+    _DESELECTED_WORKEROUTPUT_KEY,
     _GATE_STASH_KEY,
     _ConformanceGateControllerPlugin,
     pytest_configure,
+    pytest_deselected,
     pytest_runtest_makereport,
     pytest_sessionfinish,
     pytest_terminal_summary,
+    pytest_testnodedown,
 )
-from tests.integration.conftest import _sanitize_worker_id, make_unique_identifier
 
 _SQL_IDENTIFIER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 _HEX6_RE = re.compile(r"^[0-9a-fA-F]{6}$")
 
 
-@dataclass
-class _StubMarker:
+class _StubMarker(msgspec.Struct):
     """Minimal pytest Mark stand-in carrying positional arguments."""
 
     args: tuple[Any, ...]
 
 
-@dataclass
-class _StubItem:
+class _StubItem(msgspec.Struct):
     """Minimal pytest Item double supporting markers and config stash lookup."""
 
     nodeid: str
@@ -55,8 +56,7 @@ class _StubItem:
         return []
 
 
-@dataclass
-class _StubOutcome:
+class _StubOutcome(msgspec.Struct):
     """Minimal pluggy hookwrapper outcome returning a single ``TestReport``."""
 
     report: pytest.TestReport
@@ -66,21 +66,26 @@ class _StubOutcome:
         return self.report
 
 
-@dataclass
-class _StubSession:
+class _StubSession(msgspec.Struct):
     """Minimal pytest Session double recording ``exitstatus`` mutations."""
 
     config: pytest.Config
     exitstatus: int | pytest.ExitCode = pytest.ExitCode.OK
 
 
-@dataclass
-class _StubTerminalReporter:
+class _StubWorkerNode(msgspec.Struct):
+    """Minimal xdist WorkerController double exposing ``config`` and ``workeroutput``."""
+
+    config: pytest.Config
+    workeroutput: dict[str, Any]
+
+
+class _StubTerminalReporter(msgspec.Struct):
     """Minimal TerminalReporter double capturing summary banners and session exit status."""
 
     _session: _StubSession
-    stats: dict[str, list[Any]] = field(default_factory=dict)
-    messages: list[tuple[str, str]] = field(default_factory=list)
+    stats: dict[str, list[Any]] = msgspec.field(default_factory=dict)
+    messages: list[tuple[str, str]] = msgspec.field(default_factory=list)
 
     def write_sep(self, sep: str, title: str = "", **kwargs: Any) -> None:
         """Record terminal separator banners emitted during summary failure reporting."""
@@ -280,6 +285,57 @@ def test_worker_configure_does_not_register_controller_plugin(monkeypatch: pytes
     assert worker_config.stash[_GATE_STASH_KEY].active
 
 
+def test_worker_forwards_deselected_postgres_nodeids_to_controller(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Workers forward deselected PostgreSQL conformance nodeids once to the controller gate."""
+    monkeypatch.setenv("VERTEBRA_CONFORMANCE_POSTGRES_REQUIRE_ZERO_SKIPS", "1")
+    pg_nodeid = "src/py/tests/integration/db/test_postgres_queue_live.py::test_enqueue"
+    other_nodeid = "src/py/tests/integration/db/test_mysql_native.py::test_select"
+
+    controller_config = pytest.Config.fromdictargs({}, [])
+    pytest_configure(controller_config)
+
+    for worker_id in ("gw0", "gw1"):
+        worker_config = pytest.Config.fromdictargs({}, [])
+        workeroutput: dict[str, Any] = {}
+        cast("Any", worker_config).workerinput = {"workerid": worker_id}
+        cast("Any", worker_config).workeroutput = workeroutput
+        pytest_configure(worker_config)
+
+        pytest_deselected(
+            cast(
+                "list[pytest.Item]",
+                [
+                    _StubItem(nodeid=pg_nodeid, config=worker_config),
+                    _StubItem(nodeid=other_nodeid, config=worker_config),
+                ],
+            )
+        )
+        worker_session = _StubSession(config=worker_config)
+        pytest_sessionfinish(cast("pytest.Session", worker_session), pytest.ExitCode.OK)
+        assert worker_session.exitstatus == pytest.ExitCode.OK
+        assert workeroutput == {_DESELECTED_WORKEROUTPUT_KEY: [pg_nodeid]}
+
+        pytest_testnodedown(_StubWorkerNode(config=controller_config, workeroutput=workeroutput), None)
+
+    passed_report = _make_report(
+        "src/py/tests/integration/db/test_postgres_queue_live.py::test_other",
+        when="call",
+        outcome="passed",
+    )
+    controller_session = _StubSession(config=controller_config)
+    reporter = _StubTerminalReporter(_session=controller_session, stats={"passed": [passed_report]})
+    controller_config.pluginmanager.register(reporter, name="terminalreporter")
+
+    pytest_sessionfinish(cast("pytest.Session", controller_session), pytest.ExitCode.OK)
+    assert controller_session.exitstatus == pytest.ExitCode.TESTS_FAILED
+
+    summary_session = _StubSession(config=controller_config)
+    summary_reporter = _StubTerminalReporter(_session=summary_session, stats={"passed": [passed_report]})
+    pytest_terminal_summary(summary_reporter, pytest.ExitCode.OK, controller_config)
+    assert summary_session.exitstatus == pytest.ExitCode.TESTS_FAILED
+    assert any("rejected 1 deselected PostgreSQL test(s)" in title for _, title in summary_reporter.messages)
+
+
 @pytest.mark.parametrize(
     ("worker_id", "expected_prefix"),
     [
@@ -341,7 +397,15 @@ def test_make_unique_identifier_rejects_impossible_max_len() -> None:
 
 @pytest.mark.parametrize("workers", ["0", "2"])
 def test_controller_rejects_empty_lane_from_unit_directory(workers: str) -> None:
-    """Require a conformance result even when no integration conftest loads."""
+    """Require a conformance result even when no integration conftest loads.
+
+    Strips ``COV_CORE_*`` so nested pytest does not perturb outer coverage state, and sets
+    ``PYTEST_XDIST_WORKER`` when absent so ``tests.conftest`` skips the broad ``/dev/shm``
+    sweep while ``conformance_plugin`` still runs as controller (no ``workerinput``).
+    """
+    env = {key: value for key, value in os.environ.items() if not key.startswith("COV_CORE_")}
+    env["VERTEBRA_CONFORMANCE_ENGINES"] = "mysql"
+    env.setdefault("PYTEST_XDIST_WORKER", "subprocess")
     proc = subprocess.run(
         [
             sys.executable,
@@ -352,7 +416,7 @@ def test_controller_rejects_empty_lane_from_unit_directory(workers: str) -> None
             workers,
             "src/py/tests/unit/db/test_integration_db_isolation_contract.py",
         ],
-        env={**os.environ, "VERTEBRA_CONFORMANCE_ENGINES": "mysql"},
+        env=env,
         capture_output=True,
         text=True,
         timeout=45,

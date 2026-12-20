@@ -317,8 +317,10 @@ focused_commands = ["make rs-bench"]
 prefix = "TEST"
 title = "Test suites and harnesses"
 paths = [
+  "conftest.py",
   "src/py/tests/**",
   "src/rs/*/tests/**",
+  "src/rs/vertebra-test-support/**",
   "src/ts/vertebra-client/tests/**"
 ]
 cross_cutting = true

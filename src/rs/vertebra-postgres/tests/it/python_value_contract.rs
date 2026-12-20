@@ -42,6 +42,7 @@ fn ensure_repo_python_paths<'py>(py: Python<'py>) -> Bound<'py, PyModule> {
 
 #[test]
 fn extract_and_project_parameters_and_query_result_across_lossless_wrappers() {
+    let _py_lock = crate::support::lock_python_test();
     Python::initialize();
     Python::attach(|py| {
         let types_mod = ensure_repo_python_paths(py);
@@ -182,6 +183,7 @@ fn extract_and_project_parameters_and_query_result_across_lossless_wrappers() {
 
 #[test]
 fn extract_parameters_and_order_parameters_container_fast_path_matrix() {
+    let _py_lock = crate::support::lock_python_test();
     Python::initialize();
     Python::attach(|py| {
         let _types_mod = ensure_repo_python_paths(py);
@@ -321,6 +323,7 @@ fn extract_parameters_and_order_parameters_container_fast_path_matrix() {
 
 #[test]
 fn broken_temporal_subclasses_return_data_error_without_panicking() {
+    let _py_lock = crate::support::lock_python_test();
     Python::initialize();
     Python::attach(|py| {
         let types_mod = ensure_repo_python_paths(py);

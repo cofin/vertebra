@@ -1,7 +1,6 @@
 """Shared test doubles for cloud storage, GCP OAuth2, metadata server, IAM, and GCS endpoints."""
 
 import base64
-import json
 import threading
 import time
 from collections.abc import Iterator
@@ -10,6 +9,8 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+
+from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 __all__ = (
     "FailingNativeStore",
@@ -31,9 +32,9 @@ def b64url_encode(raw: bytes) -> str:
 
 def make_mock_jwt(audience: str, exp: int, token_id: int = 1) -> str:
     """Build a deterministic unsigned RS256-shaped mock JWT for ID token tests."""
-    header = b64url_encode(json.dumps({"alg": "RS256", "typ": "JWT"}).encode("utf-8"))
+    header = b64url_encode(encode_json_bytes({"alg": "RS256", "typ": "JWT"}))
     payload = b64url_encode(
-        json.dumps({"aud": audience, "exp": exp, "iat": exp - 3600, "jti": f"id-{token_id}"}).encode("utf-8")
+        encode_json_bytes({"aud": audience, "exp": exp, "iat": exp - 3600, "jti": f"id-{token_id}"})
     )
     signature = b64url_encode(f"mock-sig-{token_id}".encode())
     return f"{header}.{payload}.{signature}"
@@ -121,7 +122,7 @@ class MockTokenServer:
                             "expires_in": parent.expires_in,
                             "token_type": "Bearer",
                         }
-                        raw = json.dumps(payload).encode("utf-8")
+                        raw = encode_json_bytes(payload)
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
                         self.send_header("Content-Length", str(len(raw)))
@@ -137,7 +138,7 @@ class MockTokenServer:
                                 self.send_response(403)
                                 self.end_headers()
                                 return
-                        raw = json.dumps({"access_token": parent.oidc_subject_token}).encode("utf-8")
+                        raw = encode_json_bytes({"access_token": parent.oidc_subject_token})
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
                         self.send_header("Content-Length", str(len(raw)))
@@ -174,7 +175,7 @@ class MockTokenServer:
                     parent.last_headers = {k.lower(): v for k, v in self.headers.items()}
                     parent.gcs_calls += 1
                     parent.stored_objects["latest"] = body
-                    resp = json.dumps(
+                    resp = encode_json_bytes(
                         {
                             "name": "k",
                             "bucket": "b",
@@ -183,7 +184,7 @@ class MockTokenServer:
                             "generation": "1",
                             "updated": "2026-11-08T00:00:00Z",
                         }
-                    ).encode("utf-8")
+                    )
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(resp)))
@@ -203,7 +204,7 @@ class MockTokenServer:
                         idx = parent.sts_calls
                         parent.last_sts_form = parse_qs(body.decode("utf-8"), keep_blank_values=True)
                         if parent.sts_status != 200:
-                            err_raw = json.dumps({"error": "invalid_grant"}).encode("utf-8")
+                            err_raw = encode_json_bytes({"error": "invalid_grant"})
                             self.send_response(parent.sts_status)
                             self.send_header("Content-Type", "application/json")
                             self.send_header("Content-Length", str(len(err_raw)))
@@ -216,7 +217,7 @@ class MockTokenServer:
                             "token_type": "Bearer",
                             "expires_in": parent.expires_in,
                         }
-                        raw = json.dumps(sts_payload).encode("utf-8")
+                        raw = encode_json_bytes(sts_payload)
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
                         self.send_header("Content-Length", str(len(raw)))
@@ -229,7 +230,7 @@ class MockTokenServer:
                         idx = parent.oauth_calls
                         parent.last_token_form = parse_qs(body.decode("utf-8"), keep_blank_values=True)
                         if parent.token_status != 200:
-                            err_raw = json.dumps({"error": "access_denied"}).encode("utf-8")
+                            err_raw = encode_json_bytes({"error": "access_denied"})
                             self.send_response(parent.token_status)
                             self.send_header("Content-Type", "application/json")
                             self.send_header("Content-Length", str(len(err_raw)))
@@ -248,11 +249,11 @@ class MockTokenServer:
                                 segs = assertions[0].split(".")
                                 if len(segs) == 3:
                                     padded = segs[1] + "=" * ((4 - len(segs[1]) % 4) % 4)
-                                    claims = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
+                                    claims = decode_json(base64.urlsafe_b64decode(padded.encode("ascii")))
                                     target_aud = claims.get("target_audience")
                                     if isinstance(target_aud, str):
                                         if parent.id_token_status != 200:
-                                            err_raw = json.dumps({"error": "id_token_denied"}).encode("utf-8")
+                                            err_raw = encode_json_bytes({"error": "id_token_denied"})
                                             self.send_response(parent.id_token_status)
                                             self.send_header("Content-Type", "application/json")
                                             self.send_header("Content-Length", str(len(err_raw)))
@@ -273,7 +274,7 @@ class MockTokenServer:
                                 int(time.time()) + parent.id_token_exp_offset_s,
                                 idx,
                             )
-                        raw = json.dumps(payload).encode("utf-8")
+                        raw = encode_json_bytes(payload)
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
                         self.send_header("Content-Length", str(len(raw)))
@@ -286,19 +287,19 @@ class MockTokenServer:
                         idx = parent.iam_calls
                         parent.last_iam_body = body
                         if parent.id_token_status != 200:
-                            err_raw = json.dumps({"error": {"code": parent.id_token_status}}).encode("utf-8")
+                            err_raw = encode_json_bytes({"error": {"code": parent.id_token_status}})
                             self.send_response(parent.id_token_status)
                             self.send_header("Content-Type", "application/json")
                             self.send_header("Content-Length", str(len(err_raw)))
                             self.end_headers()
                             self.wfile.write(err_raw)
                             return
-                        req_payload = json.loads(body.decode("utf-8"))
+                        req_payload = decode_json(body)
                         audience = req_payload["audience"]
                         payload = {
                             "token": make_mock_jwt(audience, int(time.time()) + parent.id_token_exp_offset_s, idx)
                         }
-                        raw = json.dumps(payload).encode("utf-8")
+                        raw = encode_json_bytes(payload)
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
                         self.send_header("Content-Length", str(len(raw)))
@@ -313,7 +314,7 @@ class MockTokenServer:
                             "accessToken": f"mock-oauth-token-impersonated-{idx}",
                             "expireTime": parent.expire_time_iso,
                         }
-                        raw = json.dumps(payload).encode("utf-8")
+                        raw = encode_json_bytes(payload)
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
                         self.send_header("Content-Length", str(len(raw)))
@@ -343,7 +344,7 @@ class MockTokenServer:
                     if "/upload/storage/v1/b/" in self.path:
                         parent.gcs_calls += 1
                         parent.stored_objects["latest"] = body
-                        resp = json.dumps(
+                        resp = encode_json_bytes(
                             {
                                 "name": "k",
                                 "bucket": "b",
@@ -352,7 +353,7 @@ class MockTokenServer:
                                 "generation": "1",
                                 "updated": "2026-11-08T00:00:00Z",
                             }
-                        ).encode("utf-8")
+                        )
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
                         self.send_header("Content-Length", str(len(resp)))
@@ -607,24 +608,24 @@ class MockIamHandler(BaseHTTPRequestHandler):
             self.seen_headers.append({k.lower(): v for k, v in self.headers.items()})
 
         if self.path == "/token":
-            body = json.dumps(
+            body = encode_json_bytes(
                 {
                     "access_token": self.access_token,
                     "expires_in": 3600,
                     "token_type": "Bearer",
                 }
-            ).encode("utf-8")
+            )
         elif self.path.endswith(":generateAccessToken"):
-            body = json.dumps(
+            body = encode_json_bytes(
                 {
                     "accessToken": self.impersonated_token,
                     "expireTime": self.impersonated_expire_time,
                 }
-            ).encode("utf-8")
+            )
         elif ":signBlob" in self.path:
             if self.seen_quota_projects is not None:
                 self.seen_quota_projects.append(self.headers.get("x-goog-user-project", ""))
-            body = json.dumps({"keyId": self.key_id, "signedBlob": self.signed_blob}).encode("utf-8")
+            body = encode_json_bytes({"keyId": self.key_id, "signedBlob": self.signed_blob})
         else:
             self.send_response(404)
             self.end_headers()

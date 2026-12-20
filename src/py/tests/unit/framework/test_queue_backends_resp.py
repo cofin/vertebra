@@ -1,6 +1,5 @@
 """Unit tests for Redis and Valkey RESP stream and queue store backends."""
 
-import asyncio
 import logging
 import sys
 import time
@@ -18,7 +17,7 @@ from tests._support.broker import (
     InMemoryAsyncRESPQueueStoreDriver,
     InMemoryRESPQueueStoreDriver,
 )
-from vertebra._vertebra import ConnectionFailure, OperationalError, ProgrammingError, SharedQueue
+from vertebra._vertebra import ConnectionFailure, DatabaseError, OperationalError, ProgrammingError, SharedQueue
 from vertebra.db.adapters.redis import AsyncRedisQueueStore, SyncRedisQueueStore
 from vertebra.db.adapters.redis.queue import (
     AsyncRedisQueueStore as DirectAsyncRedisQueueStore,
@@ -558,7 +557,18 @@ async def test_resp_dequeue_ignores_busygroup_and_propagates_other_xgroup_create
         await non_client_backend.dequeue(["io"], batch_size=1)
 
 
-async def test_resp_stream_adapters_share_identical_members_and_valkey_aclose_awaits_directly() -> None:
+@pytest.mark.parametrize(
+    ("adapter_cls", "sync_adapter_cls"),
+    [
+        (redis_queue_mod._AsyncRedisStreamAdapter, redis_queue_mod._SyncRedisStreamAdapter),
+        (valkey_queue_mod._AsyncValkeyStreamAdapter, valkey_queue_mod._SyncValkeyStreamAdapter),
+    ],
+    ids=["redis", "valkey"],
+)
+async def test_resp_stream_adapters_share_identical_members_and_valkey_aclose_awaits_directly(
+    adapter_cls: type[Any],
+    sync_adapter_cls: type[Any],
+) -> None:
     """Redis and Valkey stream adapters delegate shared RESP operations and close their underlying clients."""
 
     class _FakeAsyncRESPClient:
@@ -652,33 +662,31 @@ async def test_resp_stream_adapters_share_identical_members_and_valkey_aclose_aw
         def close(self) -> None:
             self.closed = True
 
-    for adapter_cls in (redis_queue_mod._AsyncRedisStreamAdapter, valkey_queue_mod._AsyncValkeyStreamAdapter):
-        raw_async = _FakeAsyncRESPClient()
-        adapter = adapter_cls(raw_async)
-        assert await adapter.xgroup_create("lane:io", "workers", id="0", mkstream=True) is True
-        assert await adapter.xadd("lane:io", {"payload": "{}"}) == "1-0"
-        assert await adapter.xack("lane:io", "workers", "1-0") == 1
-        next_id, entries, deleted = await adapter.xautoclaim("lane:io", "workers", "w-1", 1000)
-        assert next_id == "0-0"
-        assert entries == [("1-0", {"payload": b"{}"})]
-        assert deleted == ["0-9"]
-        assert await adapter.xdel("lane:io", "1-0") == 1
-        assert await adapter.set("lease:1", "w-1", nx=True, px=5000) is True
-        assert await adapter.get("lease:1") == "w-1"
-        await adapter.aclose()
-        assert raw_async.closed is True
+    raw_async = _FakeAsyncRESPClient()
+    adapter = adapter_cls(raw_async)
+    assert await adapter.xgroup_create("lane:io", "workers", id="0", mkstream=True) is True
+    assert await adapter.xadd("lane:io", {"payload": "{}"}) == "1-0"
+    assert await adapter.xack("lane:io", "workers", "1-0") == 1
+    next_id, entries, deleted = await adapter.xautoclaim("lane:io", "workers", "w-1", 1000)
+    assert next_id == "0-0"
+    assert entries == [("1-0", {"payload": b"{}"})]
+    assert deleted == ["0-9"]
+    assert await adapter.xdel("lane:io", "1-0") == 1
+    assert await adapter.set("lease:1", "w-1", nx=True, px=5000) is True
+    assert await adapter.get("lease:1") == "w-1"
+    await adapter.aclose()
+    assert raw_async.closed is True
 
-    for sync_adapter_cls in (redis_queue_mod._SyncRedisStreamAdapter, valkey_queue_mod._SyncValkeyStreamAdapter):
-        raw_sync = _FakeSyncRESPClient()
-        sync_adapter = sync_adapter_cls(raw_sync)
-        assert sync_adapter.xadd("lane:io", {"payload": "{}"}) == "2-0"
-        assert sync_adapter.zadd("scheduled", {"job-1": 10.0}) == 1
-        assert sync_adapter.set("lease:2", "w-2", nx=True, px=1000) is True
-        assert sync_adapter.get("lease:2") == "w-2"
-        assert sync_adapter.publish("wakeup", "io") == 1
-        assert raw_sync.published == [("wakeup", "io")]
-        sync_adapter.close()
-        assert raw_sync.closed is True
+    raw_sync = _FakeSyncRESPClient()
+    sync_adapter = sync_adapter_cls(raw_sync)
+    assert sync_adapter.xadd("lane:io", {"payload": "{}"}) == "2-0"
+    assert sync_adapter.zadd("scheduled", {"job-1": 10.0}) == 1
+    assert sync_adapter.set("lease:2", "w-2", nx=True, px=1000) is True
+    assert sync_adapter.get("lease:2") == "w-2"
+    assert sync_adapter.publish("wakeup", "io") == 1
+    assert raw_sync.published == [("wakeup", "io")]
+    sync_adapter.close()
+    assert raw_sync.closed is True
 
 
 def _to_payload_variant(raw: bytes, kind: Literal["bytes", "bytearray", "memoryview", "str"]) -> Any:
@@ -798,8 +806,11 @@ async def test_resp_queue_single_pass_typed_decode_for_str_and_bytes(
 )
 async def test_resp_and_shm_request_cancel_and_heartbeat_result(
     backend_kind: Literal["redis", "valkey", "shm"],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """RESP and SHM backends support request_cancel, QueueHeartbeatResult, and flag cleanup on settlement."""
+    now = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: now[0])
     ring_name: str | None = None
     if backend_kind == "redis":
         backend: Any = RedisQueueBackend(
@@ -857,7 +868,7 @@ async def test_resp_and_shm_request_cancel_and_heartbeat_result(
             cancel_requested_job_ids=frozenset({cancel_env.task_id}),
         )
 
-        await asyncio.sleep(0.002)
+        now[0] += 0.01
         assert await backend.release(by_id[cancel_env.task_id]) is True
         reclaimed_after_release = await backend.dequeue(["io"], batch_size=1)
         assert [env.task_id for env in reclaimed_after_release] == [cancel_env.task_id]
@@ -865,7 +876,7 @@ async def test_resp_and_shm_request_cancel_and_heartbeat_result(
         assert after_release_hb == QueueHeartbeatResult(touched_job_ids=frozenset({cancel_env.task_id}))
 
         assert await backend.request_cancel(cancel_env.task_id) is True
-        await asyncio.sleep(0.002)
+        now[0] += 0.01
         assert await backend.nack(reclaimed_after_release[0], error="retryable", delay_seconds=0.0) is None
         reclaimed_after_nack = await backend.dequeue(["io"], batch_size=1)
         assert [env.task_id for env in reclaimed_after_nack] == [cancel_env.task_id]
@@ -978,3 +989,174 @@ async def test_resp_stream_heartbeat_xclaims_pel_validates_lease_and_avoids_xran
             await backend.heartbeat(claimed[0], lease_seconds=0.0)
     finally:
         await backend.close()
+
+
+def _make_envelope(
+    *,
+    task_id: str | None = None,
+    task_name: str = "demo.work",
+    lane: Any = "io",
+    priority: int = 0,
+    max_retries: int = 2,
+    scheduled_at: float | None = None,
+    expires_at: float | None = None,
+    idempotency_key: str | None = None,
+    queue: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> TaskEnvelope:
+    """Create a TaskEnvelope with deterministic defaults for branch testing."""
+    return TaskEnvelope(
+        task_id=task_id or uuid.uuid4().hex,
+        task_name=task_name,
+        lane=lane,
+        args=(1,),
+        kwargs={"k": "v"},
+        attempt=1,
+        max_retries=max_retries,
+        enqueued_at=time.time(),
+        scheduled_at=scheduled_at,
+        expires_at=expires_at,
+        idempotency_key=idempotency_key,
+        queue=queue,
+        priority=priority,
+        metadata=metadata or {},
+    )
+
+
+class _FakeSyncRespClient:
+    """Minimal SyncRESPStreamClient double for RESPStreamQueueBackend sync methods."""
+
+    def __init__(self) -> None:
+        self.streams: list[tuple[str, dict[str, Any]]] = []
+        self.zsets: list[tuple[str, dict[str, float]]] = []
+        self.kv: dict[str, str] = {}
+        self.closed = False
+
+    def xadd(
+        self,
+        stream: str,
+        fields: dict[str, Any],
+        id: str = "*",
+        maxlen: int | None = None,
+        approximate: bool = True,
+    ) -> str:
+        """Append entry and return synthetic stream ID."""
+        _ = (id, maxlen, approximate)
+        self.streams.append((stream, dict(fields)))
+        return f"1-{len(self.streams)}"
+
+    def zadd(self, key: str, mapping: dict[str, float]) -> int:
+        """Record scheduled ZSET entry."""
+        self.zsets.append((key, dict(mapping)))
+        return len(mapping)
+
+    def set(self, key: str, value: str, nx: bool = False, px: int | None = None) -> bool:
+        """Store KV entry."""
+        _ = (nx, px)
+        self.kv[key] = value
+        return True
+
+    def get(self, key: str) -> str | None:
+        """Fetch KV entry."""
+        return self.kv.get(key)
+
+    def publish(self, channel: str, message: Any) -> int:
+        """Record publish."""
+        _ = (channel, message)
+        return 1
+
+    def close(self) -> None:
+        """Mark closed."""
+        self.closed = True
+
+
+class _FailingNotifier:
+    """Notification double raising DatabaseError to exercise warning fallback branches."""
+
+    def publish(self, channel: str, payload: str) -> Any:
+        """Raise DatabaseError on publish."""
+        _ = (channel, payload)
+        raise DatabaseError("notify unavailable")
+
+
+class _FailingAsyncNotifier:
+    """Async notification double raising DatabaseError to exercise warning fallback branches."""
+
+    async def publish(self, channel: str, payload: str) -> None:
+        """Raise DatabaseError on async publish."""
+        _ = (channel, payload)
+        raise DatabaseError("async notify unavailable")
+
+
+async def test_resp_stream_queue_backend_branches() -> None:
+    """RESPStreamQueueBackend covers sync/async enqueue, notification failures, heartbeat, cancel, release, nack, and DLQ."""
+    fake_async = FakeRedisStreamClient()
+    fake_sync = _FakeSyncRespClient()
+    backend = RedisQueueBackend(
+        QueueConfig(visibility_timeout_seconds=1.0),
+        client=cast("Any", fake_async),
+        sync_client=cast("Any", fake_sync),
+        notification_source=cast("Any", _FailingAsyncNotifier()),
+        sync_notification_source=cast("Any", _FailingNotifier()),
+    )
+
+    now = time.time()
+    sync_env = _make_envelope(task_id="resp-sync", lane="io")
+    assert backend.enqueue_sync(sync_env).receipt_handle is not None
+    sched_sync = _make_envelope(task_id="resp-sched-sync", scheduled_at=now + 60.0)
+    assert backend.enqueue_sync(sched_sync).receipt_handle is None
+    assert len(fake_sync.zsets) == 1
+
+    backend.store_result(TaskResultRecord(task_id="resp-sync", status="completed", result={"ok": 1}), ttl_seconds=None)
+    assert backend.get_result("resp-sync") is not None
+    assert backend.get_result("missing") is None
+    await backend.astore_result(TaskResultRecord(task_id="resp-async", status="completed", result=42))
+    assert (await backend.aget_result("resp-async")) is not None
+    assert await backend.aget_result("missing") is None
+
+    env = _make_envelope(task_id="resp-1", lane="io", max_retries=2)
+    await backend.enqueue(env)
+    claimed = await backend.dequeue(["io"], batch_size=1)
+    assert len(claimed) == 1 and claimed[0].task_id == "resp-1"
+
+    with pytest.raises(ImproperConfigurationError, match="lease_seconds must be > 0"):
+        await backend.heartbeat(claimed[0], lease_seconds=0.0)
+    assert await backend.heartbeat([]) == QueueHeartbeatResult()
+
+    assert await backend.request_cancel("") is False
+    assert await backend.request_cancel("missing-task") is False
+    assert await backend.request_cancel("resp-1") is True
+    hb = await backend.heartbeat(claimed[0], lease_seconds=5.0)
+    assert hb.touched_job_ids == frozenset({"resp-1"})
+    assert hb.cancel_requested_job_ids == frozenset({"resp-1"})
+
+    assert await backend.release(_make_envelope(task_id="no-handle")) is False
+    assert await backend.release(claimed[0], delay_seconds=0.0) is True
+
+    claimed_again = await backend.dequeue(["io"], batch_size=1)
+    assert len(claimed_again) == 1
+    assert await backend.nack(claimed_again[0], error="retry-err", delay_seconds=0.0) is None
+    promoted = await backend.promote_scheduled(now=time.time() + 5.0)
+    assert promoted == 1
+
+    claimed_retry = await backend.dequeue(["io"], batch_size=1)
+    assert len(claimed_retry) == 1
+    dlq = await backend.nack(claimed_retry[0], error=RuntimeError("boom"), send_to_dlq=True)
+    assert dlq is not None and dlq.error_type == "RuntimeError"
+    assert len(await backend.list_dlq()) == 1
+    dlq_task = await backend.get_task("resp-1")
+    assert dlq_task is not None and dlq_task.status == "dead_letter"
+
+    replayed = await backend.replay_dlq(dlq.dlq_id)
+    assert replayed is not None and replayed.task_id == "resp-1"
+    assert await backend.replay_dlq("missing-dlq") is None
+
+    claimed_final = await backend.dequeue(["io"], batch_size=1)
+    assert await backend.ack(_make_envelope(task_id="no-handle")) is False
+    assert await backend.ack(claimed_final[0]) is True
+    assert await backend.ack(claimed_final[0]) is False
+
+    lease = await backend.acquire_lease("cron:r", "w1", 10.0, slot="s1")
+    assert lease is not None
+    assert await backend.acquire_lease("cron:r", "w2", 10.0) is None
+    assert await backend.renew_lease("cron:r", "w1", 10.0, slot="s2") is not None

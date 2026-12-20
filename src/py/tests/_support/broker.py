@@ -41,7 +41,6 @@ __all__ = (
     "NoQuarantineBroker",
     "RecordingBroker",
     "RecordingLease",
-    "RecordingLeaseGrant",
     "StatefulAsyncQueueStore",
     "create_backend_by_url",
 )
@@ -68,10 +67,6 @@ class RecordingLease:
         self._broker.release(self.slot_index, self.generation)
 
 
-class RecordingLeaseGrant(RecordingLease):
-    """Lease grant returned by recording brokers with explicit slot and generation identifiers."""
-
-
 class RecordingBroker:
     """Synchronous broker double conforming to ``SyncBrokerLeaseSource`` and recording lease lifecycle calls."""
 
@@ -90,14 +85,14 @@ class RecordingBroker:
         *,
         bind_key: str | None = "default",
         worker_id: int | None = None,
-    ) -> RecordingLeaseGrant | None:
+    ) -> RecordingLease | None:
         """Record an acquire attempt and return ``None`` on refusal or a lease grant."""
         self.acquire_calls.append((bind_key, worker_id))
         self.events.append("acquire")
         if self.refuse:
             return None
         self._next_slot += 1
-        return RecordingLeaseGrant(self, slot_index=self._next_slot, generation=1)
+        return RecordingLease(self, slot_index=self._next_slot, generation=1)
 
     def release(self, slot_index: int, generation: int) -> None:
         """Record a release call for the given slot and generation."""
@@ -136,7 +131,7 @@ class AsyncRecordingBroker:
         *,
         bind_key: str | None = "default",
         worker_id: int | None = None,
-    ) -> RecordingLeaseGrant | None:
+    ) -> RecordingLease | None:
         """Record an async acquire attempt and return ``None`` on refusal or a lease grant."""
         await asyncio.sleep(0)
         self.acquire_calls.append((bind_key, worker_id))
@@ -144,7 +139,7 @@ class AsyncRecordingBroker:
         if self.refuse:
             return None
         self._next_slot += 1
-        return RecordingLeaseGrant(self, slot_index=self._next_slot, generation=1)
+        return RecordingLease(self, slot_index=self._next_slot, generation=1)
 
     def release(self, slot_index: int, generation: int) -> None:
         """Record a synchronous release call for the given slot and generation."""

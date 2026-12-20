@@ -1,11 +1,9 @@
-"""Branch coverage for MCP proxy backends, normalizers, tag filters, and multi-mount dispatch."""
-
-from __future__ import annotations
+"""Unit tests for MCP proxy backends, normalizers, tag filters, and multi-mount dispatch."""
 
 import base64
-from dataclasses import dataclass
 from typing import Any, cast
 
+import msgspec
 import pytest
 
 from vertebra.agent.core.context import AgentContext, CallerIdentity
@@ -49,45 +47,39 @@ from vertebra.agent.mcp.service import MCPCore
 from vertebra.utils.serializers import encode_json_bytes
 
 
-@dataclass
-class _DuckTool:
+class _DuckTool(msgspec.Struct):
     name: str
     description: str = "duck tool"
     input_schema: dict[str, Any] | None = None
 
 
-@dataclass
-class _DuckResource:
+class _DuckResource(msgspec.Struct):
     uri: str
     name: str = "duck-res"
     description: str = "duck resource"
     mime_type: str = "text/markdown"
 
 
-@dataclass
-class _DuckTemplate:
+class _DuckTemplate(msgspec.Struct):
     uri_template: str
     name: str = "duck-tpl"
     description: str = "duck template"
     mime_type: str = "application/json"
 
 
-@dataclass
-class _DuckPrompt:
+class _DuckPrompt(msgspec.Struct):
     name: str
     description: str = "duck prompt"
     arguments: tuple[dict[str, Any], ...] = ()
 
 
-@dataclass
-class _DuckCallResult:
+class _DuckCallResult(msgspec.Struct):
     content: list[Any]
     is_error: bool = False
     structured_content: dict[str, Any] | None = None
 
 
-@dataclass
-class _AttrPage:
+class _AttrPage(msgspec.Struct):
     tools: list[Any]
     next_cursor: str | None = None
 
@@ -245,12 +237,15 @@ def test_resolve_proxy_target_variants_and_errors() -> None:
     assert isinstance(duck_backend, _ClientProxyBackend)
     assert duck_name == "mcp-proxy"
 
-    for bad_url in ("ftp://example.com/mcp", "not-a-url", "https:///missing-host"):
-        with pytest.raises(ValueError, match="Invalid upstream MCP proxy URL"):
-            _resolve_proxy_target(bad_url)
-
     with pytest.raises(TypeError, match="Unsupported MCP proxy target"):
         _resolve_proxy_target(12345)
+
+
+@pytest.mark.parametrize("bad_url", ["ftp://example.com/mcp", "not-a-url", "https:///missing-host"])
+def test_resolve_proxy_target_rejects_invalid_url(bad_url: str) -> None:
+    """_resolve_proxy_target rejects non-HTTP and malformed upstream proxy URLs."""
+    with pytest.raises(ValueError, match="Invalid upstream MCP proxy URL"):
+        _resolve_proxy_target(bad_url)
 
 
 def test_fork_upstream_context_and_wire_tags() -> None:
@@ -501,22 +496,6 @@ async def test_client_proxy_backend_missing_methods_errors_pagination_and_close(
     await owned_backend.aclose()
     assert minimal.closed is True
 
-    failing_client = _RichAsyncClient(error=MCPClientError("upstream down", code=None, data={"retry": True}))
-    failing_backend = _ClientProxyBackend(failing_client, owns_client=False)
-    for coro in (
-        failing_backend.list_tools(None),
-        failing_backend.call_tool("t", {}, None),
-        failing_backend.read_resource("mem://a", None),
-        failing_backend.get_prompt("p", {}, None),
-        failing_backend.complete({"type": "ref/prompt", "name": "p"}, {"name": "a", "value": ""}, None),
-    ):
-        with pytest.raises(JSONRPCException) as exc_info:
-            await coro
-        assert exc_info.value.error.code == INTERNAL_ERROR
-        assert exc_info.value.error.data == {"retry": True}
-    await failing_backend.aclose()
-    assert failing_client.closed is False
-
     paged_client = _RichAsyncClient(
         tool_pages={
             None: {"tools": [{"name": "t1", "tags": ["allow"]}, {"name": ""}], "nextCursor": "p2"},
@@ -534,6 +513,30 @@ async def test_client_proxy_backend_missing_methods_errors_pagination_and_close(
     assert [t["name"] for t in await paged_backend.list_tools(None)] == ["t1", "t2"]
     await paged_backend.aclose()
     assert paged_client.closed is True
+
+
+@pytest.mark.parametrize(
+    ("method_name", "args"),
+    [
+        ("list_tools", (None,)),
+        ("call_tool", ("t", {}, None)),
+        ("read_resource", ("mem://a", None)),
+        ("get_prompt", ("p", {}, None)),
+        ("complete", ({"type": "ref/prompt", "name": "p"}, {"name": "a", "value": ""}, None)),
+    ],
+    ids=["list_tools", "call_tool", "read_resource", "get_prompt", "complete"],
+)
+async def test_client_proxy_backend_maps_mcp_client_error(method_name: str, args: tuple[Any, ...]) -> None:
+    """_ClientProxyBackend maps codeless MCPClientError to INTERNAL_ERROR and keeps unowned clients open."""
+    failing_client = _RichAsyncClient(error=MCPClientError("upstream down", code=None, data={"retry": True}))
+    failing_backend = _ClientProxyBackend(failing_client, owns_client=False)
+    method = getattr(failing_backend, method_name)
+    with pytest.raises(JSONRPCException) as exc_info:
+        await method(*args)
+    assert exc_info.value.error.code == INTERNAL_ERROR
+    assert exc_info.value.error.data == {"retry": True}
+    await failing_backend.aclose()
+    assert failing_client.closed is False
 
 
 async def test_proxy_dispatcher_multi_mount_failover_tag_filters_and_completions() -> None:
@@ -634,13 +637,26 @@ async def test_proxy_dispatcher_multi_mount_failover_tag_filters_and_completions
     )
     assert comp_res["completion"]["values"] == ["v1"]
 
-    for bad_comp_params in (
+    await dispatcher.aclose()
+
+
+@pytest.mark.parametrize(
+    "bad_comp_params",
+    [
         None,
         {"ref": "bad", "argument": {}},
         {"ref": {"type": "ref/prompt"}, "argument": {"name": "a", "value": ""}},
-    ):
+    ],
+    ids=["none", "non_mapping_ref", "missing_prompt_name"],
+)
+async def test_proxy_dispatcher_complete_rejects_invalid_params(bad_comp_params: Any) -> None:
+    """ProxyDispatcher.complete rejects missing or malformed completion reference parameters."""
+    proxy = create_proxy_server(_RichAsyncClient(), name="gateway")
+    core = proxy._composable_core
+    dispatcher = cast("ProxyDispatcher", core._proxy_dispatcher)
+    try:
         with pytest.raises(JSONRPCException) as comp_err:
-            await dispatcher.complete(core, cast("Any", bad_comp_params), ctx)
+            await dispatcher.complete(core, bad_comp_params, AgentContext())
         assert comp_err.value.error.code == INVALID_PARAMS
-
-    await dispatcher.aclose()
+    finally:
+        await dispatcher.aclose()

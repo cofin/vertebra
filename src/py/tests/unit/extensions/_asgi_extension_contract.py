@@ -2,8 +2,9 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
 from typing import Any, cast
+
+import msgspec
 
 from vertebra._vertebra import AsgiProtocol, AsgiScope
 from vertebra.utils.serializers import decode_json
@@ -13,8 +14,7 @@ type AsgiCallable = Callable[
 ]
 
 
-@dataclass(frozen=True, slots=True)
-class AsgiHttpResult:
+class AsgiHttpResult(msgspec.Struct, frozen=True):
     """Captured HTTP response and raw-sender telemetry from one ASGI dispatch."""
 
     status: int
@@ -27,8 +27,7 @@ class AsgiHttpResult:
         return decode_json(self.body)
 
 
-@dataclass(frozen=True, slots=True)
-class AsgiExtensionContractSpec:
+class AsgiExtensionContractSpec(msgspec.Struct, frozen=True):
     """Declarative ASGI extension contract for lifespan, DI scoping, errors, and responses."""
 
     framework: str

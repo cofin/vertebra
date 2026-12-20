@@ -7,7 +7,7 @@ from collections.abc import AsyncGenerator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 import msgspec
 import pytest
@@ -985,7 +985,7 @@ def test_openapi_document_extras_handler_metadata_optional_body_and_constraints(
         _ = (order_id, trace, body)
         raise NotImplementedError
 
-    create_order.__openapi__ = {  # type: ignore[attr-defined]
+    cast("Any", create_order).__openapi__ = {
         "description": "Create an order",
         "deprecated": True,
         "tags": ["orders"],
@@ -1055,7 +1055,7 @@ def test_openapi_rejects_malformed_metadata_and_duplicate_operations() -> None:
     def bad_handler() -> str:
         return "x"
 
-    bad_handler.__openapi__ = {"deprecated": "yes"}  # type: ignore[attr-defined]
+    cast("Any", bad_handler).__openapi__ = {"deprecated": "yes"}
     with pytest.raises(ValueError, match="deprecated"):
         OpenAPIGenerator().generate(RouteCollector().collect(app))
 

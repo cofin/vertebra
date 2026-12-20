@@ -1898,52 +1898,92 @@ async fn wire_generation_cancellation_fences_pg_catalog_lookup_and_start_copy_in
     }
 }
 
+struct ArrowCursorPatchGuard<'py> {
+    sys: Bound<'py, PyModule>,
+    orig_profile: Bound<'py, PyAny>,
+    arrow_cursor: Bound<'py, PyAny>,
+    orig_to_pylist: Bound<'py, PyAny>,
+    orig_to_arrow_table: Bound<'py, PyAny>,
+}
+
+impl<'py> ArrowCursorPatchGuard<'py> {
+    fn capture(py: Python<'py>) -> Self {
+        let sys = py.import("sys").unwrap_or_else(|err| {
+            panic!(
+                "import sys failed: {}",
+                crate::support::format_py_err(py, &err)
+            )
+        });
+        let orig_profile = sys.call_method0("getprofile").unwrap_or_else(|err| {
+            panic!(
+                "sys.getprofile() failed: {}",
+                crate::support::format_py_err(py, &err)
+            )
+        });
+        let arrow_mod = py.import("vertebra.db.arrow").unwrap_or_else(|err| {
+            panic!(
+                "import vertebra.db.arrow failed: {}",
+                crate::support::format_py_err(py, &err)
+            )
+        });
+        let arrow_cursor = arrow_mod.getattr("ArrowCursor").unwrap_or_else(|err| {
+            panic!(
+                "getattr ArrowCursor failed: {}",
+                crate::support::format_py_err(py, &err)
+            )
+        });
+        let orig_to_pylist = arrow_cursor.getattr("to_pylist").unwrap_or_else(|err| {
+            panic!(
+                "getattr ArrowCursor.to_pylist failed: {}",
+                crate::support::format_py_err(py, &err)
+            )
+        });
+        let orig_to_arrow_table = arrow_cursor
+            .getattr("to_arrow_table")
+            .unwrap_or_else(|err| {
+                panic!(
+                    "getattr ArrowCursor.to_arrow_table failed: {}",
+                    crate::support::format_py_err(py, &err)
+                )
+            });
+        Self {
+            sys,
+            orig_profile,
+            arrow_cursor,
+            orig_to_pylist,
+            orig_to_arrow_table,
+        }
+    }
+}
+
+impl Drop for ArrowCursorPatchGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.sys.call_method1("setprofile", (&self.orig_profile,));
+        let _ = self.arrow_cursor.setattr("to_pylist", &self.orig_to_pylist);
+        let _ = self
+            .arrow_cursor
+            .setattr("to_arrow_table", &self.orig_to_arrow_table);
+    }
+}
+
 #[test]
 fn python_arrow_ipc_chunkers_and_loaders_stream_without_row_materialization() {
+    let _py_lock = crate::support::lock_python_test();
     Python::initialize();
     Python::attach(|py| {
+        let _sys_path_guard = crate::support::SysPathGuard::with_repo_paths(py);
+        if !crate::support::require_embedded_arrow_runtime(
+            py,
+            "python_arrow_ipc_chunkers_and_loaders_stream_without_row_materialization",
+        ) {
+            return;
+        }
+        let _patch_guard = ArrowCursorPatchGuard::capture(py);
         let locals = PyDict::new(py);
-        locals
-            .set_item("manifest_dir", env!("CARGO_MANIFEST_DIR"))
-            .unwrap();
         let code = pyo3::ffi::c_str!(
             r#"
 import asyncio
-import pathlib
-import site
 import sys
-
-_repo_root = pathlib.Path(manifest_dir).resolve().parents[2]
-_py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
-for _sp in (
-    _repo_root / ".venv" / "lib" / _py_ver / "site-packages",
-    _repo_root / ".venv" / "Lib" / "site-packages",
-):
-    if _sp.is_dir():
-        site.addsitedir(str(_sp))
-_src_py = str(_repo_root / "src" / "py")
-if _src_py not in sys.path:
-    sys.path.insert(0, _src_py)
-
-import importlib.util
-
-_available = importlib.util.find_spec("pyarrow") is not None and importlib.util.find_spec("vertebra._vertebra") is not None
-"#
-        );
-        py.run(code, Some(&locals), Some(&locals))
-            .expect("configure embedded Python");
-        if !locals
-            .get_item("_available")
-            .unwrap()
-            .unwrap()
-            .is_truthy()
-            .unwrap()
-        {
-            eprintln!("embedded Arrow test requires pyarrow and vertebra._vertebra");
-            return;
-        }
-        let code = pyo3::ffi::c_str!(
-            r#"
 import pyarrow as pa
 
 from vertebra.db.adapters.postgres.arrow import (
@@ -1968,11 +2008,11 @@ def _profile_guard(frame, event, arg):
     if event == "call" and frame.f_code.co_name in ("to_pylist", "to_pydict"):
         raise AssertionError(f"forbidden Python row materialization: {frame.f_code.co_name}")
 
-ArrowCursor.to_pylist = _forbidden
-ArrowCursor.to_arrow_table = _forbidden
-sys.setprofile(_profile_guard)
-
 try:
+    ArrowCursor.to_pylist = _forbidden
+    ArrowCursor.to_arrow_table = _forbidden
+    sys.setprofile(_profile_guard)
+
     schema = pa.schema([("id", pa.int32()), ("payload", pa.binary())])
 
     empty_tbl = pa.Table.from_arrays([pa.array([], type=pa.int32()), pa.array([], type=pa.binary())], schema=schema)
@@ -2161,7 +2201,10 @@ finally:
         );
         py.run(code, Some(&locals), Some(&locals))
             .unwrap_or_else(|err| {
-                panic!("embedded Python Arrow import test failed: {err}");
+                panic!(
+                    "embedded Python Arrow import test failed: {}",
+                    crate::support::format_py_err(py, &err)
+                );
             });
     });
 }

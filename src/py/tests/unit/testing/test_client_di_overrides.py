@@ -471,23 +471,25 @@ def _build_unserializable_app(seen_after: list[str]) -> Vertebra:
 
 
 @_CLIENT_MODES
-async def test_client_unserializable_response_policy_and_strict_mode(mode: Literal["sync", "async"]) -> None:
+@pytest.mark.parametrize("path", ["/bad-sync", "/bad-async", "/bad-awaitable"])
+async def test_client_unserializable_response_policy_and_strict_mode(
+    mode: Literal["sync", "async"],
+    path: str,
+) -> None:
     """Verify coercion failures route through exception hooks when lenient and raise ``TypeError`` when strict."""
     seen_after: list[str] = []
     app = _build_unserializable_app(seen_after)
 
     async with _UnifiedClient(mode, app, raise_server_exceptions=False) as client:
-        for path in ("/bad-sync", "/bad-async", "/bad-awaitable"):
-            res = await client.get(path)
-            assert res.status_code == 500
-            assert res.headers["x-hook"] == "ran"
+        res = await client.get(path)
+        assert res.status_code == 500
+        assert res.headers["x-hook"] == "ran"
 
-    assert seen_after == ["TypeError", "TypeError", "TypeError"]
+    assert seen_after == ["TypeError"]
 
     async with _UnifiedClient(mode, app, raise_server_exceptions=True) as strict_client:
-        for path in ("/bad-sync", "/bad-async", "/bad-awaitable"):
-            with pytest.raises(TypeError):
-                await strict_client.get(path)
+        with pytest.raises(TypeError):
+            await strict_client.get(path)
 
 
 @pytest.mark.parametrize("run_lifespan", [True, False])

@@ -1259,7 +1259,7 @@ def test_bigquery_json_subscript_avoids_statement_cache_poisoning() -> None:
 
 
 def test_bigquery_ddl_constraints_binary_literal_and_unqualified_dml() -> None:
-    """Verify BigQuery unnamed PKs, omitted CHECK constraints, BYTES % literals, unqualified DML, and range step."""
+    """Verify BigQuery unnamed PKs, omitted CHECK constraints, BYTES % literals, and unqualified DML."""
     dialect = SyncBigQueryDialect()
     tbl = Table(
         "orders",
@@ -1291,15 +1291,30 @@ def test_bigquery_ddl_constraints_binary_literal_and_unqualified_dml() -> None:
     col_compiled = tbl.c.id.compile(dialect=dialect, compile_kwargs={"literal_binds": True})
     assert col_compiled.string == "`id`"
 
-    for bad_interval, expected_exc in ((0, ValueError), (-5, ValueError), (True, TypeError), ("2", TypeError)):
-        bad_tbl = Table(
-            "bad_range",
-            MetaData(),
-            Column("id", Integer),
-            bigquery_range_partitioning={"field": "id", "start": 0, "end": 100, "interval": bad_interval},
-        )
-        with pytest.raises(expected_exc):
-            CreateTable(bad_tbl).compile(dialect=dialect)
+
+@pytest.mark.parametrize(
+    ("bad_interval", "expected_exc"),
+    [
+        (0, ValueError),
+        (-5, ValueError),
+        (True, TypeError),
+        ("2", TypeError),
+    ],
+)
+def test_bigquery_range_partitioning_rejects_invalid_interval(
+    bad_interval: Any,
+    expected_exc: type[Exception],
+) -> None:
+    """Verify BigQuery range partitioning rejects non-positive and non-integer interval values."""
+    dialect = SyncBigQueryDialect()
+    bad_tbl = Table(
+        "bad_range",
+        MetaData(),
+        Column("id", Integer),
+        bigquery_range_partitioning={"field": "id", "start": 0, "end": 100, "interval": bad_interval},
+    )
+    with pytest.raises(expected_exc):
+        CreateTable(bad_tbl).compile(dialect=dialect)
 
 
 def test_bigquery_schemata_region_qualifier_and_scope_validation() -> None:

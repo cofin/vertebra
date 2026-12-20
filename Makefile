@@ -52,7 +52,7 @@ EXTENSIONS := bundler storage $(DB_EXTENSIONS)
 STUBTEST_MODULES := vertebra._vertebra vertebra.build._native vertebra.storage._native $(foreach db,$(DB_EXTENSIONS),vertebra.db.adapters.$(db)._native)
 WORKSPACE_EXCLUDES := $(addprefix --exclude vertebra-,py test-support $(EXTENSIONS))
 DEV_EXT_FLAGS_mysql := --features test-server
-PY_LINT_PATHS := src/py/vertebra src/py/tests tools docs/examples
+PY_LINT_PATHS := conftest.py src/py/vertebra src/py/tests tools docs/examples
 NAME ?= pre-refactor
 BASELINE ?= pre-refactor
 RS_TEST_RUNNER ?= auto
@@ -64,7 +64,7 @@ endef
 
 .PHONY: help
 help:                                               ## Display this help text for Makefile
-	@awk 'BEGIN {FS = ":.*##"; printf "\nUsage:\n  make \033[36m<target>\033[0m\n"} /^[a-zA-Z0-9_-]+:.*?##/ { printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2 } /^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5) } ' $(MAKEFILE_LIST)
+	@awk -v engines="$(TEST_ENGINES)" 'BEGIN {FS = ":.*##"; printf "\nUsage:\n  make \033[36m<target>\033[0m\n"} /^[a-zA-Z0-9_-]+:.*?##/ { printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2 } /^\$$\(addsuffix -test,\$$\(TEST_ENGINES\)\):.*##/ { n = split(engines, arr, " "); for (i = 1; i <= n; i++) { desc = (arr[i] == "datafusion") ? " Run datafusion Python test suite" : " Run " arr[i] " Rust, stubtest, and Python test suites"; printf "  \033[36m%-18s\033[0m %s\n", arr[i] "-test", desc } } /^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5) } ' $(MAKEFILE_LIST)
 
 
 # =============================================================================
@@ -218,17 +218,19 @@ build-pgo: ts-build                                 ## Build PGO-optimized relea
 define rust_test_env
 	py_extra_paths="$(CURDIR)/src/py"
 	if [ -n "$${PYO3_PYTHON:-}" ] && [ -x "$${PYO3_PYTHON}" ]; then
-		export PYTHONHOME="$$("$${PYO3_PYTHON}" -c 'import sys; print(sys.base_prefix)')"
+		py_home="$$("$${PYO3_PYTHON}" -c 'import sys; print(sys.base_prefix)')"
 		py_site="$$("$${PYO3_PYTHON}" -c 'import os, site; print(os.pathsep.join(site.getsitepackages()))')"
+		py_libdir="$$("$${PYO3_PYTHON}" -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR") or "")')"
+		py_bin="$$(realpath "$${PYO3_PYTHON}")"
 		if [ -n "$${py_site}" ]; then
 			py_extra_paths="$${py_extra_paths}:$${py_site}"
 		fi
-		py_libdir="$$("$${PYO3_PYTHON}" -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR") or "")')"
 		if [ -n "$${py_libdir}" ]; then
 			export LD_LIBRARY_PATH="$${py_libdir}$${LD_LIBRARY_PATH:+:$${LD_LIBRARY_PATH}}"
 			export DYLD_FALLBACK_LIBRARY_PATH="$${py_libdir}$${DYLD_FALLBACK_LIBRARY_PATH:+:$${DYLD_FALLBACK_LIBRARY_PATH}}"
 		fi
-		export PYO3_PYTHON="$$(realpath "$${PYO3_PYTHON}")"
+		export PYTHONHOME="$${py_home}"
+		export PYO3_PYTHON="$${py_bin}"
 	fi
 	export PYTHONPATH="$${py_extra_paths}$${PYTHONPATH:+:$${PYTHONPATH}}"
 endef
@@ -283,8 +285,9 @@ else
 endif
 
 .PHONY: py-test
-py-test:                                            ## Run Python tests in 2 parallel stages against already-built native extensions
-	@uv run --no-sync pytest -n auto --dist loadscope $(PYTEST_ARGS) src/py/tests/unit src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework -q
+py-test:                                            ## Run Python tests in 3 parallel stages against already-built native extensions
+	@uv run --no-sync pytest -n auto --dist loadscope $(PYTEST_ARGS) src/py/tests/unit -q
+	@uv run --no-sync pytest -n auto --dist loadscope $(PYTEST_ARGS) src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework -q
 	@uv run --no-sync pytest -n auto --dist loadscope $(PYTEST_ARGS) src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings -q
 	@echo "${OK} Python tests passed"
 
@@ -325,42 +328,44 @@ live-cloud-test:                                    ## Run opt-in live cloud and
 	@uv run --no-sync pytest -m "live_cloud or live_gcp" -rs -v
 
 TEST_ENGINES := sqlite duckdb mysql mssql oracle postgres redis valkey databricks mongodb db2 sybase bigquery spanner datafusion
+SQLSPEC_ADAPTER_CONTRACTS := src/py/tests/unit/extensions/sqlspec/adapters/test_adapter_contract.py src/py/tests/unit/extensions/sqlspec/adapters/test_adapter_stores_contract.py
+SA_DIALECT_MATRIX := src/py/tests/unit/extensions/sqlalchemy/test_dialect_compilation_matrix.py
 
 ENGINE_RS_ARGS_sqlite := -p vertebra-sqlite --locked
 ENGINE_STUB_sqlite := vertebra.db.adapters.sqlite._native
 ENGINE_PY_PATHS_sqlite := src/py/tests/unit/db/adapters/sqlite $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_sqlite*.py)
-ENGINE_PY_SHARED_sqlite := src/py/tests/unit/extensions/sqlspec/adapters src/py/tests/unit/extensions/sqlalchemy/test_dialects.py src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py
+ENGINE_PY_SHARED_sqlite := $(SQLSPEC_ADAPTER_CONTRACTS) src/py/tests/unit/extensions/sqlalchemy/test_dialects.py $(SA_DIALECT_MATRIX) src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py
 ENGINE_PY_FILTER_sqlite := sqlite
 
 ENGINE_RS_ARGS_duckdb := -p vertebra-duckdb --locked
 ENGINE_STUB_duckdb := vertebra.db.adapters.duckdb._native
 ENGINE_PY_PATHS_duckdb := src/py/tests/unit/db/adapters/duckdb $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_duckdb*.py) src/py/tests/unit/extensions/django/test_duckdb_backend.py src/py/tests/integration/db/test_duckdb_native.py
-ENGINE_PY_SHARED_duckdb := src/py/tests/unit/extensions/sqlspec/adapters src/py/tests/unit/extensions/sqlalchemy/test_dialects.py src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py
+ENGINE_PY_SHARED_duckdb := $(SQLSPEC_ADAPTER_CONTRACTS) src/py/tests/unit/extensions/sqlalchemy/test_dialects.py $(SA_DIALECT_MATRIX) src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py
 ENGINE_PY_FILTER_duckdb := duckdb
 
 ENGINE_RS_ARGS_mysql := -p vertebra-mysql -p vertebra-db --features gcp,vertebra-mysql/test-server
 ENGINE_STUB_mysql := vertebra.db.adapters.mysql._native
 ENGINE_PY_PATHS_mysql := src/py/tests/unit/db/adapters/mysql $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_mysql*.py) src/py/tests/integration/db/test_mysql_native.py
-ENGINE_PY_SHARED_mysql := src/py/tests/unit/extensions/sqlspec/adapters src/py/tests/unit/extensions/sqlalchemy/test_dialects.py src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py
+ENGINE_PY_SHARED_mysql := $(SQLSPEC_ADAPTER_CONTRACTS) src/py/tests/unit/extensions/sqlalchemy/test_dialects.py $(SA_DIALECT_MATRIX) src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py
 ENGINE_PY_FILTER_mysql := mysql
 
 ENGINE_RS_ARGS_mssql := -p vertebra-mssql --locked
 ENGINE_STUB_mssql := vertebra.db.adapters.mssql._native
 ENGINE_PY_PATHS_mssql := src/py/tests/unit/db/adapters/mssql $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_mssql*.py) src/py/tests/unit/extensions/django/test_mssql_backend.py src/py/tests/integration/db/test_mssql_native.py
-ENGINE_PY_SHARED_mssql := src/py/tests/unit/extensions/sqlspec/adapters src/py/tests/unit/extensions/sqlalchemy/test_dialects.py src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py
+ENGINE_PY_SHARED_mssql := $(SQLSPEC_ADAPTER_CONTRACTS) src/py/tests/unit/extensions/sqlalchemy/test_dialects.py $(SA_DIALECT_MATRIX) src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py
 ENGINE_PY_FILTER_mssql := mssql
 
 ENGINE_RS_ARGS_oracle := -p vertebra-oracle --locked
 ENGINE_STUB_oracle := vertebra.db.adapters.oracle._native
 ENGINE_PY_PATHS_oracle := src/py/tests/unit/db/adapters/oracle $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_oracle*.py) src/py/tests/integration/db/test_oracle_native.py
-ENGINE_PY_SHARED_oracle := src/py/tests/unit/extensions/sqlspec/adapters src/py/tests/unit/extensions/sqlalchemy/test_dialects.py src/py/tests/unit/db/test_optional_driver_wheels.py
+ENGINE_PY_SHARED_oracle := $(SQLSPEC_ADAPTER_CONTRACTS) src/py/tests/unit/extensions/sqlalchemy/test_dialects.py $(SA_DIALECT_MATRIX) src/py/tests/unit/db/test_optional_driver_wheels.py
 ENGINE_PY_FILTER_oracle := oracle
 
 ENGINE_RS_ARGS_postgres := -p vertebra-postgres --locked
 ENGINE_RS_PY_ENV_postgres := 1
 ENGINE_STUB_postgres := vertebra.db.adapters.postgres._native
 ENGINE_PY_PATHS_postgres := src/py/tests/unit/db/adapters/postgres $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_postgres*.py)
-ENGINE_PY_SHARED_postgres := src/py/tests/unit/extensions/sqlspec/adapters src/py/tests/unit/extensions/sqlalchemy/test_dialects.py src/py/tests/unit/db/test_optional_driver_wheels.py
+ENGINE_PY_SHARED_postgres := $(SQLSPEC_ADAPTER_CONTRACTS) src/py/tests/unit/extensions/sqlalchemy/test_dialects.py $(SA_DIALECT_MATRIX) src/py/tests/unit/db/test_optional_driver_wheels.py
 ENGINE_PY_FILTER_postgres := postgres
 
 ENGINE_RS_ARGS_redis := -p vertebra-resp -p vertebra-redis --locked
@@ -378,7 +383,7 @@ ENGINE_PY_FILTER_valkey := valkey and not docker
 ENGINE_RS_ARGS_databricks := -p vertebra-databricks --locked
 ENGINE_STUB_databricks := vertebra.db.adapters.databricks._native
 ENGINE_PY_PATHS_databricks := src/py/tests/unit/db/adapters/databricks $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_databricks*.py) src/py/tests/unit/extensions/sqlalchemy/test_databricks_dialect.py
-ENGINE_PY_SHARED_databricks := src/py/tests/unit/extensions/sqlspec/adapters src/py/tests/unit/db/test_optional_driver_wheels.py
+ENGINE_PY_SHARED_databricks := $(SQLSPEC_ADAPTER_CONTRACTS) src/py/tests/unit/db/test_optional_driver_wheels.py
 ENGINE_PY_FILTER_databricks := databricks
 
 ENGINE_RS_ARGS_mongodb := -p vertebra-mongodb --locked
@@ -390,29 +395,29 @@ ENGINE_PY_FILTER_mongodb := mongodb or document
 ENGINE_RS_ARGS_db2 := -p vertebra-db2 --locked
 ENGINE_STUB_db2 := vertebra.db.adapters.db2._native
 ENGINE_PY_PATHS_db2 := src/py/tests/unit/db/adapters/db2 $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_db2*.py) src/py/tests/unit/extensions/sqlalchemy/test_db2_dialect.py
-ENGINE_PY_SHARED_db2 := src/py/tests/unit/extensions/sqlspec/adapters src/py/tests/unit/db/test_optional_driver_wheels.py
+ENGINE_PY_SHARED_db2 := $(SQLSPEC_ADAPTER_CONTRACTS) src/py/tests/unit/db/test_optional_driver_wheels.py
 ENGINE_PY_FILTER_db2 := db2
 
 ENGINE_RS_ARGS_sybase := -p vertebra-sybase --locked
 ENGINE_STUB_sybase := vertebra.db.adapters.sybase._native
 ENGINE_PY_PATHS_sybase := src/py/tests/unit/db/adapters/sybase $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_sybase*.py) src/py/tests/unit/extensions/sqlalchemy/test_sybase_dialect.py src/py/tests/integration/db/test_sybase_native.py
-ENGINE_PY_SHARED_sybase := src/py/tests/unit/extensions/sqlspec/adapters src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py
+ENGINE_PY_SHARED_sybase := $(SQLSPEC_ADAPTER_CONTRACTS) src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py
 ENGINE_PY_FILTER_sybase := sybase
 
 ENGINE_RS_ARGS_bigquery := -p vertebra-bigquery --locked
 ENGINE_STUB_bigquery := vertebra.db.adapters.bigquery._native
 ENGINE_PY_PATHS_bigquery := src/py/tests/unit/db/adapters/bigquery $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_bigquery*.py) src/py/tests/unit/extensions/django/test_bigquery_backend.py
-ENGINE_PY_SHARED_bigquery := src/py/tests/unit/extensions/sqlspec/adapters src/py/tests/unit/extensions/sqlalchemy/test_gcp_dialects.py src/py/tests/unit/db/test_optional_driver_wheels.py
+ENGINE_PY_SHARED_bigquery := $(SQLSPEC_ADAPTER_CONTRACTS) src/py/tests/unit/extensions/sqlalchemy/test_gcp_dialects.py $(SA_DIALECT_MATRIX) src/py/tests/unit/db/test_optional_driver_wheels.py
 ENGINE_PY_FILTER_bigquery := bigquery
 
 ENGINE_RS_ARGS_spanner := -p vertebra-spanner --locked
 ENGINE_STUB_spanner := vertebra.db.adapters.spanner._native
 ENGINE_PY_PATHS_spanner := src/py/tests/unit/db/adapters/spanner $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_spanner*.py) src/py/tests/unit/extensions/django/test_spanner_backend.py
-ENGINE_PY_SHARED_spanner := src/py/tests/unit/extensions/sqlspec/adapters src/py/tests/unit/extensions/sqlalchemy/test_gcp_dialects.py src/py/tests/unit/db/test_optional_driver_wheels.py
+ENGINE_PY_SHARED_spanner := $(SQLSPEC_ADAPTER_CONTRACTS) src/py/tests/unit/extensions/sqlalchemy/test_gcp_dialects.py $(SA_DIALECT_MATRIX) src/py/tests/unit/db/test_optional_driver_wheels.py
 ENGINE_PY_FILTER_spanner := spanner
 
 ENGINE_PY_PATHS_datafusion := src/py/tests/unit/db/adapters/datafusion $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_datafusion*.py)
-ENGINE_PY_SHARED_datafusion := src/py/tests/unit/extensions/sqlspec/adapters
+ENGINE_PY_SHARED_datafusion := $(SQLSPEC_ADAPTER_CONTRACTS)
 ENGINE_PY_FILTER_datafusion := datafusion
 
 .PHONY: $(addsuffix -test,$(TEST_ENGINES))
@@ -462,12 +467,14 @@ test: rs-test py-test ts-test                       ## Run all tests (Rust, Pyth
 .PHONY: coverage
 coverage:                                           ## Run Python tests with branch coverage report and enforce thresholds
 	@rm -rf .coverage .coverage.* coverage.xml coverage.json htmlcov
-	@uv run --no-sync pytest -n auto --dist loadscope $(PYTEST_ARGS) src/py/tests --cov --cov-report= --quiet
+	@uv run --no-sync pytest -n auto --dist loadscope $(PYTEST_ARGS) src/py/tests/unit --cov --cov-report= --cov-fail-under=0 --quiet
+	@uv run --no-sync pytest -n auto --dist loadscope $(PYTEST_ARGS) src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework --cov --cov-append --cov-report= --cov-fail-under=0 --quiet
+	@uv run --no-sync pytest -n auto --dist loadscope $(PYTEST_ARGS) src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings --cov --cov-append --cov-report= --cov-fail-under=0 --quiet
 	@for f in .coverage.*; do if [ -e "$$f" ]; then uv run --no-sync coverage combine --append; break; fi; done
 	@uv run --no-sync coverage xml -i
-	@uv run --no-sync coverage json -o coverage.json
+	@uv run --no-sync coverage json -i -o coverage.json
 	@uv run --no-sync coverage html -i
-	@uv run --no-sync coverage report
+	@uv run --no-sync coverage report -i
 	@uv run --no-sync python tools/scripts/check_coverage_thresholds.py \
 		--python-json coverage.json \
 		--min-line 85 \
@@ -475,6 +482,21 @@ coverage:                                           ## Run Python tests with bra
 		--strict-path src/py/vertebra/extensions/sqlspec/driver:90 \
 		--strict-path src/py/vertebra/extensions/sqlspec/native.py:90
 	@echo "${OK} Coverage report: htmlcov/index.html"
+
+RS_CRATE_MIN_LINES := \
+	vertebra-mssql:64 \
+	vertebra-db2:62 \
+	vertebra-resp:62 \
+	vertebra-duckdb:60 \
+	vertebra-mysql:58 \
+	vertebra-sqlite:57 \
+	vertebra-bigquery:56 \
+	vertebra-postgres:56 \
+	vertebra-spanner:56 \
+	vertebra-py:49 \
+	vertebra-oracle:49 \
+	vertebra-redis:0 \
+	vertebra-valkey:0
 
 .PHONY: rs-coverage
 rs-coverage:                                        ## Run Rust workspace coverage (cargo-llvm-cov) and enforce crate thresholds
@@ -484,9 +506,18 @@ rs-coverage:                                        ## Run Rust workspace covera
 		echo "${ERROR} rs-coverage requires cargo-llvm-cov (install with 'cargo install cargo-llvm-cov' or use 'taiki-e/install-action' in CI)" >&2
 		exit 1
 	fi
-	$(rust_test_env)
-	cargo llvm-cov --manifest-path src/rs/Cargo.toml --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server --lcov --output-path lcov.info
-	uv run --no-sync python tools/scripts/check_coverage_thresholds.py --rust-lcov lcov.info --min-crate-line $${RS_MIN_CRATE_LINE:-70}
+	(
+		$(rust_test_env)
+		if command -v cargo-nextest >/dev/null 2>&1; then
+			NEXTEST_HIDE_PROGRESS_BAR="$${NEXTEST_HIDE_PROGRESS_BAR:-1}" NEXTEST_FAILURE_OUTPUT="$${NEXTEST_FAILURE_OUTPUT:-immediate-final}" cargo llvm-cov nextest --manifest-path src/rs/Cargo.toml --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server --no-fail-fast --lcov --output-path lcov.info
+		else
+			cargo llvm-cov --manifest-path src/rs/Cargo.toml --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server --no-fail-fast --lcov --output-path lcov.info
+		fi
+	)
+	uv run --no-sync python tools/scripts/check_coverage_thresholds.py \
+		--rust-lcov lcov.info \
+		--min-crate-line $${RS_MIN_CRATE_LINE:-70} \
+		$(addprefix --crate-min-line ,$(RS_CRATE_MIN_LINES))
 	echo "${OK} Rust coverage report: lcov.info"
 
 

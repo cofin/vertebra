@@ -111,6 +111,7 @@ fn start_mock_mssql_server() -> LoopbackServer {
                         let release = ctx.faults.blocked_notifier();
                         let notified = release.notified();
                         tokio::pin!(notified);
+                        notified.as_mut().enable();
                         ctx.faults.mark_blocked_entered();
                         tokio::select! {
                             () = tokio::time::sleep(Duration::from_secs(10)) => panic!("broker query was neither cancelled nor released"),

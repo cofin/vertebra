@@ -7,6 +7,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::convert::Infallible;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -15,20 +16,28 @@ use vertebra_core::outbound::{
     AddressPolicy, OutboundClient, OutboundClientConfig, OutboundError, OutboundRequest,
 };
 
-/// Serve `200 ok` to every connection on a loopback port and count the connections.
-fn counting_server() -> (SocketAddr, Arc<AtomicUsize>) {
+const PROXY_CHILD_ENV: &str = "VTB_OUTBOUND_PROXY_CHILD";
+const TARGET_PORT_ENV: &str = "VTB_OUTBOUND_TARGET_PORT";
+
+/// Serve `200` with `body` to every connection on a loopback port and count the connections.
+fn counting_server(body: &'static [u8]) -> (SocketAddr, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
     let hits = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&hits);
+    let mut response = format!(
+        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    response.extend_from_slice(body);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { return };
             counter.fetch_add(1, Ordering::SeqCst);
             let mut buf = [0_u8; 4096];
             let _ = stream.read(&mut buf);
-            let _ = stream
-                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok");
+            let _ = stream.write_all(&response);
         }
     });
     (addr, hits)
@@ -43,39 +52,17 @@ fn client(policy: AddressPolicy) -> Arc<OutboundClient> {
     .expect("client")
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn restricted_policies_ignore_env_proxy_and_enforce_addresses() {
-    let (proxy, proxy_hits) = counting_server();
-    let (target, target_hits) = counting_server();
-    let proxy_url = format!("http://{proxy}");
-    let env_lock = crate::lock_env().await;
-    let _env_guard = crate::EnvVarGuard::set(
-        &env_lock,
-        &[
-            ("HTTP_PROXY", Some(proxy_url.as_str())),
-            ("HTTPS_PROXY", Some(proxy_url.as_str())),
-            ("ALL_PROXY", Some(proxy_url.as_str())),
-            ("http_proxy", Some(proxy_url.as_str())),
-            ("https_proxy", Some(proxy_url.as_str())),
-            ("all_proxy", Some(proxy_url.as_str())),
-            ("NO_PROXY", None),
-            ("no_proxy", None),
-            ("REQUEST_METHOD", None),
-        ],
-    );
-
+async fn run_restricted_policy_child(target_port: u16) {
     let any = client(AddressPolicy::Any)
         .request(OutboundRequest::get("http://upstream.invalid/".into()))
         .await
         .expect("any policy goes through the env proxy");
-    assert_eq!(&any.body[..], b"ok");
-    assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(&any.body[..], b"proxy");
 
     let public = client(AddressPolicy::Public);
     let resolved = public
         .request(OutboundRequest::get(format!(
-            "http://localhost:{}/",
-            target.port()
+            "http://localhost:{target_port}/"
         )))
         .await;
     assert!(
@@ -86,13 +73,11 @@ async fn restricted_policies_ignore_env_proxy_and_enforce_addresses() {
     let private = client(AddressPolicy::Private);
     let direct = private
         .request(OutboundRequest::get(format!(
-            "http://localhost:{}/",
-            target.port()
+            "http://localhost:{target_port}/"
         )))
         .await
         .expect("private policy reaches loopback directly");
     assert_eq!(&direct.body[..], b"ok");
-    assert_eq!(target_hits.load(Ordering::SeqCst), 1);
     for url in [
         "http://169.254.169.254/latest/meta-data/",
         "http://[fe80::1]/",
@@ -107,7 +92,71 @@ async fn restricted_policies_ignore_env_proxy_and_enforce_addresses() {
             "{url}: {denied:?}"
         );
     }
+}
 
+#[test]
+fn restricted_policies_ignore_env_proxy_and_enforce_addresses() {
+    let child_target_port = {
+        #[cfg(feature = "gcp-auth")]
+        let _env_lock = crate::lock_env_blocking();
+        std::env::var_os(PROXY_CHILD_ENV).map(|_| {
+            std::env::var(TARGET_PORT_ENV)
+                .expect("child target port env")
+                .parse::<u16>()
+                .expect("valid child target port")
+        })
+    };
+    if let Some(target_port) = child_target_port {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build child tokio runtime");
+        rt.block_on(run_restricted_policy_child(target_port));
+        return;
+    }
+
+    // Run the proxy-env assertions in a dedicated child process so `reqwest` reads real proxy
+    // environment variables without mutating `environ` via `std::env::set_var` in-process.
+    let (proxy, proxy_hits) = counting_server(b"proxy");
+    let (target, target_hits) = counting_server(b"ok");
+    let proxy_url = format!("http://{proxy}");
+    let exe = std::env::current_exe().expect("current_exe");
+
+    let mut cmd = Command::new(&exe);
+    cmd.env(PROXY_CHILD_ENV, "1")
+        .env(TARGET_PORT_ENV, target.port().to_string())
+        .env("HTTP_PROXY", &proxy_url)
+        .env("HTTPS_PROXY", &proxy_url)
+        .env("ALL_PROXY", &proxy_url)
+        .env("http_proxy", &proxy_url)
+        .env("https_proxy", &proxy_url)
+        .env("all_proxy", &proxy_url)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .env_remove("REQUEST_METHOD")
+        .arg("--exact")
+        .arg("outbound_policy::restricted_policies_ignore_env_proxy_and_enforce_addresses")
+        .arg("--nocapture")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let child = {
+        #[cfg(feature = "gcp-auth")]
+        let _env_lock = crate::lock_env_blocking();
+        cmd.spawn().expect("spawn outbound policy child")
+    };
+    let output = child
+        .wait_with_output()
+        .expect("wait for outbound policy child");
+    assert!(
+        output.status.success(),
+        "outbound policy child failed ({}):\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert_eq!(target_hits.load(Ordering::SeqCst), 1);
     assert_eq!(
         proxy_hits.load(Ordering::SeqCst),
         1,

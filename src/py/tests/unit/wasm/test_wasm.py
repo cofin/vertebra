@@ -11,7 +11,7 @@ from typing import Any
 import msgspec
 import pytest
 
-from tests._support.wasm import build_fake_wasmtime_module
+from tests.unit.wasm._fake_wasmtime import build_fake_wasmtime_module
 from vertebra import wasm as wasm_mod
 from vertebra._vertebra import Request
 from vertebra.extensions.litestar import VertebraConfig, VertebraPlugin

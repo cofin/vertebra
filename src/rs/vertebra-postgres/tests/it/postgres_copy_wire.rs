@@ -928,12 +928,16 @@ async fn copy_in_duplex_read_catches_tiny_window_unique_violation_without_deadlo
         .map(|i| vec![PgValue::Int4(i), PgValue::Bytes(blob.clone())])
         .collect();
 
-    let err = tokio::time::timeout(
-        Duration::from_secs(1),
-        copy_in.write_rows(&[INT4_OID, vertebra_postgres::codecs::BYTEA_OID], &big_rows),
-    )
+    let err = tokio::time::timeout(Duration::from_secs(2), async {
+        for _ in 0..32 {
+            copy_in
+                .write_rows(&[INT4_OID, vertebra_postgres::codecs::BYTEA_OID], &big_rows)
+                .await?;
+        }
+        Ok::<(), PostgresError>(())
+    })
     .await
-    .expect("duplex read/write must terminate within 1s without write-all deadlock")
+    .expect("duplex read/write must terminate within 2s without write-all deadlock")
     .expect_err("must surface 23505 server error");
 
     assert_eq!(err.sqlstate(), Some("23505"));

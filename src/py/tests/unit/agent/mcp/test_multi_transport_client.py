@@ -1167,6 +1167,7 @@ async def test_mcp_stdio_tool_elicitation_continuation_does_not_leak_across_sequ
     send_in, recv_in = create_memory_channel(64)
     outbound: list[dict[str, Any]] = []
     done_ids: set[int] = set()
+    first_done = asyncio.Event()
     all_done = asyncio.Event()
 
     async def _write(payload: bytes) -> None:
@@ -1183,7 +1184,10 @@ async def test_mcp_stdio_tool_elicitation_continuation_does_not_leak_across_sequ
             )
             await send_in.send(reply + b"\n")
         elif frame.get("id") in {2, 3, 4, 5}:
-            done_ids.add(int(frame["id"]))
+            frame_id = int(frame["id"])
+            done_ids.add(frame_id)
+            if frame_id == 2:
+                first_done.set()
             if len(done_ids) == 4:
                 all_done.set()
 
@@ -1224,8 +1228,7 @@ async def test_mcp_stdio_tool_elicitation_continuation_does_not_leak_across_sequ
             + b"\n"
         )
         async with asyncio.timeout(5.0):
-            while 2 not in done_ids:
-                await asyncio.sleep(0.01)
+            await first_done.wait()
 
         await send_in.send(
             encode_json_bytes(

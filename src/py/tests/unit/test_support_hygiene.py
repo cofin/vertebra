@@ -1,7 +1,6 @@
 """Static AST hygiene gate and cross-package protocol checks for ``tests._support``."""
 
 import ast
-import importlib
 from pathlib import Path
 
 import pytest
@@ -30,6 +29,7 @@ from vertebra.db.driver import AsyncDatabaseDriver, SyncDatabaseDriver
 from vertebra.db.driver.capabilities import AsyncChangeSource, AsyncNotificationSource, AsyncQueueStore
 from vertebra.extensions.broker import AsyncBrokerLeaseSource, SyncBrokerLeaseSource
 from vertebra.framework.queues.backends.resp import AsyncRESPStreamClient
+from vertebra.utils.module_loader import ensure_module
 
 TESTS_ROOT = Path(__file__).resolve().parents[1]
 SUPPORT_ROOT = TESTS_ROOT / "_support"
@@ -142,7 +142,7 @@ def test_support_modules_import_cleanly_and_only_use_public_vertebra_imports() -
     violations: list[str] = []
     for path in support_files:
         module_name = _module_name_for_path(path)
-        imported = importlib.import_module(module_name)
+        imported = ensure_module(module_name)
         assert imported.__name__ == module_name
 
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))

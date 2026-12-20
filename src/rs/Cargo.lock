@@ -8043,7 +8043,6 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "hmac 0.12.1",
- "proptest",
  "rcgen",
  "rustls",
  "rustls-pemfile",

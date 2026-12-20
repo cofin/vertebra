@@ -4,13 +4,15 @@ import asyncio
 import threading
 import time
 from collections.abc import AsyncIterator, Iterator, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal, cast
 from unittest.mock import Mock
 
 import pytest
-from sqlspec.exceptions import EventChannelError
+from sqlspec.exceptions import EventChannelError, MigrationError
 from sqlspec.extensions.events import (
     MAX_NOTIFY_BYTES,
     AsyncEventBackendProtocol,
@@ -29,10 +31,12 @@ from vertebra.extensions.sqlspec.adapters.oracle import (
     OracleSyncConfig,
     OracleSyncEventsBackend,
 )
+from vertebra.extensions.sqlspec.adapters.oracle import events as oracle_events
 from vertebra.extensions.sqlspec.adapters.postgres import (
     PostgresAsyncConfig,
     PostgresAsyncEventsBackend,
 )
+from vertebra.extensions.sqlspec.adapters.postgres import events as pg_events_mod
 from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteAsyncConfig, SQLiteEventQueueStore, SQLiteSyncConfig
 from vertebra.extensions.sqlspec.events import ChangeFeedAsyncEventsBackend, ChangeFeedSyncEventsBackend
 from vertebra.storage import SyncObjectStore
@@ -591,3 +595,610 @@ def test_notify_envelope_matches_sqlspec_scalar_coercions() -> None:
     assert spilled is None
     assert message is not None and message.event_id and message.payload == {"value": [1]}
     assert message.metadata is None
+
+
+async def test_postgres_event_queue_store_ddl_and_reconcile(mode: Literal["sync", "async"]) -> None:
+    """Exercise PostgresEventQueueStore DDL, storage params, schema targets, and companion reconcile."""
+    is_async = mode == "async"
+    driver = _FakeEventDriver(is_async=is_async, indexes=[])
+    cfg = _FakeEventConfig(
+        driver,
+        is_async=is_async,
+        extension_config={
+            "events": {
+                "queue_table": "app_schema.events_queue",
+                "fillfactor": 75,
+                "autovacuum_vacuum_scale_factor": 0.04,
+            }
+        },
+    )
+    store = pg_events_mod.PostgresEventQueueStore(cast("Any", cfg))
+
+    create_stmts = store.create_statements()
+    assert len(create_stmts) == 2
+    assert "CREATE TABLE IF NOT EXISTS" in create_stmts[0]
+    assert "fillfactor" in create_stmts[0]
+    assert "WHERE status = 'pending'" in create_stmts[1]
+    assert len(store.drop_statements()) == 2
+    assert len(store.downgrade_drops()) == 2
+    assert len(store.get_schema_targets()) == 1
+    assert store._column_types() == ("JSONB", "JSONB", "TIMESTAMPTZ")
+    assert store._string_type(32) == "VARCHAR(32)"
+    assert store._index_existence_target() == ("app_schema", "events_queue")
+    assert store._wrap_create_statement("CREATE INDEX x", "index") == "CREATE INDEX x"
+
+    reconcile_fn = store.reconcile_companion_objects_async if is_async else store.reconcile_companion_objects_sync
+    await settle(mode, reconcile_fn(driver))
+    assert len(driver.scripts) == 1
+
+    driver_existing = _FakeEventDriver(
+        is_async=is_async,
+        indexes=[{"table_name": "events_queue", "index_name": store._index_name(), "schema_name": "app_schema"}],
+    )
+    await settle(mode, reconcile_fn(driver_existing))
+    assert driver_existing.scripts == []
+
+
+async def test_postgres_events_backend_inline_spill_ack_nack_and_errors(mode: Literal["sync", "async"]) -> None:
+    """Exercise Postgres sync/async events backends across inline notify, spill hydration, ack/nack, and errors."""
+    is_async = mode == "async"
+    now = datetime.now(UTC)
+    inline_ev = SimpleNamespace(
+        channel="orders",
+        payload=encode_notify_payload("ev-inline", {"ok": True}, {"src": "unit"}),
+        sender_id="1",
+    )
+    spill_ev = SimpleNamespace(
+        channel="orders",
+        payload=pg_events_mod._encode_spill_wakeup("ev-spill"),
+        sender_id="1",
+    )
+    driver = _FakeEventDriver(
+        is_async=is_async,
+        one_row={
+            "event_id": "ev-spill",
+            "channel": "orders",
+            "payload_json": '{"big": true}',
+            "metadata_json": '{"trace": 1}',
+            "attempts": 0,
+            "available_at": now,
+            "created_at": now,
+        },
+    )
+    cfg = _FakeEventConfig(driver, is_async=is_async)
+    source: Any = (
+        _FakeAsyncNotificationSource([inline_ev, spill_ev])
+        if is_async
+        else _FakeSyncNotificationSource([inline_ev, spill_ev])
+    )
+    backend: Any = (
+        pg_events_mod.PostgresAsyncEventsBackend(cast("Any", cfg), source=source)
+        if is_async
+        else pg_events_mod.PostgresSyncEventsBackend(cast("Any", cfg), source=source)
+    )
+
+    ids = await settle(mode, backend.publish_many([("orders", {"k": 1}, None)]))
+    assert len(ids) == 1
+    assert len(source.published) == 1
+
+    oversized_id = await settle(mode, backend.publish("orders", {"blob": "x" * (MAX_NOTIFY_BYTES + 256)}, {"m": 1}))
+    assert oversized_id
+    assert any("INSERT INTO" in sql for sql, _ in driver.executed)
+
+    msg_inline = await settle(mode, backend.dequeue("orders", 0.05))
+    assert msg_inline is not None
+    assert msg_inline.event_id == "ev-inline"
+
+    await settle(mode, backend.nack("unknown-id"))
+    await settle(mode, backend.nack("ev-inline"))
+    redelivered = await settle(mode, backend.dequeue("orders", 0.05))
+    assert redelivered is not None
+    assert redelivered.attempts == 2
+    await settle(mode, backend.ack("ev-inline"))
+
+    msg_spill = await settle(mode, backend.dequeue("orders", 0.05))
+    assert msg_spill is not None
+    assert msg_spill.event_id == "ev-spill"
+    assert msg_spill.payload == {"big": True}
+    await settle(mode, backend.ack("ev-spill"))
+    assert any("SET status = 'acked'" in sql for sql, _ in driver.executed)
+
+    driver.execute_error = RuntimeError('relation "sqlspec_event_queue" does not exist')
+    await settle(mode, backend.ack("ev-missing-table"))
+
+    driver.execute_error = RuntimeError("connection lost")
+    with pytest.raises(RuntimeError, match="connection lost"):
+        await settle(mode, backend.ack("ev-err"))
+
+    await settle(mode, backend.shutdown())
+    assert await settle(mode, backend.dequeue("orders", 0.0)) is None
+    with pytest.raises(RuntimeError, match="shut down"):
+        await settle(mode, backend.publish("orders", {"a": 1}, None))
+
+    err_source: Any = (
+        _FakeAsyncNotificationSource(listen_error=RuntimeError("pg listen failed"))
+        if is_async
+        else _FakeSyncNotificationSource(listen_error=RuntimeError("pg listen failed"))
+    )
+    err_backend: Any = (
+        pg_events_mod.PostgresAsyncEventsBackend(
+            cast("Any", _FakeEventConfig(_FakeEventDriver(is_async=is_async), is_async=is_async)), source=err_source
+        )
+        if is_async
+        else pg_events_mod.PostgresSyncEventsBackend(
+            cast("Any", _FakeEventConfig(_FakeEventDriver(is_async=is_async), is_async=is_async)), source=err_source
+        )
+    )
+    with pytest.raises(RuntimeError, match="pg listen failed"):
+        await settle(mode, err_backend.dequeue("orders", 0.05))
+    await settle(mode, err_backend.shutdown())
+
+
+def test_postgres_event_helpers_edge_cases() -> None:
+    """Exercise Postgres spill marker, row conversion, and notify payload decode helpers."""
+    assert pg_events_mod._decode_spill_marker({"__vtb_spilled__": True, "event_id": "abc"}) == "abc"
+    assert (
+        pg_events_mod._decode_spill_marker(bytearray(pg_events_mod._encode_spill_wakeup("xyz").encode("utf-8")))
+        == "xyz"
+    )
+    assert pg_events_mod._decode_spill_marker("not-json") is None
+    assert pg_events_mod._decode_spill_marker(123) is None
+
+    now = datetime.now(UTC)
+    row_msg = pg_events_mod._row_to_event_message(("id1", "", "42", None, 2, now, now), "fallback_ch")
+    assert row_msg.channel == "fallback_ch"
+    assert row_msg.payload == {"value": 42}
+    assert row_msg.attempts == 3
+
+    dict_msg = pg_events_mod._decode_pg_notify_event("ch", {"event_id": "e1", "payload": [1, 2], "metadata": "bad"})
+    assert dict_msg.payload == {"value": [1, 2]}
+    assert dict_msg.metadata is None
+
+
+async def test_oracle_event_queue_store_and_native_reconcile(mode: Literal["sync", "async"]) -> None:
+    """Exercise OracleEventQueueStore DDL, version cache, target validation, and AQ/TxEventQ reconcile."""
+    is_async = mode == "async"
+    ver23 = SimpleNamespace(major=23)
+    cache = _MemoryVersionCache()
+    driver = _FakeEventDriver(is_async=is_async, version=ver23, indexes=[])
+    cfg = _FakeEventConfig(
+        driver,
+        is_async=is_async,
+        extension_config={"events": {"queue_table": "app.ora_events", "backend": "aq"}},
+        version_cache=cache,
+    )
+    store = oracle_events.OracleEventQueueStore(cast("Any", cfg))
+
+    prep_fn = store.prepare_schema_async if is_async else store.prepare_schema_sync
+    await settle(mode, prep_fn(driver))
+    assert cache.resolved is True
+    assert store._column_types()[0] == "JSON"
+    assert store._string_type(64) == "VARCHAR2(64)"
+    assert store._index_existence_target() == ("app", "ora_events")
+    assert len(store.create_statements()) == 2
+    assert len(store.drop_statements()) == 2
+    assert len(store.downgrade_drops()) == 2
+    assert len(store.get_schema_targets()) == 1
+
+    reconcile_comp = store.reconcile_companion_objects_async if is_async else store.reconcile_companion_objects_sync
+    await settle(mode, reconcile_comp(driver))
+    assert len(driver.scripts) == 1
+
+    assert store.native_backend_targets("table_queue") == ()
+    assert store.native_backend_targets("aq") == ("SQLSPEC_EVENTS_QUEUE",)
+
+    old_cfg = _FakeEventConfig(
+        driver, is_async=is_async, version_cache=_MemoryVersionCache(SimpleNamespace(major=19), resolved=True)
+    )
+    with pytest.raises(MigrationError, match="Oracle 21c or newer"):
+        oracle_events.OracleEventQueueStore._oracle_native_backend_targets(old_cfg, {}, "aq")
+
+    expanded = oracle_events.OracleEventQueueStore._oracle_native_backend_targets(
+        cfg, {"aq_queue": "EV_{channel}", "aq_channels": ["orders", "orders", "billing"]}, "txeventq"
+    )
+    assert expanded == ("EV_ORDERS", "EV_BILLING")
+
+    reconcile_native = store.reconcile_native_backend_async if is_async else store.reconcile_native_backend_sync
+    await settle(mode, reconcile_native(driver, "aq", (), create_schema=True))
+
+    running_drv = _FakeEventDriver(
+        is_async=is_async, select_rows=[{"name": "Q1", "enqueue_enabled": "YES", "dequeue_enabled": "YES"}]
+    )
+    await settle(mode, reconcile_native(running_drv, "aq", ("Q1",), create_schema=False))
+
+    stopped_drv = _FakeEventDriver(is_async=is_async, select_rows=[("Q1", "NO", "NO")])
+    with pytest.raises(MigrationError, match="is stopped"):
+        await settle(mode, reconcile_native(stopped_drv, "aq", ("Q1",), create_schema=False))
+    await settle(mode, reconcile_native(stopped_drv, "aq", ("Q1",), create_schema=True))
+    assert any("START_QUEUE" in sql for sql, _ in stopped_drv.executed)
+
+    missing_drv = _FakeEventDriver(is_async=is_async, select_rows=[])
+    with pytest.raises(MigrationError, match="does not exist"):
+        await settle(mode, reconcile_native(missing_drv, "aq", ("Q1",), create_schema=False))
+
+    await settle(mode, reconcile_native(missing_drv, "aq", ("Q1",), create_schema=True))
+    assert any("CREATE_QUEUE_TABLE" in sql for sql, _ in missing_drv.executed)
+    assert any("CREATE_QUEUE(" in sql for sql, _ in missing_drv.executed)
+
+    tx_drv = _FakeEventDriver(is_async=is_async, select_rows=[])
+    await settle(mode, reconcile_native(tx_drv, "txeventq", ("Q2",), create_schema=True))
+    assert any("CREATE_TRANSACTIONAL_EVENT_QUEUE" in sql for sql, _ in tx_drv.executed)
+
+    priv_drv = _FakeEventDriver(
+        is_async=is_async, select_rows=[], execute_error=RuntimeError("ORA-01031: insufficient privileges")
+    )
+    with pytest.raises(MigrationError, match="AQ_ADMINISTRATOR_ROLE"):
+        await settle(mode, reconcile_native(priv_drv, "txeventq", ("Q2",), create_schema=True))
+
+
+@pytest.mark.parametrize(
+    "bad_settings",
+    [
+        {"aq_queue": 123},
+        {"aq_channels": "orders"},
+        {"aq_queue": "Q_{channel}"},
+        {"aq_queue": "FIXED_Q", "aq_channels": ["orders"]},
+        {"aq_queue": "Q_{channel}", "aq_channels": [42]},
+        {"aq_queue": "Q_{channel}", "aq_channels": ["bad channel!"]},
+        {"aq_queue": "SCHEMA.QUEUE"},
+    ],
+)
+def test_oracle_event_queue_store_rejects_invalid_native_backend_targets(
+    mode: Literal["sync", "async"],
+    bad_settings: dict[str, Any],
+) -> None:
+    """OracleEventQueueStore rejects malformed AQ queue and channel configuration values."""
+    is_async = mode == "async"
+    cfg = _FakeEventConfig(
+        _FakeEventDriver(is_async=is_async),
+        is_async=is_async,
+        extension_config={"events": {"queue_table": "app.ora_events", "backend": "aq"}},
+        version_cache=_MemoryVersionCache(SimpleNamespace(major=23), resolved=True),
+    )
+    with pytest.raises(MigrationError):
+        oracle_events.OracleEventQueueStore._oracle_native_backend_targets(cfg, bad_settings, "aq")
+
+
+async def test_oracle_events_backend_source_and_table_paths(mode: Literal["sync", "async"]) -> None:
+    """Exercise Oracle sync/async events backends across AQ source and durable table paths."""
+    is_async = mode == "async"
+    now = datetime.now(UTC)
+    ev = SimpleNamespace(
+        channel="orders",
+        payload=oracle_events._encode_aq_frame("ev-1", {"ok": 1}, {"m": "v"}),
+        sender_id="1",
+    )
+    tx_session = _FakeTxSession(is_async=is_async)
+    source: Any = _FakeAsyncNotificationSource([ev]) if is_async else _FakeSyncNotificationSource([ev])
+    cfg = _FakeEventConfig(_FakeEventDriver(is_async=is_async), is_async=is_async)
+    backend: Any = (
+        oracle_events.OracleAsyncEventsBackend(cast("Any", cfg), source=source, aq_session=tx_session)
+        if is_async
+        else oracle_events.OracleSyncEventsBackend(cast("Any", cfg), source=source, aq_session=tx_session)
+    )
+
+    pub_ids = await settle(mode, backend.publish_many([("orders", {"x": 1}, None)]))
+    assert len(pub_ids) == 1
+    msg = await settle(mode, backend.dequeue("orders", 0.05))
+    assert msg is not None
+    assert msg.event_id == "ev-1"
+    await settle(mode, backend.ack("ev-1"))
+    assert tx_session.commits == 1
+
+    ev2 = SimpleNamespace(channel="orders", payload={"event_id": "ev-2", "payload": {"n": 2}}, sender_id="1")
+    source2: Any = (
+        _FakeAsyncNotificationSource([ev2], use_publish_aq=True)
+        if is_async
+        else _FakeSyncNotificationSource([ev2], use_publish_aq=True)
+    )
+    backend2: Any = (
+        oracle_events.OracleAsyncEventsBackend(cast("Any", cfg), source=source2)
+        if is_async
+        else oracle_events.OracleSyncEventsBackend(cast("Any", cfg), source=source2)
+    )
+    msg2 = await settle(mode, backend2.dequeue("orders", 0.05))
+    assert msg2 is not None
+    await settle(mode, backend2.nack("ev-2"))
+    assert len(source2.published) == 1
+    await settle(mode, backend2.shutdown())
+    await settle(mode, backend.shutdown())
+
+    table_drv = _FakeEventDriver(
+        is_async=is_async,
+        one_row={
+            "event_id": "row-1",
+            "channel": "jobs",
+            "payload_json": '{"job": 7}',
+            "metadata_json": None,
+            "attempts": 1,
+            "available_at": now,
+            "created_at": now,
+        },
+    )
+    table_cfg = _FakeEventConfig(
+        table_drv,
+        is_async=is_async,
+        extension_config={"events": {"retry_backoff_seconds": 2.5}},
+    )
+    table_backend: Any = (
+        oracle_events.OracleAsyncEventsBackend(cast("Any", table_cfg))
+        if is_async
+        else oracle_events.OracleSyncEventsBackend(cast("Any", table_cfg))
+    )
+    await settle(mode, table_backend.publish("jobs", {"job": 7}, None))
+    claimed = await settle(mode, table_backend.dequeue("jobs", 0.0))
+    assert claimed is not None
+    assert claimed.event_id == "row-1"
+    await settle(mode, table_backend.nack("row-1"))
+    assert any("NUMTODSINTERVAL" in sql for sql, _ in table_drv.executed)
+
+    table_drv.one_row = None
+    assert await settle(mode, table_backend.dequeue("jobs", 0.0)) is None
+    assert table_drv.rollbacks >= 1
+
+    table_drv.execute_error = RuntimeError("ORA-00942: table or view does not exist")
+    await settle(mode, table_backend.ack("row-1"))
+    await settle(mode, table_backend.shutdown())
+
+    assert oracle_events._parse_aq_attempts(True) == 1
+    assert oracle_events._parse_aq_attempts(3) == 3
+    decoded_scalar = oracle_events._decode_aq_event("ch", b"123")
+    assert decoded_scalar.payload == {"value": 123}
+
+
+class _FakeEventDataDictionary:
+    """Sync/async data dictionary stub returning indexes and database version."""
+
+    def __init__(self, indexes: list[dict[str, Any]], version: Any, *, is_async: bool) -> None:
+        self._indexes = indexes
+        self._version = version
+        self._is_async = is_async
+
+    def get_indexes(self, _driver: Any, *, table: str, schema: str | None = None) -> Any:
+        del table, schema
+        if self._is_async:
+            return self._get_indexes_async()
+        return list(self._indexes)
+
+    def get_version(self, _driver: Any) -> Any:
+        if self._is_async:
+            return self._get_version_async()
+        return self._version
+
+    async def _get_indexes_async(self) -> list[dict[str, Any]]:
+        return list(self._indexes)
+
+    async def _get_version_async(self) -> Any:
+        return self._version
+
+
+class _FakeEventDriver:
+    """Sync/async recording SQLSpec driver double for event store and backend tests."""
+
+    def __init__(
+        self,
+        *,
+        is_async: bool,
+        select_rows: list[Any] | None = None,
+        one_row: Any = None,
+        execute_result: Any = None,
+        execute_error: Exception | None = None,
+        indexes: list[dict[str, Any]] | None = None,
+        version: Any = None,
+    ) -> None:
+        self._is_async = is_async
+        self.select_rows = list(select_rows or [])
+        self.one_row = one_row
+        self.execute_result = execute_result if execute_result is not None else SimpleNamespace(rows_affected=1)
+        self.execute_error = execute_error
+        self.executed: list[tuple[str, tuple[Any, ...]]] = []
+        self.scripts: list[str] = []
+        self.commits = 0
+        self.rollbacks = 0
+        self.data_dictionary = _FakeEventDataDictionary(list(indexes or []), version, is_async=is_async)
+
+    def execute(self, sql: str, *params: Any) -> Any:
+        if self._is_async:
+            return self._execute_async(sql, *params)
+        return self._execute_sync(sql, *params)
+
+    def execute_script(self, sql: str) -> Any:
+        if self._is_async:
+            return self._execute_script_async(sql)
+        self.scripts.append(sql)
+        return None
+
+    def select(self, sql: str, *params: Any) -> Any:
+        if self._is_async:
+            return self._select_async(sql, *params)
+        self.executed.append((sql, params))
+        return list(self.select_rows)
+
+    def select_one_or_none(self, sql: str, *params: Any) -> Any:
+        if self._is_async:
+            return self._select_one_async(sql, *params)
+        self.executed.append((sql, params))
+        if self.execute_error is not None:
+            raise self.execute_error
+        return self.one_row
+
+    def commit(self) -> Any:
+        if self._is_async:
+            return self._commit_async()
+        self.commits += 1
+        return None
+
+    def rollback(self) -> Any:
+        if self._is_async:
+            return self._rollback_async()
+        self.rollbacks += 1
+        return None
+
+    def _execute_sync(self, sql: str, *params: Any) -> Any:
+        self.executed.append((sql, params))
+        if self.execute_error is not None:
+            raise self.execute_error
+        return self.execute_result
+
+    async def _execute_async(self, sql: str, *params: Any) -> Any:
+        return self._execute_sync(sql, *params)
+
+    async def _execute_script_async(self, sql: str) -> None:
+        self.scripts.append(sql)
+
+    async def _select_async(self, sql: str, *params: Any) -> list[Any]:
+        self.executed.append((sql, params))
+        return list(self.select_rows)
+
+    async def _select_one_async(self, sql: str, *params: Any) -> Any:
+        self.executed.append((sql, params))
+        if self.execute_error is not None:
+            raise self.execute_error
+        return self.one_row
+
+    async def _commit_async(self) -> None:
+        self.commits += 1
+
+    async def _rollback_async(self) -> None:
+        self.rollbacks += 1
+
+
+class _FakeEventConfig:
+    """Sync/async SQLSpec config double providing sessions and extension config."""
+
+    def __init__(
+        self,
+        driver: _FakeEventDriver,
+        *,
+        is_async: bool,
+        extension_config: dict[str, Any] | None = None,
+        version_cache: Any = None,
+    ) -> None:
+        self.driver = driver
+        self.is_async = is_async
+        self.extension_config = extension_config or {}
+        self._oracle_version_cache = version_cache
+
+    def provide_session(self, **_kwargs: Any) -> Any:
+        if self.is_async:
+            return self._async_session()
+        return self._sync_session()
+
+    @contextmanager
+    def _sync_session(self) -> Iterator[_FakeEventDriver]:
+        yield self.driver
+
+    @asynccontextmanager
+    async def _async_session(self) -> AsyncIterator[_FakeEventDriver]:
+        yield self.driver
+
+
+class _FakeSyncNotificationSource:
+    """In-memory synchronous notification source double."""
+
+    def __init__(
+        self,
+        events: list[Any] | None = None,
+        *,
+        listen_error: Exception | None = None,
+        use_publish_aq: bool = False,
+    ) -> None:
+        self.subscribed: list[str] = []
+        self.published: list[tuple[str, str]] = []
+        self._events = list(events or [])
+        self._listen_error = listen_error
+        self.closed = False
+        if not use_publish_aq:
+            self.publish = self._publish_impl
+        else:
+            self.publish_aq = self._publish_impl
+
+    def subscribe(self, channels: list[str]) -> None:
+        self.subscribed.extend(channels)
+
+    def listen(self) -> Iterator[Any]:
+        if self._listen_error is not None:
+            raise self._listen_error
+        yield from self._events
+
+    def close(self) -> None:
+        self.closed = True
+
+    def _publish_impl(self, channel: str, payload: str) -> None:
+        self.published.append((channel, payload))
+
+
+class _FakeAsyncNotificationSource:
+    """In-memory asynchronous notification source double."""
+
+    def __init__(
+        self,
+        events: list[Any] | None = None,
+        *,
+        listen_error: Exception | None = None,
+        use_publish_aq: bool = False,
+    ) -> None:
+        self.subscribed: list[str] = []
+        self.published: list[tuple[str, str]] = []
+        self._events = list(events or [])
+        self._listen_error = listen_error
+        self.closed = False
+        if not use_publish_aq:
+            self.publish = self._publish_impl
+        else:
+            self.publish_aq = self._publish_impl
+
+    async def subscribe(self, channels: list[str]) -> None:
+        self.subscribed.extend(channels)
+
+    async def listen(self) -> AsyncIterator[Any]:
+        if self._listen_error is not None:
+            raise self._listen_error
+        for ev in self._events:
+            yield ev
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+    async def _publish_impl(self, channel: str, payload: str) -> None:
+        self.published.append((channel, payload))
+
+
+class _FakeTxSession:
+    """Transaction handle recording commit and rollback calls."""
+
+    def __init__(self, *, is_async: bool) -> None:
+        self._is_async = is_async
+        self.commits = 0
+        self.rollbacks = 0
+
+    def commit(self) -> Any:
+        if self._is_async:
+            return self._commit_async()
+        self.commits += 1
+        return None
+
+    def rollback(self) -> Any:
+        if self._is_async:
+            return self._rollback_async()
+        self.rollbacks += 1
+        return None
+
+    async def _commit_async(self) -> None:
+        self.commits += 1
+
+    async def _rollback_async(self) -> None:
+        self.rollbacks += 1
+
+
+class _MemoryVersionCache:
+    """Simple mutable Oracle version cache for queue store tests."""
+
+    def __init__(self, version: Any = None, *, resolved: bool = False, compatible_major: int | None = None) -> None:
+        self.version = version
+        self.resolved = resolved
+        self.compatible_major = compatible_major
+
+    def set(self, version: Any) -> None:
+        self.version = version
+        self.resolved = True

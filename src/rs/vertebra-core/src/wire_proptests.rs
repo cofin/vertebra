@@ -36,7 +36,11 @@ fn arb_compression_codec() -> impl Strategy<Value = CompressionCodec> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(128))]
+    #![proptest_config(ProptestConfig {
+        cases: 128,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
 
     #[test]
     fn dbrpc_header_roundtrip_identity(
@@ -224,7 +228,11 @@ proptest! {
 
 #[cfg(feature = "compression")]
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+    #![proptest_config(ProptestConfig {
+        cases: 64,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
 
     #[test]
     fn compression_codec_payload_roundtrip_and_corrupt_rejection(

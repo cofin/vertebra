@@ -20,11 +20,11 @@ pub(crate) fn unique_shm_name(prefix: &str) -> String {
     format!("{prefix}-{}-{seq}", std::process::id())
 }
 
-#[cfg(any(feature = "gcp-auth", feature = "outbound-http"))]
+#[cfg(feature = "gcp-auth")]
 static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Acquire the process-wide environment-variable mutation lock asynchronously.
-#[cfg(any(feature = "gcp-auth", feature = "outbound-http"))]
+#[cfg(feature = "gcp-auth")]
 pub(crate) async fn lock_env() -> tokio::sync::MutexGuard<'static, ()> {
     ENV_LOCK.lock().await
 }
@@ -37,13 +37,13 @@ pub(crate) fn lock_env_blocking() -> tokio::sync::MutexGuard<'static, ()> {
 
 /// RAII guard that mutates process environment variables while [`ENV_LOCK`] is held and restores
 /// their previous values on drop.
-#[cfg(any(feature = "gcp-auth", feature = "outbound-http"))]
+#[cfg(feature = "gcp-auth")]
 pub(crate) struct EnvVarGuard<'a> {
     _lock: &'a tokio::sync::MutexGuard<'static, ()>,
     saved: Vec<(&'static str, Option<String>)>,
 }
 
-#[cfg(any(feature = "gcp-auth", feature = "outbound-http"))]
+#[cfg(feature = "gcp-auth")]
 impl<'a> EnvVarGuard<'a> {
     pub(crate) fn set(
         lock: &'a tokio::sync::MutexGuard<'static, ()>,
@@ -64,7 +64,7 @@ impl<'a> EnvVarGuard<'a> {
     }
 }
 
-#[cfg(any(feature = "gcp-auth", feature = "outbound-http"))]
+#[cfg(feature = "gcp-auth")]
 impl Drop for EnvVarGuard<'_> {
     fn drop(&mut self) {
         for (key, prev) in self.saved.iter().rev() {

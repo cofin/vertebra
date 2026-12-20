@@ -1,5 +1,6 @@
 //! Ephemeral `127.0.0.1:0` loopback TCP server lifecycle, event logging, and fault injection.
 
+use std::any::Any;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -9,6 +10,9 @@ use std::time::{Duration, Instant};
 
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
+use tokio::task::JoinSet;
+
+type PanicPayload = Box<dyn Any + Send + 'static>;
 
 /// Thread-safe `(conn_id, event_label)` log shared between a [`LoopbackServer`] and test assertions.
 #[derive(Debug, Default, Clone)]
@@ -195,7 +199,7 @@ pub struct LoopbackServer {
     accepts: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     notify: Arc<Notify>,
-    thread_handle: Option<thread::JoinHandle<()>>,
+    thread_handle: Option<thread::JoinHandle<Option<PanicPayload>>>,
 }
 
 impl LoopbackServer {
@@ -234,7 +238,16 @@ impl LoopbackServer {
                 tx.send(addr).expect("send loopback addr");
 
                 let next_conn_id = Arc::new(AtomicUsize::new(1));
-                let mut tasks = Vec::new();
+                let mut tasks: JoinSet<()> = JoinSet::new();
+                let mut first_panic: Option<PanicPayload> = None;
+                let record_panic =
+                    |first: &mut Option<PanicPayload>, res: Result<(), tokio::task::JoinError>| {
+                        if let Err(err) = res
+                            && let Ok(payload) = err.try_into_panic()
+                        {
+                            first.get_or_insert(payload);
+                        }
+                    };
                 while !stop_srv.load(Ordering::Acquire) {
                     tokio::select! {
                         accept_res = listener.accept() => {
@@ -251,17 +264,28 @@ impl LoopbackServer {
                                 stop: Arc::clone(&stop_srv),
                             };
                             let handler_conn = Arc::clone(&handler);
-                            tasks.push(tokio::spawn(async move {
+                            tasks.spawn(async move {
                                 handler_conn(stream, ctx).await;
-                            }));
+                            });
+                        }
+                        Some(res) = tasks.join_next(), if !tasks.is_empty() => {
+                            record_panic(&mut first_panic, res);
                         }
                         () = notify_srv.notified() => break,
                     }
                 }
-                for task in tasks {
-                    task.abort();
+                // Let already-ready handler tasks settle before aborting idle connections so a
+                // pending panic is observed rather than cancelled.
+                tokio::task::yield_now().await;
+                while let Some(res) = tasks.try_join_next() {
+                    record_panic(&mut first_panic, res);
                 }
-            });
+                tasks.abort_all();
+                while let Some(res) = tasks.join_next().await {
+                    record_panic(&mut first_panic, res);
+                }
+                first_panic
+            })
         });
 
         let addr = rx.recv().expect("receive loopback addr");
@@ -312,8 +336,17 @@ impl Drop for LoopbackServer {
         self.stop.store(true, Ordering::Release);
         self.faults.release_blocked();
         self.notify.notify_one();
-        if let Some(handle) = self.thread_handle.take() {
-            let _ = handle.join();
+        let Some(handle) = self.thread_handle.take() else {
+            return;
+        };
+        let panic_payload = match handle.join() {
+            Ok(payload) => payload,
+            Err(payload) => Some(payload),
+        };
+        if let Some(payload) = panic_payload
+            && !thread::panicking()
+        {
+            std::panic::resume_unwind(payload);
         }
     }
 }

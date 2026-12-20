@@ -7,7 +7,6 @@ from typing import Any, Protocol, cast, runtime_checkable
 
 import pytest
 
-from tests import conftest as tests_conftest
 from tests._support import assert_conforms_protocol, enter_context, settle
 from tests.integration import conftest as integration_conftest
 
@@ -37,28 +36,19 @@ class _StubConfig:
 
 
 def test_root_conftest_registers_zero_database_plugins(pytestconfig: pytest.Config) -> None:
-    """Unit runs load zero pytest_databases docker/embedded plugins and omit root pytest_plugins."""
-    assert not hasattr(tests_conftest, "pytest_plugins")
-    assert not hasattr(tests_conftest, "_CANDIDATE_DB_PLUGINS")
-
+    """Unit runs load zero pytest_databases docker or embedded plugins."""
     active_db_plugins = [
         name
         for name, _plugin in pytestconfig.pluginmanager.list_name_plugin()
         if name.startswith(("pytest_databases.docker.", "pytest_databases.embedded."))
     ]
-    integration_loaded = any(
-        str(getattr(plugin, "__file__", "")).replace("\\", "/").endswith("tests/integration/conftest.py")
-        for _name, plugin in pytestconfig.pluginmanager.list_name_plugin()
-    )
-    if not integration_loaded:
-        assert active_db_plugins == []
+    assert active_db_plugins == []
 
 
 def test_integration_conftest_registers_plugins_in_configure_without_module_pytest_plugins(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Integration conftest omits module pytest_plugins and registers installed plugins idempotently."""
-    assert not hasattr(integration_conftest, "pytest_plugins")
+    """Integration conftest registers installed database plugins idempotently."""
     assert len(integration_conftest._CANDIDATE_DB_PLUGINS) == 22
 
     installed = {

@@ -676,13 +676,21 @@ impl ShmRegion {
     /// (`< size + 8 MiB`) or `VERTEBRA_OVERFLOW_BACKEND=tmp` is set.
     /// The consumer is responsible for calling [`shm_unlink_named`] after opening the region.
     pub fn create_overflow_region(prefix: &str, size: usize) -> Result<(String, Self), ShmError> {
+        let backend = std::env::var("VERTEBRA_OVERFLOW_BACKEND").ok();
+        Self::create_overflow_region_with_backend(prefix, size, backend.as_deref())
+    }
+
+    fn create_overflow_region_with_backend(
+        prefix: &str,
+        size: usize,
+        backend: Option<&str>,
+    ) -> Result<(String, Self), ShmError> {
         use core::sync::atomic::AtomicU64;
         static OVERFLOW_SEQ: AtomicU64 = AtomicU64::new(0);
 
         let pid = std::process::id();
         let seq = OVERFLOW_SEQ.fetch_add(1, Ordering::Relaxed);
-        let prefer_tmp = std::env::var("VERTEBRA_OVERFLOW_BACKEND")
-            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("tmp"))
+        let prefer_tmp = backend.is_some_and(|v| v.trim().eq_ignore_ascii_case("tmp"))
             || !dev_shm_has_headroom(size.saturating_add(8 * 1024 * 1024));
 
         if !prefer_tmp {
@@ -1120,36 +1128,6 @@ pub fn shm_unlink_named(name: &str) -> Result<(), ShmError> {
 mod tests {
     use super::*;
     use std::path::Path;
-    use std::sync::Mutex;
-
-    static OVERFLOW_ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    struct OverflowBackendEnvGuard {
-        prev: Option<String>,
-    }
-
-    impl OverflowBackendEnvGuard {
-        fn set(value: &str) -> Self {
-            let prev = std::env::var("VERTEBRA_OVERFLOW_BACKEND").ok();
-            // SAFETY: Serialized across tests by `OVERFLOW_ENV_LOCK`.
-            unsafe {
-                std::env::set_var("VERTEBRA_OVERFLOW_BACKEND", value);
-            }
-            Self { prev }
-        }
-    }
-
-    impl Drop for OverflowBackendEnvGuard {
-        fn drop(&mut self) {
-            // SAFETY: Serialized across tests by `OVERFLOW_ENV_LOCK`.
-            unsafe {
-                match self.prev.as_deref() {
-                    Some(val) => std::env::set_var("VERTEBRA_OVERFLOW_BACKEND", val),
-                    None => std::env::remove_var("VERTEBRA_OVERFLOW_BACKEND"),
-                }
-            }
-        }
-    }
 
     #[test]
     fn create_file_backed_rejects_invalid_paths() {
@@ -1232,11 +1210,9 @@ mod tests {
 
     #[test]
     fn create_overflow_region_tmp_fallback_open_and_unlink() {
-        let _lock = OVERFLOW_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _env = OverflowBackendEnvGuard::set("tmp");
-
         let (path, mut writer) =
-            ShmRegion::create_overflow_region("ovf", 4096).expect("create_overflow_region");
+            ShmRegion::create_overflow_region_with_backend("ovf", 4096, Some("tmp"))
+                .expect("create_overflow_region");
         assert!(
             path.starts_with("/tmp/vtb-ovf-"),
             "expected /tmp/vtb-ovf-* fallback path, got {path}"

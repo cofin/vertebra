@@ -3,10 +3,10 @@
 import ast
 from pathlib import Path
 
+import pytest
+
 _EXTENSIONS_DIR = Path(__file__).resolve().parents[2] / "integration" / "extensions"
 _DJANGO_MSSQL_PATH = _EXTENSIONS_DIR / "test_django_mssql_live.py"
-_DB2_SYBASE_PATH = _EXTENSIONS_DIR / "test_db2_sybase_extensions_live.py"
-_MP_POOL_PATH = _EXTENSIONS_DIR / "test_multiprocess_pool_sharing.py"
 _GCP_EMULATORS_PATH = _EXTENSIONS_DIR / "test_gcp_emulators_live.py"
 
 
@@ -90,57 +90,17 @@ def _imports_unit_private_helper(tree: ast.AST) -> bool:
     )
 
 
-def test_django_mssql_and_db2_sybase_have_no_static_tables_or_cached_models() -> None:
-    """Verify ``test_django_mssql_live.py`` and ``test_db2_sybase_extensions_live.py`` isolate all DB objects."""
-    django_src = _DJANGO_MSSQL_PATH.read_text(encoding="utf-8")
-    django_tree = ast.parse(django_src)
-    for forbidden in ("vtb_dj_mssql_", "idx_vtb_dj_mssql_", "vtb_dj_alt_schema"):
-        assert forbidden not in django_src, f"Hardcoded identifier {forbidden!r} remains in {_DJANGO_MSSQL_PATH.name}"
-    assert not _has_functools_cache_decorator(django_tree)
-    assert "unique_table_name" in django_src
-
-    db2_src = _DB2_SYBASE_PATH.read_text(encoding="utf-8")
-    for forbidden in (
-        "vtb_ext_db2_events",
-        "vtb_ext_db2_sessions",
-        "vtb_ext_db2_parent_",
-        "vtb_ext_db2_child_",
-        "VTB_EXT_DB2_SPEC_",
-        "vtb_ext_syb_events",
-        "vtb_ext_syb_sessions",
-        "vtb_ext_syb_spec_",
-    ):
-        assert forbidden not in db2_src, f"Hardcoded identifier {forbidden!r} remains in {_DB2_SYBASE_PATH.name}"
-    assert "unique_table_name" in db2_src
-
-
-def test_multiprocess_pool_sharing_isolates_tables_and_bind_key() -> None:
-    """Verify ``test_multiprocess_pool_sharing.py`` generates unique table names and ``bind_key`` values."""
-    src = _MP_POOL_PATH.read_text(encoding="utf-8")
-    for forbidden in (
-        'bind_key="shared"',
-        "bind_key='shared'",
-        "mp_postgres_work_log",
-        "mp_mysql_work_log",
-        "CREATE TABLE work_log",
-        "INSERT INTO work_log",
-        "FROM work_log",
-    ):
-        assert forbidden not in src, f"Hardcoded literal {forbidden!r} remains in {_MP_POOL_PATH.name}"
-    assert "unique_table_name" in src
-
-
-def test_integration_django_files_guard_setup_and_use_override_settings() -> None:
+@pytest.mark.parametrize(
+    "path",
+    [_DJANGO_MSSQL_PATH, _GCP_EMULATORS_PATH],
+    ids=[_DJANGO_MSSQL_PATH.name, _GCP_EMULATORS_PATH.name],
+)
+def test_integration_django_files_guard_setup_and_use_override_settings(path: Path) -> None:
     """Verify live Django integration suites guard ``django.setup()`` and scope settings with ``override_settings``."""
-    for path in (_DJANGO_MSSQL_PATH, _GCP_EMULATORS_PATH):
-        src = path.read_text(encoding="utf-8")
-        tree = ast.parse(src)
-        guard_statuses = _collect_django_setup_guard_status(tree)
-        assert guard_statuses, f"Expected at least one guarded django.setup() call in {path.name}"
-        assert all(guard_statuses), f"Unguarded django.setup() call found in {path.name}"
-        assert _uses_override_settings(tree), f"Expected override_settings usage in {path.name}"
-        assert not _imports_unit_private_helper(tree), f"Unexpected private unit import in {path.name}"
-
-    gcp_src = _GCP_EMULATORS_PATH.read_text(encoding="utf-8")
-    assert "unique_table_name" in gcp_src
-    assert "uuid.uuid4()" not in gcp_src
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    guard_statuses = _collect_django_setup_guard_status(tree)
+    assert guard_statuses, f"Expected at least one guarded django.setup() call in {path.name}"
+    assert all(guard_statuses), f"Unguarded django.setup() call found in {path.name}"
+    assert _uses_override_settings(tree), f"Expected override_settings usage in {path.name}"
+    assert not _has_functools_cache_decorator(tree), f"Unexpected cached model factory in {path.name}"
+    assert not _imports_unit_private_helper(tree), f"Unexpected private unit import in {path.name}"

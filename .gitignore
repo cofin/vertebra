@@ -21,12 +21,17 @@ __pycache__/
 **/*.sqlite*
 *.iml
 .coverage
+.coverage.*
+.hypothesis/
 .dmypy.json
 .ruff_cache
 /docs/_build/
 /site/
 coverage.*
 coverage/
+htmlcov/
+lcov.info
+proptest-regressions/
 setup.py
 tmp/
 *.log

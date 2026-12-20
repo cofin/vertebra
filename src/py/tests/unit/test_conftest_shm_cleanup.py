@@ -2,6 +2,7 @@
 
 import ast
 import asyncio
+import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -147,12 +148,42 @@ def test_unique_shm_name_contextvar_sink_and_non_dev_shm_fallback(
     assert removed == 1
 
 
+def test_unique_shm_name_tracks_names_created_in_raw_threads(_issued_shm_names: list[str]) -> None:
+    """Names created from raw threading.Thread workers are recorded in the active sink and restored on reset."""
+    isolated_sink: list[str] = []
+    created: list[str] = []
+    token = bind_shm_name_sink(isolated_sink)
+    try:
+        worker = threading.Thread(target=lambda: created.append(unique_shm_name("thr")))
+        worker.start()
+        worker.join(timeout=5.0)
+        assert not worker.is_alive()
+    finally:
+        reset_shm_name_sink(token)
+
+    assert len(created) == 1
+    assert isolated_sink == created
+
+    outer_created: list[str] = []
+    outer_worker = threading.Thread(target=lambda: outer_created.append(unique_shm_name("out")))
+    outer_worker.start()
+    outer_worker.join(timeout=5.0)
+    assert not outer_worker.is_alive()
+    assert outer_created[0] in _issued_shm_names
+    assert outer_created[0] not in isolated_sink
+
+
 _SHM_CREATOR_METHODS = frozenset({"create_named", "open_or_create_named", "write_ipc_to_shm", "create_shm"})
 
 
+def _is_vtb_literal(value: str) -> bool:
+    """Return True when ``value`` is a ``vtb-*`` shared-memory literal with or without a leading slash."""
+    return value.lstrip("/").startswith("vtb-")
+
+
 def _literal_vtb_name(node: ast.AST, const_bindings: dict[str, str]) -> str | None:
-    """Return a hardcoded /vtb-* literal string if node resolves directly or via local constant binding."""
-    if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.startswith("/vtb-"):
+    """Return a hardcoded ``vtb-*`` literal string (with or without leading ``/``) if resolvable."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str) and _is_vtb_literal(node.value):
         return node.value
     if isinstance(node, ast.Name) and node.id in const_bindings:
         return const_bindings[node.id]
@@ -174,7 +205,7 @@ def _collect_hardcoded_shm_calls(path: Path) -> list[str]:
             ):
                 for target in stmt.targets:
                     if isinstance(target, ast.Name):
-                        if stmt.value.value.startswith("/vtb-"):
+                        if _is_vtb_literal(stmt.value.value):
                             bindings[target.id] = stmt.value.value
                         else:
                             bindings.pop(target.id, None)
@@ -184,7 +215,7 @@ def _collect_hardcoded_shm_calls(path: Path) -> list[str]:
                 and isinstance(stmt.value, ast.Constant)
                 and isinstance(stmt.value.value, str)
             ):
-                if stmt.value.value.startswith("/vtb-"):
+                if _is_vtb_literal(stmt.value.value):
                     bindings[stmt.target.id] = stmt.value.value
                 else:
                     bindings.pop(stmt.target.id, None)
@@ -218,8 +249,28 @@ def _collect_hardcoded_shm_calls(path: Path) -> list[str]:
     return violations
 
 
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        'create_named("/vtb-fixed")\n',
+        'create_named("vtb-fixed")\n',
+        'NAME = "vtb-bound"\nopen_or_create_named(NAME)\n',
+        'NAME: str = "vtb-ann"\nBrokerConfig(shm_name=NAME)\n',
+    ],
+)
+def test_collect_hardcoded_shm_calls_flags_vtb_with_and_without_leading_slash(
+    tmp_path: Path,
+    snippet: str,
+) -> None:
+    """AST audit catches hardcoded vtb-* literals with or without a leading slash."""
+    sample = tmp_path / "sample_shm.py"
+    sample.write_text(snippet, encoding="utf-8")
+    violations = _collect_hardcoded_shm_calls(sample)
+    assert len(violations) == 1
+
+
 def test_no_hardcoded_vtb_shm_literals_in_test_suite() -> None:
-    """Static AST audit ensures no test passes a hardcoded /vtb-* literal to a real SHM creator."""
+    """Static AST audit ensures no test passes a hardcoded vtb-* literal to a real SHM creator."""
     tests_root = Path(__file__).resolve().parent.parent
     violations: list[str] = []
     for py_file in sorted(tests_root.rglob("*.py")):

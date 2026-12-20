@@ -1,7 +1,5 @@
 """Property-based equivalence tests for SQLSpec parameter rebinding, identifier quoting, and wire codecs."""
 
-from __future__ import annotations
-
 import math
 import re
 from typing import Any, Literal
@@ -25,7 +23,7 @@ from vertebra.utils.text import (
     validate_identifier,
 )
 
-_HYPOTHESIS_SETTINGS = settings(max_examples=50, deadline=None)
+_HYPOTHESIS_SETTINGS = settings(max_examples=50, deadline=None, derandomize=True, database=None)
 
 _SAFE_INT_STRATEGY = st.integers(min_value=-(2**53) + 1, max_value=(2**53) - 1)
 _FINITE_FLOAT_STRATEGY = st.floats(
@@ -313,62 +311,65 @@ def test_rust_sqlite_wire_encoding_matches_msgspec_roundtrip(
 ) -> None:
     """Native Rust JSON and MsgPack wire responses match msgspec serialization and Struct hydration."""
     config = SQLiteSyncConfig(path=":memory:", share_pool=False)
-    with config.provide_session() as session:
-        session.execute("CREATE TABLE wire_items (id INTEGER, name TEXT, score REAL, note TEXT, raw_blob BLOB)")
-        session.execute(
-            "INSERT INTO wire_items (id, name, score, note, raw_blob) VALUES (?, ?, ?, ?, ?)",
-            (item_id, name, score, note, raw_blob),
-        )
+    try:
+        with config.provide_session() as session:
+            session.execute("CREATE TABLE wire_items (id INTEGER, name TEXT, score REAL, note TEXT, raw_blob BLOB)")
+            session.execute(
+                "INSERT INTO wire_items (id, name, score, note, raw_blob) VALUES (?, ?, ?, ?, ?)",
+                (item_id, name, score, note, raw_blob),
+            )
 
-        json_resp = session.execute(
-            "SELECT id, name, score, note FROM wire_items",
-            return_format="json_bytes",
-        )
-        rust_json_rows = msgspec.json.decode(json_resp.body)
-        py_json_rows = msgspec.json.decode(
-            encode_json_bytes([{"id": item_id, "name": name, "score": score, "note": note}])
-        )
-        assert len(rust_json_rows) == 1
-        assert rust_json_rows[0]["id"] == py_json_rows[0]["id"]
-        assert rust_json_rows[0]["name"] == py_json_rows[0]["name"]
-        assert rust_json_rows[0]["note"] == py_json_rows[0]["note"]
-        if score is None:
-            assert rust_json_rows[0]["score"] is None
-        else:
-            assert math.isclose(rust_json_rows[0]["score"], py_json_rows[0]["score"], rel_tol=1e-12, abs_tol=1e-12)
+            json_resp = session.execute(
+                "SELECT id, name, score, note FROM wire_items",
+                return_format="json_bytes",
+            )
+            rust_json_rows = decode_json(json_resp.body)
+            py_json_rows = decode_json(encode_json_bytes([{"id": item_id, "name": name, "score": score, "note": note}]))
+            assert len(rust_json_rows) == 1
+            assert rust_json_rows[0]["id"] == py_json_rows[0]["id"]
+            assert rust_json_rows[0]["name"] == py_json_rows[0]["name"]
+            assert rust_json_rows[0]["note"] == py_json_rows[0]["note"]
+            if score is None:
+                assert rust_json_rows[0]["score"] is None
+            else:
+                assert math.isclose(rust_json_rows[0]["score"], py_json_rows[0]["score"], rel_tol=1e-12, abs_tol=1e-12)
 
-        struct_row = session.select_one(
-            "SELECT id, name, score, note FROM wire_items",
-            schema_type=_WireRowStruct,
-        )
-        converted = msgspec.convert(rust_json_rows[0], type=_WireRowStruct)
-        assert struct_row.id == converted.id
-        assert struct_row.name == converted.name
-        assert struct_row.note == converted.note
-        if score is None:
-            assert struct_row.score is None
-        else:
-            assert struct_row.score is not None
-            assert converted.score is not None
-            assert math.isclose(struct_row.score, converted.score, rel_tol=1e-12, abs_tol=1e-12)
+            struct_row = session.select_one(
+                "SELECT id, name, score, note FROM wire_items",
+                schema_type=_WireRowStruct,
+            )
+            converted = msgspec.convert(rust_json_rows[0], type=_WireRowStruct)
+            assert struct_row.id == converted.id
+            assert struct_row.name == converted.name
+            assert struct_row.note == converted.note
+            if score is None:
+                assert struct_row.score is None
+            else:
+                assert struct_row.score is not None
+                assert converted.score is not None
+                assert math.isclose(struct_row.score, converted.score, rel_tol=1e-12, abs_tol=1e-12)
 
-        mp_resp = session.execute(
-            "SELECT id, name, score, note, raw_blob FROM wire_items",
-            return_format="msgpack_bytes",
-        )
-        rust_mp_rows = msgspec.msgpack.decode(mp_resp.body)
-        py_mp_rows = msgspec.msgpack.decode(
-            encode_msgpack_bytes([{"id": item_id, "name": name, "score": score, "note": note, "raw_blob": raw_blob}])
-        )
-        assert len(rust_mp_rows) == 1
-        assert rust_mp_rows[0]["id"] == py_mp_rows[0]["id"]
-        assert rust_mp_rows[0]["name"] == py_mp_rows[0]["name"]
-        assert rust_mp_rows[0]["note"] == py_mp_rows[0]["note"]
-        assert rust_mp_rows[0]["raw_blob"] == py_mp_rows[0]["raw_blob"]
-        if score is None:
-            assert rust_mp_rows[0]["score"] is None
-        else:
-            assert math.isclose(rust_mp_rows[0]["score"], py_mp_rows[0]["score"], rel_tol=1e-12, abs_tol=1e-12)
+            mp_resp = session.execute(
+                "SELECT id, name, score, note, raw_blob FROM wire_items",
+                return_format="msgpack_bytes",
+            )
+            rust_mp_rows = msgspec.msgpack.decode(mp_resp.body)
+            py_mp_rows = msgspec.msgpack.decode(
+                encode_msgpack_bytes(
+                    [{"id": item_id, "name": name, "score": score, "note": note, "raw_blob": raw_blob}]
+                )
+            )
+            assert len(rust_mp_rows) == 1
+            assert rust_mp_rows[0]["id"] == py_mp_rows[0]["id"]
+            assert rust_mp_rows[0]["name"] == py_mp_rows[0]["name"]
+            assert rust_mp_rows[0]["note"] == py_mp_rows[0]["note"]
+            assert rust_mp_rows[0]["raw_blob"] == py_mp_rows[0]["raw_blob"]
+            if score is None:
+                assert rust_mp_rows[0]["score"] is None
+            else:
+                assert math.isclose(rust_mp_rows[0]["score"], py_mp_rows[0]["score"], rel_tol=1e-12, abs_tol=1e-12)
+    finally:
+        config.close_pool()
 
 
 @_HYPOTHESIS_SETTINGS
@@ -401,7 +402,9 @@ def test_nested_struct_serializer_matches_msgspec_wire_codecs(
         raw_blob=None,
     )
     json_bytes = encode_json_bytes(envelope_no_blob)
-    assert decode_json(json_bytes, type=_NestedEnvelope) == msgspec.json.decode(json_bytes, type=_NestedEnvelope)
+    assert decode_json(json_bytes, type=_NestedEnvelope) == msgspec.convert(
+        decode_json(json_bytes), type=_NestedEnvelope
+    )
     assert decode_json(json_bytes, type=_NestedEnvelope) == envelope_no_blob
 
     envelope_with_blob = _NestedEnvelope(

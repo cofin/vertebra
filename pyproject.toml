@@ -578,7 +578,7 @@ omit = [
 
 [tool.pyright]
 pythonVersion = "3.12"
-include = ["src/py/vertebra", "tools"]
+include = ["conftest.py", "src/py/vertebra", "tools"]
 exclude = ["**/__pycache__", "src/py/vertebra/server/_js/bundle"]
 extraPaths = ["src/py"]
 typeCheckingMode = "standard"
@@ -603,7 +603,9 @@ enable_error_code = ["redundant-expr", "truthy-bool", "redundant-self"]
 mypy_path = ["src/py"]
 exclude = ["^tools/benchmarks/external/"]
 files = [
+    "conftest.py",
     "src/py/vertebra",
+    "src/py/tests/_support",
     "src/py/tests/unit",
     "src/py/tests/integration",
     "tools/scripts",
