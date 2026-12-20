@@ -2,7 +2,7 @@
 
 import functools
 import inspect
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -28,7 +28,6 @@ from vertebra._vertebra import NotFoundError as NativeNotFoundError
 from vertebra._vertebra import OperationalError as NativeOperationalError
 from vertebra.extensions.sqlspec.statement import build_cached_statement_config
 from vertebra.typing import MissingDependencyError
-from vertebra.utils.serializers import decode_json, encode_json
 
 try:
     from sqlspec.core import DriverParameterProfile, StatementConfig
@@ -58,27 +57,14 @@ __all__ = (
     "URL_ALIAS_KEYS",
     "build_adapter_statement_config",
     "callable_accepts_param",
-    "collect_rows",
     "ensure_utc",
     "escape_sql_literal",
-    "extract_row_value",
     "extract_url_alias",
-    "format_table_ref",
     "is_google_api_exception",
-    "is_table_missing_error",
     "map_native_database_exception",
-    "parse_bool_option",
-    "parse_server_host_port",
     "parse_url_query_params",
     "parse_utc_timestamp",
-    "pop_case_insensitive",
     "positive_int_or_none",
-    "quote_backtick_identifier",
-    "quote_bracket_identifier",
-    "quote_double_identifier",
-    "resolve_json_codecs",
-    "split_qualified_identifier",
-    "split_schema_and_table",
 )
 
 URL_ALIAS_KEYS: tuple[str, ...] = ("url", "dsn", "conninfo", "connection_string")
@@ -231,100 +217,9 @@ def parse_utc_timestamp(value: Any) -> datetime:
     return ensure_utc(value)
 
 
-def extract_row_value(row: Any, key: str, index: int = 0) -> Any:
-    """Extract a single column value from a mapping, sequence, or scalar row."""
-    if isinstance(row, Mapping):
-        if key in row:
-            return row[key]
-        lowered = key.lower()
-        for col_name, col_val in row.items():
-            if isinstance(col_name, str) and col_name.lower() == lowered:
-                return col_val
-        values = tuple(row.values())
-        return values[index] if index < len(values) else None
-    if isinstance(row, Sequence) and not isinstance(row, (str, bytes, bytearray)):
-        return row[index] if index < len(row) else None
-    return row
-
-
-def collect_rows(
-    fetched_data: list[Any] | None,
-    description: Sequence[Any] | None,
-) -> tuple[list[Any], list[str]]:
-    """Collect fetched rows and column names from a DB-API cursor description."""
-    if not description:
-        return [], []
-    column_names = [col[0] for col in description]
-    return list(fetched_data) if fetched_data is not None else [], column_names
-
-
 def escape_sql_literal(value: str) -> str:
     """Escape single quotes inside a SQL string literal."""
     return value.replace("'", "''")
-
-
-def quote_double_identifier(identifier: str) -> str:
-    """Quote a SQL identifier with double quotes, escaping embedded double quotes."""
-    cleaned = identifier.strip()
-    if not cleaned:
-        msg = "SQL identifier cannot be empty"
-        raise ValueError(msg)
-    return f'"{cleaned.replace(chr(34), chr(34) * 2)}"'
-
-
-def quote_bracket_identifier(identifier: str) -> str:
-    """Quote a T-SQL / Sybase identifier with square brackets, escaping closing brackets."""
-    cleaned = identifier.strip()
-    if not cleaned:
-        msg = "SQL identifier cannot be empty"
-        raise ValueError(msg)
-    return f"[{cleaned.replace(']', ']]')}]"
-
-
-def quote_backtick_identifier(identifier: str) -> str:
-    """Quote a MySQL / BigQuery / Databricks identifier with backticks, escaping embedded backticks."""
-    cleaned = identifier.strip()
-    if not cleaned:
-        msg = "SQL identifier cannot be empty"
-        raise ValueError(msg)
-    return f"`{cleaned.replace('`', '``')}`"
-
-
-def split_qualified_identifier(identifier: str) -> tuple[str, ...]:
-    """Split a dotted SQL identifier into non-empty stripped segments."""
-    parts = tuple(part.strip() for part in identifier.strip().split("."))
-    if not parts or any(not part for part in parts):
-        msg = f"Invalid SQL identifier: {identifier!r}"
-        raise ValueError(msg)
-    return parts
-
-
-def split_schema_and_table(
-    identifier: str,
-    *,
-    default_schema: str | None = None,
-) -> tuple[str | None, str]:
-    """Split an optionally schema-qualified table identifier into ``(schema, table)``."""
-    parts = split_qualified_identifier(identifier)
-    if len(parts) == 1:
-        return default_schema, parts[0]
-    if len(parts) == 2:
-        return parts[0], parts[1]
-    msg = f"Expected table or schema.table identifier, got {identifier!r}"
-    raise ValueError(msg)
-
-
-def format_table_ref(
-    table_name: str,
-    *,
-    quote_fn: Callable[[str], str],
-    default_schema: str | None = None,
-) -> str:
-    """Format a table or schema-qualified table reference using ``quote_fn``."""
-    schema, table = split_schema_and_table(table_name, default_schema=default_schema)
-    if schema:
-        return f"{quote_fn(schema)}.{quote_fn(table)}"
-    return quote_fn(table)
 
 
 def positive_int_or_none(value: Any, name: str) -> int | None:
@@ -335,19 +230,6 @@ def positive_int_or_none(value: Any, name: str) -> int | None:
         msg = f"{name} must be a positive integer, got {value!r}"
         raise ValueError(msg)
     return value
-
-
-def resolve_json_codecs(
-    driver_features: Mapping[str, Any] | None = None,
-    *,
-    json_serializer: Callable[[Any], str] | None = None,
-    json_deserializer: Callable[[str], Any] | None = None,
-) -> tuple[Callable[[Any], str], Callable[[str], Any]]:
-    """Resolve JSON serializer and deserializer callables from explicit overrides, features, or Vertebra defaults."""
-    features = driver_features or {}
-    ser = json_serializer or features.get("json_serializer") or encode_json
-    deser = json_deserializer or features.get("json_deserializer") or decode_json
-    return ser, deser
 
 
 def build_adapter_statement_config(
@@ -392,65 +274,6 @@ def parse_url_query_params(url: Any) -> dict[str, str]:
         return {}
     parsed = urlsplit(url)
     return {key: values[-1] for key, values in parse_qs(parsed.query, keep_blank_values=True).items() if values}
-
-
-def parse_server_host_port(server_value: str) -> tuple[str, int | None]:
-    """Parse ``host:port`` or ``host,port`` server strings into ``(host, port)``."""
-    cleaned = server_value.strip()
-    for sep in (",", ":"):
-        if sep in cleaned:
-            host, raw_port = cleaned.rsplit(sep, 1)
-            if raw_port.strip().isdigit():
-                return host.strip(), int(raw_port.strip())
-    return cleaned, None
-
-
-def parse_bool_option(value: Any) -> bool | None:
-    """Parse boolean connection options from ``bool``, numeric flags, or common truthy/falsy strings."""
-    if value is None:
-        return None
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, int):
-        return value != 0
-    if isinstance(value, str):
-        lowered = value.strip().lower()
-        if lowered in {"1", "true", "yes", "on", "y"}:
-            return True
-        if lowered in {"0", "false", "no", "off", "n"}:
-            return False
-    return None
-
-
-def pop_case_insensitive(mapping: dict[str, Any], target_key: str) -> tuple[bool, Any]:
-    """Pop the first key matching ``target_key`` case-insensitively from ``mapping``."""
-    if target_key in mapping:
-        return True, mapping.pop(target_key)
-    lowered = target_key.lower()
-    for existing in list(mapping):
-        if existing.lower() == lowered:
-            return True, mapping.pop(existing)
-    return False, None
-
-
-def is_table_missing_error(
-    exc: BaseException,
-    *,
-    codes: Collection[str | int] = (),
-    tokens: Collection[str] = (),
-) -> bool:
-    """Return whether ``exc`` indicates a missing table/relation via error codes or message tokens."""
-    sqlstate = str(getattr(exc, "sqlstate", "") or "").upper()
-    code_attr = getattr(exc, "code", None)
-    errno_attr = getattr(exc, "errno", None)
-    if codes:
-        for code in codes:
-            if isinstance(code, int) and code in (code_attr, errno_attr):
-                return True
-            if isinstance(code, str) and (sqlstate == code.upper() or str(code_attr or "").upper() == code.upper()):
-                return True
-    lowered = str(exc).lower()
-    return any(token in lowered for token in tokens)
 
 
 def _inspect_accepts_param(
