@@ -11,6 +11,7 @@ from typing import Any
 import msgspec
 import pytest
 
+from tests._support.wasm import build_fake_wasmtime_module
 from vertebra import wasm as wasm_mod
 from vertebra._vertebra import Request
 from vertebra.extensions.litestar import VertebraConfig, VertebraPlugin
@@ -271,85 +272,6 @@ def test_wasm_missing_dependency_error_declares_wasmtime_package(monkeypatch: py
     assert exc_info.value.install_package == "wasmtime"
 
 
-def _make_minimal_wasmtime(
-    *,
-    epoch: bool = False,
-    on_increment: Callable[[], object] | None = None,
-    set_limits_failures: int = 0,
-    exports: dict[str, Callable[..., Any]] | None = None,
-) -> SimpleNamespace:
-    """Build a minimal wasmtime stand-in without WASI hooks.
-
-    Args:
-        epoch: Add the wasmtime 51 epoch hooks: a write-only ``Config.epoch_interruption``
-            property, ``Engine.increment_epoch``, and ``Store.set_epoch_deadline``.
-        on_increment: Called on every ``Engine.increment_epoch``.
-        set_limits_failures: Number of initial ``Store.set_limits`` calls that raise ``RuntimeError``.
-        exports: Guest exports returned by ``Instance.exports``.
-
-    Returns:
-        Namespace with ``Config``, ``Engine``, ``Module``, ``Store``, and ``Instance``, plus
-        ``epoch_interruption_writes`` listing every value written to ``Config.epoch_interruption``.
-    """
-    epoch_interruption_writes: list[bool] = []
-    limit_failures = iter(range(set_limits_failures))
-
-    class _MinimalConfig:
-        def __init__(self) -> None:
-            self.consume_fuel = False
-
-    class _EpochConfig(_MinimalConfig):
-        epoch_interruption = property(fset=lambda _self, value: epoch_interruption_writes.append(value))
-
-    class _MinimalEngine:
-        def __init__(self, config: Any) -> None:
-            self.config = config
-
-    class _EpochEngine(_MinimalEngine):
-        def increment_epoch(self) -> None:
-            if on_increment is not None:
-                on_increment()
-
-    class _MinimalModule:
-        imports: tuple[Any, ...] = ()
-
-        def __init__(self, engine: Any, raw: bytes) -> None:
-            _ = (engine, raw)
-
-    class _MinimalStore:
-        def __init__(self, engine: Any) -> None:
-            self.engine = engine
-
-        def set_fuel(self, fuel: int) -> None:
-            _ = fuel
-
-        def set_limits(self, *, memory_size: int) -> None:
-            if next(limit_failures, None) is not None:
-                msg = f"limits rejected {memory_size}"
-                raise RuntimeError(msg)
-
-    class _EpochStore(_MinimalStore):
-        def set_epoch_deadline(self, ticks: int) -> None:
-            _ = ticks
-
-    class _MinimalInstance:
-        def __init__(self, store: Any, module: Any, imports: list[Any]) -> None:
-            _ = (store, module, imports)
-
-        def exports(self, store: Any) -> dict[str, Callable[..., Any]]:
-            _ = store
-            return dict(exports or {})
-
-    return SimpleNamespace(
-        Config=_EpochConfig if epoch else _MinimalConfig,
-        Engine=_EpochEngine if epoch else _MinimalEngine,
-        Module=_MinimalModule,
-        Store=_EpochStore if epoch else _MinimalStore,
-        Instance=_MinimalInstance,
-        epoch_interruption_writes=epoch_interruption_writes,
-    )
-
-
 @pytest.mark.parametrize("use_minimal_wasmtime", [False, True])
 @pytest.mark.parametrize(
     "policy",
@@ -365,7 +287,7 @@ def test_wasm_host_policy_rejects_unenforceable_widening_fields(
     use_minimal_wasmtime: bool,
 ) -> None:
     """Verify a host policy fails closed on widening fields no runtime can enforce, with or without wasmtime."""
-    monkeypatch.setattr(wasm_mod, "_wasmtime", _make_minimal_wasmtime() if use_minimal_wasmtime else None)
+    monkeypatch.setattr(wasm_mod, "_wasmtime", build_fake_wasmtime_module() if use_minimal_wasmtime else None)
 
     with pytest.raises(ImproperConfigurationError):
         WASMPluginHost(policy=policy)
@@ -385,7 +307,7 @@ def test_wasm_unsupported_policy_fails_closed_on_wasmtime_register(
     policy: WASMSandboxPolicy,
 ) -> None:
     """Verify guest registration rejects policy fields the installed runtime cannot enforce."""
-    monkeypatch.setattr(wasm_mod, "_wasmtime", _make_minimal_wasmtime())
+    monkeypatch.setattr(wasm_mod, "_wasmtime", build_fake_wasmtime_module())
 
     host = WASMPluginHost()
     cfg = WASMModuleConfig(name="wasm_guest", wasm_source=WASM_MAGIC_HEADER, policy=policy)
@@ -399,7 +321,7 @@ def test_wasm_host_policy_accepts_custom_epoch_timeout_for_exports(
     use_minimal_wasmtime: bool,
 ) -> None:
     """Verify a host policy with a custom epoch_timeout_ms serves exports modules on any runtime."""
-    monkeypatch.setattr(wasm_mod, "_wasmtime", _make_minimal_wasmtime() if use_minimal_wasmtime else None)
+    monkeypatch.setattr(wasm_mod, "_wasmtime", build_fake_wasmtime_module() if use_minimal_wasmtime else None)
 
     host = WASMPluginHost(policy=WASMSandboxPolicy(epoch_timeout_ms=250))
     host.register_module(
@@ -428,7 +350,7 @@ def test_wasm_security_widening_policy_fails_closed_on_exports(
     if runtime == "installed" and wasm_mod._wasmtime is None:
         pytest.skip("wasmtime extra is not installed")
     if runtime != "installed":
-        monkeypatch.setattr(wasm_mod, "_wasmtime", _make_minimal_wasmtime() if runtime == "minimal" else None)
+        monkeypatch.setattr(wasm_mod, "_wasmtime", build_fake_wasmtime_module() if runtime == "minimal" else None)
 
     host = WASMPluginHost()
     cfg = WASMModuleConfig(name="exports_guest", wasm_source=WASM_MAGIC_HEADER, policy=policy)
@@ -443,7 +365,7 @@ def test_wasm_exports_mode_accepts_custom_epoch_timeout_ms(
     use_minimal_wasmtime: bool,
 ) -> None:
     """Verify exports_mode=True accepts positive custom epoch_timeout_ms and executes exports."""
-    monkeypatch.setattr(wasm_mod, "_wasmtime", _make_minimal_wasmtime() if use_minimal_wasmtime else None)
+    monkeypatch.setattr(wasm_mod, "_wasmtime", build_fake_wasmtime_module() if use_minimal_wasmtime else None)
 
     host = WASMPluginHost()
     cfg = WASMModuleConfig(name="exports_guest", wasm_source=WASM_MAGIC_HEADER, policy=_PRODUCTION_POLICY)
@@ -460,90 +382,18 @@ def test_wasm_host_enforces_wasi_limits_and_epoch_ticker_idle_exit(
     ticker_seen: list[bool] = []
     ticker_name = "vertebra-wasm-epoch-wasi_mod"
 
-    class _FakeConfig:
-        def __init__(self) -> None:
-            self.consume_fuel = False
-            self.epoch_interruption = False
+    def _run_export(_st: Any, val: int) -> int:
+        ticker_seen.append(any(t.name == ticker_name for t in threading.enumerate()))
+        return val * 2
 
-    class _FakeEngine:
-        def __init__(self, config: _FakeConfig) -> None:
-            self.config = config
-            events.append(("engine_init", (config.consume_fuel, config.epoch_interruption)))
-
-        def increment_epoch(self) -> None:
-            events.append(("increment_epoch", None))
-
-    class _FakeModule:
-        imports: tuple[Any, ...] = ()
-
-        def __init__(self, engine: _FakeEngine, raw: bytes) -> None:
-            _ = (engine, raw)
-
-    class _FakeWasiConfig:
-        def __init__(self) -> None:
-            self.inherit_env_called = False
-            events.append(("wasi_init", None))
-
-        def inherit_env(self) -> None:
-            self.inherit_env_called = True
-            events.append(("inherit_env", None))
-
-        def inherit_network(self, allow: bool) -> None:
-            events.append(("inherit_network", allow))
-
-        env = property(fset=lambda _self, pairs: events.append(("env", pairs)))
-
-        def preopen_dir(self, host_path: str, guest_path: str) -> None:
-            events.append(("preopen_dir", (host_path, guest_path)))
-
-    class _FakeStore:
-        def __init__(self, engine: _FakeEngine) -> None:
-            self.engine = engine
-
-        def set_fuel(self, fuel: int) -> None:
-            events.append(("set_fuel", fuel))
-
-        def set_limits(self, *, memory_size: int) -> None:
-            events.append(("set_limits", memory_size))
-
-        def set_epoch_deadline(self, ticks: int) -> None:
-            events.append(("set_epoch_deadline", ticks))
-
-        def set_wasi(self, wasi_cfg: _FakeWasiConfig) -> None:
-            events.append(("set_wasi", wasi_cfg.inherit_env_called))
-
-    class _FakeInstance:
-        def __init__(self, store: _FakeStore, module: _FakeModule, imports: list[Any]) -> None:
-            _ = (store, module, imports)
-            events.append(("direct_instance", None))
-
-        def exports(self, store: _FakeStore) -> dict[str, Any]:
-            _ = store
-            return {"ok": lambda _st, x: x + 1}
-
-    class _FakeLinker:
-        def __init__(self, engine: _FakeEngine) -> None:
-            self.engine = engine
-
-        def define_wasi(self) -> None:
-            events.append(("define_wasi", None))
-
-        def instantiate(self, store: _FakeStore, module: _FakeModule) -> _FakeInstance:
-            _ = (store, module)
-            events.append(("linker_instantiate", None))
-            return _FakeInstance(store, module, [])
-
-    fake_wt = type(
-        "_FakeWasmtime",
-        (),
-        {
-            "Config": _FakeConfig,
-            "Engine": _FakeEngine,
-            "Module": _FakeModule,
-            "Store": _FakeStore,
-            "WasiConfig": _FakeWasiConfig,
-            "Linker": _FakeLinker,
-            "Instance": _FakeInstance,
+    fake_wt = build_fake_wasmtime_module(
+        epoch_interruption=True,
+        wasi=True,
+        events=events,
+        exports={"ok": lambda _st, x: x + 1},
+        linker_exports={
+            "run": _run_export,
+            "trap": lambda _st: (_ for _ in ()).throw(RuntimeError("epoch trap")),
         },
     )
     monkeypatch.setattr(wasm_mod, "_wasmtime", fake_wt)
@@ -557,24 +407,6 @@ def test_wasm_host_enforces_wasi_limits_and_epoch_ticker_idle_exit(
         env_vars={"APP_ENV": "test-token-placeholder"},
     )
     host = WASMPluginHost(policy=policy)
-
-    def _run_export(_st: _FakeStore, val: int) -> int:
-        ticker_seen.append(any(t.name == ticker_name for t in threading.enumerate()))
-        return val * 2
-
-    class _WasiInstance(_FakeInstance):
-        def exports(self, store: _FakeStore) -> dict[str, Any]:
-            _ = store
-            return {
-                "run": _run_export,
-                "trap": lambda _st: (_ for _ in ()).throw(RuntimeError("epoch trap")),
-            }
-
-    def _wasi_instantiate(_self: _FakeLinker, s: _FakeStore, m: _FakeModule) -> _WasiInstance:
-        events.append(("linker_instantiate", None))
-        return _WasiInstance(s, m, [])
-
-    monkeypatch.setattr(_FakeLinker, "instantiate", _wasi_instantiate)
     host.register_module(WASMModuleConfig(name="wasi_mod", wasm_source=WASM_MAGIC_HEADER, policy=policy))
     assert host.call_export("wasi_mod", "run", 21) == 42
 
@@ -689,8 +521,9 @@ def test_wasm_wasi_guest_runs_under_default_policy() -> None:
 
 def test_wasm_wasi_guest_fails_closed_without_wasi_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify registering a WASI-importing guest on a runtime without WASI linking raises at registration."""
-    fake_wt = _make_minimal_wasmtime()
-    fake_wt.Module.imports = (SimpleNamespace(module="wasi_snapshot_preview1", name="fd_write"),)
+    fake_wt = build_fake_wasmtime_module(
+        imports_spec=(SimpleNamespace(module="wasi_snapshot_preview1", name="fd_write"),),
+    )
     monkeypatch.setattr(wasm_mod, "_wasmtime", fake_wt)
 
     host = WASMPluginHost()
@@ -888,7 +721,7 @@ def test_wasm_exports_deadline_applies_to_encoded_call_paths(call_path: str) -> 
 
 def test_wasm_register_enables_write_only_epoch_interruption(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify register_module enables epoch interruption exposed as a setter-only Config property."""
-    fake_wt = _make_minimal_wasmtime(epoch=True)
+    fake_wt = build_fake_wasmtime_module(epoch_interruption=True)
     monkeypatch.setattr(wasm_mod, "_wasmtime", fake_wt)
 
     host = WASMPluginHost()
@@ -940,8 +773,8 @@ def _register_tick_module(monkeypatch: pytest.MonkeyPatch, *, set_limits_failure
         The host with ``tick_mod`` registered.
     """
     ticked = threading.Event()
-    fake_wt = _make_minimal_wasmtime(
-        epoch=True,
+    fake_wt = build_fake_wasmtime_module(
+        epoch_interruption=True,
         on_increment=ticked.set,
         set_limits_failures=set_limits_failures,
         exports={"wait_tick": lambda _st: ticked.wait(timeout=1.0)},
@@ -1230,63 +1063,11 @@ def test_wasm_component_uninspectable_imports_fail_closed(
     component_type: Any,
 ) -> None:
     """Verify component registration fails closed when Component.type.imports is missing or not callable."""
-
-    class _FakeConfig:
-        def __init__(self) -> None:
-            self.consume_fuel = False
-
-    class _FakeEngine:
-        def __init__(self, config: _FakeConfig) -> None:
-            self.config = config
-
-    class _FakeWasiConfig:
-        env = property(fset=lambda _self, _pairs: None)
-
-        def inherit_network(self, allow: bool) -> None:
-            _ = allow
-
-        def preopen_dir(self, host_path: str, guest_path: str) -> None:
-            _ = (host_path, guest_path)
-
-    class _FakeStore:
-        def __init__(self, engine: _FakeEngine) -> None:
-            self.engine = engine
-
-        def set_wasi(self, wasi_cfg: _FakeWasiConfig) -> None:
-            _ = wasi_cfg
-
-        def set_wasi_http(self) -> None:
-            return None
-
-    class _FakeComponent:
-        def __init__(self, engine: _FakeEngine, raw: bytes) -> None:
-            _ = (engine, raw)
-            if component_type != "missing":
-                self.type = component_type
-
-    class _FakeComponentLinker:
-        def __init__(self, engine: _FakeEngine) -> None:
-            self.engine = engine
-
-        def add_wasip2(self) -> None:
-            return None
-
-        def add_wasi_http(self) -> None:
-            return None
-
-        def instantiate(self, store: _FakeStore, component: _FakeComponent) -> object:
-            _ = (store, component)
-            return object()
-
-    fake_wt = SimpleNamespace(
-        Config=_FakeConfig,
-        Engine=_FakeEngine,
-        Module=object,
-        Store=_FakeStore,
-        WasiConfig=_FakeWasiConfig,
-        Linker=SimpleNamespace(define_wasi=lambda _self: None),
-        Instance=object,
-        component=SimpleNamespace(Component=_FakeComponent, Linker=_FakeComponentLinker),
+    fake_wt = build_fake_wasmtime_module(
+        wasi=True,
+        wasi_http=True,
+        component=True,
+        component_type=component_type,
     )
     monkeypatch.setattr(wasm_mod, "_wasmtime", fake_wt)
 
@@ -1306,7 +1087,7 @@ def test_wasm_component_missing_component_runtime_fails_closed(
     component_attr: Any,
 ) -> None:
     """Verify registering a Component Model binary without complete wasmtime.component support fails closed."""
-    fake_wt = _make_minimal_wasmtime()
+    fake_wt = build_fake_wasmtime_module()
     if component_attr is not None:
         fake_wt.component = component_attr
     monkeypatch.setattr(wasm_mod, "_wasmtime", fake_wt)
@@ -1415,104 +1196,17 @@ def test_wasm_component_fake_runtime_wires_wasip2_and_wasi_http(
 ) -> None:
     """Verify fake component runtime invokes add_wasip2, set_wasi, add_wasi_http, and set_wasi_http when enabled."""
     events: list[tuple[str, Any]] = []
-
-    class _FakeConfig:
-        def __init__(self) -> None:
-            self.consume_fuel = False
-            self.epoch_interruption = False
-
-    class _FakeEngine:
-        def __init__(self, config: _FakeConfig) -> None:
-            self.config = config
-
-        def increment_epoch(self) -> None:
-            return None
-
-    class _FakeModule:
-        imports: tuple[Any, ...] = ()
-
-        def __init__(self, engine: _FakeEngine, raw: bytes) -> None:
-            _ = (engine, raw)
-
-    class _FakeWasiConfig:
-        env = property(fset=lambda _self, pairs: events.append(("env", pairs)))
-
-        def inherit_network(self, allow: bool) -> None:
-            events.append(("inherit_network", allow))
-
-        def preopen_dir(self, host_path: str, guest_path: str) -> None:
-            events.append(("preopen_dir", (host_path, guest_path)))
-
-    class _FakeStore:
-        def __init__(self, engine: _FakeEngine) -> None:
-            self.engine = engine
-
-        def set_fuel(self, fuel: int) -> None:
-            events.append(("set_fuel", fuel))
-
-        def set_limits(self, *, memory_size: int) -> None:
-            events.append(("set_limits", memory_size))
-
-        def set_epoch_deadline(self, ticks: int) -> None:
-            events.append(("set_epoch_deadline", ticks))
-
-        def set_wasi(self, wasi_cfg: _FakeWasiConfig) -> None:
-            _ = wasi_cfg
-            events.append(("set_wasi", None))
-
-        def set_wasi_http(self) -> None:
-            events.append(("set_wasi_http", None))
-
-    class _FakeComponentType:
-        def imports(self, engine: _FakeEngine) -> dict[str, Any]:
-            _ = engine
-            return {"wasi:http/outgoing-handler@0.2.0": object(), "wasi:cli/environment@0.2.0": object()}
-
-    class _FakeComponent:
-        type = _FakeComponentType()
-
-        def __init__(self, engine: _FakeEngine, raw: bytes) -> None:
-            _ = (engine, raw)
-
-    class _FakeComponentInstance:
-        def get_export_index(self, store: _FakeStore, name: str, instance: Any = None) -> Any:
-            _ = store
-            if name == "vertebra:test/http@0.1.0" and instance is None:
-                return ("iface", name)
-            if name == "handle" and instance == ("iface", "vertebra:test/http@0.1.0"):
-                return ("member", name)
-            return None
-
-        def get_func(self, store: _FakeStore, index: Any) -> Any:
-            _ = store
-            if index == ("member", "handle"):
-                return lambda _st, val: f"ok:{val}"
-            return None
-
-    class _FakeComponentLinker:
-        def __init__(self, engine: _FakeEngine) -> None:
-            self.engine = engine
-
-        def add_wasip2(self) -> None:
-            events.append(("add_wasip2", None))
-
-        def add_wasi_http(self) -> None:
-            events.append(("add_wasi_http", None))
-
-        def instantiate(self, store: _FakeStore, component: _FakeComponent) -> _FakeComponentInstance:
-            _ = (store, component)
-            events.append(("component_instantiate", None))
-            return _FakeComponentInstance()
-
-    fake_wt = SimpleNamespace(
-        Config=_FakeConfig,
-        Engine=_FakeEngine,
-        Module=_FakeModule,
-        Store=_FakeStore,
-        WasiConfig=_FakeWasiConfig,
-        Linker=SimpleNamespace(define_wasi=lambda _self: None),
-        Instance=object,
-        component=SimpleNamespace(Component=_FakeComponent, Linker=_FakeComponentLinker),
+    fake_wt = build_fake_wasmtime_module(
+        epoch_interruption=True,
+        wasi=True,
+        wasi_http=True,
+        component=True,
+        events=events,
+        component_imports={
+            "wasi:http/outgoing-handler@0.2.0": object(),
+            "wasi:cli/environment@0.2.0": object(),
+        },
+        component_funcs={"vertebra:test/http@0.1.0#handle": lambda _st, val: f"ok:{val}"},
     )
     monkeypatch.setattr(wasm_mod, "_wasmtime", fake_wt)
 
@@ -1532,7 +1226,7 @@ def test_wasm_component_fake_runtime_wires_wasip2_and_wasi_http(
     assert ("inherit_network", True) in events
     assert ("env", [("TOKEN", "test-token-placeholder")]) in events
     assert ("preopen_dir", (resolved_dir, resolved_dir)) in events
-    assert ("set_wasi", None) in events
+    assert ("set_wasi", False) in events
     assert ("add_wasip2", None) in events
     assert ("set_wasi_http", None) in events
     assert ("add_wasi_http", None) in events
@@ -1541,7 +1235,7 @@ def test_wasm_component_fake_runtime_wires_wasip2_and_wasi_http(
 
 def test_wasm_reregister_clears_stale_bindings_across_modes(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify re-registering a module name between host exports and compiled guests clears stale entries."""
-    fake_wt = _make_minimal_wasmtime(
+    fake_wt = build_fake_wasmtime_module(
         exports={
             "add": lambda _st, a, b: a + b,
             "shared": lambda _st, a, b: a + b,
@@ -1587,79 +1281,13 @@ def test_wasm_component_sockets_only_allow_network(monkeypatch: pytest.MonkeyPat
         WASM_COMPONENT_MAGIC_HEADER + b"sock": {"wasi:sockets/tcp@0.2.0": object()},
         WASM_COMPONENT_MAGIC_HEADER + b"http": {"wasi:http/outgoing-handler@0.2.0": object()},
     }
-
-    class _FakeConfig:
-        def __init__(self) -> None:
-            self.consume_fuel = False
-
-    class _FakeEngine:
-        def __init__(self, config: _FakeConfig) -> None:
-            self.config = config
-
-    class _FakeWasiConfig:
-        env = property(fset=lambda _self, pairs: events.append(("env", pairs)))
-
-        def inherit_network(self, allow: bool) -> None:
-            events.append(("inherit_network", allow))
-
-        def preopen_dir(self, host_path: str, guest_path: str) -> None:
-            events.append(("preopen_dir", (host_path, guest_path)))
-
-    class _FakeStore:
-        def __init__(self, engine: _FakeEngine) -> None:
-            self.engine = engine
-
-        def set_fuel(self, fuel: int) -> None:
-            events.append(("set_fuel", fuel))
-
-        def set_limits(self, *, memory_size: int) -> None:
-            events.append(("set_limits", memory_size))
-
-        def set_wasi(self, wasi_cfg: _FakeWasiConfig) -> None:
-            _ = wasi_cfg
-            events.append(("set_wasi", None))
-
-    class _FakeComponentType:
-        def __init__(self, raw: bytes) -> None:
-            self._raw = raw
-
-        def imports(self, engine: _FakeEngine) -> dict[str, Any]:
-            _ = engine
-            return component_imports[self._raw]
-
-    class _FakeComponent:
-        def __init__(self, engine: _FakeEngine, raw: bytes) -> None:
-            _ = engine
-            self.type = _FakeComponentType(raw)
-
-    class _FakeComponentInstance:
-        def get_func(self, store: _FakeStore, name: str) -> Any:
-            _ = store
-            if name == "ping":
-                return lambda _st: 1
-            return None
-
-    class _FakeComponentLinker:
-        def __init__(self, engine: _FakeEngine) -> None:
-            self.engine = engine
-
-        def add_wasip2(self) -> None:
-            events.append(("add_wasip2", None))
-
-        def instantiate(self, store: _FakeStore, component: _FakeComponent) -> _FakeComponentInstance:
-            _ = (store, component)
-            events.append(("component_instantiate", None))
-            return _FakeComponentInstance()
-
-    fake_wt = SimpleNamespace(
-        Config=_FakeConfig,
-        Engine=_FakeEngine,
-        Module=object,
-        Store=_FakeStore,
-        WasiConfig=_FakeWasiConfig,
-        Linker=object,
-        Instance=object,
-        component=SimpleNamespace(Component=_FakeComponent, Linker=_FakeComponentLinker),
+    fake_wt = build_fake_wasmtime_module(
+        wasi=True,
+        wasi_http=False,
+        component=True,
+        events=events,
+        component_imports=component_imports,
+        component_funcs={"ping": lambda _st: 1},
     )
     monkeypatch.setattr(wasm_mod, "_wasmtime", fake_wt)
 
@@ -1667,7 +1295,7 @@ def test_wasm_component_sockets_only_allow_network(monkeypatch: pytest.MonkeyPat
     host.register_module(WASMModuleConfig(name="sock_comp", wasm_source=WASM_COMPONENT_MAGIC_HEADER + b"sock"))
     assert host.call_export("sock_comp", "ping") == 1
     assert ("inherit_network", True) in events
-    assert ("set_wasi", None) in events
+    assert ("set_wasi", False) in events
     assert ("add_wasip2", None) in events
 
     with pytest.raises(ImproperConfigurationError, match="wasi:http"):
