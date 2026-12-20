@@ -10,6 +10,7 @@ chapters: ["ch01-packaging", "ch02-ci", "ch03-canary", "ch04-ipc", "ch05-http", 
 current_chapter: ch02-ci
 planning_status: complete
 plan_commit: e522c3c73
+current_task: "ch02:t01"
 ---
 
 # Stacked PR remediation and performance recovery
@@ -42,7 +43,7 @@ The existing 3% throughput and 5% latency thresholds remain automated regression
 
 
 
-- [x] [907e561ba] [#623 documentation and packaging accuracy](chapters/ch01-packaging/spec.md)
+- [x] [859f30c] [#623 documentation and packaging accuracy](chapters/ch01-packaging/spec.md)
 
 - [ ] [#626 failing CI and test infrastructure](chapters/ch02-ci/spec.md)
 
