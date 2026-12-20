@@ -11,10 +11,11 @@ from vertebra.db.dbapi._sync import (
     ProgrammingError,
     _BaseDBAPIConnection,
     _BaseDBAPIModule,
-    _connect_error,
+    _build_dbapi_driver,
+    _require_connect_url,
 )
 from vertebra.db.driver._common import BaseDatabaseConfig
-from vertebra.db.registry import AnyDatabaseConfig, DatabaseRegistry
+from vertebra.db.registry import AnyDatabaseConfig
 from vertebra.utils.concurrency import shield_cleanup
 
 _logger = logging.getLogger(__name__)
@@ -386,17 +387,6 @@ class AsyncDBAPIConnection(_BaseDBAPIConnection[AsyncSQLDriverProtocol]):
             return _DeferredBeginAsyncCursor(self, partial(factory, lazy_begin=True))
 
     @staticmethod
-    def _build_async_driver_for_config(
-        config: AnyDatabaseConfig | BaseDatabaseConfig,
-        registry: DatabaseRegistry,
-    ) -> Any:
-        build_fn = getattr(config, "build_async_driver", None)
-        if not callable(build_fn):
-            msg = f"{type(config).__name__} does not support asynchronous DBAPI connections"
-            raise InterfaceError(msg)
-        return build_fn(registry)
-
-    @staticmethod
     def _build_driver(
         config: AnyDatabaseConfig | BaseDatabaseConfig,
         *,
@@ -405,21 +395,13 @@ class AsyncDBAPIConnection(_BaseDBAPIConnection[AsyncSQLDriverProtocol]):
         lease_managed: bool,
     ) -> tuple[Any, bool]:
         """Construct or acquire an asynchronous driver for config inside PEP 249 error translation."""
-        try:
-            has_shared_key = config.pool_key() is not None
-            has_custom_broker = broker is not None and broker is not DatabaseRegistry._DEFAULT_BROKER
-            if share_pool and not lease_managed and has_shared_key and not has_custom_broker:
-                driver = DatabaseRegistry.default().get_shared_driver(config)
-                return driver, False
-            target_registry = DatabaseRegistry(broker=None if lease_managed else broker)
-            driver = AsyncDBAPIConnection._build_async_driver_for_config(config, target_registry)
-        except Exception as exc:
-            mapped = _connect_error(exc)
-            if mapped is None:
-                raise
-            raise mapped from exc
-        else:
-            return driver, True
+        return _build_dbapi_driver(
+            config,
+            broker=broker,
+            share_pool=share_pool,
+            lease_managed=lease_managed,
+            is_async=True,
+        )
 
 
 class AsyncDBAPIModule(_BaseDBAPIModule):
@@ -432,6 +414,5 @@ class AsyncDBAPIModule(_BaseDBAPIModule):
 
 async def async_connect(url: str | BaseDatabaseConfig | None = None, **kwargs: Any) -> AsyncDBAPIConnection:
     """Open a standalone asynchronous PEP 249 DB-API connection."""
-    if not isinstance(url, BaseDatabaseConfig) and (not url or not str(url).strip()) and "driver" not in kwargs:
-        raise InterfaceError("A non-empty database connection URL is required.")
+    _require_connect_url(url, kwargs)
     return AsyncDBAPIConnection(url, **kwargs)

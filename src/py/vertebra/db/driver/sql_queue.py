@@ -27,6 +27,8 @@ __all__ = (
     "BaseSyncSqlQueueStore",
     "SqlQueueDialect",
     "SqlStatement",
+    "build_renewal_result",
+    "compute_next_due_delay",
     "normalize_job_ids",
     "parse_headers",
     "parse_metadata",
@@ -151,6 +153,43 @@ def normalize_job_ids(job_ids: Sequence[str]) -> list[str]:
     ids = dict.fromkeys(job_ids)
     ids.pop("", None)
     return list(ids)
+
+
+def build_renewal_result(
+    job_ids: Sequence[str],
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    id_column: str = "job_id",
+    cancel_column: str | None = "cancel_requested",
+) -> QueueHeartbeatResult:
+    """Partition requested job IDs into renewed, missed, and cancel-requested sets."""
+    id_key = id_column.lower()
+    flag_key = cancel_column.lower() if cancel_column is not None else None
+    touched: set[str] = set()
+    cancel_requested: set[str] = set()
+    for row in rows:
+        lowered = {k.lower(): v for k, v in row.items()}
+        job_id = str(lowered[id_key])
+        touched.add(job_id)
+        if flag_key is not None and _is_truthy_flag(lowered.get(flag_key)):
+            cancel_requested.add(job_id)
+    return QueueHeartbeatResult(
+        touched_job_ids=frozenset(touched),
+        missed_job_ids=frozenset(job_ids) - touched,
+        cancel_requested_job_ids=frozenset(cancel_requested),
+    )
+
+
+def compute_next_due_delay(
+    due: int | float | None,
+    now: int | float,
+    *,
+    divisor: float = 1000.0,
+) -> float | None:
+    """Return non-negative seconds until ``due`` relative to ``now``, or ``None``."""
+    if due is None:
+        return None
+    return max(0.0, (float(due) - float(now)) / divisor)
 
 
 def row_to_queue_entry(
@@ -439,21 +478,11 @@ class _BaseSqlQueueStore:
         return sql, d.bind(pairs)
 
     def _renewal_result(self, job_ids: Sequence[str], rows: Sequence[Mapping[str, Any]]) -> QueueHeartbeatResult:
-        id_key = self._sql_dialect.id_column.lower()
-        cancel_col = self._cancel_request_column_name()
-        flag_key = cancel_col.lower() if cancel_col is not None else None
-        touched: set[str] = set()
-        cancel_requested: set[str] = set()
-        for row in rows:
-            lowered = {k.lower(): v for k, v in row.items()}
-            job_id = str(lowered[id_key])
-            touched.add(job_id)
-            if flag_key is not None and _is_truthy_flag(lowered.get(flag_key)):
-                cancel_requested.add(job_id)
-        return QueueHeartbeatResult(
-            touched_job_ids=frozenset(touched),
-            missed_job_ids=frozenset(job_ids) - touched,
-            cancel_requested_job_ids=frozenset(cancel_requested),
+        return build_renewal_result(
+            job_ids,
+            rows,
+            id_column=self._sql_dialect.id_column,
+            cancel_column=self._cancel_request_column_name(),
         )
 
     def _reap_stale_sql(self) -> SqlStatement:
@@ -805,7 +834,7 @@ class BaseSyncSqlQueueStore(_BaseSqlQueueStore, SyncQueueStore, SyncQueueCancelR
         now_ms = self._now_ms()
         row = self._driver.select_one_or_none(*self._next_due_delay_sql(queues, now_ms=now_ms))
         due = row.get("min_sched", row.get("MIN_SCHED")) if row is not None else None
-        return max(0.0, (int(due) - now_ms) / 1000.0) if due is not None else None
+        return compute_next_due_delay(due, now_ms)
 
     def release_unique_key(self, key: str) -> bool:
         """Release a unique key."""
@@ -990,7 +1019,7 @@ class BaseAsyncSqlQueueStore(_BaseSqlQueueStore, AsyncQueueStore, AsyncQueueCanc
         now_ms = self._now_ms()
         row = await self._driver.select_one_or_none(*self._next_due_delay_sql(queues, now_ms=now_ms))
         due = row.get("min_sched", row.get("MIN_SCHED")) if row is not None else None
-        return max(0.0, (int(due) - now_ms) / 1000.0) if due is not None else None
+        return compute_next_due_delay(due, now_ms)
 
     async def release_unique_key(self, key: str) -> bool:
         """Release a unique key."""

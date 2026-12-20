@@ -67,6 +67,8 @@ from vertebra.db.driver.sql_queue import (
     SqlQueueDialect,
     SqlStatement,
     _BaseSqlQueueStore,
+    build_renewal_result,
+    compute_next_due_delay,
     normalize_job_ids,
     row_to_reservation,
     serialize_headers,
@@ -472,17 +474,127 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
     def _build_heartbeat_result(
         requested_ids: Sequence[str], rows: Sequence[Mapping[str, Any]]
     ) -> QueueHeartbeatResult:
-        touched: set[str] = set()
-        cancel_requested: set[str] = set()
-        for row in rows:
-            tid = str(row["task_id"])
-            touched.add(tid)
-            if bool(row.get("cancel_requested")):
-                cancel_requested.add(tid)
-        return QueueHeartbeatResult(
-            touched_job_ids=frozenset(touched),
-            missed_job_ids=frozenset(requested_ids) - touched,
-            cancel_requested_job_ids=frozenset(cancel_requested),
+        return build_renewal_result(requested_ids, rows, id_column="task_id")
+
+    def _plan_claim_update_for_candidate(
+        self, cand: Mapping[str, Any], *, locked_until: float, worker_id: str
+    ) -> SqlStatement:
+        c_shard = int(cand["shard_id"])
+        c_task_id = str(cand["task_id"])
+        next_attempt = int(cand.get("attempt", 0)) + 1
+        return _build_claim_update(
+            self._table_name,
+            shard_id=c_shard,
+            task_id=c_task_id,
+            locked_until=locked_until,
+            consumer_name=worker_id,
+            receipt_handle=format_spanner_receipt_handle(c_shard, c_task_id, next_attempt),
+            is_pg=self._is_pg,
+        )
+
+    def _plan_clear_scheduled_batch(self, due: Sequence[Mapping[str, Any]]) -> list[SqlStatement]:
+        return [
+            _build_clear_scheduled_dml(
+                self._table_name, shard_id=int(r["shard_id"]), task_id=str(r["task_id"]), is_pg=self._is_pg
+            )
+            for r in due
+        ]
+
+    def _plan_cleanup_delete_batch(self, rows: Sequence[Mapping[str, Any]]) -> list[SqlStatement]:
+        return [
+            _build_delete_by_pk_dml(
+                self._table_name, shard_id=int(r["shard_id"]), task_id=str(r["task_id"]), is_pg=self._is_pg
+            )
+            for r in rows
+        ]
+
+    def _plan_expire_by_pk_batch(self, rows: Sequence[Mapping[str, Any]], *, now_ms: int) -> list[SqlStatement]:
+        return [
+            _build_expire_by_pk_dml(
+                self._table_name,
+                shard_id=int(r["shard_id"]),
+                task_id=str(r["task_id"]),
+                now_ms=now_ms,
+                is_pg=self._is_pg,
+            )
+            for r in rows
+        ]
+
+    def _plan_reserve_identity_step(
+        self,
+        existing: Mapping[str, Any] | None,
+        *,
+        key: str,
+        job_id: str,
+        task_name: str,
+        ttl_seconds: float | None,
+        now_tx: float,
+    ) -> tuple[QueueReservation | None, SqlStatement | None]:
+        expires_tx = (now_tx + float(ttl_seconds)) if ttl_seconds is not None else None
+        if existing is not None:
+            exp = existing.get("expires_at")
+            if exp is None or float(exp) > now_tx:
+                return row_to_reservation(existing), None
+            builder = _build_update_reservation
+        else:
+            builder = _build_insert_reservation
+        stmt = builder(
+            key=key,
+            expires_at=expires_tx,
+            job_id=job_id,
+            task_name=task_name,
+            created_at_ms=int(now_tx * 1000),
+            is_pg=self._is_pg,
+        )
+        return None, stmt
+
+    @staticmethod
+    def _plan_reserve_unique_step(
+        existing: Mapping[str, Any] | None, *, key: str, ttl_seconds: float, now_tx: float
+    ) -> SqlStatement | None:
+        if existing is not None and float(existing["expires_at"]) > now_tx:
+            return None
+        sql = (
+            "INSERT INTO vertebra_queue_unique_keys (unique_key, expires_at) VALUES (@key, @expires_at)"
+            if existing is None
+            else "UPDATE vertebra_queue_unique_keys SET expires_at = @expires_at WHERE unique_key = @key"
+        )
+        return sql, {"key": key, "expires_at": now_tx + float(ttl_seconds)}
+
+    @staticmethod
+    def _plan_acquire_lease_step(
+        existing: Mapping[str, Any] | None,
+        *,
+        lease_key: str,
+        owner_id: str,
+        ttl_seconds: float,
+        slot: str | None,
+        now_tx: float,
+    ) -> tuple[dict[str, Any], SqlStatement] | None:
+        if existing is not None and float(existing["expires_at"]) > now_tx and str(existing["owner_id"]) != owner_id:
+            return None
+        resolved_slot = slot if slot is not None else (existing.get("last_slot") if existing else None)
+        record = {
+            "lease_key": lease_key,
+            "owner_id": owner_id,
+            "expires_at": now_tx + float(ttl_seconds),
+            "last_slot": resolved_slot,
+        }
+        sql = (
+            "INSERT INTO vertebra_queue_leases (lease_key, owner_id, expires_at, last_slot) "
+            "VALUES (@lease_key, @owner_id, @expires_at, @last_slot)"
+            if existing is None
+            else "UPDATE vertebra_queue_leases SET owner_id = @owner_id, expires_at = @expires_at, last_slot = @last_slot WHERE lease_key = @lease_key"
+        )
+        return record, (sql, record)
+
+    def _plan_pop_dlq_deletes(self, row: Mapping[str, Any], dlq_id: str) -> tuple[SqlStatement, SqlStatement]:
+        return (
+            self._render("DELETE FROM vertebra_queue_dlq WHERE dlq_id = @dlq_id", {"dlq_id": dlq_id}),
+            self._render(
+                f"DELETE FROM {self._table_name} WHERE shard_id = @shard_id AND task_id = @task_id AND status = 'dead_letter'",
+                {"shard_id": int(row["shard_id"]), "task_id": str(row["task_id"])},
+            ),
         )
 
     def _render(
@@ -615,19 +727,8 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, BaseSyncSqlQueueStore):
             )
             claimed: list[QueueEntry] = []
             for cand in candidates:
-                c_shard = int(cand["shard_id"])
-                c_task_id = str(cand["task_id"])
-                next_attempt = int(cand.get("attempt", 0)) + 1
                 updated_rows = tx.select(
-                    *_build_claim_update(
-                        self._table_name,
-                        shard_id=c_shard,
-                        task_id=c_task_id,
-                        locked_until=locked_until,
-                        consumer_name=worker_id,
-                        receipt_handle=format_spanner_receipt_handle(c_shard, c_task_id, next_attempt),
-                        is_pg=self._is_pg,
-                    )
+                    *self._plan_claim_update_for_candidate(cand, locked_until=locked_until, worker_id=worker_id)
                 )
                 if updated_rows:
                     claimed.append(_row_to_entry(updated_rows[0]))
@@ -773,16 +874,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, BaseSyncSqlQueueStore):
             )
             if not due:
                 return 0
-            return sum(
-                tx.execute_batch_dml(
-                    [
-                        _build_clear_scheduled_dml(
-                            self._table_name, shard_id=int(r["shard_id"]), task_id=str(r["task_id"]), is_pg=self._is_pg
-                        )
-                        for r in due
-                    ]
-                )
-            )
+            return sum(tx.execute_batch_dml(self._plan_clear_scheduled_batch(due)))
 
         return int(self._driver.run_in_transaction(_tx_promote))
 
@@ -798,23 +890,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, BaseSyncSqlQueueStore):
                         self._table_name, before_ms=before_ms, limit=limit, is_pg=self._is_pg
                     )
                 )
-                deleted = (
-                    sum(
-                        tx.execute_batch_dml(
-                            [
-                                _build_delete_by_pk_dml(
-                                    self._table_name,
-                                    shard_id=int(r["shard_id"]),
-                                    task_id=str(r["task_id"]),
-                                    is_pg=self._is_pg,
-                                )
-                                for r in rows
-                            ]
-                        )
-                    )
-                    if rows
-                    else 0
-                )
+                deleted = sum(tx.execute_batch_dml(self._plan_cleanup_delete_batch(rows))) if rows else 0
             else:
                 deleted = tx.execute(
                     *_build_cleanup_terminal_dml(self._table_name, before_ms=before_ms, is_pg=self._is_pg)
@@ -835,34 +911,14 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, BaseSyncSqlQueueStore):
         """Acquire a single-winner reservation, returning ``None`` when acquired or the existing owner."""
 
         def _tx_reserve_identity(tx: "SyncSpannerTransaction") -> QueueReservation | None:
-            now_tx = time.time()
-            expires_tx = (now_tx + float(ttl_seconds)) if ttl_seconds is not None else None
             existing = tx.select_one_or_none(*_build_reservation_for_update(key=key, is_pg=self._is_pg))
-            if existing is not None:
-                exp = existing.get("expires_at")
-                if exp is None or float(exp) > now_tx:
-                    return row_to_reservation(existing)
-                tx.execute(
-                    *_build_update_reservation(
-                        key=key,
-                        expires_at=expires_tx,
-                        job_id=job_id,
-                        task_name=task_name,
-                        created_at_ms=int(now_tx * 1000),
-                        is_pg=self._is_pg,
-                    )
-                )
-            else:
-                tx.execute(
-                    *_build_insert_reservation(
-                        key=key,
-                        expires_at=expires_tx,
-                        job_id=job_id,
-                        task_name=task_name,
-                        created_at_ms=int(now_tx * 1000),
-                        is_pg=self._is_pg,
-                    )
-                )
+            owner, stmt = self._plan_reserve_identity_step(
+                existing, key=key, job_id=job_id, task_name=task_name, ttl_seconds=ttl_seconds, now_tx=time.time()
+            )
+            if owner is not None:
+                return owner
+            if stmt is not None:
+                tx.execute(*stmt)
             return None
 
         return self._driver.run_in_transaction(_tx_reserve_identity)
@@ -895,22 +951,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, BaseSyncSqlQueueStore):
                 rows = tx.select(
                     *_build_overdue_select(self._table_name, now_ms=now_ms, limit=limit, is_pg=self._is_pg)
                 )
-                if not rows:
-                    return 0
-                return sum(
-                    tx.execute_batch_dml(
-                        [
-                            _build_expire_by_pk_dml(
-                                self._table_name,
-                                shard_id=int(r["shard_id"]),
-                                task_id=str(r["task_id"]),
-                                now_ms=now_ms,
-                                is_pg=self._is_pg,
-                            )
-                            for r in rows
-                        ]
-                    )
-                )
+                return sum(tx.execute_batch_dml(self._plan_expire_by_pk_batch(rows, now_ms=now_ms))) if rows else 0
             return tx.execute(*_build_expire_overdue_dml(self._table_name, now_ms=now_ms, is_pg=self._is_pg))
 
         return int(self._driver.run_in_transaction(_tx_expire))
@@ -923,9 +964,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, BaseSyncSqlQueueStore):
         row = self._driver.select_one_or_none(
             *_build_next_due_query(self._table_name, lanes=[str(q) for q in queues], now_ts=now, is_pg=self._is_pg)
         )
-        if row is None or row.get("min_sched") is None:
-            return None
-        return max(0.0, float(row["min_sched"]) - now)
+        return compute_next_due_delay(row.get("min_sched") if row is not None else None, now, divisor=1.0)
 
     def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
         """Conditionally reserve ``key`` for ``ttl_seconds`` without overwriting unexpired keys."""
@@ -933,20 +972,14 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, BaseSyncSqlQueueStore):
             return len(self._driver.select(*self._reserve_unique_pg(key, ttl_seconds))) > 0
 
         def _tx_reserve(tx: "SyncSpannerTransaction") -> bool:
-            now_tx = time.time()
-            expires_tx = now_tx + float(ttl_seconds)
             existing = tx.select_one_or_none(
                 "SELECT unique_key, expires_at FROM vertebra_queue_unique_keys WHERE unique_key = @key FOR UPDATE",
                 {"key": key},
             )
-            if existing is not None and float(existing["expires_at"]) > now_tx:
+            stmt = self._plan_reserve_unique_step(existing, key=key, ttl_seconds=ttl_seconds, now_tx=time.time())
+            if stmt is None:
                 return False
-            sql = (
-                "INSERT INTO vertebra_queue_unique_keys (unique_key, expires_at) VALUES (@key, @expires_at)"
-                if existing is None
-                else "UPDATE vertebra_queue_unique_keys SET expires_at = @expires_at WHERE unique_key = @key"
-            )
-            tx.execute(sql, {"key": key, "expires_at": expires_tx})
+            tx.execute(*stmt)
             return True
 
         return bool(self._driver.run_in_transaction(_tx_reserve))
@@ -971,33 +1004,23 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, BaseSyncSqlQueueStore):
             return dict(rows[0]) if rows else None
 
         def _tx_lease(tx: "SyncSpannerTransaction") -> dict[str, Any] | None:
-            now_tx = time.time()
-            expires_tx = now_tx + float(ttl_seconds)
             existing = tx.select_one_or_none(
                 "SELECT lease_key, owner_id, expires_at, last_slot "
                 "FROM vertebra_queue_leases WHERE lease_key = @lease_key FOR UPDATE",
                 {"lease_key": lease_key},
             )
-            if (
-                existing is not None
-                and float(existing["expires_at"]) > now_tx
-                and str(existing["owner_id"]) != owner_id
-            ):
-                return None
-            resolved_slot = slot if slot is not None else (existing.get("last_slot") if existing else None)
-            record = {
-                "lease_key": lease_key,
-                "owner_id": owner_id,
-                "expires_at": expires_tx,
-                "last_slot": resolved_slot,
-            }
-            sql = (
-                "INSERT INTO vertebra_queue_leases (lease_key, owner_id, expires_at, last_slot) "
-                "VALUES (@lease_key, @owner_id, @expires_at, @last_slot)"
-                if existing is None
-                else "UPDATE vertebra_queue_leases SET owner_id = @owner_id, expires_at = @expires_at, last_slot = @last_slot WHERE lease_key = @lease_key"
+            planned = self._plan_acquire_lease_step(
+                existing,
+                lease_key=lease_key,
+                owner_id=owner_id,
+                ttl_seconds=ttl_seconds,
+                slot=slot,
+                now_tx=time.time(),
             )
-            tx.execute(sql, record)
+            if planned is None:
+                return None
+            record, stmt = planned
+            tx.execute(*stmt)
             return record
 
         return self._driver.run_in_transaction(_tx_lease)
@@ -1018,13 +1041,8 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, BaseSyncSqlQueueStore):
             )
             if row is None:
                 return None
-            tx.execute(*self._render("DELETE FROM vertebra_queue_dlq WHERE dlq_id = @dlq_id", {"dlq_id": dlq_id}))
-            tx.execute(
-                *self._render(
-                    f"DELETE FROM {self._table_name} WHERE shard_id = @shard_id AND task_id = @task_id AND status = 'dead_letter'",
-                    {"shard_id": int(row["shard_id"]), "task_id": str(row["task_id"])},
-                )
-            )
+            for stmt in self._plan_pop_dlq_deletes(row, dlq_id):
+                tx.execute(*stmt)
             return dict(row)
 
         return self._driver.run_in_transaction(_tx_pop)
@@ -1123,19 +1141,8 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, BaseAsyncSqlQueueStore):
             )
             claimed: list[QueueEntry] = []
             for cand in candidates:
-                c_shard = int(cand["shard_id"])
-                c_task_id = str(cand["task_id"])
-                next_attempt = int(cand.get("attempt", 0)) + 1
                 updated_rows = await tx.select(
-                    *_build_claim_update(
-                        self._table_name,
-                        shard_id=c_shard,
-                        task_id=c_task_id,
-                        locked_until=locked_until,
-                        consumer_name=worker_id,
-                        receipt_handle=format_spanner_receipt_handle(c_shard, c_task_id, next_attempt),
-                        is_pg=self._is_pg,
-                    )
+                    *self._plan_claim_update_for_candidate(cand, locked_until=locked_until, worker_id=worker_id)
                 )
                 if updated_rows:
                     claimed.append(_row_to_entry(updated_rows[0]))
@@ -1281,16 +1288,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, BaseAsyncSqlQueueStore):
             )
             if not due:
                 return 0
-            return sum(
-                await tx.execute_batch_dml(
-                    [
-                        _build_clear_scheduled_dml(
-                            self._table_name, shard_id=int(r["shard_id"]), task_id=str(r["task_id"]), is_pg=self._is_pg
-                        )
-                        for r in due
-                    ]
-                )
-            )
+            return sum(await tx.execute_batch_dml(self._plan_clear_scheduled_batch(due)))
 
         return int(await self._driver.run_in_transaction(_tx_promote))
 
@@ -1306,23 +1304,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, BaseAsyncSqlQueueStore):
                         self._table_name, before_ms=before_ms, limit=limit, is_pg=self._is_pg
                     )
                 )
-                deleted = (
-                    sum(
-                        await tx.execute_batch_dml(
-                            [
-                                _build_delete_by_pk_dml(
-                                    self._table_name,
-                                    shard_id=int(r["shard_id"]),
-                                    task_id=str(r["task_id"]),
-                                    is_pg=self._is_pg,
-                                )
-                                for r in rows
-                            ]
-                        )
-                    )
-                    if rows
-                    else 0
-                )
+                deleted = sum(await tx.execute_batch_dml(self._plan_cleanup_delete_batch(rows))) if rows else 0
             else:
                 deleted = await tx.execute(
                     *_build_cleanup_terminal_dml(self._table_name, before_ms=before_ms, is_pg=self._is_pg)
@@ -1343,34 +1325,14 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, BaseAsyncSqlQueueStore):
         """Acquire a single-winner reservation asynchronously, returning ``None`` or the existing owner."""
 
         async def _tx_reserve_identity(tx: "AsyncSpannerTransaction") -> QueueReservation | None:
-            now_tx = time.time()
-            expires_tx = (now_tx + float(ttl_seconds)) if ttl_seconds is not None else None
             existing = await tx.select_one_or_none(*_build_reservation_for_update(key=key, is_pg=self._is_pg))
-            if existing is not None:
-                exp = existing.get("expires_at")
-                if exp is None or float(exp) > now_tx:
-                    return row_to_reservation(existing)
-                await tx.execute(
-                    *_build_update_reservation(
-                        key=key,
-                        expires_at=expires_tx,
-                        job_id=job_id,
-                        task_name=task_name,
-                        created_at_ms=int(now_tx * 1000),
-                        is_pg=self._is_pg,
-                    )
-                )
-            else:
-                await tx.execute(
-                    *_build_insert_reservation(
-                        key=key,
-                        expires_at=expires_tx,
-                        job_id=job_id,
-                        task_name=task_name,
-                        created_at_ms=int(now_tx * 1000),
-                        is_pg=self._is_pg,
-                    )
-                )
+            owner, stmt = self._plan_reserve_identity_step(
+                existing, key=key, job_id=job_id, task_name=task_name, ttl_seconds=ttl_seconds, now_tx=time.time()
+            )
+            if owner is not None:
+                return owner
+            if stmt is not None:
+                await tx.execute(*stmt)
             return None
 
         return await self._driver.run_in_transaction(_tx_reserve_identity)
@@ -1403,21 +1365,8 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, BaseAsyncSqlQueueStore):
                 rows = await tx.select(
                     *_build_overdue_select(self._table_name, now_ms=now_ms, limit=limit, is_pg=self._is_pg)
                 )
-                if not rows:
-                    return 0
-                return sum(
-                    await tx.execute_batch_dml(
-                        [
-                            _build_expire_by_pk_dml(
-                                self._table_name,
-                                shard_id=int(r["shard_id"]),
-                                task_id=str(r["task_id"]),
-                                now_ms=now_ms,
-                                is_pg=self._is_pg,
-                            )
-                            for r in rows
-                        ]
-                    )
+                return (
+                    sum(await tx.execute_batch_dml(self._plan_expire_by_pk_batch(rows, now_ms=now_ms))) if rows else 0
                 )
             return await tx.execute(*_build_expire_overdue_dml(self._table_name, now_ms=now_ms, is_pg=self._is_pg))
 
@@ -1431,9 +1380,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, BaseAsyncSqlQueueStore):
         row = await self._driver.select_one_or_none(
             *_build_next_due_query(self._table_name, lanes=[str(q) for q in queues], now_ts=now, is_pg=self._is_pg)
         )
-        if row is None or row.get("min_sched") is None:
-            return None
-        return max(0.0, float(row["min_sched"]) - now)
+        return compute_next_due_delay(row.get("min_sched") if row is not None else None, now, divisor=1.0)
 
     async def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
         """Conditionally reserve ``key`` for ``ttl_seconds`` without overwriting unexpired keys."""
@@ -1441,20 +1388,14 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, BaseAsyncSqlQueueStore):
             return len(await self._driver.select(*self._reserve_unique_pg(key, ttl_seconds))) > 0
 
         async def _tx_reserve(tx: "AsyncSpannerTransaction") -> bool:
-            now_tx = time.time()
-            expires_tx = now_tx + float(ttl_seconds)
             existing = await tx.select_one_or_none(
                 "SELECT unique_key, expires_at FROM vertebra_queue_unique_keys WHERE unique_key = @key FOR UPDATE",
                 {"key": key},
             )
-            if existing is not None and float(existing["expires_at"]) > now_tx:
+            stmt = self._plan_reserve_unique_step(existing, key=key, ttl_seconds=ttl_seconds, now_tx=time.time())
+            if stmt is None:
                 return False
-            sql = (
-                "INSERT INTO vertebra_queue_unique_keys (unique_key, expires_at) VALUES (@key, @expires_at)"
-                if existing is None
-                else "UPDATE vertebra_queue_unique_keys SET expires_at = @expires_at WHERE unique_key = @key"
-            )
-            await tx.execute(sql, {"key": key, "expires_at": expires_tx})
+            await tx.execute(*stmt)
             return True
 
         return bool(await self._driver.run_in_transaction(_tx_reserve))
@@ -1479,33 +1420,23 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, BaseAsyncSqlQueueStore):
             return dict(rows[0]) if rows else None
 
         async def _tx_lease(tx: "AsyncSpannerTransaction") -> dict[str, Any] | None:
-            now_tx = time.time()
-            expires_tx = now_tx + float(ttl_seconds)
             existing = await tx.select_one_or_none(
                 "SELECT lease_key, owner_id, expires_at, last_slot "
                 "FROM vertebra_queue_leases WHERE lease_key = @lease_key FOR UPDATE",
                 {"lease_key": lease_key},
             )
-            if (
-                existing is not None
-                and float(existing["expires_at"]) > now_tx
-                and str(existing["owner_id"]) != owner_id
-            ):
-                return None
-            resolved_slot = slot if slot is not None else (existing.get("last_slot") if existing else None)
-            record = {
-                "lease_key": lease_key,
-                "owner_id": owner_id,
-                "expires_at": expires_tx,
-                "last_slot": resolved_slot,
-            }
-            sql = (
-                "INSERT INTO vertebra_queue_leases (lease_key, owner_id, expires_at, last_slot) "
-                "VALUES (@lease_key, @owner_id, @expires_at, @last_slot)"
-                if existing is None
-                else "UPDATE vertebra_queue_leases SET owner_id = @owner_id, expires_at = @expires_at, last_slot = @last_slot WHERE lease_key = @lease_key"
+            planned = self._plan_acquire_lease_step(
+                existing,
+                lease_key=lease_key,
+                owner_id=owner_id,
+                ttl_seconds=ttl_seconds,
+                slot=slot,
+                now_tx=time.time(),
             )
-            await tx.execute(sql, record)
+            if planned is None:
+                return None
+            record, stmt = planned
+            await tx.execute(*stmt)
             return record
 
         return await self._driver.run_in_transaction(_tx_lease)
@@ -1526,13 +1457,8 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, BaseAsyncSqlQueueStore):
             )
             if row is None:
                 return None
-            await tx.execute(*self._render("DELETE FROM vertebra_queue_dlq WHERE dlq_id = @dlq_id", {"dlq_id": dlq_id}))
-            await tx.execute(
-                *self._render(
-                    f"DELETE FROM {self._table_name} WHERE shard_id = @shard_id AND task_id = @task_id AND status = 'dead_letter'",
-                    {"shard_id": int(row["shard_id"]), "task_id": str(row["task_id"])},
-                )
-            )
+            for stmt in self._plan_pop_dlq_deletes(row, dlq_id):
+                await tx.execute(*stmt)
             return dict(row)
 
         return await self._driver.run_in_transaction(_tx_pop)

@@ -21,8 +21,11 @@ from vertebra.db.driver.capabilities import (
     SyncQueueStore,
 )
 from vertebra.db.driver.sql_queue import (
+    build_renewal_result,
+    compute_next_due_delay,
     normalize_job_ids,
     row_to_queue_entry,
+    row_to_reservation,
     validate_positive_limit,
 )
 
@@ -437,20 +440,28 @@ class _BaseMongoDBQueueStore:
             ],
         }
 
+    def _prepare_enqueue_many(self, entries: Sequence[QueueEntry]) -> tuple[list[str], list[dict[str, Any]]]:
+        now_ms = self._now_ms()
+        jids: list[str] = []
+        docs: list[dict[str, Any]] = []
+        for entry in entries:
+            jid = entry.job_id or uuid.uuid4().hex
+            jids.append(jid)
+            docs.append(self._entry_to_doc(entry, jid, now_ms))
+        return jids, docs
+
+    @staticmethod
+    def _can_nack_entry(entry: QueueEntry | None, *, attempt: int, worker_id: str | None) -> bool:
+        if entry is None or entry.attempt != attempt:
+            return False
+        return not (worker_id is not None and entry.worker_id is not None and entry.worker_id != worker_id)
+
+    def _update_cmd(self, query: Mapping[str, Any], update: Mapping[str, Any], *, multi: bool = False) -> dict[str, Any]:
+        return {"update": self._collection_name, "updates": [{"q": dict(query), "u": dict(update), "multi": multi}]}
+
     @staticmethod
     def _renewal_result(job_ids: Sequence[str], docs: Sequence[Mapping[str, Any]]) -> QueueHeartbeatResult:
-        touched: set[str] = set()
-        cancel_requested: set[str] = set()
-        for doc in docs:
-            jid = str(doc["job_id"])
-            touched.add(jid)
-            if bool(doc.get("cancel_requested", False)):
-                cancel_requested.add(jid)
-        return QueueHeartbeatResult(
-            touched_job_ids=frozenset(touched),
-            missed_job_ids=frozenset(job_ids) - touched,
-            cancel_requested_job_ids=frozenset(cancel_requested),
-        )
+        return build_renewal_result(job_ids, docs, id_column="job_id")
 
     def _reap_stale_update_cmd(self, doc: Mapping[str, Any], now_ms: int) -> dict[str, Any]:
         attempt = int(doc["attempt"])
@@ -824,15 +835,13 @@ class SyncMongoDBQueueStore(
     def ensure_schema(self) -> None:
         """Idempotently create queue, lease, and unique-key collection indexes."""
         for cmd in self._index_commands():
-            reply = self._run_cmd(cmd)
-            _raise_on_write_errors(reply)
+            self._exec_cmd(cmd)
 
     def enqueue(self, entry: QueueEntry) -> str:
         """Enqueue a single job entry and return its assigned job_id."""
         jid = entry.job_id or uuid.uuid4().hex
         doc = self._entry_to_doc(entry, jid, self._now_ms())
-        reply = self._run_cmd(self._insert_jobs_cmd([doc]))
-        _raise_on_write_errors(reply)
+        self._exec_cmd(self._insert_jobs_cmd([doc]))
         if self._notification_source is not None:
             self._notification_source.publish(f"vtb:queue:{entry.queue}", f"wakeup:{jid}")
         return jid
@@ -841,15 +850,8 @@ class SyncMongoDBQueueStore(
         """Bulk-enqueue job entries and return their assigned job_id values."""
         if not entries:
             return []
-        now_ms = self._now_ms()
-        jids: list[str] = []
-        docs: list[dict[str, Any]] = []
-        for entry in entries:
-            jid = entry.job_id or uuid.uuid4().hex
-            jids.append(jid)
-            docs.append(self._entry_to_doc(entry, jid, now_ms))
-        reply = self._run_cmd(self._insert_jobs_cmd(docs))
-        _raise_on_write_errors(reply)
+        jids, docs = self._prepare_enqueue_many(entries)
+        self._exec_cmd(self._insert_jobs_cmd(docs))
         if self._notification_source is not None:
             for entry, jid in zip(entries, jids, strict=True):
                 self._notification_source.publish(f"vtb:queue:{entry.queue}", f"wakeup:{jid}")
@@ -868,18 +870,15 @@ class SyncMongoDBQueueStore(
         if not queues:
             return []
         now_ms = self._now_ms()
-        lease_until_ms = now_ms + int(lease_seconds * 1000)
         cmd = self._claim_find_and_modify_cmd(
             queues,
             worker_id=worker_id,
-            lease_until_ms=lease_until_ms,
+            lease_until_ms=now_ms + int(lease_seconds * 1000),
             now_ms=now_ms,
         )
         claimed: list[QueueEntry] = []
         for _ in range(limit):
-            reply = self._run_cmd(cmd)
-            _raise_on_write_errors(reply)
-            doc = reply.get("value")
+            doc = self._exec_cmd(cmd).get("value")
             if doc is None:
                 break
             claimed.append(self._doc_to_entry(doc))
@@ -895,25 +894,20 @@ class SyncMongoDBQueueStore(
     ) -> QueueEntry | None:
         """Atomically claim a specific ready or lease-expired job by job_id."""
         now_ms = self._now_ms()
-        lease_until_ms = now_ms + int(lease_seconds * 1000)
-        reply = self._run_cmd(
+        doc = self._exec_cmd(
             self._claim_job_find_and_modify_cmd(
                 job_id,
                 worker_id=worker_id,
-                lease_until_ms=lease_until_ms,
+                lease_until_ms=now_ms + int(lease_seconds * 1000),
                 now_ms=now_ms,
                 expected_attempt=expected_attempt,
             )
-        )
-        _raise_on_write_errors(reply)
-        doc = reply.get("value")
+        ).get("value")
         return self._doc_to_entry(doc) if doc is not None else None
 
     def ack(self, job_id: str, *, attempt: int, worker_id: str | None = None) -> bool:
         """Mark a fenced (job_id, attempt, worker_id) claim as completed."""
-        reply = self._run_cmd(self._ack_cmd(job_id, attempt=attempt, worker_id=worker_id))
-        _raise_on_write_errors(reply)
-        return int(reply.get("n", 0)) > 0
+        return self._exec_bool(self._ack_cmd(job_id, attempt=attempt, worker_id=worker_id))
 
     def nack(
         self,
@@ -926,13 +920,9 @@ class SyncMongoDBQueueStore(
     ) -> bool:
         """Record a failed (job_id, attempt, worker_id) execution and schedule retry or dead-lettering."""
         entry = self.get_entry(job_id)
-        if entry is None or entry.attempt != attempt:
+        if not self._can_nack_entry(entry, attempt=attempt, worker_id=worker_id) or entry is None:
             return False
-        if worker_id is not None and entry.worker_id is not None and entry.worker_id != worker_id:
-            return False
-        reply = self._run_cmd(self._nack_cmd(entry, error=error, retry_delay_s=retry_delay_s, worker_id=worker_id))
-        _raise_on_write_errors(reply)
-        return int(reply.get("n", 0)) > 0
+        return self._exec_bool(self._nack_cmd(entry, error=error, retry_delay_s=retry_delay_s, worker_id=worker_id))
 
     def release(
         self,
@@ -943,35 +933,25 @@ class SyncMongoDBQueueStore(
         delay_seconds: float | None = None,
     ) -> bool:
         """Return a claimed job to ready status without incrementing attempt."""
-        reply = self._run_cmd(
+        return self._exec_bool(
             self._release_cmd(job_id, attempt=attempt, worker_id=worker_id, delay_seconds=delay_seconds)
         )
-        _raise_on_write_errors(reply)
-        return int(reply.get("n", 0)) > 0
 
     def heartbeat(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> int:
         """Extend the visibility lease for active (job_ids, worker_id) claims."""
         ids = normalize_job_ids(job_ids)
-        if not ids:
-            return 0
-        reply = self._run_cmd(self._heartbeat_cmd(ids, worker_id=worker_id, lease_seconds=lease_seconds))
-        _raise_on_write_errors(reply)
-        return int(reply.get("n", 0))
+        return self._exec_count(self._heartbeat_cmd(ids, worker_id=worker_id, lease_seconds=lease_seconds)) if ids else 0
 
     def request_cancel(self, job_id: str) -> bool:
         """Flag a claimed job as cancel-requested while leaving the claim with its worker."""
-        reply = self._run_cmd(self._request_cancel_cmd(job_id))
-        _raise_on_write_errors(reply)
-        return int(reply.get("n", 0)) > 0
+        return self._exec_bool(self._request_cancel_cmd(job_id))
 
     def renew_claims(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> QueueHeartbeatResult:
         """Renew leases for job_ids and report renewed, missed, and cancel-requested jobs."""
         ids = normalize_job_ids(job_ids)
         if not ids:
             return QueueHeartbeatResult()
-        reply = self._run_cmd(self._heartbeat_cmd(ids, worker_id=worker_id, lease_seconds=lease_seconds))
-        _raise_on_write_errors(reply)
-        if int(reply.get("n", 0)) <= 0:
+        if self._exec_count(self._heartbeat_cmd(ids, worker_id=worker_id, lease_seconds=lease_seconds)) <= 0:
             return QueueHeartbeatResult(missed_job_ids=frozenset(ids))
         docs = self._find_docs(
             self._collection_name,
@@ -989,12 +969,7 @@ class SyncMongoDBQueueStore(
             filter={"status": "claimed", "lease_until_ms": {"$lte": now_ms}},
             projection={"job_id": 1, "attempt": 1, "max_attempts": 1, "error": 1, "last_error": 1},
         )
-        reaped = 0
-        for doc in stale_docs:
-            reply = self._run_cmd(self._reap_stale_update_cmd(doc, now_ms))
-            _raise_on_write_errors(reply)
-            reaped += int(reply.get("n", 0))
-        return reaped
+        return sum(self._exec_count(self._reap_stale_update_cmd(doc, now_ms)) for doc in stale_docs)
 
     def promote_scheduled(self, *, limit: int = 100, now_ms: int | None = None) -> int:
         """Promote due scheduled jobs into ready status."""
@@ -1009,10 +984,7 @@ class SyncMongoDBQueueStore(
         )
         if not docs:
             return 0
-        ids = [str(doc["job_id"]) for doc in docs]
-        reply = self._run_cmd(self._promote_scheduled_cmd(ids, cutoff_ms))
-        _raise_on_write_errors(reply)
-        return int(reply.get("n", 0))
+        return self._exec_count(self._promote_scheduled_cmd([str(doc["job_id"]) for doc in docs], cutoff_ms))
 
     def cancel(self, job_id: str) -> bool:
         """Cancel an enqueued, scheduled, or claimed job."""
@@ -1020,9 +992,7 @@ class SyncMongoDBQueueStore(
 
     def cancel_task(self, job_id: str, *, include_running: bool = False) -> bool:
         """Cancel a queued job, or also interrupt a claimed running job when ``include_running`` is True."""
-        reply = self._run_cmd(self._cancel_task_cmd(job_id, include_running=include_running))
-        _raise_on_write_errors(reply)
-        return int(reply.get("n", 0)) > 0
+        return self._exec_bool(self._cancel_task_cmd(job_id, include_running=include_running))
 
     def get_entry(self, job_id: str) -> QueueEntry | None:
         """Retrieve a specific queue entry by job_id."""
@@ -1032,9 +1002,7 @@ class SyncMongoDBQueueStore(
     def get_entry_status(self, job_id: str) -> str | None:
         """Retrieve the stored job status, if present."""
         docs = self._find_docs(self._collection_name, filter={"job_id": job_id}, projection={"status": 1}, limit=1)
-        if not docs or docs[0].get("status") is None:
-            return None
-        return str(docs[0]["status"])
+        return str(docs[0]["status"]) if docs and docs[0].get("status") is not None else None
 
     def list_entries(
         self,
@@ -1059,9 +1027,7 @@ class SyncMongoDBQueueStore(
             validate_positive_limit(limit)
         filt = self._cleanup_terminal_filter(before_ms)
         if limit is None:
-            reply = self._run_cmd(self._delete_terminal_cmd(filt))
-            _raise_on_write_errors(reply)
-            deleted = int(reply.get("n", 0))
+            deleted = self._exec_count(self._delete_terminal_cmd(filt))
         else:
             docs = self._find_docs(
                 self._collection_name,
@@ -1070,22 +1036,13 @@ class SyncMongoDBQueueStore(
                 limit=limit,
                 projection={"job_id": 1},
             )
-            if not docs:
-                deleted = 0
-            else:
-                ids = [str(doc["job_id"]) for doc in docs]
-                reply = self._run_cmd(self._delete_terminal_ids_cmd(ids))
-                _raise_on_write_errors(reply)
-                deleted = int(reply.get("n", 0))
-        uk_reply = self._run_cmd(self._delete_expired_unique_keys_cmd(before_ms))
-        _raise_on_write_errors(uk_reply)
+            deleted = self._exec_count(self._delete_terminal_ids_cmd([str(doc["job_id"]) for doc in docs])) if docs else 0
+        self._exec_cmd(self._delete_expired_unique_keys_cmd(before_ms))
         return deleted
 
     def pop_dead_letter(self, job_id: str) -> QueueEntry | None:
         """Atomically remove and return a dead-lettered queue entry by job_id."""
-        reply = self._run_cmd(self._pop_dead_letter_cmd(job_id))
-        _raise_on_write_errors(reply)
-        doc = reply.get("value")
+        doc = self._exec_cmd(self._pop_dead_letter_cmd(job_id)).get("value")
         return self._doc_to_entry(doc) if doc is not None else None
 
     def get_entry_by_key(self, key: str, *, queue: str | None = None) -> QueueEntry | None:
@@ -1124,89 +1081,53 @@ class SyncMongoDBQueueStore(
             now_ms = self._now_ms()
             expires_at_ms = now_ms + int(ttl_seconds * 1000) if ttl_seconds is not None else None
             doc = self._identity_doc(
-                key,
-                job_id=job_id,
-                task_name=task_name,
-                expires_at_ms=expires_at_ms,
-                now_ms=now_ms,
+                key, job_id=job_id, task_name=task_name, expires_at_ms=expires_at_ms, now_ms=now_ms
             )
-            duplicate = False
-            try:
-                reply = self._run_cmd(self._insert_unique_key_cmd(doc))
-                if _extract_duplicate_key_write_error(reply):
-                    duplicate = True
-                else:
-                    _raise_on_write_errors(reply)
-                    return None
-            except (IntegrityError, DatabaseError) as exc:
-                if not _is_duplicate_key_error(exc):
-                    raise
-                duplicate = True
-
-            if duplicate:
-                replace_reply = self._run_cmd(
-                    self._takeover_unique_key_cmd(
-                        key,
-                        job_id=job_id,
-                        task_name=task_name,
-                        expires_at_ms=expires_at_ms,
-                        now_ms=now_ms,
-                    )
+            if self._try_insert_unique(self._insert_unique_key_cmd(doc)):
+                return None
+            replace_reply = self._exec_cmd(
+                self._takeover_unique_key_cmd(
+                    key, job_id=job_id, task_name=task_name, expires_at_ms=expires_at_ms, now_ms=now_ms
                 )
-                _raise_on_write_errors(replace_reply)
-                if replace_reply.get("value") is not None:
-                    return None
-                existing = self.get_reservation(key)
-                if existing is not None:
-                    return existing
+            )
+            if replace_reply.get("value") is not None:
+                return None
+            existing = self.get_reservation(key)
+            if existing is not None:
+                return existing
         msg = f"Failed to resolve identity reservation for key {key!r} after {_IDENTITY_MAX_RETRIES} attempts"
         raise RuntimeError(msg)
 
     def get_reservation(self, key: str) -> QueueReservation | None:
         """Retrieve an active identity reservation for key, or None."""
-        now_ms = self._now_ms()
         docs = self._find_docs(
             self._unique_keys_collection_name,
-            filter=self._active_reservation_filter(key, now_ms),
+            filter=self._active_reservation_filter(key, self._now_ms()),
             limit=1,
         )
-        return _doc_to_reservation(docs[0]) if docs else None
+        return row_to_reservation(docs[0]) if docs else None
 
     def reset_identity(self, key: str, *, expected_job_id: str | None = None) -> bool:
         """Release an identity reservation, optionally fenced by expected_job_id."""
-        reply = self._run_cmd(self._reset_identity_cmd(key, expected_job_id=expected_job_id))
-        _raise_on_write_errors(reply)
-        return int(reply.get("n", 0)) > 0
+        return self._exec_bool(self._reset_identity_cmd(key, expected_job_id=expected_job_id))
 
     def assign_worker(self, job_id: str, *, worker_id: str, attempt: int) -> bool:
         """Record worker_id assignment for an active fenced claim."""
-        reply = self._run_cmd(self._assign_worker_cmd(job_id, worker_id=worker_id, attempt=attempt))
-        _raise_on_write_errors(reply)
-        return int(reply.get("n", 0)) > 0
+        return self._exec_bool(self._assign_worker_cmd(job_id, worker_id=worker_id, attempt=attempt))
 
     def touch_heartbeats(self, job_ids: Sequence[str], *, heartbeat_at_ms: int) -> int:
         """Update heartbeat_at_ms for active claimed jobs and return updated count."""
         ids = normalize_job_ids(job_ids)
-        if not ids:
-            return 0
-        reply = self._run_cmd(self._touch_heartbeats_cmd(ids, heartbeat_at_ms=heartbeat_at_ms))
-        _raise_on_write_errors(reply)
-        return int(reply.get("n", 0))
+        return self._exec_count(self._touch_heartbeats_cmd(ids, heartbeat_at_ms=heartbeat_at_ms)) if ids else 0
 
     def null_heartbeats(self, job_ids: Sequence[str]) -> int:
         """Clear heartbeat_at_ms for the given job_ids and return updated count."""
         ids = normalize_job_ids(job_ids)
-        if not ids:
-            return 0
-        reply = self._run_cmd(self._null_heartbeats_cmd(ids))
-        _raise_on_write_errors(reply)
-        return int(reply.get("n", 0))
+        return self._exec_count(self._null_heartbeats_cmd(ids)) if ids else 0
 
     def interrupt_task(self, job_id: str, *, error: str | None = None) -> bool:
         """Interrupt a pending or running job with optional error detail."""
-        reply = self._run_cmd(self._interrupt_task_cmd(job_id, error=error))
-        _raise_on_write_errors(reply)
-        return int(reply.get("n", 0)) > 0
+        return self._exec_bool(self._interrupt_task_cmd(job_id, error=error))
 
     def expire_overdue(self, *, now_ms: int, limit: int | None = None) -> int:
         """Mark overdue jobs with expires_at_ms <= now_ms as expired up to limit."""
@@ -1224,9 +1145,7 @@ class SyncMongoDBQueueStore(
             if not docs:
                 return 0
             filt["job_id"] = {"$in": [str(doc["job_id"]) for doc in docs]}
-        reply = self._run_cmd(self._expire_overdue_cmd(filt, now_ms))
-        _raise_on_write_errors(reply)
-        return int(reply.get("n", 0))
+        return self._exec_count(self._expire_overdue_cmd(filt, now_ms))
 
     def next_due_delay(self, queues: Sequence[str]) -> float | None:
         """Return the delay in seconds until the next scheduled job is due, or None."""
@@ -1240,58 +1159,33 @@ class SyncMongoDBQueueStore(
             limit=1,
             projection={"scheduled_at_ms": 1},
         )
-        if not docs or docs[0].get("scheduled_at_ms") is None:
-            return None
-        return max(0.0, (int(docs[0]["scheduled_at_ms"]) - now_ms) / 1000.0)
+        return compute_next_due_delay(docs[0].get("scheduled_at_ms") if docs else None, now_ms)
 
     def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
         """Reserve an idempotency key for ttl_seconds."""
         for _ in range(_IDENTITY_MAX_RETRIES):
             now_ms = self._now_ms()
             expires_at_ms = now_ms + int(ttl_seconds * 1000)
-            doc = self._identity_doc(
-                key,
-                job_id=None,
-                task_name=None,
-                expires_at_ms=expires_at_ms,
-                now_ms=now_ms,
+            doc = self._identity_doc(key, job_id=None, task_name=None, expires_at_ms=expires_at_ms, now_ms=now_ms)
+            if self._try_insert_unique(self._insert_unique_key_cmd(doc)):
+                return True
+            replace_reply = self._exec_cmd(
+                self._takeover_unique_key_cmd(
+                    key, job_id=None, task_name=None, expires_at_ms=expires_at_ms, now_ms=now_ms
+                )
             )
-            duplicate = False
-            try:
-                reply = self._run_cmd(self._insert_unique_key_cmd(doc))
-                if _extract_duplicate_key_write_error(reply):
-                    duplicate = True
-                else:
-                    _raise_on_write_errors(reply)
-                    return True
-            except (IntegrityError, DatabaseError) as exc:
-                if not _is_duplicate_key_error(exc):
-                    raise
-                duplicate = True
-
-            if duplicate:
-                replace_reply = self._run_cmd(
-                    self._takeover_unique_key_cmd(
-                        key,
-                        job_id=None,
-                        task_name=None,
-                        expires_at_ms=expires_at_ms,
-                        now_ms=now_ms,
-                    )
-                )
-                _raise_on_write_errors(replace_reply)
-                if replace_reply.get("value") is not None:
-                    return True
-                active_docs = self._find_docs(
-                    self._unique_keys_collection_name,
-                    filter={"unique_key": key},
-                    projection={"expires_at_ms": 1},
-                    limit=1,
-                )
-                if active_docs:
-                    exp = active_docs[0].get("expires_at_ms")
-                    if exp is None or int(exp) > now_ms:
-                        return False
+            if replace_reply.get("value") is not None:
+                return True
+            active_docs = self._find_docs(
+                self._unique_keys_collection_name,
+                filter={"unique_key": key},
+                projection={"expires_at_ms": 1},
+                limit=1,
+            )
+            if active_docs:
+                exp = active_docs[0].get("expires_at_ms")
+                if exp is None or int(exp) > now_ms:
+                    return False
         return False
 
     def release_unique_key(self, key: str) -> bool:
@@ -1302,36 +1196,20 @@ class SyncMongoDBQueueStore(
         """Attempt to acquire a distributed leader lease for a cron or coordination slot."""
         now_ms = self._now_ms()
         expires_at_ms = now_ms + int(ttl_seconds * 1000)
-        update_reply = self._run_cmd(
+        update_reply = self._exec_cmd(
             self._acquire_lease_find_and_modify_cmd(
-                lease_key,
-                owner_id=owner_id,
-                expires_at_ms=expires_at_ms,
-                now_ms=now_ms,
+                lease_key, owner_id=owner_id, expires_at_ms=expires_at_ms, now_ms=now_ms
             )
         )
-        _raise_on_write_errors(update_reply)
         if update_reply.get("value") is not None:
             return True
-        try:
-            insert_reply = self._run_cmd(
-                self._insert_lease_cmd(lease_key, owner_id=owner_id, expires_at_ms=expires_at_ms)
-            )
-        except (IntegrityError, DatabaseError) as exc:
-            if _is_duplicate_key_error(exc):
-                return False
-            raise
-        else:
-            if _extract_duplicate_key_write_error(insert_reply):
-                return False
-            _raise_on_write_errors(insert_reply)
-            return True
+        return self._try_insert_unique(
+            self._insert_lease_cmd(lease_key, owner_id=owner_id, expires_at_ms=expires_at_ms)
+        )
 
     def release_lease(self, lease_key: str, *, owner_id: str) -> bool:
         """Release a held distributed leader lease."""
-        reply = self._run_cmd(self._release_lease_cmd(lease_key, owner_id=owner_id))
-        _raise_on_write_errors(reply)
-        return int(reply.get("n", 0)) > 0
+        return self._exec_bool(self._release_lease_cmd(lease_key, owner_id=owner_id))
 
     def close(self) -> None:
         """Close the backing MongoDB driver."""
@@ -1339,6 +1217,29 @@ class SyncMongoDBQueueStore(
 
     def _run_cmd(self, command: Mapping[str, Any]) -> dict[str, Any]:
         return dict(self._driver.run_command(command, database=self._database))
+
+    def _exec_cmd(self, command: Mapping[str, Any]) -> dict[str, Any]:
+        reply = self._run_cmd(command)
+        _raise_on_write_errors(reply)
+        return reply
+
+    def _exec_count(self, command: Mapping[str, Any]) -> int:
+        return int(self._exec_cmd(command).get("n", 0))
+
+    def _exec_bool(self, command: Mapping[str, Any]) -> bool:
+        return self._exec_count(command) > 0
+
+    def _try_insert_unique(self, command: Mapping[str, Any]) -> bool:
+        try:
+            reply = self._run_cmd(command)
+        except (IntegrityError, DatabaseError) as exc:
+            if _is_duplicate_key_error(exc):
+                return False
+            raise
+        if _extract_duplicate_key_write_error(reply):
+            return False
+        _raise_on_write_errors(reply)
+        return True
 
     def _find_docs(
         self,
@@ -1349,15 +1250,13 @@ class SyncMongoDBQueueStore(
         sort: Mapping[str, Any] | None = None,
         limit: int | None = None,
     ) -> list[dict[str, Any]]:
-        reply = self._run_cmd(self._find_cmd(collection, filter=filter, projection=projection, sort=sort, limit=limit))
-        _raise_on_write_errors(reply)
+        reply = self._exec_cmd(self._find_cmd(collection, filter=filter, projection=projection, sort=sort, limit=limit))
         cursor = reply.get("cursor") or {}
         docs = [dict(doc) for doc in cursor.get("firstBatch") or ()]
         cursor_id = cursor.get("id") or 0
         try:
             while cursor_id and (limit is None or len(docs) < limit):
-                more = self._run_cmd({"getMore": cursor_id, "collection": collection})
-                _raise_on_write_errors(more)
+                more = self._exec_cmd({"getMore": cursor_id, "collection": collection})
                 next_cursor = more.get("cursor") or {}
                 docs.extend(dict(doc) for doc in next_cursor.get("nextBatch") or ())
                 cursor_id = next_cursor.get("id") or 0
@@ -1401,15 +1300,13 @@ class AsyncMongoDBQueueStore(
     async def ensure_schema(self) -> None:
         """Idempotently create queue, lease, and unique-key collection indexes."""
         for cmd in self._index_commands():
-            reply = await self._run_cmd(cmd)
-            _raise_on_write_errors(reply)
+            await self._exec_cmd(cmd)
 
     async def enqueue(self, entry: QueueEntry) -> str:
         """Enqueue a single job entry and return its assigned job_id."""
         jid = entry.job_id or uuid.uuid4().hex
         doc = self._entry_to_doc(entry, jid, self._now_ms())
-        reply = await self._run_cmd(self._insert_jobs_cmd([doc]))
-        _raise_on_write_errors(reply)
+        await self._exec_cmd(self._insert_jobs_cmd([doc]))
         if self._notification_source is not None:
             await self._notification_source.publish(f"vtb:queue:{entry.queue}", f"wakeup:{jid}")
         return jid
@@ -1418,15 +1315,8 @@ class AsyncMongoDBQueueStore(
         """Bulk-enqueue job entries and return their assigned job_id values."""
         if not entries:
             return []
-        now_ms = self._now_ms()
-        jids: list[str] = []
-        docs: list[dict[str, Any]] = []
-        for entry in entries:
-            jid = entry.job_id or uuid.uuid4().hex
-            jids.append(jid)
-            docs.append(self._entry_to_doc(entry, jid, now_ms))
-        reply = await self._run_cmd(self._insert_jobs_cmd(docs))
-        _raise_on_write_errors(reply)
+        jids, docs = self._prepare_enqueue_many(entries)
+        await self._exec_cmd(self._insert_jobs_cmd(docs))
         if self._notification_source is not None:
             for entry, jid in zip(entries, jids, strict=True):
                 await self._notification_source.publish(f"vtb:queue:{entry.queue}", f"wakeup:{jid}")
@@ -1445,18 +1335,15 @@ class AsyncMongoDBQueueStore(
         if not queues:
             return []
         now_ms = self._now_ms()
-        lease_until_ms = now_ms + int(lease_seconds * 1000)
         cmd = self._claim_find_and_modify_cmd(
             queues,
             worker_id=worker_id,
-            lease_until_ms=lease_until_ms,
+            lease_until_ms=now_ms + int(lease_seconds * 1000),
             now_ms=now_ms,
         )
         claimed: list[QueueEntry] = []
         for _ in range(limit):
-            reply = await self._run_cmd(cmd)
-            _raise_on_write_errors(reply)
-            doc = reply.get("value")
+            doc = (await self._exec_cmd(cmd)).get("value")
             if doc is None:
                 break
             claimed.append(self._doc_to_entry(doc))
@@ -1472,25 +1359,22 @@ class AsyncMongoDBQueueStore(
     ) -> QueueEntry | None:
         """Atomically claim a specific ready or lease-expired job by job_id."""
         now_ms = self._now_ms()
-        lease_until_ms = now_ms + int(lease_seconds * 1000)
-        reply = await self._run_cmd(
-            self._claim_job_find_and_modify_cmd(
-                job_id,
-                worker_id=worker_id,
-                lease_until_ms=lease_until_ms,
-                now_ms=now_ms,
-                expected_attempt=expected_attempt,
+        doc = (
+            await self._exec_cmd(
+                self._claim_job_find_and_modify_cmd(
+                    job_id,
+                    worker_id=worker_id,
+                    lease_until_ms=now_ms + int(lease_seconds * 1000),
+                    now_ms=now_ms,
+                    expected_attempt=expected_attempt,
+                )
             )
-        )
-        _raise_on_write_errors(reply)
-        doc = reply.get("value")
+        ).get("value")
         return self._doc_to_entry(doc) if doc is not None else None
 
     async def ack(self, job_id: str, *, attempt: int, worker_id: str | None = None) -> bool:
         """Mark a fenced (job_id, attempt, worker_id) claim as completed."""
-        reply = await self._run_cmd(self._ack_cmd(job_id, attempt=attempt, worker_id=worker_id))
-        _raise_on_write_errors(reply)
-        return int(reply.get("n", 0)) > 0
+        return await self._exec_bool(self._ack_cmd(job_id, attempt=attempt, worker_id=worker_id))
 
     async def nack(
         self,
@@ -1503,15 +1387,11 @@ class AsyncMongoDBQueueStore(
     ) -> bool:
         """Record a failed (job_id, attempt, worker_id) execution and schedule retry or dead-lettering."""
         entry = await self.get_entry(job_id)
-        if entry is None or entry.attempt != attempt:
+        if not self._can_nack_entry(entry, attempt=attempt, worker_id=worker_id) or entry is None:
             return False
-        if worker_id is not None and entry.worker_id is not None and entry.worker_id != worker_id:
-            return False
-        reply = await self._run_cmd(
+        return await self._exec_bool(
             self._nack_cmd(entry, error=error, retry_delay_s=retry_delay_s, worker_id=worker_id)
         )
-        _raise_on_write_errors(reply)
-        return int(reply.get("n", 0)) > 0
 
     async def release(
         self,
@@ -1522,26 +1402,20 @@ class AsyncMongoDBQueueStore(
         delay_seconds: float | None = None,
     ) -> bool:
         """Return a claimed job to ready status without incrementing attempt."""
-        reply = await self._run_cmd(
+        return await self._exec_bool(
             self._release_cmd(job_id, attempt=attempt, worker_id=worker_id, delay_seconds=delay_seconds)
         )
-        _raise_on_write_errors(reply)
-        return int(reply.get("n", 0)) > 0
 
     async def heartbeat(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> int:
         """Extend the visibility lease for active (job_ids, worker_id) claims."""
         ids = normalize_job_ids(job_ids)
         if not ids:
             return 0
-        reply = await self._run_cmd(self._heartbeat_cmd(ids, worker_id=worker_id, lease_seconds=lease_seconds))
-        _raise_on_write_errors(reply)
-        return int(reply.get("n", 0))
+        return await self._exec_count(self._heartbeat_cmd(ids, worker_id=worker_id, lease_seconds=lease_seconds))
 
     async def request_cancel(self, job_id: str) -> bool:
         """Flag a claimed job as cancel-requested while leaving the claim with its worker."""
-        reply = await self._run_cmd(self._request_cancel_cmd(job_id))
-        _raise_on_write_errors(reply)
-        return int(reply.get("n", 0)) > 0
+        return await self._exec_bool(self._request_cancel_cmd(job_id))
 
     async def renew_claims(
         self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float
@@ -1550,9 +1424,7 @@ class AsyncMongoDBQueueStore(
         ids = normalize_job_ids(job_ids)
         if not ids:
             return QueueHeartbeatResult()
-        reply = await self._run_cmd(self._heartbeat_cmd(ids, worker_id=worker_id, lease_seconds=lease_seconds))
-        _raise_on_write_errors(reply)
-        if int(reply.get("n", 0)) <= 0:
+        if await self._exec_count(self._heartbeat_cmd(ids, worker_id=worker_id, lease_seconds=lease_seconds)) <= 0:
             return QueueHeartbeatResult(missed_job_ids=frozenset(ids))
         docs = await self._find_docs(
             self._collection_name,
@@ -1572,9 +1444,7 @@ class AsyncMongoDBQueueStore(
         )
         reaped = 0
         for doc in stale_docs:
-            reply = await self._run_cmd(self._reap_stale_update_cmd(doc, now_ms))
-            _raise_on_write_errors(reply)
-            reaped += int(reply.get("n", 0))
+            reaped += await self._exec_count(self._reap_stale_update_cmd(doc, now_ms))
         return reaped
 
     async def promote_scheduled(self, *, limit: int = 100, now_ms: int | None = None) -> int:
@@ -1590,10 +1460,7 @@ class AsyncMongoDBQueueStore(
         )
         if not docs:
             return 0
-        ids = [str(doc["job_id"]) for doc in docs]
-        reply = await self._run_cmd(self._promote_scheduled_cmd(ids, cutoff_ms))
-        _raise_on_write_errors(reply)
-        return int(reply.get("n", 0))
+        return await self._exec_count(self._promote_scheduled_cmd([str(doc["job_id"]) for doc in docs], cutoff_ms))
 
     async def cancel(self, job_id: str) -> bool:
         """Cancel an enqueued, scheduled, or claimed job."""
@@ -1601,9 +1468,7 @@ class AsyncMongoDBQueueStore(
 
     async def cancel_task(self, job_id: str, *, include_running: bool = False) -> bool:
         """Cancel a queued job, or also interrupt a claimed running job when ``include_running`` is True."""
-        reply = await self._run_cmd(self._cancel_task_cmd(job_id, include_running=include_running))
-        _raise_on_write_errors(reply)
-        return int(reply.get("n", 0)) > 0
+        return await self._exec_bool(self._cancel_task_cmd(job_id, include_running=include_running))
 
     async def get_entry(self, job_id: str) -> QueueEntry | None:
         """Retrieve a specific queue entry by job_id."""
@@ -1615,9 +1480,7 @@ class AsyncMongoDBQueueStore(
         docs = await self._find_docs(
             self._collection_name, filter={"job_id": job_id}, projection={"status": 1}, limit=1
         )
-        if not docs or docs[0].get("status") is None:
-            return None
-        return str(docs[0]["status"])
+        return str(docs[0]["status"]) if docs and docs[0].get("status") is not None else None
 
     async def list_entries(
         self,
@@ -1642,9 +1505,7 @@ class AsyncMongoDBQueueStore(
             validate_positive_limit(limit)
         filt = self._cleanup_terminal_filter(before_ms)
         if limit is None:
-            reply = await self._run_cmd(self._delete_terminal_cmd(filt))
-            _raise_on_write_errors(reply)
-            deleted = int(reply.get("n", 0))
+            deleted = await self._exec_count(self._delete_terminal_cmd(filt))
         else:
             docs = await self._find_docs(
                 self._collection_name,
@@ -1653,22 +1514,17 @@ class AsyncMongoDBQueueStore(
                 limit=limit,
                 projection={"job_id": 1},
             )
-            if not docs:
-                deleted = 0
-            else:
-                ids = [str(doc["job_id"]) for doc in docs]
-                reply = await self._run_cmd(self._delete_terminal_ids_cmd(ids))
-                _raise_on_write_errors(reply)
-                deleted = int(reply.get("n", 0))
-        uk_reply = await self._run_cmd(self._delete_expired_unique_keys_cmd(before_ms))
-        _raise_on_write_errors(uk_reply)
+            deleted = (
+                await self._exec_count(self._delete_terminal_ids_cmd([str(doc["job_id"]) for doc in docs]))
+                if docs
+                else 0
+            )
+        await self._exec_cmd(self._delete_expired_unique_keys_cmd(before_ms))
         return deleted
 
     async def pop_dead_letter(self, job_id: str) -> QueueEntry | None:
         """Atomically remove and return a dead-lettered queue entry by job_id."""
-        reply = await self._run_cmd(self._pop_dead_letter_cmd(job_id))
-        _raise_on_write_errors(reply)
-        doc = reply.get("value")
+        doc = (await self._exec_cmd(self._pop_dead_letter_cmd(job_id))).get("value")
         return self._doc_to_entry(doc) if doc is not None else None
 
     async def get_entry_by_key(self, key: str, *, queue: str | None = None) -> QueueEntry | None:
@@ -1707,89 +1563,55 @@ class AsyncMongoDBQueueStore(
             now_ms = self._now_ms()
             expires_at_ms = now_ms + int(ttl_seconds * 1000) if ttl_seconds is not None else None
             doc = self._identity_doc(
-                key,
-                job_id=job_id,
-                task_name=task_name,
-                expires_at_ms=expires_at_ms,
-                now_ms=now_ms,
+                key, job_id=job_id, task_name=task_name, expires_at_ms=expires_at_ms, now_ms=now_ms
             )
-            duplicate = False
-            try:
-                reply = await self._run_cmd(self._insert_unique_key_cmd(doc))
-                if _extract_duplicate_key_write_error(reply):
-                    duplicate = True
-                else:
-                    _raise_on_write_errors(reply)
-                    return None
-            except (IntegrityError, DatabaseError) as exc:
-                if not _is_duplicate_key_error(exc):
-                    raise
-                duplicate = True
-
-            if duplicate:
-                replace_reply = await self._run_cmd(
-                    self._takeover_unique_key_cmd(
-                        key,
-                        job_id=job_id,
-                        task_name=task_name,
-                        expires_at_ms=expires_at_ms,
-                        now_ms=now_ms,
-                    )
+            if await self._try_insert_unique(self._insert_unique_key_cmd(doc)):
+                return None
+            replace_reply = await self._exec_cmd(
+                self._takeover_unique_key_cmd(
+                    key, job_id=job_id, task_name=task_name, expires_at_ms=expires_at_ms, now_ms=now_ms
                 )
-                _raise_on_write_errors(replace_reply)
-                if replace_reply.get("value") is not None:
-                    return None
-                existing = await self.get_reservation(key)
-                if existing is not None:
-                    return existing
+            )
+            if replace_reply.get("value") is not None:
+                return None
+            existing = await self.get_reservation(key)
+            if existing is not None:
+                return existing
         msg = f"Failed to resolve identity reservation for key {key!r} after {_IDENTITY_MAX_RETRIES} attempts"
         raise RuntimeError(msg)
 
     async def get_reservation(self, key: str) -> QueueReservation | None:
         """Retrieve an active identity reservation for key, or None."""
-        now_ms = self._now_ms()
         docs = await self._find_docs(
             self._unique_keys_collection_name,
-            filter=self._active_reservation_filter(key, now_ms),
+            filter=self._active_reservation_filter(key, self._now_ms()),
             limit=1,
         )
-        return _doc_to_reservation(docs[0]) if docs else None
+        return row_to_reservation(docs[0]) if docs else None
 
     async def reset_identity(self, key: str, *, expected_job_id: str | None = None) -> bool:
         """Release an identity reservation, optionally fenced by expected_job_id."""
-        reply = await self._run_cmd(self._reset_identity_cmd(key, expected_job_id=expected_job_id))
-        _raise_on_write_errors(reply)
-        return int(reply.get("n", 0)) > 0
+        return await self._exec_bool(self._reset_identity_cmd(key, expected_job_id=expected_job_id))
 
     async def assign_worker(self, job_id: str, *, worker_id: str, attempt: int) -> bool:
         """Record worker_id assignment for an active fenced claim."""
-        reply = await self._run_cmd(self._assign_worker_cmd(job_id, worker_id=worker_id, attempt=attempt))
-        _raise_on_write_errors(reply)
-        return int(reply.get("n", 0)) > 0
+        return await self._exec_bool(self._assign_worker_cmd(job_id, worker_id=worker_id, attempt=attempt))
 
     async def touch_heartbeats(self, job_ids: Sequence[str], *, heartbeat_at_ms: int) -> int:
         """Update heartbeat_at_ms for active claimed jobs and return updated count."""
         ids = normalize_job_ids(job_ids)
         if not ids:
             return 0
-        reply = await self._run_cmd(self._touch_heartbeats_cmd(ids, heartbeat_at_ms=heartbeat_at_ms))
-        _raise_on_write_errors(reply)
-        return int(reply.get("n", 0))
+        return await self._exec_count(self._touch_heartbeats_cmd(ids, heartbeat_at_ms=heartbeat_at_ms))
 
     async def null_heartbeats(self, job_ids: Sequence[str]) -> int:
         """Clear heartbeat_at_ms for the given job_ids and return updated count."""
         ids = normalize_job_ids(job_ids)
-        if not ids:
-            return 0
-        reply = await self._run_cmd(self._null_heartbeats_cmd(ids))
-        _raise_on_write_errors(reply)
-        return int(reply.get("n", 0))
+        return await self._exec_count(self._null_heartbeats_cmd(ids)) if ids else 0
 
     async def interrupt_task(self, job_id: str, *, error: str | None = None) -> bool:
         """Interrupt a pending or running job with optional error detail."""
-        reply = await self._run_cmd(self._interrupt_task_cmd(job_id, error=error))
-        _raise_on_write_errors(reply)
-        return int(reply.get("n", 0)) > 0
+        return await self._exec_bool(self._interrupt_task_cmd(job_id, error=error))
 
     async def expire_overdue(self, *, now_ms: int, limit: int | None = None) -> int:
         """Mark overdue jobs with expires_at_ms <= now_ms as expired up to limit."""
@@ -1807,9 +1629,7 @@ class AsyncMongoDBQueueStore(
             if not docs:
                 return 0
             filt["job_id"] = {"$in": [str(doc["job_id"]) for doc in docs]}
-        reply = await self._run_cmd(self._expire_overdue_cmd(filt, now_ms))
-        _raise_on_write_errors(reply)
-        return int(reply.get("n", 0))
+        return await self._exec_count(self._expire_overdue_cmd(filt, now_ms))
 
     async def next_due_delay(self, queues: Sequence[str]) -> float | None:
         """Return the delay in seconds until the next scheduled job is due, or None."""
@@ -1823,58 +1643,33 @@ class AsyncMongoDBQueueStore(
             limit=1,
             projection={"scheduled_at_ms": 1},
         )
-        if not docs or docs[0].get("scheduled_at_ms") is None:
-            return None
-        return max(0.0, (int(docs[0]["scheduled_at_ms"]) - now_ms) / 1000.0)
+        return compute_next_due_delay(docs[0].get("scheduled_at_ms") if docs else None, now_ms)
 
     async def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
         """Reserve an idempotency key for ttl_seconds."""
         for _ in range(_IDENTITY_MAX_RETRIES):
             now_ms = self._now_ms()
             expires_at_ms = now_ms + int(ttl_seconds * 1000)
-            doc = self._identity_doc(
-                key,
-                job_id=None,
-                task_name=None,
-                expires_at_ms=expires_at_ms,
-                now_ms=now_ms,
+            doc = self._identity_doc(key, job_id=None, task_name=None, expires_at_ms=expires_at_ms, now_ms=now_ms)
+            if await self._try_insert_unique(self._insert_unique_key_cmd(doc)):
+                return True
+            replace_reply = await self._exec_cmd(
+                self._takeover_unique_key_cmd(
+                    key, job_id=None, task_name=None, expires_at_ms=expires_at_ms, now_ms=now_ms
+                )
             )
-            duplicate = False
-            try:
-                reply = await self._run_cmd(self._insert_unique_key_cmd(doc))
-                if _extract_duplicate_key_write_error(reply):
-                    duplicate = True
-                else:
-                    _raise_on_write_errors(reply)
-                    return True
-            except (IntegrityError, DatabaseError) as exc:
-                if not _is_duplicate_key_error(exc):
-                    raise
-                duplicate = True
-
-            if duplicate:
-                replace_reply = await self._run_cmd(
-                    self._takeover_unique_key_cmd(
-                        key,
-                        job_id=None,
-                        task_name=None,
-                        expires_at_ms=expires_at_ms,
-                        now_ms=now_ms,
-                    )
-                )
-                _raise_on_write_errors(replace_reply)
-                if replace_reply.get("value") is not None:
-                    return True
-                active_docs = await self._find_docs(
-                    self._unique_keys_collection_name,
-                    filter={"unique_key": key},
-                    projection={"expires_at_ms": 1},
-                    limit=1,
-                )
-                if active_docs:
-                    exp = active_docs[0].get("expires_at_ms")
-                    if exp is None or int(exp) > now_ms:
-                        return False
+            if replace_reply.get("value") is not None:
+                return True
+            active_docs = await self._find_docs(
+                self._unique_keys_collection_name,
+                filter={"unique_key": key},
+                projection={"expires_at_ms": 1},
+                limit=1,
+            )
+            if active_docs:
+                exp = active_docs[0].get("expires_at_ms")
+                if exp is None or int(exp) > now_ms:
+                    return False
         return False
 
     async def release_unique_key(self, key: str) -> bool:
@@ -1885,36 +1680,20 @@ class AsyncMongoDBQueueStore(
         """Attempt to acquire a distributed leader lease for a cron or coordination slot."""
         now_ms = self._now_ms()
         expires_at_ms = now_ms + int(ttl_seconds * 1000)
-        update_reply = await self._run_cmd(
+        update_reply = await self._exec_cmd(
             self._acquire_lease_find_and_modify_cmd(
-                lease_key,
-                owner_id=owner_id,
-                expires_at_ms=expires_at_ms,
-                now_ms=now_ms,
+                lease_key, owner_id=owner_id, expires_at_ms=expires_at_ms, now_ms=now_ms
             )
         )
-        _raise_on_write_errors(update_reply)
         if update_reply.get("value") is not None:
             return True
-        try:
-            insert_reply = await self._run_cmd(
-                self._insert_lease_cmd(lease_key, owner_id=owner_id, expires_at_ms=expires_at_ms)
-            )
-        except (IntegrityError, DatabaseError) as exc:
-            if _is_duplicate_key_error(exc):
-                return False
-            raise
-        else:
-            if _extract_duplicate_key_write_error(insert_reply):
-                return False
-            _raise_on_write_errors(insert_reply)
-            return True
+        return await self._try_insert_unique(
+            self._insert_lease_cmd(lease_key, owner_id=owner_id, expires_at_ms=expires_at_ms)
+        )
 
     async def release_lease(self, lease_key: str, *, owner_id: str) -> bool:
         """Release a held distributed leader lease."""
-        reply = await self._run_cmd(self._release_lease_cmd(lease_key, owner_id=owner_id))
-        _raise_on_write_errors(reply)
-        return int(reply.get("n", 0)) > 0
+        return await self._exec_bool(self._release_lease_cmd(lease_key, owner_id=owner_id))
 
     async def aclose(self) -> None:
         """Close the backing MongoDB driver."""
@@ -1922,6 +1701,29 @@ class AsyncMongoDBQueueStore(
 
     async def _run_cmd(self, command: Mapping[str, Any]) -> dict[str, Any]:
         return dict(await self._driver.run_command(command, database=self._database))
+
+    async def _exec_cmd(self, command: Mapping[str, Any]) -> dict[str, Any]:
+        reply = await self._run_cmd(command)
+        _raise_on_write_errors(reply)
+        return reply
+
+    async def _exec_count(self, command: Mapping[str, Any]) -> int:
+        return int((await self._exec_cmd(command)).get("n", 0))
+
+    async def _exec_bool(self, command: Mapping[str, Any]) -> bool:
+        return (await self._exec_count(command)) > 0
+
+    async def _try_insert_unique(self, command: Mapping[str, Any]) -> bool:
+        try:
+            reply = await self._run_cmd(command)
+        except (IntegrityError, DatabaseError) as exc:
+            if _is_duplicate_key_error(exc):
+                return False
+            raise
+        if _extract_duplicate_key_write_error(reply):
+            return False
+        _raise_on_write_errors(reply)
+        return True
 
     async def _find_docs(
         self,
@@ -1932,17 +1734,15 @@ class AsyncMongoDBQueueStore(
         sort: Mapping[str, Any] | None = None,
         limit: int | None = None,
     ) -> list[dict[str, Any]]:
-        reply = await self._run_cmd(
+        reply = await self._exec_cmd(
             self._find_cmd(collection, filter=filter, projection=projection, sort=sort, limit=limit)
         )
-        _raise_on_write_errors(reply)
         cursor = reply.get("cursor") or {}
         docs = [dict(doc) for doc in cursor.get("firstBatch") or ()]
         cursor_id = cursor.get("id") or 0
         try:
             while cursor_id and (limit is None or len(docs) < limit):
-                more = await self._run_cmd({"getMore": cursor_id, "collection": collection})
-                _raise_on_write_errors(more)
+                more = await self._exec_cmd({"getMore": cursor_id, "collection": collection})
                 next_cursor = more.get("cursor") or {}
                 docs.extend(dict(doc) for doc in next_cursor.get("nextBatch") or ())
                 cursor_id = next_cursor.get("id") or 0
@@ -2014,13 +1814,3 @@ def _raise_on_write_errors(reply: Mapping[str, Any]) -> None:
     if reply.get("ok", 1) != 1:
         msg = f"MongoDB command failed: {reply.get('errmsg', 'unknown error')}"
         raise DatabaseError(msg)
-
-
-def _doc_to_reservation(doc: Mapping[str, Any]) -> QueueReservation:
-    """Decode a MongoDB unique-key document into a QueueReservation."""
-    return QueueReservation(
-        key=str(doc["unique_key"]),
-        job_id=str(doc.get("job_id") or ""),
-        task_name=str(doc.get("task_name") or ""),
-        created_at_ms=int(doc.get("created_at_ms") or 0),
-    )

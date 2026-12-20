@@ -1,7 +1,7 @@
 """Synchronous and asynchronous IBM Db2 LUW (DRDA) drivers and connection pools."""
 
 from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, Self, cast
 
 from vertebra._vertebra import InterfaceError
 from vertebra.db.adapters.db2.config import DB2Config, resolve_driver_config
@@ -185,13 +185,64 @@ class _DB2DriverBase[ClientT: _DB2ClientShape](CommonDriverMixin[DB2Config]):
         return client
 
 
-class SyncDB2Pool:
-    """Synchronous physical IBM Db2 connection pool backed by ``vertebra.db.adapters.db2._native.SyncDB2Pool``."""
+class _DB2PoolBase[PoolT]:
+    """Shared property accessors for synchronous and asynchronous IBM Db2 pools."""
 
     __slots__ = ("_config", "_pool")
 
     _config: DB2Config
-    _pool: "NativeSyncDB2Pool"
+    _pool: PoolT
+
+    @property
+    def config(self) -> DB2Config:
+        """Return the ``DB2Config`` governing this pool."""
+        return self._config
+
+    @property
+    def native_pool(self) -> PoolT:
+        """Return the underlying native Db2 pool instance."""
+        return self._pool
+
+    @property
+    def min_size(self) -> int:
+        """Return the configured minimum pool size."""
+        return int(cast("Any", self._pool).min_size)
+
+    @property
+    def max_size(self) -> int:
+        """Return the configured maximum pool size."""
+        return int(cast("Any", self._pool).max_size)
+
+    @property
+    def size(self) -> int:
+        """Return the current total number of open connections in the pool."""
+        return int(cast("Any", self._pool).size)
+
+    @property
+    def idle_size(self) -> int:
+        """Return the current number of idle pooled connections."""
+        return int(cast("Any", self._pool).idle_size)
+
+    @property
+    def borrowed_size(self) -> int:
+        """Return the current number of checked-out pooled connections."""
+        return int(cast("Any", self._pool).borrowed_size)
+
+    @property
+    def closed(self) -> bool:
+        """Return ``True`` when the pool has been closed."""
+        return bool(cast("Any", self._pool).closed)
+
+    def _require_open_pool(self) -> None:
+        if self.closed:
+            msg = f"{type(self).__name__} is closed"
+            raise InterfaceError(msg)
+
+
+class SyncDB2Pool(_DB2PoolBase["NativeSyncDB2Pool"]):
+    """Synchronous physical IBM Db2 connection pool backed by ``vertebra.db.adapters.db2._native.SyncDB2Pool``."""
+
+    __slots__ = ()
 
     def __init__(
         self,
@@ -205,46 +256,6 @@ class SyncDB2Pool:
         self._config = resolved
         self._pool = native_pool if native_pool is not None else DB2Core.create_sync_rust_pool(resolved)
 
-    @property
-    def config(self) -> DB2Config:
-        """Return the ``DB2Config`` governing this pool."""
-        return self._config
-
-    @property
-    def native_pool(self) -> "NativeSyncDB2Pool":
-        """Return the underlying native ``SyncDB2Pool`` instance."""
-        return self._pool
-
-    @property
-    def min_size(self) -> int:
-        """Return the configured minimum pool size."""
-        return int(self._pool.min_size)
-
-    @property
-    def max_size(self) -> int:
-        """Return the configured maximum pool size."""
-        return int(self._pool.max_size)
-
-    @property
-    def size(self) -> int:
-        """Return the current total number of open connections in the pool."""
-        return int(self._pool.size)
-
-    @property
-    def idle_size(self) -> int:
-        """Return the current number of idle pooled connections."""
-        return int(self._pool.idle_size)
-
-    @property
-    def borrowed_size(self) -> int:
-        """Return the current number of checked-out pooled connections."""
-        return int(self._pool.borrowed_size)
-
-    @property
-    def closed(self) -> bool:
-        """Return ``True`` when the pool has been closed."""
-        return bool(self._pool.closed)
-
     def __enter__(self) -> Self:
         """Enter the synchronous pool context."""
         return self
@@ -255,9 +266,7 @@ class SyncDB2Pool:
 
     def acquire(self, *, broker: "DriverBroker | None" = None) -> "SyncDB2Driver":
         """Borrow a pooled connection and return a ``SyncDB2Driver`` bound to this pool."""
-        if self._pool.closed:
-            msg = "SyncDB2Pool is closed"
-            raise InterfaceError(msg)
+        self._require_open_pool()
         resolved_broker = broker if broker is not None else self._config.broker
         client = self._pool.acquire()
         driver = SyncDB2Driver(self._config, broker=resolved_broker, client=client, pool=self)
@@ -578,13 +587,10 @@ def _iter_sync_arrow_stream(stream: "SyncDB2ArrowStream") -> Generator[ArrowCurs
         stream.close()
 
 
-class AsyncDB2Pool:
+class AsyncDB2Pool(_DB2PoolBase["NativeAsyncDB2Pool"]):
     """Asynchronous physical IBM Db2 connection pool backed by ``vertebra.db.adapters.db2._native.AsyncDB2Pool``."""
 
-    __slots__ = ("_config", "_pool")
-
-    _config: DB2Config
-    _pool: "NativeAsyncDB2Pool"
+    __slots__ = ()
 
     def __init__(
         self,
@@ -598,46 +604,6 @@ class AsyncDB2Pool:
         self._config = resolved
         self._pool = native_pool if native_pool is not None else DB2Core.create_async_rust_pool(resolved)
 
-    @property
-    def config(self) -> DB2Config:
-        """Return the ``DB2Config`` governing this pool."""
-        return self._config
-
-    @property
-    def native_pool(self) -> "NativeAsyncDB2Pool":
-        """Return the underlying native ``AsyncDB2Pool`` instance."""
-        return self._pool
-
-    @property
-    def min_size(self) -> int:
-        """Return the configured minimum pool size."""
-        return int(self._pool.min_size)
-
-    @property
-    def max_size(self) -> int:
-        """Return the configured maximum pool size."""
-        return int(self._pool.max_size)
-
-    @property
-    def size(self) -> int:
-        """Return the current total number of open connections in the pool."""
-        return int(self._pool.size)
-
-    @property
-    def idle_size(self) -> int:
-        """Return the current number of idle pooled connections."""
-        return int(self._pool.idle_size)
-
-    @property
-    def borrowed_size(self) -> int:
-        """Return the current number of checked-out pooled connections."""
-        return int(self._pool.borrowed_size)
-
-    @property
-    def closed(self) -> bool:
-        """Return ``True`` when the pool has been closed."""
-        return bool(self._pool.closed)
-
     async def __aenter__(self) -> Self:
         """Enter the asynchronous pool context."""
         return self
@@ -648,9 +614,7 @@ class AsyncDB2Pool:
 
     async def acquire(self, *, broker: "DriverBroker | None" = None) -> "AsyncDB2Driver":
         """Borrow a pooled connection and return an ``AsyncDB2Driver`` bound to this pool."""
-        if self._pool.closed:
-            msg = "AsyncDB2Pool is closed"
-            raise InterfaceError(msg)
+        self._require_open_pool()
         resolved_broker = broker if broker is not None else self._config.broker
         client = await self._pool.acquire()
         driver = AsyncDB2Driver(self._config, broker=resolved_broker, client=client, pool=self)

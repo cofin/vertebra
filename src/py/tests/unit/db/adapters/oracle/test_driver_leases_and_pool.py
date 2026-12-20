@@ -507,8 +507,8 @@ _SINGLE_CALL_NATIVE_METHODS: frozenset[str] = frozenset({"fetch_rows", "fetch_di
 
 _SYNC_SINGLE_CALL_CASES: list[tuple[str, str, str, Any]] = [
     ("select", "SELECT 1 AS a FROM dual", "fetch_dicts", [{"a": 1}]),
-    ("select_one", "SELECT 1 AS a FROM dual", "fetch_dicts", {"a": 1}),
-    ("select_one_or_none", "SELECT 1 AS a FROM dual", "fetch_dicts", {"a": 1}),
+    ("select_one", "SELECT 1 AS a FROM dual", "fetch_rows", {"a": 1}),
+    ("select_one_or_none", "SELECT 1 AS a FROM dual", "fetch_rows", {"a": 1}),
     ("select_value", "SELECT 1 AS a FROM dual", "fetch_value", 1),
     ("execute_with_description", "SELECT 1 AS a FROM dual", "fetch_rows", ([(1,)], ("a",))),
     ("execute_tuples", "SELECT 1 AS a FROM dual", "fetch_rows", [(1,)]),

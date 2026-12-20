@@ -173,6 +173,92 @@ class _SpannerDriverBase[ClientT](CommonDriverMixin[SpannerConfig]):
         """Encode SQL parameters to JSON for the configured Spanner dialect."""
         return SpannerCore.encode_parameters_json(parameters, dialect=self.dialect)
 
+    def _effective_commit_delay(self, max_commit_delay_ms: int | None) -> int | None:
+        return max_commit_delay_ms if max_commit_delay_ms is not None else self.config.max_commit_delay_ms
+
+    @staticmethod
+    def _select_value_from_rows(rows: Sequence[Sequence[Any]], value_type: type[Any] | None) -> Any:
+        if not rows:
+            msg = "Spanner query returned no rows"
+            raise NotFoundError(msg)
+        if not rows[0]:
+            return None
+        val = rows[0][0]
+        return to_value_type(val, value_type) if value_type is not None and val is not None else val
+
+    @staticmethod
+    def _merge_mutation_stats(total_stats: dict[str, Any], res: Mapping[str, Any], chunk_len: int) -> None:
+        total_stats["commit_timestamp_micros"] = res.get("commit_timestamp_micros")
+        total_stats["mutation_count"] += int(res.get("mutation_count", chunk_len))
+        total_stats["retry_count"] += int(res.get("retry_count", 0))
+
+    @staticmethod
+    def _normalize_ddl_statements(statements: Sequence[str] | str) -> list[str]:
+        return [statements] if isinstance(statements, str) else [str(s) for s in statements if str(s).strip()]
+
+    @staticmethod
+    def _validate_load_args(table_name: str, columns: Sequence[str] | None) -> list[str] | None:
+        validate_identifier(table_name, "table_name", allow_dots=True)
+        if columns is None:
+            return None
+        col_list = [str(col) for col in columns]
+        for col in col_list:
+            validate_identifier(col, "column", allow_dots=False)
+        return col_list
+
+    @staticmethod
+    def _build_arrow_mutations(
+        table_name: str,
+        data: Any,
+        col_list: list[str] | None,
+        *,
+        upsert: bool,
+    ) -> tuple[list[Mutation], int]:
+        rows = SpannerCore.coerce_arrow_to_dicts(data)
+        if not rows:
+            return [], 0
+        cols = col_list if col_list is not None else list(rows[0].keys())
+        for col in cols:
+            validate_identifier(str(col), "column", allow_dots=False)
+        values = [[r.get(c) for c in cols] for r in rows]
+        rows_per_chunk = max(1, 20_000 // max(1, len(cols)))
+        builder = Mutation.insert_or_update if upsert else Mutation.insert
+        mutations = [builder(table_name, cols, values[idx : idx + rows_per_chunk]) for idx in range(0, len(values), rows_per_chunk)]
+        return mutations, len(rows)
+
+    @staticmethod
+    def _resolve_export_target(store_or_uri: Any, destination_uri: str | None, store: Any | None) -> tuple[Any, str]:
+        if destination_uri is None and isinstance(store_or_uri, str):
+            target_store, target_uri = store, store_or_uri
+        else:
+            target_store = store_or_uri if store is None else store
+            target_uri = destination_uri or ""
+        ObjectStoreStaging.validate_staging_target(target_store, target_uri)
+        return target_store, target_uri
+
+    @staticmethod
+    def _build_export_result(
+        cursor: ArrowCursor, target_uri: str, fmt: str, data_boost_enabled: bool
+    ) -> dict[str, Any]:
+        return {
+            "rows_exported": cursor.row_count,
+            "row_count": cursor.row_count,
+            "destination_uri": target_uri,
+            "format": fmt,
+            "data_boost_enabled": bool(data_boost_enabled),
+        }
+
+    @staticmethod
+    def _resolve_load_uris(
+        store_or_uris: Any, source_uris: str | Sequence[str] | None, store: Any | None
+    ) -> tuple[Any, list[str]]:
+        if source_uris is None and isinstance(store_or_uris, (str, Sequence)):
+            target_store, uris_arg = store, store_or_uris
+        else:
+            target_store = store_or_uris if store is None else store
+            uris_arg = () if source_uris is None else source_uris
+        return target_store, [uris_arg] if isinstance(uris_arg, str) else list(uris_arg)
+
 
 class SyncSpannerCursorProtocol(Protocol):
     """Structural protocol for synchronous PEP 249 Spanner cursors and test doubles."""
@@ -738,11 +824,11 @@ class SyncSpannerDriver(
         **kwargs: Any,
     ) -> Any:
         """Execute a query and return the first row, raising `NotFoundError` when 0 rows match."""
-        rows = self.select(sql, parameters, schema_type=schema_type, staleness=staleness, **kwargs)
-        if not rows:
+        row = self.select_one_or_none(sql, parameters, schema_type=schema_type, staleness=staleness, **kwargs)
+        if row is None:
             msg = "Spanner query returned no rows"
             raise NotFoundError(msg)
-        return rows[0]
+        return row
 
     def select_one_or_none(
         self,
@@ -754,8 +840,10 @@ class SyncSpannerDriver(
         **kwargs: Any,
     ) -> Any | None:
         """Execute a query and return the first row or `None` when empty."""
-        rows = self.select(sql, parameters, schema_type=schema_type, staleness=staleness, **kwargs)
-        return rows[0] if rows else None
+        rows, cols = self.execute_with_description(sql, parameters, staleness=staleness, **kwargs)
+        if not rows:
+            return None
+        return self.hydrate_rows([rows[0]], cols, schema_type)[0]
 
     def select_value(
         self,
@@ -768,15 +856,7 @@ class SyncSpannerDriver(
     ) -> Any:
         """Execute a query and return the first scalar column, raising `NotFoundError` when 0 rows match."""
         rows, _ = self.execute_with_description(sql, parameters, staleness=staleness, **kwargs)
-        if not rows:
-            msg = "Spanner query returned no rows"
-            raise NotFoundError(msg)
-        if not rows[0]:
-            return None
-        val = rows[0][0]
-        if value_type is not None and val is not None:
-            return to_value_type(val, value_type)
-        return val
+        return self._select_value_from_rows(rows, value_type)
 
     def run_in_transaction[T](
         self,
@@ -840,7 +920,7 @@ class SyncSpannerDriver(
             }
 
         client = self._ensure_client()
-        effective_delay = max_commit_delay_ms if max_commit_delay_ms is not None else self.config.max_commit_delay_ms
+        effective_delay = self._effective_commit_delay(max_commit_delay_ms)
         total_stats: dict[str, Any] = {
             "commit_timestamp_micros": None,
             "mutation_count": 0,
@@ -854,9 +934,7 @@ class SyncSpannerDriver(
                 exclude_txn_from_change_streams,
                 effective_delay,
             )
-            total_stats["commit_timestamp_micros"] = res.get("commit_timestamp_micros")
-            total_stats["mutation_count"] += int(res.get("mutation_count", len(chunk)))
-            total_stats["retry_count"] += int(res.get("retry_count", 0))
+            self._merge_mutation_stats(total_stats, res, len(chunk))
         self._last_commit_stats = total_stats
         return total_stats
 
@@ -946,11 +1024,10 @@ class SyncSpannerDriver(
 
     def update_ddl(self, statements: Sequence[str] | str) -> str:
         """Execute one or more DDL statements via `DatabaseAdmin/UpdateDatabaseDdl`."""
-        stmt_list = [statements] if isinstance(statements, str) else [str(s) for s in statements if str(s).strip()]
+        stmt_list = self._normalize_ddl_statements(statements)
         if not stmt_list:
             return ""
-        client = self._ensure_client()
-        return str(client.update_ddl(stmt_list))
+        return str(self._ensure_client().update_ddl(stmt_list))
 
     def select_to_arrow(
         self,
@@ -1008,53 +1085,31 @@ class SyncSpannerDriver(
         **kwargs: Any,
     ) -> int:
         """Bulk-load an Arrow C Data Interface producer, `ArrowCursor`, or row sequence into `table_name`."""
-        validate_identifier(table_name, "table_name", allow_dots=True)
-        col_list: list[str] | None = None
-        if columns is not None:
-            col_list = [str(col) for col in columns]
-            for col in col_list:
-                validate_identifier(col, "column", allow_dots=False)
+        col_list = self._validate_load_args(table_name, columns)
         if self._active_transaction is None and is_arrow_bulk_input(data):
             if isinstance(data, (bytes, bytearray, memoryview)) and len(data) == 0:
                 return 0
-            client = self._ensure_client()
-            effective_delay = (
-                max_commit_delay_ms if max_commit_delay_ms is not None else self.config.max_commit_delay_ms
-            )
             return int(
-                client.load_from_arrow(
+                self._ensure_client().load_from_arrow(
                     table_name,
                     data,
                     columns=col_list,
                     mutation_mode="insert_or_update" if upsert else "insert",
                     transaction_tag=transaction_tag,
                     exclude_txn_from_change_streams=exclude_txn_from_change_streams,
-                    max_commit_delay_ms=effective_delay,
+                    max_commit_delay_ms=self._effective_commit_delay(max_commit_delay_ms),
                 )
             )
-        rows = SpannerCore.coerce_arrow_to_dicts(data)
-        if not rows:
+        mutations, row_count = self._build_arrow_mutations(table_name, data, col_list, upsert=upsert)
+        if not row_count:
             return 0
-        cols = col_list if col_list is not None else list(rows[0].keys())
-        for col in cols:
-            validate_identifier(str(col), "column", allow_dots=False)
-        values = [[r.get(c) for c in cols] for r in rows]
-        rows_per_chunk = max(1, 20_000 // max(1, len(cols)))
-        mutations = [
-            (
-                Mutation.insert_or_update(table_name, cols, values[idx : idx + rows_per_chunk])
-                if upsert
-                else Mutation.insert(table_name, cols, values[idx : idx + rows_per_chunk])
-            )
-            for idx in range(0, len(values), rows_per_chunk)
-        ]
         self.apply_mutations(
             mutations,
             transaction_tag=transaction_tag,
             exclude_txn_from_change_streams=exclude_txn_from_change_streams,
             max_commit_delay_ms=max_commit_delay_ms,
         )
-        return len(rows)
+        return row_count
 
     def export_to_object_store(
         self,
@@ -1070,13 +1125,7 @@ class SyncSpannerDriver(
         staleness: StalenessBound | None = None,
     ) -> dict[str, Any]:
         """Export a Spanner table or query to `ObjectStoreBackend` via zero-copy `ArrowCursor`."""
-        if destination_uri is None and isinstance(store_or_uri, str):
-            target_uri = store_or_uri
-            target_store = store
-        else:
-            target_store = store_or_uri if store is None else store
-            target_uri = destination_uri or ""
-        ObjectStoreStaging.validate_staging_target(target_store, target_uri)
+        target_store, target_uri = self._resolve_export_target(store_or_uri, destination_uri, store)
         cursor = self.select_to_arrow(
             sql_or_table,
             params,
@@ -1090,13 +1139,7 @@ class SyncSpannerDriver(
             format=format,
             compression=compression,
         )
-        return {
-            "rows_exported": cursor.row_count,
-            "row_count": cursor.row_count,
-            "destination_uri": target_uri,
-            "format": format,
-            "data_boost_enabled": bool(data_boost_enabled),
-        }
+        return self._build_export_result(cursor, target_uri, format, data_boost_enabled)
 
     def load_from_object_store(
         self,
@@ -1109,13 +1152,7 @@ class SyncSpannerDriver(
         upsert: bool = True,
     ) -> int:
         """Load Parquet, Arrow IPC, CSV, or JSONL files from `ObjectStoreBackend` into `table`."""
-        if source_uris is None and isinstance(store_or_uris, (str, Sequence)):
-            uris_arg = store_or_uris
-            target_store = store
-        else:
-            target_store = store_or_uris if store is None else store
-            uris_arg = () if source_uris is None else source_uris
-        uris = [uris_arg] if isinstance(uris_arg, str) else list(uris_arg)
+        target_store, uris = self._resolve_load_uris(store_or_uris, source_uris, store)
         total = 0
         for uri in uris:
             cursor = ObjectStoreStaging.read_cursor_sync(uri, store=target_store, format=format)
@@ -1737,11 +1774,11 @@ class AsyncSpannerDriver(
         **kwargs: Any,
     ) -> Any:
         """Execute a query asynchronously and return the first row, raising `NotFoundError` when 0 rows match."""
-        rows = await self.select(sql, parameters, schema_type=schema_type, staleness=staleness, **kwargs)
-        if not rows:
+        row = await self.select_one_or_none(sql, parameters, schema_type=schema_type, staleness=staleness, **kwargs)
+        if row is None:
             msg = "Spanner query returned no rows"
             raise NotFoundError(msg)
-        return rows[0]
+        return row
 
     async def select_one_or_none(
         self,
@@ -1753,8 +1790,10 @@ class AsyncSpannerDriver(
         **kwargs: Any,
     ) -> Any | None:
         """Execute a query asynchronously and return the first row or `None` when empty."""
-        rows = await self.select(sql, parameters, schema_type=schema_type, staleness=staleness, **kwargs)
-        return rows[0] if rows else None
+        rows, cols = await self.execute_with_description(sql, parameters, staleness=staleness, **kwargs)
+        if not rows:
+            return None
+        return self.hydrate_rows([rows[0]], cols, schema_type)[0]
 
     async def select_value(
         self,
@@ -1767,15 +1806,7 @@ class AsyncSpannerDriver(
     ) -> Any:
         """Execute a query asynchronously and return the first scalar column, raising `NotFoundError` when 0 rows match."""
         rows, _ = await self.execute_with_description(sql, parameters, staleness=staleness, **kwargs)
-        if not rows:
-            msg = "Spanner query returned no rows"
-            raise NotFoundError(msg)
-        if not rows[0]:
-            return None
-        val = rows[0][0]
-        if value_type is not None and val is not None:
-            return to_value_type(val, value_type)
-        return val
+        return self._select_value_from_rows(rows, value_type)
 
     @overload
     async def run_in_transaction[T](
@@ -1867,7 +1898,7 @@ class AsyncSpannerDriver(
             }
 
         client = self._ensure_client()
-        effective_delay = max_commit_delay_ms if max_commit_delay_ms is not None else self.config.max_commit_delay_ms
+        effective_delay = self._effective_commit_delay(max_commit_delay_ms)
         total_stats: dict[str, Any] = {
             "commit_timestamp_micros": None,
             "mutation_count": 0,
@@ -1881,9 +1912,7 @@ class AsyncSpannerDriver(
                 exclude_txn_from_change_streams,
                 effective_delay,
             )
-            total_stats["commit_timestamp_micros"] = res.get("commit_timestamp_micros")
-            total_stats["mutation_count"] += int(res.get("mutation_count", len(chunk)))
-            total_stats["retry_count"] += int(res.get("retry_count", 0))
+            self._merge_mutation_stats(total_stats, res, len(chunk))
         self._last_commit_stats = total_stats
         return total_stats
 
@@ -1974,12 +2003,10 @@ class AsyncSpannerDriver(
 
     async def update_ddl(self, statements: Sequence[str] | str) -> str:
         """Execute one or more DDL statements asynchronously via `UpdateDatabaseDdl`."""
-        stmt_list = [statements] if isinstance(statements, str) else [str(s) for s in statements if str(s).strip()]
+        stmt_list = self._normalize_ddl_statements(statements)
         if not stmt_list:
             return ""
-        client = self._ensure_client()
-        res = await client.update_ddl(stmt_list)
-        return str(res)
+        return str(await self._ensure_client().update_ddl(stmt_list))
 
     async def select_to_arrow(
         self,
@@ -2037,52 +2064,30 @@ class AsyncSpannerDriver(
         **kwargs: Any,
     ) -> int:
         """Asynchronously bulk-load an Arrow C Data Interface producer, `ArrowCursor`, or row sequence."""
-        validate_identifier(table_name, "table_name", allow_dots=True)
-        col_list: list[str] | None = None
-        if columns is not None:
-            col_list = [str(col) for col in columns]
-            for col in col_list:
-                validate_identifier(col, "column", allow_dots=False)
+        col_list = self._validate_load_args(table_name, columns)
         if self._active_transaction is None and is_arrow_bulk_input(data):
             if isinstance(data, (bytes, bytearray, memoryview)) and len(data) == 0:
                 return 0
-            client = self._ensure_client()
-            effective_delay = (
-                max_commit_delay_ms if max_commit_delay_ms is not None else self.config.max_commit_delay_ms
-            )
-            loaded = await client.load_from_arrow(
+            loaded = await self._ensure_client().load_from_arrow(
                 table_name,
                 data,
                 columns=col_list,
                 mutation_mode="insert_or_update" if upsert else "insert",
                 transaction_tag=transaction_tag,
                 exclude_txn_from_change_streams=exclude_txn_from_change_streams,
-                max_commit_delay_ms=effective_delay,
+                max_commit_delay_ms=self._effective_commit_delay(max_commit_delay_ms),
             )
             return int(loaded)
-        rows = SpannerCore.coerce_arrow_to_dicts(data)
-        if not rows:
+        mutations, row_count = self._build_arrow_mutations(table_name, data, col_list, upsert=upsert)
+        if not row_count:
             return 0
-        cols = col_list if col_list is not None else list(rows[0].keys())
-        for col in cols:
-            validate_identifier(str(col), "column", allow_dots=False)
-        values = [[r.get(c) for c in cols] for r in rows]
-        rows_per_chunk = max(1, 20_000 // max(1, len(cols)))
-        mutations = [
-            (
-                Mutation.insert_or_update(table_name, cols, values[idx : idx + rows_per_chunk])
-                if upsert
-                else Mutation.insert(table_name, cols, values[idx : idx + rows_per_chunk])
-            )
-            for idx in range(0, len(values), rows_per_chunk)
-        ]
         await self.apply_mutations(
             mutations,
             transaction_tag=transaction_tag,
             exclude_txn_from_change_streams=exclude_txn_from_change_streams,
             max_commit_delay_ms=max_commit_delay_ms,
         )
-        return len(rows)
+        return row_count
 
     async def export_to_object_store(
         self,
@@ -2098,13 +2103,7 @@ class AsyncSpannerDriver(
         staleness: StalenessBound | None = None,
     ) -> dict[str, Any]:
         """Export a Spanner table or query asynchronously to `ObjectStoreBackend`."""
-        if destination_uri is None and isinstance(store_or_uri, str):
-            target_uri = store_or_uri
-            target_store = store
-        else:
-            target_store = store_or_uri if store is None else store
-            target_uri = destination_uri or ""
-        ObjectStoreStaging.validate_staging_target(target_store, target_uri)
+        target_store, target_uri = self._resolve_export_target(store_or_uri, destination_uri, store)
         cursor = await self.select_to_arrow(
             sql_or_table,
             params,
@@ -2118,13 +2117,7 @@ class AsyncSpannerDriver(
             format=format,
             compression=compression,
         )
-        return {
-            "rows_exported": cursor.row_count,
-            "row_count": cursor.row_count,
-            "destination_uri": target_uri,
-            "format": format,
-            "data_boost_enabled": bool(data_boost_enabled),
-        }
+        return self._build_export_result(cursor, target_uri, format, data_boost_enabled)
 
     async def load_from_object_store(
         self,
@@ -2137,13 +2130,7 @@ class AsyncSpannerDriver(
         upsert: bool = True,
     ) -> int:
         """Load Parquet, Arrow IPC, CSV, or JSONL files asynchronously from `ObjectStoreBackend`."""
-        if source_uris is None and isinstance(store_or_uris, (str, Sequence)):
-            uris_arg = store_or_uris
-            target_store = store
-        else:
-            target_store = store_or_uris if store is None else store
-            uris_arg = () if source_uris is None else source_uris
-        uris = [uris_arg] if isinstance(uris_arg, str) else list(uris_arg)
+        target_store, uris = self._resolve_load_uris(store_or_uris, source_uris, store)
         total = 0
         for uri in uris:
             cursor = await ObjectStoreStaging.read_cursor_async(uri, store=target_store, format=format)

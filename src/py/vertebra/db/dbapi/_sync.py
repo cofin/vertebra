@@ -8,7 +8,7 @@ import datetime
 import inspect
 import sqlite3
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from functools import partial
 from typing import Any, Final, Literal, Protocol, Self, cast
 from urllib.parse import urlparse
@@ -482,6 +482,9 @@ class SyncDBAPIConnection(_BaseDBAPIConnection[SyncSQLDriverProtocol]):
         cur.execute(operation, parameters)
         return cur
 
+    def _raw_sqlite_client(self) -> Any:
+        return getattr(self._driver, "_client", None) or getattr(self._driver, "raw_connection", None)
+
     def create_function(
         self,
         name: str,
@@ -492,21 +495,21 @@ class SyncDBAPIConnection(_BaseDBAPIConnection[SyncSQLDriverProtocol]):
     ) -> None:
         """Register a custom scalar function on the connection."""
         self._functions[name] = (narg, func, deterministic)
-        raw = getattr(self._driver, "_client", None) or getattr(self._driver, "raw_connection", None)
+        raw = self._raw_sqlite_client()
         if raw is not None and hasattr(raw, "create_function"):
             raw.create_function(name, narg, func, deterministic=deterministic)
 
     def create_aggregate(self, name: str, narg: int, aggregate_class: Any) -> None:
         """Register a custom aggregate function on the connection."""
         self._aggregates[name] = (narg, aggregate_class)
-        raw = getattr(self._driver, "_client", None) or getattr(self._driver, "raw_connection", None)
+        raw = self._raw_sqlite_client()
         if raw is not None and hasattr(raw, "create_aggregate"):
             raw.create_aggregate(name, narg, aggregate_class)
 
     def create_collation(self, name: str, callable: Any) -> None:
         """Register a custom collation on the connection."""
         self._collations[name] = callable
-        raw = getattr(self._driver, "_client", None) or getattr(self._driver, "raw_connection", None)
+        raw = self._raw_sqlite_client()
         if raw is not None and hasattr(raw, "create_collation"):
             raw.create_collation(name, callable)
 
@@ -601,17 +604,6 @@ class SyncDBAPIConnection(_BaseDBAPIConnection[SyncSQLDriverProtocol]):
                 raise
 
     @staticmethod
-    def _build_sync_driver_for_config(
-        config: AnyDatabaseConfig | BaseDatabaseConfig,
-        registry: DatabaseRegistry,
-    ) -> Any:
-        build_fn = getattr(config, "build_sync_driver", None)
-        if not callable(build_fn):
-            msg = f"{type(config).__name__} does not support synchronous DBAPI connections"
-            raise InterfaceError(msg)
-        return build_fn(registry)
-
-    @staticmethod
     def _build_driver(
         config: AnyDatabaseConfig | BaseDatabaseConfig,
         *,
@@ -620,21 +612,13 @@ class SyncDBAPIConnection(_BaseDBAPIConnection[SyncSQLDriverProtocol]):
         lease_managed: bool,
     ) -> tuple[Any, bool]:
         """Construct or acquire a synchronous driver for config inside PEP 249 error translation."""
-        try:
-            has_shared_key = config.pool_key() is not None
-            has_custom_broker = broker is not None and broker is not DatabaseRegistry._DEFAULT_BROKER
-            if share_pool and not lease_managed and has_shared_key and not has_custom_broker:
-                driver = DatabaseRegistry.default().get_shared_sync_driver(config)
-                return driver, False
-            target_registry = DatabaseRegistry(broker=None if lease_managed else broker)
-            driver = SyncDBAPIConnection._build_sync_driver_for_config(config, target_registry)
-        except Exception as exc:
-            mapped = _connect_error(exc)
-            if mapped is None:
-                raise
-            raise mapped from exc
-        else:
-            return driver, True
+        return _build_dbapi_driver(
+            config,
+            broker=broker,
+            share_pool=share_pool,
+            lease_managed=lease_managed,
+            is_async=False,
+        )
 
 
 class _BaseDBAPIModule:
@@ -689,12 +673,7 @@ class _BaseDBAPIModule:
             url_arg = args[0]
         elif "url" in kwargs:
             url_arg = kwargs.pop("url")
-        if (
-            not isinstance(url_arg, BaseDatabaseConfig)
-            and (not url_arg or not str(url_arg).strip())
-            and "driver" not in kwargs
-        ):
-            raise InterfaceError("A non-empty database connection URL is required.")
+        _require_connect_url(url_arg, kwargs)
         return url_arg
 
 
@@ -706,334 +685,134 @@ class SyncDBAPIModule(_BaseDBAPIModule):
         return SyncDBAPIConnection(self._extract_connect_url(args, kwargs), **kwargs)
 
 
-def connect(url: str | BaseDatabaseConfig | None = None, **kwargs: Any) -> SyncDBAPIConnection:
-    """Open a standalone synchronous PEP 249 DB-API connection."""
+def _require_connect_url(url: str | BaseDatabaseConfig | None, kwargs: Mapping[str, Any]) -> None:
+    """Validate that either a non-empty URL/config or a pre-built driver was provided."""
     if not isinstance(url, BaseDatabaseConfig) and (not url or not str(url).strip()) and "driver" not in kwargs:
         raise InterfaceError("A non-empty database connection URL is required.")
+
+
+def _build_driver_for_config(
+    config: AnyDatabaseConfig | BaseDatabaseConfig,
+    registry: DatabaseRegistry,
+    *,
+    is_async: bool,
+) -> Any:
+    build_attr = "build_async_driver" if is_async else "build_sync_driver"
+    build_fn = getattr(config, build_attr, None)
+    if not callable(build_fn):
+        mode = "asynchronous" if is_async else "synchronous"
+        msg = f"{type(config).__name__} does not support {mode} DBAPI connections"
+        raise InterfaceError(msg)
+    return build_fn(registry)
+
+
+def _build_dbapi_driver(
+    config: AnyDatabaseConfig | BaseDatabaseConfig,
+    *,
+    broker: Any,
+    share_pool: bool,
+    lease_managed: bool,
+    is_async: bool,
+) -> tuple[Any, bool]:
+    """Construct or acquire a sync/async driver for config inside PEP 249 error translation."""
+    try:
+        has_shared_key = config.pool_key() is not None
+        has_custom_broker = broker is not None and broker is not DatabaseRegistry._DEFAULT_BROKER
+        if share_pool and not lease_managed and has_shared_key and not has_custom_broker:
+            registry = DatabaseRegistry.default()
+            driver = registry.get_shared_driver(config) if is_async else registry.get_shared_sync_driver(config)
+            return driver, False
+        target_registry = DatabaseRegistry(broker=None if lease_managed else broker)
+        driver = _build_driver_for_config(config, target_registry, is_async=is_async)
+    except Exception as exc:
+        mapped = _connect_error(exc)
+        if mapped is None:
+            raise
+        raise mapped from exc
+    else:
+        return driver, True
+
+
+def connect(url: str | BaseDatabaseConfig | None = None, **kwargs: Any) -> SyncDBAPIConnection:
+    """Open a standalone synchronous PEP 249 DB-API connection."""
+    _require_connect_url(url, kwargs)
     return SyncDBAPIConnection(url, **kwargs)
 
 
-_POSTGRES_CONNECT_ARGS: Final[frozenset[str]] = frozenset(
+_DBAPI_DIALECTS: Final[frozenset[str]] = frozenset(
     {
-        "dsn",
-        "direct_dsn",
-        "pooler_mode",
-        "pgbouncer",
-        "protocol_level_pooler_cache",
-        "max_prepared_statements",
-        "min_size",
-        "max_size",
-        "enable_cloud_sql",
-        "cloud_sql_instance",
-        "cloud_sql_ip_type",
-        "enable_alloydb",
-        "alloydb_instance_uri",
-        "alloydb_ip_type",
-        "enable_iam_auth",
-        "iam_auth_options",
-        "token_provider",
-        "ca_pem",
-        "ssl_ca",
-        "tls_profile",
-        "enable_alloydb_columnar_engine",
-        "application_name",
-        "statement_timeout_ms",
-        "idle_in_transaction_session_timeout_ms",
-        "session_gucs",
+        "postgres",
+        "postgresql",
+        "mysql",
+        "sqlite",
+        "duckdb",
+        "oracle",
+        "mssql",
+        "bigquery",
+        "spanner",
+        "spangres",
+        "databricks",
+        "db2",
+        "sybase",
     }
 )
 
-_SPANNER_CONNECT_ARGS: Final[frozenset[str]] = frozenset(
-    {
-        "project_id",
-        "instance_id",
-        "database_id",
-        "dsn",
-        "database_role",
-        "dialect",
-        "endpoint",
-        "admin_endpoint",
-        "pool_size",
-        "route_to_leader_enabled",
-        "max_commit_delay_ms",
-        "data_boost_enabled",
-        "max_partitions",
-        "credentials_path",
-        "service_account_key",
-        "quota_project_id",
-        "impersonate_service_account",
-        "use_gcloud_cli",
-        "scopes",
-        "access_token",
-        "use_shm_cache",
-        "statement_cache_capacity",
-        "ca_pem",
-        "ssl_ca",
-        "tls_profile",
-    }
-)
-
-_SUPPORTED_CONNECT_ARGS_BY_DIALECT: Final[dict[str, frozenset[str]]] = {
-    "postgres": _POSTGRES_CONNECT_ARGS,
-    "postgresql": _POSTGRES_CONNECT_ARGS,
-    "mysql": frozenset(
-        {
-            "dsn",
-            "host",
-            "port",
-            "user",
-            "password",
-            "database",
-            "unix_socket",
-            "charset",
-            "autocommit",
-            "connect_timeout",
-            "read_timeout",
-            "write_timeout",
-            "ssl_mode",
-            "ssl_ca",
-            "ca_pem",
-            "tls_profile",
-            "ssl_cert",
-            "ssl_key",
-            "init_command",
-            "min_size",
-            "max_size",
-            "statement_cache_size",
-            "cloud_sql_instance",
-            "cloud_sql_ip_type",
-            "enable_iam_auth",
-            "iam_auth_options",
-            "credentials_path",
-            "credentials_json",
-            "target_service_account",
-            "token_provider",
-            "pool",
-            "statement",
-        }
-    ),
-    "sqlite": frozenset(
-        {
-            "path",
-            "database",
-            "wal_mode",
-            "synchronous",
-            "mmap_size",
-            "busy_timeout_ms",
-            "max_readers",
-            "foreign_keys",
-            "enable_jsonb",
-        }
-    ),
-    "duckdb": frozenset(
-        {
-            "path",
-            "database",
-            "memory_limit_mb",
-            "threads",
-            "temp_directory",
-            "parquet_metadata_cache",
-            "httpfs_connection_caching",
-            "enable_http_metadata_cache",
-            "read_only",
-            "secrets",
-            "extensions",
-            "init_statements",
-            "config",
-            "pool_min_size",
-            "pool_max_size",
-            "statement_cache_size",
-        }
-    ),
-    "oracle": frozenset(
-        {
-            "dsn",
-            "host",
-            "port",
-            "service_name",
-            "sid",
-            "connect_descriptor_str",
-            "user",
-            "password",
-            "wallet_path",
-            "wallet_zip",
-            "tns_alias",
-            "edition",
-            "topology",
-            "drcp",
-            "auth_mode",
-            "access_token",
-            "token_auth_options",
-            "driver_features",
-            "client_identifier",
-            "module",
-            "action",
-            "ecid",
-            "context_namespace",
-            "context_package_proc",
-            "context_clear_proc",
-            "pool_min_size",
-            "pool_max_size",
-            "statement_cache_size",
-            "enable_reset_relay",
-        }
-    ),
-    "mssql": frozenset(
-        {
-            "dsn",
-            "host",
-            "port",
-            "instance_name",
-            "database",
-            "user",
-            "password",
-            "application_name",
-            "encryption",
-            "tls_profile",
-            "trust_server_certificate",
-            "ca_pem",
-            "ssl_ca",
-            "client_cert_pem",
-            "client_key_pem",
-            "server_name",
-            "connect_timeout_ms",
-            "query_timeout_ms",
-            "read_only_intent",
-            "cloud_sql_instance",
-            "cloudsql_ip_type",
-            "cloudsql_auth_type",
-            "cloudsql_proxy_addr",
-            "token_provider",
-            "aad_token",
-            "fedauth",
-            "authentication",
-            "pool_min_size",
-            "pool_max_size",
-            "statement_cache_size",
-        }
-    ),
-    "bigquery": frozenset(
-        {
-            "project_id",
-            "dataset_id",
-            "location",
-            "dsn",
-            "rest_endpoint",
-            "storage_endpoint",
-            "maximum_bytes_billed",
-            "job_timeout_ms",
-            "priority",
-            "labels",
-            "credentials_path",
-            "service_account_key",
-            "quota_project_id",
-            "impersonate_service_account",
-            "access_token",
-            "use_gcloud_cli",
-            "scopes",
-            "pool_size",
-            "statement_cache_capacity",
-            "use_shm_cache",
-            "arrow_compression",
-            "max_read_streams",
-            "ca_pem",
-            "ssl_ca",
-            "tls_profile",
-        }
-    ),
-    "spanner": _SPANNER_CONNECT_ARGS,
-    "spangres": _SPANNER_CONNECT_ARGS,
-    "databricks": frozenset(
-        {
-            "host",
-            "http_path",
-            "warehouse_id",
-            "catalog",
-            "schema",
-            "token",
-            "client_id",
-            "client_secret",
-            "oauth_scope",
-            "config_file",
-            "config_profile",
-            "cli_provider",
-            "auth_type",
-            "token_provider",
-            "protocol",
-            "disposition",
-            "wait_timeout_secs",
-            "query_timeout_ms",
-            "cli_timeout_s",
-            "oauth_timeout_s",
-            "ca_pem",
-            "ssl_ca",
-            "client_cert_pem",
-            "client_key_pem",
-            "tls_profile",
-            "user_agent",
-            "acquire_timeout",
-            "dsn",
-        }
-    ),
-    "db2": frozenset(
-        {
-            "dsn",
-            "host",
-            "port",
-            "database",
-            "user",
-            "password",
-            "application_name",
-            "current_schema",
-            "security",
-            "secmec",
-            "tls_enabled",
-            "tls_profile",
-            "trust_server_certificate",
-            "ca_pem",
-            "ssl_ca",
-            "server_name",
-            "krb_token",
-            "krb_principal",
-            "token_provider",
-            "connect_timeout_ms",
-            "query_timeout_ms",
-            "pool_min_size",
-            "pool_max_size",
-            "acquire_timeout",
-            "statement_cache_size",
-            "fetch_batch_size",
-            "lob_chunk_size",
-            "enable_lowercase_column_names",
-        }
-    ),
-    "sybase": frozenset(
-        {
-            "dsn",
-            "host",
-            "port",
-            "database",
-            "user",
-            "password",
-            "application_name",
-            "charset",
-            "packet_size",
-            "tls_mode",
-            "tls_profile",
-            "password_encryption",
-            "ca_pem",
-            "ssl_ca",
-            "client_cert_pem",
-            "client_key_pem",
-            "server_name",
-            "connect_timeout_ms",
-            "query_timeout_ms",
-            "statement_cache_capacity",
-            "enable_lowercase_column_names",
-            "allow_plaintext_login",
-        }
-    ),
+_EXTRA_CONNECT_ARGS_BY_DIALECT: Final[dict[str, frozenset[str]]] = {
+    "mssql": frozenset({"authentication", "fedauth"}),
 }
+
+_DISALLOWED_CONNECT_ARGS: Final[frozenset[str]] = frozenset({"broker"})
+
+_TLS_ALIAS_ARGS: Final[frozenset[str]] = frozenset({"ca_pem", "ssl_ca"})
+
+
+def _derive_dialect_connect_args(dialect: str) -> frozenset[str]:
+    """Derive allowed connect_args for a DB-API dialect from its config struct fields."""
+    cfg_cls = SCHEME_REGISTRY.get(dialect)
+    if cfg_cls is None:
+        return frozenset()
+    try:
+        field_names = {f.name for f in msgspec.structs.fields(cfg_cls)}
+    except NameError:
+        field_names = set(getattr(cfg_cls, "__struct_fields__", ()))
+    field_names -= _DISALLOWED_CONNECT_ARGS
+    if dialect in _CA_FIELD_BY_DIALECT:
+        field_names |= _TLS_ALIAS_ARGS
+    extra = _EXTRA_CONNECT_ARGS_BY_DIALECT.get(dialect)
+    if extra:
+        field_names |= extra
+    return frozenset(field_names)
+
+
+class _DialectConnectArgsMapping(Mapping[str, frozenset[str]]):
+    """Lazy, cached mapping of DB-API dialect names to supported connect_args."""
+
+    __slots__ = ("_cache",)
+
+    def __init__(self) -> None:
+        self._cache: dict[str, frozenset[str]] = {}
+
+    def __getitem__(self, key: str) -> frozenset[str]:
+        if key not in _DBAPI_DIALECTS:
+            raise KeyError(key)
+        cached = self._cache.get(key)
+        if cached is not None:
+            return cached
+        derived = _derive_dialect_connect_args(key)
+        self._cache[key] = derived
+        return derived
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(_DBAPI_DIALECTS)
+
+    def __len__(self) -> int:
+        return len(_DBAPI_DIALECTS)
+
+    def __contains__(self, key: object) -> bool:
+        return key in _DBAPI_DIALECTS
+
+
+_SUPPORTED_CONNECT_ARGS_BY_DIALECT: Final[Mapping[str, frozenset[str]]] = _DialectConnectArgsMapping()
 
 _SCHEME_ALIASES: Final[dict[str, str]] = {
     "mariadb": "mysql",
@@ -1077,15 +856,21 @@ def _connect_error(exc: Exception) -> Exception | None:
     return None
 
 
-def _normalize_connect_args_engine(url: str) -> str:
-    """Extract normalized engine identifier from a database URL scheme."""
-    raw_scheme, sep, _ = url.partition("://")
+def _parse_dbapi_scheme(url: str) -> tuple[str, str, str, str]:
+    """Split a database URL into ``(scheme, base_scheme, sep, rest)`` stripping Vertebra driver tags."""
+    raw_scheme, sep, rest = url.partition("://")
     scheme = (raw_scheme if sep else urlparse(url).scheme).lower()
     base_scheme = scheme
     if "+" in scheme:
         prefix, _, driver_tag = scheme.rpartition("+")
         if driver_tag in {"vtb", "vertebra", "vtb_async", "vertebra_async"}:
             base_scheme = prefix
+    return scheme, base_scheme, sep, rest
+
+
+def _normalize_connect_args_engine(url: str) -> str:
+    """Extract normalized engine identifier from a database URL scheme."""
+    _, base_scheme, _, _ = _parse_dbapi_scheme(url)
     return _SCHEME_ALIASES.get(base_scheme, base_scheme)
 
 
@@ -1197,13 +982,7 @@ def _resolve_dbapi_config(
             _validate_connect_kwargs(_config_dialect(driver), connect_kwargs)
         return resolved_url, None
 
-    raw_scheme, sep, rest = resolved_url.partition("://")
-    scheme = (raw_scheme if sep else urlparse(resolved_url).scheme).lower()
-    base_scheme = scheme
-    if "+" in scheme:
-        prefix, _, driver_tag = scheme.rpartition("+")
-        if driver_tag in {"vtb", "vertebra", "vtb_async", "vertebra_async"}:
-            base_scheme = prefix
+    scheme, base_scheme, sep, rest = _parse_dbapi_scheme(resolved_url)
     known_scheme = (
         SCHEME_REGISTRY.get(scheme)
         or SCHEME_REGISTRY.get(base_scheme)
