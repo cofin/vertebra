@@ -8,7 +8,7 @@ import struct
 import time
 from collections.abc import Callable
 from enum import IntEnum
-from typing import Any, ClassVar, Self
+from typing import Any, ClassVar, Final, Self
 from urllib.parse import parse_qs, urlparse
 
 from vertebra._vertebra import encode_alloydb_metadata_exchange as _native_encode_alloydb_metadata_exchange
@@ -20,8 +20,7 @@ from vertebra.db.cloud._common import (
     EphemeralCertBundle,
     _BaseGCPDialer,
     generate_ephemeral_keypair,
-    parse_connector_retry_count,
-    parse_connector_retry_delay,
+    parse_connector_retry_query_overrides,
     validate_connector_retry_config,
 )
 from vertebra.typing import FrozenBaseStruct
@@ -41,6 +40,29 @@ __all__ = (
     "SyncCloudSQLDialer",
     "generate_ephemeral_keypair",
 )
+
+_MAX_METADATA_EXCHANGE_BYTES: Final[int] = 1024 * 1024
+
+
+def _read_exact(sock: socket.socket, length: int, *, eof_message: str) -> bytes:
+    """Read exactly `length` bytes from a blocking socket, raising `ConnectionResetError` on early EOF."""
+    buf = bytearray()
+    while len(buf) < length:
+        chunk = sock.recv(length - len(buf))
+        if not chunk:
+            raise ConnectionResetError(eof_message)
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _validate_metadata_exchange_length(body_len: int) -> None:
+    """Reject oversized AlloyDB MetadataExchangeResponse frames before allocating or reading."""
+    if body_len > _MAX_METADATA_EXCHANGE_BYTES:
+        msg = (
+            f"AlloyDB metadata exchange response length {body_len} "
+            f"exceeds {_MAX_METADATA_EXCHANGE_BYTES}-byte limit"
+        )
+        raise ValueError(msg)
 
 
 class AlloyDBAuthType(IntEnum):
@@ -128,18 +150,7 @@ class AlloyDBConfig(FrozenBaseStruct, frozen=True, gc=False, kw_only=True):
         """Construct an `AlloyDBConfig` from an `alloydb://` instance URI."""
         parsed = urlparse(url)
         instance_uri = parsed.path if parsed.path.startswith("/projects/") else f"/{parsed.netloc}{parsed.path}"
-        query = parse_qs(parsed.query)
-        kwargs: dict[str, Any] = dict(overrides)
-        if "connector_retry_count" in query and "connector_retry_count" not in kwargs:
-            kwargs["connector_retry_count"] = parse_connector_retry_count(query["connector_retry_count"][0])
-        if "connector_retry_delay" in query and "connector_retry_delay" not in kwargs:
-            kwargs["connector_retry_delay"] = parse_connector_retry_delay(
-                query["connector_retry_delay"][0], field_name="connector_retry_delay"
-            )
-        if "connector_retry_max_delay" in query and "connector_retry_max_delay" not in kwargs:
-            kwargs["connector_retry_max_delay"] = parse_connector_retry_delay(
-                query["connector_retry_max_delay"][0], field_name="connector_retry_max_delay"
-            )
+        kwargs = parse_connector_retry_query_overrides(parse_qs(parsed.query), overrides)
         return cls(instance_uri=instance_uri, **kwargs)
 
     def pool_key(self) -> tuple[Any, ...]:
@@ -371,28 +382,25 @@ class SyncAlloyDBDialer(_BaseAlloyDBDialer):
         )
         ctx = self._resolve_ssl_context(ssl_context)
 
-        def _read_header(tls_sock: ssl.SSLSocket) -> bytes:
-            header = tls_sock.recv(4)
-            if len(header) < 4:
-                msg = "AlloyDB socket closed before metadata exchange response header"
-                raise ConnectionResetError(msg)
-            return header
-
         def _dial() -> ssl.SSLSocket:
             raw_sock = socket.create_connection((host, self.port), timeout=timeout)
             try:
                 tls_sock = ctx.wrap_socket(raw_sock)
                 req_frame = self.build_handshake_frame(resolved_token)
                 tls_sock.sendall(req_frame)
-                header = _read_header(tls_sock)
+                header = _read_exact(
+                    tls_sock,
+                    4,
+                    eof_message="AlloyDB socket closed before metadata exchange response header",
+                )
                 (body_len,) = struct.unpack(">I", header)
-                body = bytearray()
-                while len(body) < body_len:
-                    chunk = tls_sock.recv(body_len - len(body))
-                    if not chunk:
-                        break
-                    body.extend(chunk)
-                self.decode_metadata_exchange_response(header + bytes(body))
+                _validate_metadata_exchange_length(body_len)
+                body = _read_exact(
+                    tls_sock,
+                    body_len,
+                    eof_message="AlloyDB socket closed during metadata exchange response body",
+                )
+                self.decode_metadata_exchange_response(header + body)
             except BaseException:
                 raw_sock.close()
                 raise
@@ -420,11 +428,10 @@ class SyncAlloyDBDialer(_BaseAlloyDBDialer):
 class AsyncAlloyDBDialer(_BaseAlloyDBDialer):
     """Asynchronous zero-sidecar AlloyDB mTLS dialer with MetadataExchange handshake on port 5433."""
 
-    __slots__ = ("_refresh_lock",)
+    __slots__ = ()
 
     def __init__(self, config: AlloyDBConfig, *, token_cache: Any = None) -> None:
         super().__init__(config, token_cache=token_cache, default_cache_cls_name="AsyncGcpTokenCache")
-        self._refresh_lock = asyncio.Lock()
 
     async def refresh_client_cert(
         self,
@@ -435,7 +442,7 @@ class AsyncAlloyDBDialer(_BaseAlloyDBDialer):
         http_transport: Callable[[str, bytes, dict[str, str]], Any] | None = None,
     ) -> EphemeralCertBundle:
         """Asynchronously exchange an ephemeral client public key for an AlloyDB client certificate."""
-        async with self._refresh_lock:
+        async with self._get_refresh_lock():
             return await self._refresh_bundle_async(
                 self._build_client_cert_request,
                 self._parse_client_cert_response,
@@ -469,6 +476,7 @@ class AsyncAlloyDBDialer(_BaseAlloyDBDialer):
                     await writer.drain()
                     header = await reader.readexactly(4)
                     (body_len,) = struct.unpack(">I", header)
+                    _validate_metadata_exchange_length(body_len)
                     body = await reader.readexactly(body_len)
                     self.decode_metadata_exchange_response(header + body)
                 except BaseException:
@@ -562,18 +570,7 @@ class CloudSQLConfig(FrozenBaseStruct, frozen=True, gc=False, kw_only=True):
         """Construct a `CloudSQLConfig` from a `cloudsql://project:region:instance` URI."""
         parsed = urlparse(url)
         instance_uri = f"{parsed.netloc}{parsed.path}"
-        query = parse_qs(parsed.query)
-        kwargs: dict[str, Any] = dict(overrides)
-        if "connector_retry_count" in query and "connector_retry_count" not in kwargs:
-            kwargs["connector_retry_count"] = parse_connector_retry_count(query["connector_retry_count"][0])
-        if "connector_retry_delay" in query and "connector_retry_delay" not in kwargs:
-            kwargs["connector_retry_delay"] = parse_connector_retry_delay(
-                query["connector_retry_delay"][0], field_name="connector_retry_delay"
-            )
-        if "connector_retry_max_delay" in query and "connector_retry_max_delay" not in kwargs:
-            kwargs["connector_retry_max_delay"] = parse_connector_retry_delay(
-                query["connector_retry_max_delay"][0], field_name="connector_retry_max_delay"
-            )
+        kwargs = parse_connector_retry_query_overrides(parse_qs(parsed.query), overrides)
         return cls(instance_connection_name=instance_uri, **kwargs)
 
     def pool_key(self) -> tuple[Any, ...]:
@@ -710,11 +707,10 @@ class SyncCloudSQLDialer(_BaseCloudSQLDialer):
 class AsyncCloudSQLDialer(_BaseCloudSQLDialer):
     """Asynchronous zero-sidecar Cloud SQL TLS 1.3 dialer with proactive IAM token and ephemeral cert caching."""
 
-    __slots__ = ("_refresh_lock",)
+    __slots__ = ()
 
     def __init__(self, config: CloudSQLConfig, *, token_cache: Any = None) -> None:
         super().__init__(config, token_cache=token_cache, default_cache_cls_name="AsyncGcpTokenCache")
-        self._refresh_lock = asyncio.Lock()
 
     async def refresh_certificate(
         self,
@@ -725,7 +721,7 @@ class AsyncCloudSQLDialer(_BaseCloudSQLDialer):
         http_transport: Callable[[str, bytes, dict[str, str]], Any] | None = None,
     ) -> EphemeralCertBundle:
         """Asynchronously exchange an ephemeral client public key for a signed Cloud SQL client certificate."""
-        async with self._refresh_lock:
+        async with self._get_refresh_lock():
             return await self._refresh_bundle_async(
                 self._build_ephemeral_cert_request,
                 self._parse_ephemeral_cert_response,

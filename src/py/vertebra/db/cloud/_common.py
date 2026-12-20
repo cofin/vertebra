@@ -15,7 +15,7 @@ import time
 import urllib.error
 import urllib.request
 import weakref
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, runtime_checkable
@@ -37,6 +37,7 @@ from vertebra._vertebra import (
 )
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.concurrency import SyncLoopShardedResource, run_sync
+from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
     from http.client import HTTPMessage
@@ -61,6 +62,8 @@ __all__ = (
     "_CredentialResponseRejectedError",
     "_SyncTokenDialerMixin",
     "_TokenCacheSlot",
+    "_decode_json_mapping",
+    "_fetch_credential_http_bytes",
     "_normalize_host",
     "_parse_iso8601_timestamp",
     "_read_credential_response",
@@ -72,6 +75,7 @@ __all__ = (
     "_should_bypass_proxy",
     "_strip_url_scheme",
     "_validate_http_url",
+    "_validate_token_dialer_inputs",
     "build_verify_full_tls_context",
     "calculate_connector_backoff_seconds",
     "format_dialer_url_host",
@@ -80,6 +84,7 @@ __all__ = (
     "is_transient_connector_error",
     "parse_connector_retry_count",
     "parse_connector_retry_delay",
+    "parse_connector_retry_query_overrides",
     "validate_connector_retry_config",
     "validate_dialer_non_empty",
     "validate_dialer_port",
@@ -527,6 +532,56 @@ def _read_credential_response(
         attempt += 1
 
 
+def _fetch_credential_http_bytes(
+    req: urllib.request.Request,
+    *,
+    timeout: float,
+    bypass_proxy: bool,
+    endpoint_label: str,
+    error_prefix: str | None = None,
+) -> bytes:
+    """Execute a credential HTTP request with bounded retries and secret-redacted error wrapping."""
+    prefix = endpoint_label if error_prefix is None else error_prefix
+    try:
+        return _read_credential_response(
+            req,
+            timeout=timeout,
+            bypass_proxy=bypass_proxy,
+            endpoint_label=endpoint_label,
+        )
+    except urllib.error.HTTPError as exc:
+        msg = f"{endpoint_label} returned HTTP {exc.code}"
+        raise ImproperConfigurationError(msg) from exc
+    except urllib.error.URLError as exc:
+        msg = f"{prefix} request failed: {type(exc.reason).__name__}"
+        raise ImproperConfigurationError(msg) from exc
+    except OSError as exc:
+        msg = f"{prefix} request failed: {type(exc).__name__}"
+        raise ImproperConfigurationError(msg) from exc
+
+
+def _decode_json_mapping(raw_bytes: bytes, *, source_label: str) -> Mapping[str, Any]:
+    """Decode a credential JSON response and assert it is a mapping without leaking payload details."""
+    try:
+        decoded = decode_json(raw_bytes)
+    except (msgspec.MsgspecError, ValueError, TypeError):
+        msg = f"Malformed {source_label} JSON payload"
+        raise ImproperConfigurationError(msg) from None
+    if not isinstance(decoded, Mapping):
+        msg = f"{source_label} JSON payload must be an object"
+        raise ImproperConfigurationError(msg)
+    return decoded
+
+
+def _validate_token_dialer_inputs(port: int | None, token_provider: Any) -> None:
+    """Validate optional TCP port and `DatabaseTokenProvider` contract for cloud token dialers."""
+    if port is not None:
+        validate_dialer_port(port)
+    if token_provider is not None and not isinstance(token_provider, DatabaseTokenProvider):
+        msg = "token_provider must implement DatabaseTokenProvider"
+        raise ImproperConfigurationError(msg)
+
+
 def validate_connector_retry_config(
     retry_count: Any = DEFAULT_CONNECTOR_RETRY_COUNT,
     retry_delay: Any = DEFAULT_CONNECTOR_RETRY_DELAY,
@@ -600,6 +655,20 @@ def parse_connector_retry_delay(raw_value: str, *, field_name: str) -> float:
         msg = f"{field_name} must be a finite non-negative number"
         raise ImproperConfigurationError(msg)
     return parsed
+
+
+def parse_connector_retry_query_overrides(
+    query: Mapping[str, list[str]],
+    overrides: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Merge connector retry DSN query parameters into `overrides` without clobbering explicit kwargs."""
+    kwargs: dict[str, Any] = dict(overrides)
+    if "connector_retry_count" in query and "connector_retry_count" not in kwargs:
+        kwargs["connector_retry_count"] = parse_connector_retry_count(query["connector_retry_count"][0])
+    for field_name in ("connector_retry_delay", "connector_retry_max_delay"):
+        if field_name in query and field_name not in kwargs:
+            kwargs[field_name] = parse_connector_retry_delay(query[field_name][0], field_name=field_name)
+    return kwargs
 
 
 def calculate_connector_backoff_seconds(
@@ -733,10 +802,15 @@ class _BaseGCPDialer:
     _tls_temp_prefix: ClassVar[str] = "vtb-gcp-tls-"
 
     __slots__ = (
+        "__weakref__",
         "_cached_cert_bundle",
         "_cached_expiry",
+        "_cached_ssl_bundle",
+        "_cached_ssl_context",
         "_cached_token",
         "_config",
+        "_refresh_locks",
+        "_ssl_lock",
         "_token_cache",
         "_uri",
     )
@@ -754,6 +828,12 @@ class _BaseGCPDialer:
         self._cached_token: str | None = None
         self._cached_expiry: float = 0.0
         self._cached_cert_bundle: EphemeralCertBundle | None = None
+        self._cached_ssl_context: ssl.SSLContext | None = None
+        self._cached_ssl_bundle: EphemeralCertBundle | None = None
+        self._ssl_lock = threading.Lock()
+        self._refresh_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+            weakref.WeakKeyDictionary()
+        )
         self._token_cache = token_cache
         if self._token_cache is None and default_cache_cls_name is not None:
             cache_cls = getattr(_native_vertebra, default_cache_cls_name, None)
@@ -832,25 +912,50 @@ class _BaseGCPDialer:
     @staticmethod
     def _post_urllib(url: str, payload: bytes, headers: dict[str, str]) -> bytes:
         req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=10.0) as resp:
-            return bytes(resp.read())
+        host = (urlsplit(url).hostname or "").lower()
+        return _read_credential_response(
+            req,
+            timeout=10.0,
+            bypass_proxy=_should_bypass_proxy(host),
+            endpoint_label="GCP Admin API",
+            max_retries=0,
+        )
+
+    def _get_refresh_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        with self._ssl_lock:
+            lock = self._refresh_locks.get(loop)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._refresh_locks[loop] = lock
+            return lock
 
     def _clear_cached_credentials(self) -> None:
         self._cached_token = None
         self._cached_cert_bundle = None
         self._cached_expiry = 0.0
+        with self._ssl_lock:
+            self._cached_ssl_context = None
+            self._cached_ssl_bundle = None
 
     def _resolve_ssl_context(self, ssl_context: ssl.SSLContext | None) -> ssl.SSLContext:
         if ssl_context is not None:
             return ssl_context
-        bundle = self._cached_cert_bundle
-        if bundle is not None:
-            return self.build_tls_context(
-                ca_pem=bundle.ca_cert_pem or None,
-                client_cert_pem=bundle.client_cert_pem or None,
-                client_key_pem=bundle.private_key_pem or None,
-            )
-        return self.build_tls_context()
+        with self._ssl_lock:
+            bundle = self._cached_cert_bundle
+            if self._cached_ssl_context is not None and bundle is self._cached_ssl_bundle:
+                return self._cached_ssl_context
+            if bundle is not None:
+                ctx = self.build_tls_context(
+                    ca_pem=bundle.ca_cert_pem or None,
+                    client_cert_pem=bundle.client_cert_pem or None,
+                    client_key_pem=bundle.private_key_pem or None,
+                )
+            else:
+                ctx = self.build_tls_context()
+            self._cached_ssl_context = ctx
+            self._cached_ssl_bundle = bundle
+            return ctx
 
     def _resolve_sync_token(
         self,
@@ -1191,7 +1296,7 @@ class _BaseTokenDialerMixin:
     _database: str
     _native: Any
     _ssl_context: ssl.SSLContext
-    _token_provider: Any
+    _token_provider: DatabaseTokenProvider
 
     @property
     def endpoint_host(self) -> str:
@@ -1209,12 +1314,17 @@ class _BaseTokenDialerMixin:
         return self._database
 
     @property
+    def ca_pem(self) -> str | None:
+        """Return the custom Root CA PEM override, or `None` when using system WebPKI roots."""
+        return self._ca_pem
+
+    @property
     def ssl_context(self) -> ssl.SSLContext:
         """Return the cached `verify-full` client `ssl.SSLContext`."""
         return self._ssl_context
 
     @property
-    def token_provider(self) -> Any:
+    def token_provider(self) -> DatabaseTokenProvider:
         """Return the `DatabaseTokenProvider` minting short-lived database auth tokens."""
         return self._token_provider
 

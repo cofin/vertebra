@@ -837,3 +837,231 @@ async def test_async_gcp_dialers_enforce_connect_timeout(
     if hang_phase == "metadata_exchange":
         assert len(writer_ref) == 1
         assert writer_ref[0].close_calls == 1
+
+
+def test_gcp_dialers_cache_ssl_context_until_refresh_or_close(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Repeated _resolve_ssl_context calls reuse cached SSLContext without extra TemporaryDirectory writes."""
+    cert_pem, key_pem = _generate_test_tls_credentials()
+    tempdir_calls = 0
+    real_tempdir = tempfile.TemporaryDirectory
+
+    def _counting_tempdir(*args: Any, **kwargs: Any) -> Any:
+        nonlocal tempdir_calls
+        tempdir_calls += 1
+        return real_tempdir(*args, **kwargs)
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", _counting_tempdir)
+
+    dialer = SyncCloudSQLDialer(CloudSQLConfig(instance_connection_name="my-proj:us-central1:my-pg"))
+    dialer.refresh_certificate(
+        public_key_pem="PUB",
+        private_key_pem=key_pem,
+        access_token="tok",
+        http_transport=lambda _u, _p, _h: encode_json_bytes(
+            {"ephemeralCert": {"cert": cert_pem}, "serverCaCert": {"cert": cert_pem}, "ipAddress": "127.0.0.1"}
+        ),
+    )
+
+    ctx1 = dialer._resolve_ssl_context(None)
+    ctx2 = dialer._resolve_ssl_context(None)
+    assert ctx1 is ctx2
+    assert tempdir_calls == 1
+
+    dialer.refresh_certificate(
+        public_key_pem="PUB",
+        private_key_pem=key_pem,
+        access_token="tok",
+        http_transport=lambda _u, _p, _h: encode_json_bytes(
+            {"ephemeralCert": {"cert": cert_pem}, "serverCaCert": {"cert": cert_pem}, "ipAddress": "127.0.0.1"}
+        ),
+    )
+    ctx3 = dialer._resolve_ssl_context(None)
+    assert ctx3 is not ctx1
+    assert tempdir_calls == 2
+
+    dialer.close()
+    assert dialer._cached_ssl_context is None
+    assert dialer._cached_ssl_bundle is None
+    ctx4 = dialer._resolve_ssl_context(None)
+    assert ctx4 is not ctx3
+    assert tempdir_calls == 2
+
+
+def test_sync_alloydb_connect_reassembles_fragmented_header_and_rejects_oversized_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SyncAlloyDBDialer reassembles 1-byte header chunks and rejects >1 MiB body_len before reading."""
+    response_frame = SyncAlloyDBDialer.encode_metadata_exchange_response(1, "")
+    fragmented_chunks = [bytes([b]) for b in response_frame]
+
+    class _FakeTLSSocket:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = list(chunks)
+            self.recv_calls = 0
+
+        def sendall(self, _data: bytes) -> None:
+            return None
+
+        def recv(self, _n: int) -> bytes:
+            self.recv_calls += 1
+            if not self._chunks:
+                return b""
+            return self._chunks.pop(0)
+
+    class _FakeRawSocket:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeSSLContext:
+        def __init__(self, tls_sock: _FakeTLSSocket) -> None:
+            self._tls_sock = tls_sock
+
+        def wrap_socket(self, _raw: Any, **_kwargs: Any) -> Any:
+            return self._tls_sock
+
+    dialer = SyncAlloyDBDialer(
+        AlloyDBConfig(
+            instance_uri="projects/p1/locations/us-central1/clusters/c1/instances/i1",
+            connector_retry_count=0,
+        )
+    )
+
+    tls_ok = _FakeTLSSocket(fragmented_chunks)
+    monkeypatch.setattr(socket, "create_connection", lambda *_a, **_kw: _FakeRawSocket())
+    fake_ctx_ok: Any = _FakeSSLContext(tls_ok)
+    connected: Any = dialer.connect("127.0.0.1", oauth2_token="tok", ssl_context=fake_ctx_ok)
+    assert connected is tls_ok
+    assert tls_ok.recv_calls == len(response_frame)
+
+    oversized_header = struct.pack(">I", (1024 * 1024) + 1)
+    tls_dos = _FakeTLSSocket([oversized_header, b"should-never-be-read"])
+    raw_dos = _FakeRawSocket()
+    monkeypatch.setattr(socket, "create_connection", lambda *_a, **_kw: raw_dos)
+    fake_ctx_dos: Any = _FakeSSLContext(tls_dos)
+    with pytest.raises(ValueError, match="exceeds"):
+        dialer.connect("127.0.0.1", oauth2_token="tok", ssl_context=fake_ctx_dos)
+    assert tls_dos.recv_calls == 1
+    assert raw_dos.closed is True
+
+
+async def test_async_alloydb_connect_rejects_oversized_body_len(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AsyncAlloyDBDialer rejects >1 MiB MetadataExchangeResponse body_len before reading body."""
+    oversized_header = struct.pack(">I", (1024 * 1024) + 1)
+    read_sizes: list[int] = []
+
+    class _OversizedReader:
+        async def readexactly(self, n: int) -> bytes:
+            read_sizes.append(n)
+            if n == 4:
+                return oversized_header
+            raise AssertionError("body read should not be attempted")
+
+    writer = FakeWriter()
+
+    async def _fake_open_connection(*_args: Any, **_kwargs: Any) -> tuple[Any, FakeWriter]:
+        return _OversizedReader(), writer
+
+    monkeypatch.setattr("asyncio.open_connection", _fake_open_connection)
+    dialer = AsyncAlloyDBDialer(
+        AlloyDBConfig(
+            instance_uri="projects/p1/locations/us-central1/clusters/c1/instances/i1",
+            connector_retry_count=0,
+        )
+    )
+    with pytest.raises(ValueError, match="exceeds"):
+        await dialer.connect("127.0.0.1", oauth2_token="tok")
+    assert read_sizes == [4]
+    assert writer.close_calls == 1
+
+
+def test_post_urllib_rejects_redirects_and_oversized_responses() -> None:
+    """_BaseGCPDialer._post_urllib refuses 302 redirects without forwarding Bearer tokens and caps response size."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from vertebra.db.cloud._common import _BaseGCPDialer, _CredentialResponseRejectedError
+
+    redirect_target_hits = 0
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            nonlocal redirect_target_hits
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{port}/stolen")
+                self.end_headers()
+                return
+            if self.path == "/stolen":
+                redirect_target_hits += 1
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"leaked")
+                return
+            if self.path == "/oversized":
+                payload = b"x" * ((1024 * 1024) + 32)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return None
+
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with pytest.raises(_CredentialResponseRejectedError, match="redirect"):
+            _BaseGCPDialer._post_urllib(
+                f"http://127.0.0.1:{port}/redirect",
+                b"{}",
+                {"Authorization": "Bearer secret-token"},
+            )
+        assert redirect_target_hits == 0
+
+        with pytest.raises(_CredentialResponseRejectedError, match="exceeds"):
+            _BaseGCPDialer._post_urllib(
+                f"http://127.0.0.1:{port}/oversized",
+                b"{}",
+                {"Authorization": "Bearer secret-token"},
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_async_gcp_dialers_work_across_distinct_event_loops() -> None:
+    """AsyncAlloyDBDialer and AsyncCloudSQLDialer constructed outside a loop refresh cleanly across distinct loops."""
+    cert_pem, key_pem = _generate_test_tls_credentials()
+    csql_dialer = AsyncCloudSQLDialer(CloudSQLConfig(instance_connection_name="my-proj:us-central1:my-pg"))
+    adb_dialer = AsyncAlloyDBDialer(
+        AlloyDBConfig(instance_uri="projects/p1/locations/us-central1/clusters/c1/instances/i1")
+    )
+
+    async def _run_once() -> None:
+        b1 = await csql_dialer.refresh_certificate(
+            public_key_pem="PUB",
+            private_key_pem=key_pem,
+            access_token="tok",
+            http_transport=lambda _u, _p, _h: encode_json_bytes(
+                {"ephemeralCert": {"cert": cert_pem}, "serverCaCert": {"cert": cert_pem}, "ipAddress": "127.0.0.1"}
+            ),
+        )
+        assert b1.client_cert_pem == cert_pem
+        b2 = await adb_dialer.refresh_client_cert(
+            public_key_pem="PUB",
+            private_key_pem=key_pem,
+            access_token="tok",
+            http_transport=lambda _u, _p, _h: encode_json_bytes({"clientCert": cert_pem, "caCert": cert_pem}),
+        )
+        assert b2.client_cert_pem == cert_pem
+
+    asyncio.run(_run_once())
+    asyncio.run(_run_once())

@@ -972,3 +972,96 @@ async def test_aws_dialers_credential_process_opt_in_and_sso_endpoint_forwarding
 
     with pytest.raises(ImproperConfigurationError, match="HTTPS"):
         dialer_cls(endpoint_host, sso_endpoint="http://sso.evil.example")
+
+
+def test_aws_sigv4_caches_resolved_credentials_until_expiry_or_invalidate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Repeated token mints reuse cached AWS credentials until expiry margin or invalidate()."""
+    import vertebra.db.cloud.aws as aws_mod
+
+    now = [1_000.0]
+    resolve_calls = 0
+
+    def _fake_resolve(*_args: Any, **_kwargs: Any) -> aws_mod._ResolvedAWSCredentials:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return aws_mod._ResolvedAWSCredentials(
+            access_key_id=f"ASIACACHED{resolve_calls:06d}",
+            secret_access_key="test-secret-placeholder",
+            session_token=f"session-{resolve_calls}",
+            expires_at=now[0] + 3_600.0,
+        )
+
+    monkeypatch.setattr(aws_mod, "_resolve_aws_credentials", _fake_resolve)
+
+    provider = AWSRDSIAMTokenProvider(
+        endpoint_host="orders.c9akciq32.us-east-1.rds.amazonaws.com",
+        region="us-east-1",
+        username="app_user",
+        token_ttl_seconds=900,
+        refresh_margin_seconds=60.0,
+        clock=lambda: now[0],
+    )
+
+    tok1 = provider.resolve_sync()
+    assert resolve_calls == 1
+    assert parse_qs(urlsplit(f"https://{tok1}").query)["X-Amz-Security-Token"] == ["session-1"]
+
+    now[0] = 1_850.0
+    tok2 = provider.resolve_sync()
+    assert tok2 != tok1
+    assert resolve_calls == 1
+    assert parse_qs(urlsplit(f"https://{tok2}").query)["X-Amz-Security-Token"] == ["session-1"]
+
+    tok3 = provider.resolve_sync(force_refresh=True)
+    assert resolve_calls == 1
+    assert parse_qs(urlsplit(f"https://{tok3}").query)["X-Amz-Security-Token"] == ["session-1"]
+
+    provider.invalidate()
+    tok4 = provider.resolve_sync()
+    assert resolve_calls == 2
+    assert parse_qs(urlsplit(f"https://{tok4}").query)["X-Amz-Security-Token"] == ["session-2"]
+
+    now[0] = 5_400.0
+    tok5 = provider.resolve_sync()
+    assert resolve_calls == 3
+    assert parse_qs(urlsplit(f"https://{tok5}").query)["X-Amz-Security-Token"] == ["session-3"]
+
+
+def test_aws_custom_signer_caches_inspect_signature_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Custom AWS signer signature is inspected once at provider initialization, not per token mint."""
+    import inspect as inspect_mod
+
+    sig_calls = 0
+    real_signature = inspect_mod.signature
+
+    def _counting_signature(obj: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal sig_calls
+        sig_calls += 1
+        return real_signature(obj, *args, **kwargs)
+
+    monkeypatch.setattr(inspect_mod, "signature", _counting_signature)
+
+    mint_count = 0
+
+    def _signer(*, endpoint_host: str, port: int, now_ts: float) -> str:
+        nonlocal mint_count
+        mint_count += 1
+        return f"{endpoint_host}:{port}/?call={mint_count}&ts={int(now_ts)}"
+
+    now = [1_000.0]
+    provider = AWSRDSIAMTokenProvider(
+        endpoint_host="db.internal",
+        port=5432,
+        region="us-east-1",
+        username="app_user",
+        clock=lambda: now[0],
+        signer=_signer,
+    )
+    assert sig_calls == 1
+
+    provider.resolve_sync()
+    provider.resolve_sync(force_refresh=True)
+    now[0] = 2_000.0
+    provider.resolve_sync()
+    assert mint_count == 3
+    assert sig_calls == 1
