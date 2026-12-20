@@ -18,6 +18,7 @@ import pytest
 
 import vertebra._vertebra as core_mod
 import vertebra.storage._native as native_storage_mod
+from tests._support.storage import MockIamHandler
 from vertebra.storage import (
     AsyncObjectStore,
     AzureConfig,
@@ -449,30 +450,11 @@ async def test_native_gcs_custom_endpoint_presign_and_capsule_validation(tmp_pat
     assert signed_async == signed_sync
 
     seen_quota_projects: list[str] = []
-
-    class _QuotaIamHandler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:
-            _ = (format, args)
-
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            _ = self.rfile.read(length) if length > 0 else b""
-            if self.path == "/token":
-                body = b'{"access_token":"qp-tok-1","expires_in":3600,"token_type":"Bearer"}'
-            elif ":signBlob" in self.path:
-                seen_quota_projects.append(self.headers.get("x-goog-user-project", ""))
-                body = b'{"keyId":"k1","signedBlob":"ZGVhZGJlZWZjYWZl"}'
-            else:
-                self.send_response(404)
-                self.end_headers()
-                return
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _QuotaIamHandler)
+    quota_handler = MockIamHandler.configure(
+        access_token="qp-tok-1",
+        seen_quota_projects=seen_quota_projects,
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), quota_handler)
     iam_base = f"http://127.0.0.1:{server.server_port}"
     srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
     srv_thread.start()
@@ -577,28 +559,7 @@ async def test_multicloud_store_sign_sync_and_async(tmp_path: Path) -> None:
     )
     oci_prefix_sync = SyncObjectStore(oci_prefix_cfg)
 
-    class _IamHandler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:
-            _ = (format, args)
-
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            _ = self.rfile.read(length) if length > 0 else b""
-            if self.path == "/token":
-                body = b'{"access_token":"iam-oauth-tok","expires_in":3600,"token_type":"Bearer"}'
-            elif ":signBlob" in self.path:
-                body = b'{"keyId":"k1","signedBlob":"ZGVhZGJlZWZjYWZl"}'
-            else:
-                self.send_response(404)
-                self.end_headers()
-                return
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _IamHandler)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), MockIamHandler)
     iam_base = f"http://127.0.0.1:{server.server_port}"
     srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
     srv_thread.start()

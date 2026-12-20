@@ -14,8 +14,8 @@ from urllib.parse import parse_qs
 import pytest
 
 import vertebra._vertebra as native_core_mod
-from tests.unit.storage._doubles import _MockTokenServer
-from tests.unit.storage._doubles import token_server as token_server
+from tests._support.storage import MockTokenServer
+from tests._support.storage import token_server as token_server
 from vertebra._vertebra import (
     AsyncGcpTokenCache as CoreAsyncGcpTokenCache,
 )
@@ -41,7 +41,7 @@ from vertebra.typing import ImproperConfigurationError
 
 
 def test_gcp_token_cache_authorized_user_and_proactive_skew(
-    token_server: _MockTokenServer,
+    token_server: MockTokenServer,
     tmp_path: Path,
 ) -> None:
     """Verify GcpTokenCache caches tokens, sends quota project header, and refreshes within 300s skew."""
@@ -96,7 +96,7 @@ def test_gcp_token_cache_authorized_user_and_proactive_skew(
 
 
 def test_gcp_token_cache_single_flight_deduplication_and_invalidation(
-    token_server: _MockTokenServer,
+    token_server: MockTokenServer,
     tmp_path: Path,
 ) -> None:
     """Verify concurrent callers share a single refresh flight and stale invalidations are ignored."""
@@ -138,7 +138,7 @@ def test_gcp_token_cache_single_flight_deduplication_and_invalidation(
 
 
 def test_gcp_token_cache_impersonation_and_metadata_server(
-    token_server: _MockTokenServer,
+    token_server: MockTokenServer,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify metadata server base token + target_service_account IAM generateAccessToken refresh."""
@@ -160,7 +160,7 @@ def test_gcp_token_cache_impersonation_and_metadata_server(
 
 
 def test_rust_object_store_refreshing_gcp_credential_provider(
-    token_server: _MockTokenServer,
+    token_server: MockTokenServer,
     tmp_path: Path,
 ) -> None:
     """Verify ObjectStore('gs://...') uses RefreshingGcpCredentialProvider in Rust when token expires."""
@@ -201,7 +201,7 @@ def test_rust_object_store_refreshing_gcp_credential_provider(
 
 
 async def test_high_concurrency_async_storage_and_token_refresh_no_gil_blocking(
-    token_server: _MockTokenServer,
+    token_server: MockTokenServer,
     tmp_path: Path,
 ) -> None:
     """Run 200 storage workers while bounding connections to the thread-per-request IAM mock."""
@@ -308,7 +308,7 @@ async def test_storage_completion_ring_eventfd_coalesced_wakeup(tmp_path: Path) 
 
 
 async def test_vertebra_core_gcp_token_cache_service_account_and_audience_jwt(
-    token_server: _MockTokenServer,
+    token_server: MockTokenServer,
 ) -> None:
     """Verify vertebra._vertebra.SyncGcpTokenCache and AsyncGcpTokenCache exchange Service Account RS256 assertions."""
     pem_key = subprocess.check_output(
@@ -382,7 +382,7 @@ async def test_vertebra_core_gcp_token_cache_service_account_and_audience_jwt(
 
 
 def test_gcp_token_cache_unified_on_vertebra_core_and_removed_from_storage_ext(
-    token_server: _MockTokenServer,
+    token_server: MockTokenServer,
     tmp_path: Path,
 ) -> None:
     """Verify token caches share handles across sync/async store conversions."""
@@ -420,7 +420,7 @@ def test_gcp_token_cache_unified_on_vertebra_core_and_removed_from_storage_ext(
 
 
 def test_gcs_config_ambient_adc_precedence_and_isolation(
-    token_server: _MockTokenServer,
+    token_server: MockTokenServer,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -460,7 +460,7 @@ def test_gcs_config_ambient_adc_precedence_and_isolation(
 
 
 async def test_gcs_config_resolve_adc_token_catches_google_cloud_auth_error(
-    token_server: _MockTokenServer,
+    token_server: MockTokenServer,
     tmp_path: Path,
 ) -> None:
     """Verify resolve_adc_token and resolve_adc_token_async return None when OAuth exchange raises GoogleCloudAuthError."""
@@ -508,7 +508,7 @@ def test_gcp_token_cache_capsule_export_parity() -> None:
 
 
 async def test_sync_and_async_object_store_share_token_cache_across_data_plane_and_sign(
-    token_server: _MockTokenServer,
+    token_server: MockTokenServer,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -683,7 +683,7 @@ def test_gcp_id_token_cache_storage_exports() -> None:
 
 def test_gcs_config_to_token_cache_options_delegates_metadata_fallback(
     monkeypatch: pytest.MonkeyPatch,
-    token_server: _MockTokenServer,
+    token_server: MockTokenServer,
 ) -> None:
     """Verify GCSConfig.to_token_cache_options omits use_metadata_server while preserving ambient fallback."""
     monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
@@ -707,7 +707,7 @@ def test_gcs_config_to_token_cache_options_delegates_metadata_fallback(
 
 async def test_gcp_id_token_cache_sync_async_parity_and_redaction(
     monkeypatch: pytest.MonkeyPatch,
-    token_server: _MockTokenServer,
+    token_server: MockTokenServer,
 ) -> None:
     """Verify sync/async ID token parity, shared generation via to_async/to_sync, invalidation, and repr redaction."""
     monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
@@ -756,7 +756,7 @@ async def test_gcp_id_token_cache_sync_async_parity_and_redaction(
 
 
 async def test_gcp_id_token_cache_authorized_user_adc_and_errors(
-    token_server: _MockTokenServer,
+    token_server: MockTokenServer,
     tmp_path: Path,
 ) -> None:
     """Verify authorized_user ADC supports client_id audience without scope and rejects other audiences or missing id_token."""
@@ -795,7 +795,7 @@ async def test_gcp_id_token_cache_authorized_user_adc_and_errors(
 @pytest.mark.parametrize("bad_audience", ["", "   ", "https://bad\n.run.app"])
 async def test_gcp_id_token_cache_validation_and_upstream_errors(
     monkeypatch: pytest.MonkeyPatch,
-    token_server: _MockTokenServer,
+    token_server: MockTokenServer,
     bad_audience: str,
 ) -> None:
     """Verify invalid audience raises ValueError pre-network, static tokens are rejected, and metadata HTTP errors raise GoogleCloudAuthError."""
@@ -828,7 +828,7 @@ async def test_gcp_id_token_cache_validation_and_upstream_errors(
 @pytest.mark.parametrize("source_mode", ["file_text", "file_json", "url_json"])
 @pytest.mark.parametrize("with_impersonation", [False, True])
 def test_sync_gcp_token_cache_external_account_adc_proactive_refresh(
-    token_server: _MockTokenServer,
+    token_server: MockTokenServer,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     source_mode: str,
@@ -898,7 +898,7 @@ def test_sync_gcp_token_cache_external_account_adc_proactive_refresh(
 
 @pytest.mark.parametrize("source_mode", ["file_text", "url_json"])
 async def test_async_gcp_token_cache_external_account_adc_refresh_and_executable_rejection(
-    token_server: _MockTokenServer,
+    token_server: MockTokenServer,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     source_mode: str,
@@ -1027,7 +1027,7 @@ def test_object_store_ambient_gcs_probe_suppresses_missing_adc(
 
 @pytest.mark.parametrize("use_async", [False, True])
 def test_impersonated_service_account_adc_metadata_and_refresh(
-    token_server: _MockTokenServer,
+    token_server: MockTokenServer,
     tmp_path: Path,
     use_async: bool,
 ) -> None:
@@ -1091,7 +1091,7 @@ def test_impersonated_service_account_adc_metadata_and_refresh(
 
 
 def test_impersonated_service_account_adc_target_collapse_and_conflict(
-    token_server: _MockTokenServer,
+    token_server: MockTokenServer,
     tmp_path: Path,
 ) -> None:
     """Matching target_service_account collapses to one IAM hop; conflicting target fails loud."""

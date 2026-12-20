@@ -5,13 +5,14 @@ import os
 import sys
 import threading
 from collections.abc import AsyncIterator, Iterator
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import HTTPServer
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
 import vertebra.storage._native as native_st
+from tests._support.storage import MockIamHandler
 from vertebra.storage import (
     AsyncObjectStore,
     AsyncReadableFile,
@@ -212,26 +213,9 @@ def test_hmac_and_s3_v4_presigning_and_verification() -> None:
     assert not hmac_store.verify_presigned_url(hmac_url, method="GET", timestamp=1_700_000_200)
 
 
-class _MockIamHandler(BaseHTTPRequestHandler):
-    """Mock HTTP handler returning a base64-encoded signedBlob payload."""
-
-    def do_POST(self) -> None:
-        length = int(self.headers.get("Content-Length", "0"))
-        _ = self.rfile.read(length)
-        body = b'{"keyId":"k1","signedBlob":"ZGVhZGJlZWZjYWZl"}'
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, format: str, *args: object) -> None:
-        _ = (format, args)
-
-
 def test_gcs_v4_keyless_iam_presigning_via_object_store() -> None:
     """Verify SyncObjectStore supports provider='gcs' keyless IAM signBlob V4 presigning."""
-    server = HTTPServer(("127.0.0.1", 0), _MockIamHandler)
+    server = HTTPServer(("127.0.0.1", 0), MockIamHandler)
     port = server.server_address[1]
     thread = threading.Thread(target=server.handle_request, daemon=True)
     thread.start()

@@ -1,30 +1,45 @@
-"""Shared test doubles for GCP OAuth2, metadata server, IAM, and GCS endpoints."""
+"""Shared test doubles for cloud storage, GCP OAuth2, metadata server, IAM, and GCS endpoints."""
 
 import base64
 import json
 import threading
 import time
+from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+__all__ = (
+    "FailingNativeStore",
+    "FailingUpload",
+    "MockIamHandler",
+    "MockTokenServer",
+    "RecordingNativeStore",
+    "RecordingUpload",
+    "b64url_encode",
+    "make_mock_jwt",
+    "token_server",
+)
 
-def _b64url_encode(raw: bytes) -> str:
+
+def b64url_encode(raw: bytes) -> str:
+    """Encode raw bytes using unpadded URL-safe Base64."""
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
-def _make_mock_jwt(audience: str, exp: int, token_id: int = 1) -> str:
-    header = _b64url_encode(json.dumps({"alg": "RS256", "typ": "JWT"}).encode("utf-8"))
-    payload = _b64url_encode(
+def make_mock_jwt(audience: str, exp: int, token_id: int = 1) -> str:
+    """Build a deterministic unsigned RS256-shaped mock JWT for ID token tests."""
+    header = b64url_encode(json.dumps({"alg": "RS256", "typ": "JWT"}).encode("utf-8"))
+    payload = b64url_encode(
         json.dumps({"aud": audience, "exp": exp, "iat": exp - 3600, "jti": f"id-{token_id}"}).encode("utf-8")
     )
-    signature = _b64url_encode(f"mock-sig-{token_id}".encode())
+    signature = b64url_encode(f"mock-sig-{token_id}".encode())
     return f"{header}.{payload}.{signature}"
 
 
-class _MockTokenServer:
+class MockTokenServer:
     """Local HTTP server simulating OAuth2 token, Metadata Server, IAM, and GCS endpoints."""
 
     def __init__(self) -> None:
@@ -81,7 +96,7 @@ class _MockTokenServer:
                                 return
                             query = parse_qs(parsed_url.query)
                             audience = query.get("audience", [""])[0]
-                            jwt_raw = _make_mock_jwt(
+                            jwt_raw = make_mock_jwt(
                                 audience, int(time.time()) + parent.id_token_exp_offset_s, idx
                             ).encode("utf-8")
                             self.send_response(200)
@@ -245,7 +260,7 @@ class _MockTokenServer:
                                             self.wfile.write(err_raw)
                                             return
                                         payload = {
-                                            "id_token": _make_mock_jwt(
+                                            "id_token": make_mock_jwt(
                                                 target_aud,
                                                 int(time.time()) + parent.id_token_exp_offset_s,
                                                 idx,
@@ -253,7 +268,7 @@ class _MockTokenServer:
                                         }
                         elif not parent.omit_id_token:
                             client_ids = parent.last_token_form.get("client_id", [parent.id_token_client_id])
-                            payload["id_token"] = _make_mock_jwt(
+                            payload["id_token"] = make_mock_jwt(
                                 client_ids[0],
                                 int(time.time()) + parent.id_token_exp_offset_s,
                                 idx,
@@ -281,7 +296,7 @@ class _MockTokenServer:
                         req_payload = json.loads(body.decode("utf-8"))
                         audience = req_payload["audience"]
                         payload = {
-                            "token": _make_mock_jwt(audience, int(time.time()) + parent.id_token_exp_offset_s, idx)
+                            "token": make_mock_jwt(audience, int(time.time()) + parent.id_token_exp_offset_s, idx)
                         }
                         raw = json.dumps(payload).encode("utf-8")
                         self.send_response(200)
@@ -360,15 +375,263 @@ class _MockTokenServer:
         self._thread.start()
 
     def close(self) -> None:
+        """Shut down the loopback HTTP server and wait up to 2 seconds for its worker thread."""
         self._server.shutdown()
         self._server.server_close()
         self._thread.join(timeout=2.0)
 
 
 @pytest.fixture
-def token_server() -> Any:
-    server = _MockTokenServer()
+def token_server() -> Iterator[MockTokenServer]:
+    """Start a loopback MockTokenServer and close it after the test completes."""
+    server = MockTokenServer()
     try:
         yield server
     finally:
         server.close()
+
+
+class RecordingUpload:
+    """Delegate multipart upload operations to a native upload while recording parts, payloads, and events."""
+
+    def __init__(
+        self,
+        native: Any,
+        parts: list[int],
+        payloads: list[Any],
+        *,
+        events: list[tuple[str, int]] | None = None,
+        asynchronous: bool = False,
+    ) -> None:
+        self.native = native
+        self.parts = parts
+        self.payloads = payloads
+        self.events = events
+        self.asynchronous = asynchronous
+
+    def write_part(self, chunk: Any) -> Any:
+        """Record the part length and payload object before forwarding to the native upload."""
+        nbytes = memoryview(chunk).nbytes
+        self.parts.append(nbytes)
+        self.payloads.append(chunk)
+        if self.events is not None:
+            self.events.append(("start", nbytes))
+            result = self.native.write_part(chunk)
+            if self.asynchronous:
+
+                async def complete() -> None:
+                    await result
+                    assert self.events is not None
+                    self.events.append(("part", nbytes))
+
+                return complete()
+            self.events.append(("part", nbytes))
+            return result
+        return self.native.write_part(chunk)
+
+    def complete(self) -> Any:
+        """Record completion if event tracking is enabled and forward to the native upload."""
+        if self.events is not None:
+            self.events.append(("complete", 0))
+        return self.native.complete()
+
+    def abort(self) -> Any:
+        """Record abort if event tracking is enabled and forward to the native upload."""
+        if self.events is not None:
+            self.events.append(("abort", 0))
+        return self.native.abort()
+
+
+class RecordingNativeStore:
+    """Wrap a native object store to record put payloads, multipart part sizes, and upload lifecycle events."""
+
+    def __init__(
+        self,
+        native: Any,
+        asynchronous: bool,
+        *,
+        events: list[tuple[str, int]] | None = None,
+    ) -> None:
+        self.native = native
+        self.asynchronous = asynchronous
+        self.events = events
+        self.payloads: list[Any] = []
+        self.parts: list[int] = []
+        self.uploads = 0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.native, name)
+
+    def put(self, key: str, data: Any, **kwargs: Any) -> Any:
+        """Record the raw caller buffer passed to put and delegate to the native store."""
+        self.payloads.append(data)
+        return self.native.put(key, data, **kwargs)
+
+    def create_multipart(self, *args: Any, **kwargs: Any) -> Any:
+        """Wrap the native multipart upload handle in RecordingUpload."""
+        upload = self.native.create_multipart(*args, **kwargs)
+        self.uploads += 1
+        if self.events is not None:
+            self.events.append(("create", 0))
+        if self.asynchronous:
+
+            async def resolve() -> RecordingUpload:
+                return RecordingUpload(
+                    await upload,
+                    self.parts,
+                    self.payloads,
+                    events=self.events,
+                    asynchronous=True,
+                )
+
+            return resolve()
+        return RecordingUpload(
+            upload,
+            self.parts,
+            self.payloads,
+            events=self.events,
+            asynchronous=False,
+        )
+
+
+class FailingUpload:
+    """Multipart upload double whose part writes raise a configured exception and record every call."""
+
+    def __init__(self, error: BaseException, asynchronous: bool) -> None:
+        self.error = error
+        self.asynchronous = asynchronous
+        self.calls: list[str] = []
+
+    def write_part(self, chunk: Any) -> Any:
+        """Record the write_part call and raise the configured error synchronously or asynchronously."""
+        _ = chunk
+        self.calls.append("write_part")
+        if self.asynchronous:
+            return self._raise_async()
+        raise self.error
+
+    def complete(self) -> Any:
+        """Record complete and resolve to None."""
+        self.calls.append("complete")
+        return self.resolve(None)
+
+    def abort(self) -> Any:
+        """Record abort and resolve to None."""
+        self.calls.append("abort")
+        return self.resolve(None)
+
+    def resolve(self, value: Any) -> Any:
+        """Return value directly in sync mode or wrapped in a coroutine in async mode."""
+        if not self.asynchronous:
+            return value
+
+        async def resolved() -> Any:
+            return value
+
+        return resolved()
+
+    async def _raise_async(self) -> None:
+        raise self.error
+
+
+class FailingNativeStore:
+    """Native store double that hands out a single FailingUpload handle."""
+
+    def __init__(self, upload: FailingUpload) -> None:
+        self.upload = upload
+
+    def create_multipart(self, *args: Any, **kwargs: Any) -> Any:
+        """Return the configured failing upload synchronously or asynchronously."""
+        _ = (args, kwargs)
+        return self.upload.resolve(self.upload)
+
+
+class MockIamHandler(BaseHTTPRequestHandler):
+    """Configurable HTTP handler serving loopback OAuth2 token and GCP IAM endpoints."""
+
+    access_token: str = "iam-oauth-tok"
+    impersonated_token: str = "mock-impersonated-sa-token"
+    impersonated_expire_time: str = "2030-01-01T00:00:00Z"
+    signed_blob: str = "ZGVhZGJlZWZjYWZl"
+    key_id: str = "k1"
+    seen_paths: list[str] | None = None
+    seen_headers: list[dict[str, str]] | None = None
+    seen_quota_projects: list[str] | None = None
+
+    @classmethod
+    def configure(
+        cls,
+        *,
+        access_token: str = "iam-oauth-tok",
+        impersonated_token: str = "mock-impersonated-sa-token",
+        impersonated_expire_time: str = "2030-01-01T00:00:00Z",
+        signed_blob: str = "ZGVhZGJlZWZjYWZl",
+        key_id: str = "k1",
+        seen_paths: list[str] | None = None,
+        seen_headers: list[dict[str, str]] | None = None,
+        seen_quota_projects: list[str] | None = None,
+    ) -> type["MockIamHandler"]:
+        """Create an isolated handler subclass bound to per-test tokens and recorders."""
+        token = access_token
+        imp_token = impersonated_token
+        imp_expire = impersonated_expire_time
+        blob = signed_blob
+        kid = key_id
+        paths = seen_paths
+        headers = seen_headers
+        quota_projects = seen_quota_projects
+
+        class _ConfiguredMockIamHandler(MockIamHandler):
+            access_token = token
+            impersonated_token = imp_token
+            impersonated_expire_time = imp_expire
+            signed_blob = blob
+            key_id = kid
+            seen_paths = paths
+            seen_headers = headers
+            seen_quota_projects = quota_projects
+
+        return _ConfiguredMockIamHandler
+
+    def log_message(self, format: str, *args: object) -> None:
+        """Suppress stdlib HTTP request access logging during test runs."""
+        _ = (format, args)
+
+    def do_POST(self) -> None:
+        """Handle loopback /token, :generateAccessToken, and :signBlob POST requests."""
+        length = int(self.headers.get("Content-Length", "0"))
+        _ = self.rfile.read(length) if length > 0 else b""
+        if self.seen_paths is not None:
+            self.seen_paths.append(self.path)
+        if self.seen_headers is not None:
+            self.seen_headers.append({k.lower(): v for k, v in self.headers.items()})
+
+        if self.path == "/token":
+            body = json.dumps(
+                {
+                    "access_token": self.access_token,
+                    "expires_in": 3600,
+                    "token_type": "Bearer",
+                }
+            ).encode("utf-8")
+        elif self.path.endswith(":generateAccessToken"):
+            body = json.dumps(
+                {
+                    "accessToken": self.impersonated_token,
+                    "expireTime": self.impersonated_expire_time,
+                }
+            ).encode("utf-8")
+        elif ":signBlob" in self.path:
+            if self.seen_quota_projects is not None:
+                self.seen_quota_projects.append(self.headers.get("x-goog-user-project", ""))
+            body = json.dumps({"keyId": self.key_id, "signedBlob": self.signed_blob}).encode("utf-8")
+        else:
+            self.send_response(404)
+            self.end_headers()
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)

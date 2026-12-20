@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 import vertebra.storage._native as native_storage_mod
+from tests._support.storage import MockIamHandler
 from vertebra.storage import (
     AsyncObjectStore,
     AzureConfig,
@@ -138,43 +139,19 @@ def test_gcs_emulator_env_and_service_account_identity(tmp_path: Path, monkeypat
     assert imp_pem is None
 
 
-class _MockAdcAndIamHandler(BaseHTTPRequestHandler):
-    """Mock HTTP handler serving OAuth2 token refresh and IAM generateAccessToken endpoints."""
-
-    seen_paths: list[str] = []
-    seen_headers: list[dict[str, str]] = []
-
-    def do_POST(self) -> None:
-        length = int(self.headers.get("Content-Length", "0"))
-        _ = self.rfile.read(length)
-        self.seen_paths.append(self.path)
-        self.seen_headers.append({k.lower(): v for k, v in self.headers.items()})
-        if self.path == "/token":
-            body = b'{"access_token":"mock-source-adc-token","expires_in":3600}'
-        elif self.path.endswith(":generateAccessToken"):
-            body = b'{"accessToken":"mock-impersonated-sa-token","expireTime":"2030-01-01T00:00:00Z"}'
-        else:
-            self.send_response(404)
-            self.end_headers()
-            return
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, format: str, *args: object) -> None:
-        _ = (format, args)
-
-
 def test_gcs_adc_authorized_user_and_impersonation_flow(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """GCSConfig exchanges authorized_user ADC credentials and impersonates target_service_account."""
-    _MockAdcAndIamHandler.seen_paths = []
-    _MockAdcAndIamHandler.seen_headers = []
-    server = HTTPServer(("127.0.0.1", 0), _MockAdcAndIamHandler)
+    seen_paths: list[str] = []
+    seen_headers: list[dict[str, str]] = []
+    handler = MockIamHandler.configure(
+        access_token="mock-source-adc-token",
+        seen_paths=seen_paths,
+        seen_headers=seen_headers,
+    )
+    server = HTTPServer(("127.0.0.1", 0), handler)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -204,12 +181,12 @@ def test_gcs_adc_authorized_user_and_impersonation_flow(
         )
         token = cfg.resolve_adc_token()
         assert token == "mock-impersonated-sa-token"
-        assert _MockAdcAndIamHandler.seen_paths == [
+        assert seen_paths == [
             "/token",
             "/v1/projects/-/serviceAccounts/lake-reader@analytics-proj.iam.gserviceaccount.com:generateAccessToken",
         ]
-        assert _MockAdcAndIamHandler.seen_headers[0].get("x-goog-user-project") == "analytics-quota-proj"
-        assert _MockAdcAndIamHandler.seen_headers[1].get("authorization") == "Bearer mock-source-adc-token"
+        assert seen_headers[0].get("x-goog-user-project") == "analytics-quota-proj"
+        assert seen_headers[1].get("authorization") == "Bearer mock-source-adc-token"
 
         _, opts = cfg.to_url_and_options()
         assert "access_token" not in opts
