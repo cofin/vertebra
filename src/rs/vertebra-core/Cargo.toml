@@ -69,6 +69,9 @@ libc = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }
 
+[build-dependencies]
+pyo3-build-config = { workspace = true }
+
 [dev-dependencies]
 criterion = { workspace = true }
 http-body-util = { workspace = true }
