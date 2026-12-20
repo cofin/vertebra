@@ -3,8 +3,10 @@
 import asyncio
 import multiprocessing
 import sys
+import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal, cast
 from unittest.mock import Mock, call
@@ -953,3 +955,205 @@ async def test_shared_queue_backend_cross_process_spawn_roundtrip() -> None:
             worker.join(timeout=5)
         await producer.close()
         SharedQueue.unlink(ring_name)
+
+
+async def test_shared_queue_backend_single_pass_dequeue_promotes_and_reclaims() -> None:
+    """SharedQueueBackend.dequeue scans task: once, reclaims expired first, and promotes due scheduled inline."""
+    ring_name = f"vtb-test-shm-1pass-{uuid.uuid4().hex[:8]}"
+    backend = SharedQueueBackend(
+        QueueConfig(backend_url=f"shm://{ring_name}", consumer_name="w-1pass", visibility_timeout_seconds=30.0)
+    )
+    try:
+        now = time.time()
+        ring = backend.ring
+        for idx in range(50):
+            await backend.enqueue(TaskEnvelope(task_id=f"ready-{idx}", task_name="jobs.ready", lane="io", priority=0))
+        for idx in range(5):
+            sched_env = TaskEnvelope(
+                task_id=f"sched-{idx}",
+                task_name="jobs.sched",
+                lane="io",
+                priority=10,
+                scheduled_at=now - 5.0,
+            )
+            payload = backend._envelope_to_dict(sched_env, status="scheduled", seq=idx + 1)
+            ring.put_record(f"task:{sched_env.task_id}", msgspec.json.encode(payload))
+        for idx in range(2):
+            exp_env = TaskEnvelope(
+                task_id=f"exp-{idx}",
+                task_name="jobs.exp",
+                lane="io",
+                attempt=1,
+                receipt_handle=f"old-handle-{idx}",
+            )
+            payload = backend._envelope_to_dict(
+                exp_env,
+                status="in_flight",
+                seq=idx + 1,
+                locked_until=now - 10.0,
+            )
+            ring.put_record(f"task:{exp_env.task_id}", msgspec.json.encode(payload))
+
+        list_calls: list[str] = []
+
+        class _SpyRing:
+            def __init__(self, inner: SharedQueue) -> None:
+                self._inner = inner
+
+            def list_records(self, prefix: str = "") -> list[tuple[str, bytes]]:
+                list_calls.append(prefix)
+                return self._inner.list_records(prefix)
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._inner, name)
+
+        backend._ring = cast("Any", _SpyRing(ring))
+        claimed = await backend.dequeue(["io"], batch_size=10)
+        assert list_calls == ["task:"]
+        assert len(claimed) == 10
+        assert [env.task_id for env in claimed[:2]] == ["exp-0", "exp-1"]
+        assert [env.attempt for env in claimed[:2]] == [2, 2]
+        assert {env.task_id for env in claimed[2:7]} == {f"sched-{idx}" for idx in range(5)}
+        assert all(env.task_id.startswith("ready-") for env in claimed[7:])
+    finally:
+        backend._ring = None
+        SharedQueue.unlink(ring_name)
+
+
+async def test_shared_queue_backend_get_task_hits_result_without_dlq_scan_and_preserves_dlq_metadata() -> None:
+    """SharedQueueBackend.get_task skips dlq: scans on completed results while preserving full DLQ records."""
+    ring_name = f"vtb-test-shm-get-{uuid.uuid4().hex[:8]}"
+    backend = SharedQueueBackend(QueueConfig(backend_url=f"shm://{ring_name}", consumer_name="w-get"))
+    try:
+        ring = backend.ring
+        for idx in range(100):
+            dlq_env = TaskEnvelope(task_id=f"other-dlq-{idx}", task_name="jobs.other", lane="io")
+            dlq_payload = {
+                "dlq_id": f"dlq-{idx}",
+                "envelope": backend._envelope_to_dict(dlq_env, status="dlq", seq=0),
+                "error_type": "RuntimeError",
+                "error_message": f"err-{idx}",
+                "failed_at": time.time(),
+            }
+            ring.put_record(f"dlq:dlq-{idx}", msgspec.json.encode(dlq_payload))
+
+        backend.store_result(
+            TaskResultRecord(
+                task_id="done-1",
+                status="completed",
+                result={"ok": True},
+                completed_at=1234.5,
+            )
+        )
+        dead_env = TaskEnvelope(
+            task_id="dead-1",
+            task_name="jobs.dead",
+            lane="cpu",
+            metadata={"tenant": "acme"},
+        )
+        ring.put_record(
+            "dlq:dlq-target",
+            msgspec.json.encode(
+                {
+                    "dlq_id": "dlq-target",
+                    "envelope": backend._envelope_to_dict(dead_env, status="dlq", seq=0),
+                    "error_type": "ValueError",
+                    "error_message": "bad input",
+                    "failed_at": 2345.0,
+                }
+            ),
+        )
+        backend.store_result(
+            TaskResultRecord(
+                task_id="dead-1",
+                status="dead_letter",
+                error="ValueError: bad input",
+                completed_at=2345.0,
+            )
+        )
+
+        list_calls: list[str] = []
+
+        class _SpyRing:
+            def __init__(self, inner: SharedQueue) -> None:
+                self._inner = inner
+
+            def list_records(self, prefix: str = "") -> list[tuple[str, bytes]]:
+                list_calls.append(prefix)
+                return self._inner.list_records(prefix)
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._inner, name)
+
+        backend._ring = cast("Any", _SpyRing(ring))
+        completed_rec = await backend.get_task("done-1")
+        assert completed_rec is not None
+        assert completed_rec.status == "completed"
+        assert completed_rec.result == {"ok": True}
+        assert list_calls == []
+
+        dlq_rec = await backend.get_task("dead-1")
+        assert dlq_rec is not None
+        assert dlq_rec.status == "dead_letter"
+        assert dlq_rec.task_name == "jobs.dead"
+        assert dlq_rec.lane == "cpu"
+        assert dlq_rec.metadata == {"tenant": "acme"}
+        assert dlq_rec.envelope is not None
+        assert list_calls == ["dlq:"]
+    finally:
+        backend._ring = None
+        SharedQueue.unlink(ring_name)
+
+
+def test_memory_queue_backend_concurrent_thread_safety() -> None:
+    """MemoryQueueBackend handles concurrent 8-thread enqueue, dequeue, heartbeat, ack, and get_task safely."""
+    backend = MemoryQueueBackend(QueueConfig(consumer_name="w-mt", visibility_timeout_seconds=30.0))
+    threads = 8
+    per_thread = 25
+    total_tasks = threads * per_thread
+    barrier = threading.Barrier(threads)
+    acked_ids: list[str] = []
+    acked_lock = threading.Lock()
+
+    def _worker(worker_idx: int) -> None:
+        loop = asyncio.new_event_loop()
+        try:
+            barrier.wait(timeout=5.0)
+            for item_idx in range(per_thread):
+                tid = f"mt-{worker_idx}-{item_idx}"
+                backend.enqueue_sync(TaskEnvelope(task_id=tid, task_name="jobs.mt", lane="io"))
+                claimed = loop.run_until_complete(backend.dequeue(["io"], batch_size=2))
+                for env in claimed:
+                    hb = loop.run_until_complete(backend.heartbeat(env))
+                    assert env.task_id in hb.touched_job_ids
+                    rec = loop.run_until_complete(backend.get_task(env.task_id))
+                    assert rec is not None
+                    assert loop.run_until_complete(backend.ack(env)) is True
+                    with acked_lock:
+                        acked_ids.append(env.task_id)
+        finally:
+            loop.close()
+
+    with ThreadPoolExecutor(max_workers=threads) as pool:
+        futures = [pool.submit(_worker, idx) for idx in range(threads)]
+        for fut in futures:
+            fut.result()
+
+    drain_loop = asyncio.new_event_loop()
+    try:
+        while True:
+            remaining = drain_loop.run_until_complete(backend.dequeue(["io"], batch_size=32))
+            if not remaining:
+                break
+            for env in remaining:
+                assert drain_loop.run_until_complete(backend.ack(env)) is True
+                acked_ids.append(env.task_id)
+        stats = drain_loop.run_until_complete(backend.get_statistics())
+    finally:
+        drain_loop.close()
+
+    assert len(acked_ids) == total_tasks
+    assert len(set(acked_ids)) == total_tasks
+    assert stats["completed"] == total_tasks
+    assert stats["total"] == total_tasks
+    assert all(count >= 0 for count in stats.values())

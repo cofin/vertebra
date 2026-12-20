@@ -978,3 +978,177 @@ async def test_resp_stream_heartbeat_xclaims_pel_validates_lease_and_avoids_xran
             await backend.heartbeat(claimed[0], lease_seconds=0.0)
     finally:
         await backend.close()
+
+
+async def test_resp_dequeue_caches_groups_throttles_maintenance_and_recovers_from_nogroup() -> None:
+    """RESPStreamQueueBackend caches consumer groups, throttles promote/xautoclaim, and recreates groups on NOGROUP."""
+    inner = FakeRedisStreamClient()
+
+    class _SpyClient:
+        def __init__(self, wrapped: FakeRedisStreamClient) -> None:
+            self._wrapped = wrapped
+            self.xgroup_create_calls = 0
+            self.xautoclaim_calls = 0
+            self.eval_calls = 0
+            self.evalsha_calls = 0
+            self.pipeline_calls = 0
+            self.fail_next_xreadgroup_nogroup = False
+            self.fail_next_evalsha_noscript = True
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._wrapped, name)
+
+        async def xgroup_create(self, stream: str, group: str, id: str = "$", mkstream: bool = False) -> bool:
+            self.xgroup_create_calls += 1
+            return await self._wrapped.xgroup_create(stream, group, id=id, mkstream=mkstream)
+
+        async def xautoclaim(
+            self,
+            stream: str,
+            group: str,
+            consumer: str,
+            min_idle_time: int,
+            start_id: str = "0-0",
+            count: int | None = None,
+        ) -> tuple[str, list[tuple[str, dict[str, Any]]], list[str]]:
+            self.xautoclaim_calls += 1
+            return await self._wrapped.xautoclaim(
+                stream, group, consumer, min_idle_time, start_id=start_id, count=count
+            )
+
+        async def xreadgroup(
+            self,
+            group: str,
+            consumer: str,
+            streams: dict[str, str],
+            count: int | None = None,
+            block: int | None = None,
+        ) -> list[Any]:
+            if self.fail_next_xreadgroup_nogroup:
+                self.fail_next_xreadgroup_nogroup = False
+                msg = "NOGROUP No such key or consumer group"
+                raise OperationalError(msg)
+            return await self._wrapped.xreadgroup(group, consumer, streams, count=count, block=block)
+
+        async def evalsha(self, sha: str, numkeys: int, *keys_and_args: Any) -> Any:
+            del sha
+            self.evalsha_calls += 1
+            if self.fail_next_evalsha_noscript:
+                self.fail_next_evalsha_noscript = False
+                msg = "NOSCRIPT No matching script. Please use EVAL."
+                raise OperationalError(msg)
+            return await self._wrapped.eval(resp_queue_mod._PROMOTE_SCHEDULED_LUA, numkeys, *keys_and_args)
+
+        async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
+            self.eval_calls += 1
+            return await self._wrapped.eval(script, numkeys, *keys_and_args)
+
+        def pipeline(self) -> Any:
+            self.pipeline_calls += 1
+            outer = self
+
+            class _Pipe:
+                def __init__(self) -> None:
+                    self.ops: list[tuple[str, tuple[Any, ...]]] = []
+
+                def xdel(self, stream: str, entry_id: str) -> "_Pipe":
+                    self.ops.append(("xdel", (stream, entry_id)))
+                    return self
+
+                def delete(self, key: str) -> "_Pipe":
+                    self.ops.append(("delete", (key,)))
+                    return self
+
+                async def execute(self) -> list[int]:
+                    results: list[int] = []
+                    for op, args in self.ops:
+                        if op == "xdel":
+                            results.append(await outer._wrapped.xdel(*args))
+                        else:
+                            outer._wrapped._kv.pop(args[0], None)
+                            results.append(1)
+                    return results
+
+            return _Pipe()
+
+    spy = _SpyClient(inner)
+    backend = RedisQueueBackend(
+        QueueConfig(backend_url="redis://127.0.0.1:6379/0", visibility_timeout_seconds=60.0),
+        client=cast("Any", spy),
+    )
+    try:
+        for idx in range(5):
+            await backend.enqueue(TaskEnvelope(task_id=f"poll-{idx}", task_name="jobs.poll", lane="io"))
+
+        for idx in range(5):
+            claimed = await backend.dequeue(["io"], batch_size=1)
+            assert [env.task_id for env in claimed] == [f"poll-{idx}"]
+            assert await backend.ack(claimed[0]) is True
+
+        assert spy.xgroup_create_calls == 1
+        assert spy.xautoclaim_calls == 1
+        assert spy.evalsha_calls == 1
+        assert spy.eval_calls == 1
+        assert spy.pipeline_calls == 5
+
+        assert await backend.promote_scheduled() == 0
+        assert spy.evalsha_calls == 2
+        assert spy.eval_calls == 1
+
+        spy.fail_next_xreadgroup_nogroup = True
+        await backend.enqueue(TaskEnvelope(task_id="after-flush", task_name="jobs.poll", lane="io"))
+        recovered = await backend.dequeue(["io"], batch_size=1)
+        assert [env.task_id for env in recovered] == ["after-flush"]
+        assert spy.xgroup_create_calls == 2
+    finally:
+        await backend.close()
+
+
+async def test_resp_get_task_short_circuits_completed_result_and_uses_cached_entry() -> None:
+    """RESPStreamQueueBackend.get_task skips xrange scans on completed results and targets cached entry IDs."""
+    inner = FakeRedisStreamClient()
+
+    class _XRangeSpyClient:
+        def __init__(self, wrapped: FakeRedisStreamClient) -> None:
+            self._wrapped = wrapped
+            self.xrange_calls: list[tuple[str, str, str, int | None]] = []
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._wrapped, name)
+
+        async def xrange(
+            self,
+            stream: str,
+            min: str = "-",
+            max: str = "+",
+            count: int | None = None,
+        ) -> list[tuple[str, dict[str, Any]]]:
+            self.xrange_calls.append((stream, min, max, count))
+            return await self._wrapped.xrange(stream, min=min, max=max, count=count)
+
+    spy = _XRangeSpyClient(inner)
+    backend = RedisQueueBackend(QueueConfig(backend_url="redis://127.0.0.1:6379/0"), client=cast("Any", spy))
+    try:
+        await backend.astore_result(
+            TaskResultRecord(
+                task_id="done-resp-1",
+                status="completed",
+                result={"value": 7},
+                completed_at=1000.0,
+            )
+        )
+        completed = await backend.get_task("done-resp-1")
+        assert completed is not None
+        assert completed.status == "completed"
+        assert completed.result == {"value": 7}
+        assert spy.xrange_calls == []
+
+        enqueued = await backend.enqueue(TaskEnvelope(task_id="active-resp-1", task_name="jobs.active", lane="io"))
+        assert enqueued.receipt_handle is not None
+        active = await backend.get_task("active-resp-1")
+        assert active is not None
+        assert active.task_id == "active-resp-1"
+        assert active.status == "ready"
+        assert spy.xrange_calls == [(f"{backend._prefix}:lane:io", enqueued.receipt_handle, enqueued.receipt_handle, 1)]
+    finally:
+        await backend.close()

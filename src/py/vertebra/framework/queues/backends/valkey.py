@@ -16,13 +16,9 @@ from vertebra.framework.queues.backends.resp import (
     SyncRESPStreamClient,
     _BaseAsyncRESPStreamAdapter,
     _BaseSyncRESPStreamAdapter,
-    _decode_str,
-    _decode_stream_entries,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from vertebra.db.adapters.valkey.notify import (
         AsyncValkeyNotificationSource,
         SyncValkeyNotificationSource,
@@ -75,49 +71,10 @@ class _AsyncValkeyStreamAdapter(_BaseAsyncRESPStreamAdapter):
 
     __slots__ = ()
 
-    async def xadd(
-        self,
-        stream: str,
-        fields: "Mapping[str, Any]",
-        id: str = "*",
-        maxlen: int | None = None,
-        approximate: bool = True,
-    ) -> str:
-        """Append entry to stream."""
-        field_seq: list[tuple[bytes | str, bytes | str]] = [
-            (k, v if isinstance(v, (str, bytes)) else str(v)) for k, v in fields.items()
-        ]
-        return _decode_str(await self._client.xadd(stream, field_seq, id=id, maxlen=maxlen, approximate=approximate))
-
-    async def xreadgroup(
-        self,
-        group: str,
-        consumer: str,
-        streams: "Mapping[str, str]",
-        count: int | None = None,
-        block: int | None = None,
-    ) -> list[Any]:
-        """Read entries from streams via consumer group."""
-        res = await self._client.xreadgroup(group, consumer, list(streams.items()), count=count, block_ms=block)
-        return list(res) if res is not None else []
-
-    async def xrange(
-        self, stream: str, min: str = "-", max: str = "+", count: int | None = None
-    ) -> list[tuple[str, dict[str, Any]]]:
-        """Read range of stream entries."""
-        return _decode_stream_entries(await self._client.xrange(stream, min=min, max=max, count=count))
-
-    async def zadd(self, key: str, mapping: "Mapping[str, float]") -> int:
-        """Add members to sorted set."""
-        return int(await self._client.zadd(key, list(mapping.items())))
-
-    async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
-        """Evaluate Lua script."""
-        return await self._client.eval(script, list(keys_and_args[:numkeys]), list(keys_and_args[numkeys:]))
-
-    async def aclose(self) -> None:
-        """Close client connection."""
-        await self._client.aclose()
+    _AS_PAIRS: ClassVar[bool] = True
+    _XRANGE_START_END: ClassVar[bool] = False
+    _EVAL_ATTR: ClassVar[str] = "eval"
+    _ASYNC_CLOSE: ClassVar[bool] = True
 
 
 class _SyncValkeyStreamAdapter(_BaseSyncRESPStreamAdapter):
@@ -125,21 +82,4 @@ class _SyncValkeyStreamAdapter(_BaseSyncRESPStreamAdapter):
 
     __slots__ = ()
 
-    def xadd(
-        self,
-        stream: str,
-        fields: "Mapping[str, Any]",
-        id: str = "*",
-        maxlen: int | None = None,
-        approximate: bool = True,
-    ) -> str:
-        """Append entry to stream."""
-        field_seq: list[tuple[bytes | str, bytes | str]] = [
-            (_decode_str(k), v if isinstance(v, (str, bytes)) else str(v)) for k, v in fields.items()
-        ]
-        return _decode_str(self._client.xadd(stream, field_seq, id=id, maxlen=maxlen, approximate=approximate))
-
-    def zadd(self, key: str, mapping: "Mapping[str, float]") -> int:
-        """Add members to sorted set."""
-        member_seq: list[tuple[bytes | str, float]] = [(_decode_str(k), float(v)) for k, v in mapping.items()]
-        return int(self._client.zadd(key, member_seq))
+    _AS_PAIRS: ClassVar[bool] = True
