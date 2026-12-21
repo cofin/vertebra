@@ -751,7 +751,7 @@ def test_native_listener_reconnect_token_refresh_mid_subscribe_and_cancel_cleanu
         return False
 
     with (
-        _running_oauth_server(expires_in=1, refresh_window_s=0.2) as oauth,
+        _running_oauth_server(expires_in=3, refresh_window_s=1.7) as oauth,
         _running_pg_server(require_cleartext_password=True, query_hook=_query_hook) as srv,
     ):
 
@@ -769,7 +769,7 @@ def test_native_listener_reconnect_token_refresh_mid_subscribe_and_cancel_cleanu
                     "client_secret": "vtb-test-secret",
                     "refresh_token": "vtb-refresh-token",
                     "token_uri": f"http://127.0.0.1:{oauth.port}/token",
-                    "refresh_skew_ms": "850",
+                    "refresh_skew_ms": "1500",
                     "proxy_policy": "direct",
                 },
             )
