@@ -142,6 +142,7 @@ def test_cli_build_standalone_onefile_and_target_flags(tmp_path: Path) -> None:
     app_dir.mkdir(parents=True)
     (project_dir / "pyproject.toml").write_text('[project]\nname = "cli-service"\nversion = "0.1.0"\n')
     (app_dir / "__init__.py").write_text('"""Service package."""\n')
+    (project_dir / "app.py").write_text('"""Default application entrypoint."""\napp = object()\n')
 
     linux_target = BuildTarget.resolve("linux-x86_64", python_version="3.12")
     runtime_tar = _write_stub_runtime_archive(tmp_path / "runtime.tar.gz", linux_target)

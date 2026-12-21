@@ -10,6 +10,7 @@ from sqlspec.core import (
     ParameterStyle,
     StatementConfig,
 )
+from sqlspec.core.type_converter import build_uuid_coercions
 from sqlspec.exceptions import (
     CheckViolationError,
     DatabaseConnectionError,
@@ -29,7 +30,6 @@ from sqlspec.exceptions import (
     UniqueViolationError,
 )
 from sqlspec.utils.config_tools import parse_odbc_connection_string
-from sqlspec.utils.type_converters import build_uuid_coercions
 
 from vertebra._vertebra import (
     ConnectionFailure,

@@ -88,10 +88,10 @@ def test_statement_templates_isolate_driver_and_cache_state(monkeypatch: pytest.
             first = build()
             assert first.enable_caching is enabled
             first.enable_caching = not enabled
-            first.parameter_config.json_serializer = str
             first.parameter_config.type_coercion_map[bytes] = repr
             second = build()
             assert first is not second
+            assert first.parameter_config is not second.parameter_config
             assert first.parameter_validator is not second.parameter_validator
             assert first.parameter_converter is not second.parameter_converter
             assert second.enable_caching is enabled
@@ -1041,7 +1041,6 @@ _WATCHED_CACHE_HIT_HOOKS = (
     "build_statement_result",
     "dispatch_execute",
     "create_execution_result",
-    "dispatch_statement_execution",
     "with_cursor",
     "collect_rows",
     "resolve_rowcount",

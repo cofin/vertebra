@@ -5,6 +5,7 @@ from collections.abc import Callable, Mapping
 from typing import Any, Final
 
 from sqlspec.core import DriverParameterProfile, ParameterStyle, StatementConfig
+from sqlspec.core.type_converter import build_uuid_coercions
 from sqlspec.exceptions import (
     CheckViolationError,
     DatabaseConnectionError,
@@ -24,7 +25,6 @@ from sqlspec.exceptions import (
     UniqueViolationError,
 )
 from sqlspec.utils.text import split_qualified_identifier
-from sqlspec.utils.type_converters import build_uuid_coercions
 
 from vertebra._vertebra import ConnectionFailure as NativeConnectionFailure
 from vertebra._vertebra import NotFoundError as NativeNotFoundError

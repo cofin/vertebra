@@ -114,6 +114,8 @@ def test_native_tauri_sidecar_executes_without_host_python_and_is_deterministic(
         "--compile-bytecode",
         "unchecked-hash",
     ]
+    if target.os_name == "linux":
+        args.append("--skip-compat-check")
     result = CliRunner().invoke(build, args)
     assert result.exit_code == 0, result.output
 

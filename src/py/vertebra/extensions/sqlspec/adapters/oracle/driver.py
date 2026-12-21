@@ -445,6 +445,20 @@ class OracleSyncDriver(_OracleDriverMixin, BaseSyncDriver):
         self.connection.execute(sql, params)
         return predicate.to_sql_fragment(":tenant_id")
 
+    @classmethod
+    def _resolve_driver_class_flags(cls) -> tuple[bool, bool, bool]:
+        """Treat `OracleSyncDriver.execute` as the standard path unless a subclass overrides it.
+
+        `OracleSyncDriver.execute` only adds optional `suspend_on_success` handling and
+        delegates standard calls to `super().execute`.
+        """
+        _, uses_default_prepare, uses_default_cache_hit = super()._resolve_driver_class_flags()
+        return (
+            getattr(cls, "execute", None) is OracleSyncDriver.execute,
+            uses_default_prepare,
+            uses_default_cache_hit,
+        )
+
     def _cache_hit_owner(self) -> type[BaseSyncDriver]:
         """Return `OracleSyncDriver` because it overrides `with_cursor` for `checkout_cursor()`."""
         return OracleSyncDriver
@@ -747,6 +761,20 @@ class OracleAsyncDriver(_OracleDriverMixin, BaseAsyncDriver):
         sql, params = self._build_tenant_context(predicate)
         await self.connection.execute(sql, params)
         return predicate.to_sql_fragment(":tenant_id")
+
+    @classmethod
+    def _resolve_driver_class_flags(cls) -> tuple[bool, bool, bool]:
+        """Treat `OracleAsyncDriver.execute` as the standard path unless a subclass overrides it.
+
+        `OracleAsyncDriver.execute` only adds optional `suspend_on_success` handling and
+        delegates standard calls to `super().execute`.
+        """
+        _, uses_default_prepare, uses_default_cache_hit = super()._resolve_driver_class_flags()
+        return (
+            getattr(cls, "execute", None) is OracleAsyncDriver.execute,
+            uses_default_prepare,
+            uses_default_cache_hit,
+        )
 
     def _cache_hit_owner(self) -> type[BaseAsyncDriver]:
         """Return `OracleAsyncDriver` because it overrides `with_cursor` for async `checkout_cursor()`."""

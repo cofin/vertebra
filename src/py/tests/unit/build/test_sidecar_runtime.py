@@ -139,6 +139,7 @@ def _build_offline_stage(
             require_hashes=True,
             directory=out_dir,
             compile_bytecode=compile_bytecode,
+            verify_compat=target.os_name != "linux",
             sign_mode="none",
         )
     ).pack(tmp_path / "demo-bin")

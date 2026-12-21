@@ -517,7 +517,7 @@ class BaseSyncDriver(SyncProjection):
             if hit is not None:
                 sql, seq_params, cached = hit
                 params: Any = seq_params or None
-                sql_statement = self._cached_statement(
+                sql_statement = self._build_cached_statement(
                     cast("str", statement),
                     seq_params,
                     cached,
@@ -1496,7 +1496,7 @@ class BaseAsyncDriver(AsyncProjection):
             if hit is not None:
                 sql, seq_params, cached = hit
                 params: Any = seq_params or None
-                sql_statement = self._cached_statement(
+                sql_statement = self._build_cached_statement(
                     cast("str", statement),
                     seq_params,
                     cached,

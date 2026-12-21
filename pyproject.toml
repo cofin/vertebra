@@ -171,6 +171,7 @@ test-core = [
     "pytest-databases",
     "pytest-xdist",
     "pyyaml",
+    "vacpack>=0.1.1",
 ]
 test-frameworks = [
     "django",
@@ -198,7 +199,7 @@ test-db = [
     "aiosqlite",
     "alembic",
     "sqlalchemy",
-    "sqlspec",
+    "sqlspec>=0.77.0",
 ]
 test-data = [
     "attrs",
@@ -241,7 +242,6 @@ test-integrations = [
     "numpy",
     "rloop; sys_platform != 'win32'",
     "uuid-utils",
-    "vacpack>=0.1.1",
     "wasmtime",
     "zstandard",
     "zuvloop; python_version >= '3.14'",
