@@ -21,6 +21,7 @@ from sqlspec.storage.pipeline import AsyncStoragePipeline, SyncStoragePipeline
 from sqlspec.storage.registry import StorageRegistry as SQLSpecStorageRegistry
 
 import vertebra.extensions.sqlspec.storage as sqlspec_storage_mod
+from tests._support import enter_context, settle
 from tests.unit.shm_test_support import unique_shm_name
 from vertebra._vertebra import ArrowCursor as RustArrowCursor
 from vertebra._vertebra import Request
@@ -62,14 +63,7 @@ from vertebra.utils.serializers import decode_json
 _RFC3720_DIGITS = b"123456789"
 _RFC3720_DIGITS_CRC32C = "e3069283"
 type ArrowWriteFormat = Literal["parquet", "arrow-ipc", "csv"]
-_ARROW_FORMAT_SURFACES: tuple[str, ...] = (
-    "write_sync",
-    "write_async",
-    "cursor_sync",
-    "cursor_async",
-    "read_sync",
-    "read_async",
-)
+_ARROW_FORMAT_OPS: tuple[str, ...] = ("write", "cursor", "read")
 
 
 class _SQLSpecRangeServer:
@@ -587,32 +581,26 @@ async def test_sqlspec_seekable_reader_factories(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("path", ["../secret.txt", "safe/../secret.txt", "memory://bucket/../secret.txt"])
-@pytest.mark.parametrize(
-    "operation", ["read_bytes_sync", "get_stream_sync", "open_sync", "glob_sync", "list_page_sync", "sign_sync"]
-)
-def test_sqlspec_rejects_namespace_traversal(path: str, operation: str) -> None:
-    """Every key-bearing synchronous seam refuses parent segments before namespace qualification."""
+@pytest.mark.parametrize("operation", ["read_bytes", "get_stream", "open", "glob", "list_page", "sign"])
+async def test_sqlspec_rejects_namespace_traversal(
+    mode: Literal["sync", "async"],
+    path: str,
+    operation: str,
+) -> None:
+    """Every key-bearing sync and async seam refuses parent segments before namespace qualification."""
     backend = SQLSpecObjectStoreBackend("memory://bucket", base_path="tenant-a")
+    method = getattr(backend, f"{operation}_{mode}")
     with pytest.raises(ValueError, match="traversal"):
-        result = getattr(backend, operation)(path)
-        if operation == "get_stream_sync":
-            list(result)
-
-
-@pytest.mark.parametrize(
-    "operation", ["read_bytes_async", "get_stream_async", "open_async", "glob_async", "list_page_async", "sign_async"]
-)
-async def test_sqlspec_rejects_async_namespace_traversal(operation: str) -> None:
-    """Asynchronous and reader-factory seams refuse parent key segments."""
-    backend = SQLSpecObjectStoreBackend(MemoryConfig(), base_path="tenant-a")
-    with pytest.raises(ValueError, match="traversal"):
-        if operation == "get_stream_async":
-            async for _ in backend.get_stream_async("../secret.txt"):
-                pass
-        elif operation == "open_async":
-            backend.open_async("../secret.txt")
+        if operation == "get_stream":
+            if mode == "async":
+                async for _ in method(path):
+                    pass
+            else:
+                list(method(path))
+        elif operation == "open":
+            method(path)
         else:
-            await getattr(backend, operation)("../secret.txt")
+            await settle(mode, method(path))
 
 
 @pytest.mark.parametrize("namespace", [{"base_path": "tenant/../other"}, {"prefix": "../other"}])
@@ -662,26 +650,29 @@ async def test_sqlspec_stream_options_and_failed_uploads() -> None:
     assert not await backend.exists_async("failed-async.bin")
 
 
-async def test_sqlspec_unsupported_signing_preserves_adapter_error() -> None:
+async def test_sqlspec_unsupported_signing_preserves_adapter_error(mode: Literal["sync", "async"]) -> None:
     """Unconfigured native signing is reported using SQLSpec's adapter contract."""
     backend = SQLSpecObjectStoreBackend(MemoryConfig())
     assert backend.supports_signing is False
+    sign_fn = backend.sign_sync if mode == "sync" else backend.sign_async
     with pytest.raises(NotImplementedError, match="signing not supported"):
-        backend.sign_sync("object.bin")
+        await settle(mode, sign_fn("object.bin"))
     with pytest.raises(NotImplementedError, match="signing not supported"):
-        await backend.sign_async(["object.bin"], for_upload=True)
+        await settle(mode, sign_fn(["object.bin"], for_upload=True))
 
 
 @pytest.mark.parametrize("for_upload", [False, True], ids=["get", "put"])
-async def test_sqlspec_signing_propagates_native_argument_errors(for_upload: bool) -> None:
+async def test_sqlspec_signing_propagates_native_argument_errors(
+    mode: Literal["sync", "async"],
+    for_upload: bool,
+) -> None:
     """Configured signing surfaces the native expiry error unchanged instead of reporting missing support."""
     signing = SigningConfig(provider="hmac", hmac_secret="sqlspec-native-error", endpoint="https://signed.example.com")
     backend = SQLSpecObjectStoreBackend("memory://", signing=signing)
     assert backend.supports_signing is True
+    sign_fn = backend.sign_sync if mode == "sync" else backend.sign_async
     with pytest.raises(ValueError, match="expires_in_secs"):
-        backend.sign_sync("k", expires_in=0, for_upload=for_upload)
-    with pytest.raises(ValueError, match="expires_in_secs"):
-        await backend.sign_async("k", expires_in=0, for_upload=for_upload)
+        await settle(mode, sign_fn("k", expires_in=0, for_upload=for_upload))
 
 
 @pytest.mark.parametrize("async_handle", [False, True], ids=["sync-store", "async-store"])
@@ -703,10 +694,13 @@ def test_sqlspec_rejects_auth_options_with_prebuilt_store(async_handle: bool, au
     assert store.supports_signing is False
 
 
-def test_sqlspec_object_store_backend_protocol_arrow_and_sync_pipeline(tmp_path: Path) -> None:
-    """SQLSpec ObjectStoreBackend satisfies ObjectStoreProtocol and drives SyncStoragePipeline + PyArrow."""
+async def test_sqlspec_object_store_backend_protocol_pipeline_and_arrow_streaming(
+    mode: Literal["sync", "async"],
+    tmp_path: Path,
+) -> None:
+    """SQLSpec ObjectStoreBackend satisfies ObjectStoreProtocol and drives sync/async pipelines and Arrow streaming."""
     store = SyncObjectStore(
-        "memory://",
+        tmp_path.as_uri(),
         signing=SigningConfig(
             provider="hmac",
             hmac_secret="sqlspec-export-signing-key",
@@ -723,77 +717,122 @@ def test_sqlspec_object_store_backend_protocol_arrow_and_sync_pipeline(tmp_path:
     assert backend.supports_direct_arrow_write("jsonl") is False
 
     registry = SQLSpecStorageRegistry()
+    expected_registry = SQLSpecStorageRegistry()
+    expected_registry.register_alias("lake", tmp_path.as_uri(), base_path="warehouse")
     register_storage_alias("lake", tmp_path.as_uri(), registry=registry, base_path="warehouse")
+    assert registry.is_alias_registered("lake")
+    assert registry._alias_configs == expected_registry._alias_configs
+    assert "_alias_configs" not in Path(sqlspec_storage_mod.__file__).read_text(encoding="utf-8")
     alias_backend = registry.get("lake")
     assert isinstance(alias_backend, ObjectStoreProtocol)
 
-    pipeline = SyncStoragePipeline(registry=registry)
+    pipeline: Any = (
+        SyncStoragePipeline(registry=registry) if mode == "sync" else AsyncStoragePipeline(registry=registry)
+    )
+    resolved_target = pipeline.resolve_destination("alias://lake/exports/metrics.jsonl")
+    assert resolved_target.protocol == "file"
+
     rows = [
         {"id": 1, "metric": "latency_ms", "value": 1.25},
         {"id": 2, "metric": "qps", "value": 185000.0},
     ]
-    row_telemetry = pipeline.write_rows(rows, "alias://lake/exports/metrics.jsonl")
+    row_telemetry = await settle(mode, pipeline.write_rows(rows, "alias://lake/exports/metrics.jsonl"))
     assert row_telemetry.get("rows_processed") == 2
     assert row_telemetry.get("backend") == alias_backend.backend_type
-    raw_jsonl = b"".join(pipeline.stream_read("alias://lake/exports/metrics.jsonl", chunk_size=16))
-    decoded_rows = [decode_json(line) for line in raw_jsonl.splitlines() if line]
-    assert decoded_rows == rows
+    if mode == "sync":
+        raw_jsonl = b"".join(pipeline.stream_read("alias://lake/exports/metrics.jsonl", chunk_size=16))
+    else:
+        raw_jsonl = b"".join(
+            [
+                chunk
+                async for chunk in await pipeline.stream_read_async("alias://lake/exports/metrics.jsonl", chunk_size=16)
+            ]
+        )
+    assert [decode_json(line) for line in raw_jsonl.splitlines() if line] == rows
 
     table = pa.Table.from_pylist(rows)
-    arrow_telemetry = pipeline.write_arrow(table, "alias://lake/exports/pipeline_metrics.parquet")
+    arrow_telemetry = await settle(mode, pipeline.write_arrow(table, "alias://lake/exports/pipeline_metrics.parquet"))
     assert arrow_telemetry.get("rows_processed") == 2
     assert arrow_telemetry.get("backend") == alias_backend.backend_type
-    pipeline_table, read_telemetry = pipeline.read_arrow(
-        "alias://lake/exports/pipeline_metrics.parquet",
-        file_format="parquet",
+    read_arrow_fn = pipeline.read_arrow if mode == "sync" else pipeline.read_arrow_async
+    pipeline_table, read_telemetry = await settle(
+        mode,
+        read_arrow_fn("alias://lake/exports/pipeline_metrics.parquet", file_format="parquet"),
     )
     assert read_telemetry.get("rows_processed") == 2
+    assert read_telemetry.get("backend") == alias_backend.backend_type
     assert pipeline_table.to_pylist() == rows
 
-    backend.write_bytes_sync("exports/raw.bin", b"v1")
-    with pytest.raises(FileExistsError):
-        backend.write_bytes_sync("exports/raw.bin", b"v2", overwrite=False)
-    assert backend.read_bytes_sync("exports/raw.bin") == b"v1"
-    backend.write_text_sync("exports/note.txt", "first")
-    with pytest.raises(FileExistsError):
-        backend.write_text_sync("exports/note.txt", "second", overwrite=False)
-    assert backend.read_text_sync("exports/note.txt") == "first"
+    write_bytes = getattr(backend, f"write_bytes_{mode}")
+    read_bytes = getattr(backend, f"read_bytes_{mode}")
+    write_text = getattr(backend, f"write_text_{mode}")
+    read_text = getattr(backend, f"read_text_{mode}")
+    open_write_stream = getattr(backend, f"open_write_stream_{mode}")
+    delete_obj = getattr(backend, f"delete_{mode}")
+    exists_obj = getattr(backend, f"exists_{mode}")
+    list_objs = getattr(backend, f"list_objects_{mode}")
+    copy_obj = getattr(backend, f"copy_{mode}")
+    move_obj = getattr(backend, f"move_{mode}")
+    get_meta = getattr(backend, f"get_metadata_{mode}")
+    write_arrow = getattr(backend, f"write_arrow_{mode}")
+    read_arrow = getattr(backend, f"read_arrow_{mode}")
+    sign_obj = getattr(backend, f"sign_{mode}")
 
-    with backend.open_write_stream_sync("exports/streamed.bin") as stream:
-        stream.write(b"part-a-")
-        stream.write(b"part-b")
-    assert backend.read_bytes_sync("exports/streamed.bin") == b"part-a-part-b"
-    with (
-        pytest.raises(FileExistsError),
-        backend.open_write_stream_sync("exports/streamed.bin", overwrite=False) as stream,
-    ):
-        stream.write(b"blocked")
+    await settle(mode, write_bytes("exports/raw.bin", b"v1"))
+    with pytest.raises(FileExistsError):
+        await settle(mode, write_bytes("exports/raw.bin", b"v2", overwrite=False))
+    assert await settle(mode, read_bytes("exports/raw.bin")) == b"v1"
 
-    backend.write_bytes_sync("nested/a.txt", b"a")
-    backend.write_bytes_sync("nested/sub/b.txt", b"b")
+    await settle(mode, write_text("exports/note.txt", "first"))
+    with pytest.raises(FileExistsError):
+        await settle(mode, write_text("exports/note.txt", "second", overwrite=False))
+    assert await settle(mode, read_text("exports/note.txt")) == "first"
+
+    async with enter_context(mode, open_write_stream("exports/streamed.bin")) as stream:
+        await settle(mode, stream.write(b"part-a-"))
+        await settle(mode, stream.write(b"part-b"))
+    assert await settle(mode, read_bytes("exports/streamed.bin")) == b"part-a-part-b"
+    with pytest.raises(FileExistsError):
+        async with enter_context(mode, open_write_stream("exports/streamed.bin", overwrite=False)) as stream:
+            await settle(mode, stream.write(b"blocked"))
+
+    await settle(mode, copy_obj("exports/note.txt", "exports/note_copy.txt"))
+    await settle(mode, move_obj("exports/note_copy.txt", "exports/note_moved.txt"))
+    meta = await settle(mode, get_meta("exports/note_moved.txt"))
+    assert meta["size"] == len(b"first")
+    await settle(mode, delete_obj("exports/note_moved.txt"))
+    assert not await settle(mode, exists_obj("exports/note_moved.txt"))
+
+    await settle(mode, write_bytes("nested/a.txt", b"a"))
+    await settle(mode, write_bytes("nested/sub/b.txt", b"b"))
     with pytest.raises(IsADirectoryError):
-        backend.delete_sync("nested", recursive=False)
-    assert backend.exists_sync("nested/a.txt") is True
-    backend.delete_sync("nested", recursive=True)
-    assert backend.list_objects_sync("nested") == []
+        await settle(mode, delete_obj("nested", recursive=False))
+    assert await settle(mode, exists_obj("nested/a.txt")) is True
+    await settle(mode, delete_obj("nested", recursive=True))
+    assert await settle(mode, list_objs("nested")) == []
 
-    backend.write_arrow_sync("exports/metrics.parquet", table)
-    parquet_raw = backend.read_bytes_sync("exports/metrics.parquet")
+    await settle(mode, write_arrow("exports/metrics.parquet", table))
+    parquet_raw = await settle(mode, read_bytes("exports/metrics.parquet"))
     assert parquet_raw[:4] == b"PAR1"
     assert parquet_raw[-4:] == b"PAR1"
-    parquet_table = backend.read_arrow_sync("exports/metrics.parquet")
+    parquet_table = await settle(mode, read_arrow("exports/metrics.parquet"))
     assert parquet_table.to_pylist() == rows
 
-    streamed_batches = list(backend.stream_arrow_sync("exports/metrics.parquet", batch_size=1))
+    if mode == "sync":
+        streamed_batches = list(backend.stream_arrow_sync("exports/metrics.parquet", batch_size=1))
+    else:
+        streamed_batches = [
+            batch async for batch in backend.stream_arrow_async("exports/metrics.parquet", batch_size=1)
+        ]
     assert sum(batch.num_rows for batch in streamed_batches) == 2
 
-    backend.write_arrow_sync("exports/metrics.ipc", table)
-    ipc_table = backend.read_arrow_sync("exports/metrics.ipc")
+    await settle(mode, write_arrow("exports/metrics.ipc", table))
+    ipc_table = await settle(mode, read_arrow("exports/metrics.ipc"))
     assert ipc_table.to_pylist() == rows
 
-    signed_single = backend.sign_sync("exports/metrics.parquet", expires_in=900)
+    signed_single = await settle(mode, sign_obj("exports/metrics.parquet", expires_in=900))
     assert "X-Vtb-Signature=" in signed_single
-    signed_upload = backend.sign_sync(["exports/new.parquet"], expires_in=300, for_upload=True)
+    signed_upload = await settle(mode, sign_obj(["exports/new.parquet"], expires_in=300, for_upload=True))
     assert len(signed_upload) == 1
     assert "X-Vtb-Method=PUT" in signed_upload[0]
 
@@ -810,92 +849,6 @@ def test_sqlspec_object_store_backend_protocol_arrow_and_sync_pipeline(tmp_path:
     descriptor = {"dataset": "metrics", "partition": "2026-10-31"}
     encoded = ArrowFlightSerializer.serialize_descriptor(descriptor)
     assert ArrowFlightSerializer.deserialize_descriptor(encoded) == descriptor
-
-
-async def test_sqlspec_object_store_backend_async_pipeline_and_arrow_streaming(tmp_path: Path) -> None:
-    """AsyncStoragePipeline streams bytes, Arrow tables, and copy/move/delete over ObjectStoreBackend."""
-    local_store = SyncObjectStore.from_local(tmp_path)
-    backend = SQLSpecObjectStoreBackend(store=local_store, base_path="stage")
-    registry = SQLSpecStorageRegistry()
-    expected_registry = SQLSpecStorageRegistry()
-    expected_registry.register_alias("async_lake", tmp_path.as_uri(), base_path="stage")
-
-    register_storage_alias("async_lake", tmp_path.as_uri(), registry=registry, base_path="stage")
-    assert registry.is_alias_registered("async_lake")
-    assert registry._alias_configs == expected_registry._alias_configs
-    assert "_alias_configs" not in Path(sqlspec_storage_mod.__file__).read_text(encoding="utf-8")
-    alias_backend = registry.get("async_lake")
-    assert isinstance(alias_backend, ObjectStoreProtocol)
-
-    pipeline = AsyncStoragePipeline(registry=registry)
-
-    resolved_target = pipeline.resolve_destination("alias://async_lake/notes/readme.jsonl")
-    assert resolved_target.protocol == "file"
-
-    await pipeline.write_rows([{"note": "hello-sqlspec-async"}], "alias://async_lake/notes/readme.jsonl")
-
-    chunks: list[bytes] = [
-        chunk async for chunk in await pipeline.stream_read_async("alias://async_lake/notes/readme.jsonl", chunk_size=6)
-    ]
-    assert decode_json(b"".join(chunks).strip()) == {"note": "hello-sqlspec-async"}
-
-    table = pa.Table.from_pylist([{"k": "a", "v": 10}, {"k": "b", "v": 20}, {"k": "c", "v": 30}])
-    await pipeline.write_arrow(table, "alias://async_lake/tables/events.parquet")
-    read_back, telemetry = await pipeline.read_arrow_async(
-        "alias://async_lake/tables/events.parquet",
-        file_format="parquet",
-    )
-    assert telemetry.get("backend") == alias_backend.backend_type
-    assert read_back.to_pylist() == table.to_pylist()
-
-    await backend.write_arrow_async("tables/native.parquet", table)
-    async_rows: list[dict[str, object]] = []
-    async for batch in backend.stream_arrow_async("tables/native.parquet", batch_size=2):
-        async_rows.extend(batch.to_pylist())
-    assert async_rows == [{"k": "a", "v": 10}, {"k": "b", "v": 20}, {"k": "c", "v": 30}]
-
-    await backend.write_bytes_async("notes/raw.bin", b"v1")
-    with pytest.raises(FileExistsError):
-        await backend.write_bytes_async("notes/raw.bin", b"v2", overwrite=False)
-    assert await backend.read_bytes_async("notes/raw.bin") == b"v1"
-
-    await backend.write_text_async("notes/plain.txt", "alpha-beta")
-    with pytest.raises(FileExistsError):
-        await backend.write_text_async("notes/plain.txt", "gamma", overwrite=False)
-    assert await backend.read_text_async("notes/plain.txt") == "alpha-beta"
-
-    async with backend.open_write_stream_async("notes/streamed.bin") as stream:
-        await stream.write(b"async-a-")
-        await stream.write(b"async-b")
-    assert await backend.read_bytes_async("notes/streamed.bin") == b"async-a-async-b"
-    with pytest.raises(FileExistsError):
-        async with backend.open_write_stream_async("notes/streamed.bin", overwrite=False) as stream:
-            await stream.write(b"blocked")
-
-    await backend.copy_async("notes/plain.txt", "notes/plain_copy.txt")
-    await backend.move_async("notes/plain_copy.txt", "notes/plain_moved.txt")
-    listed = await backend.list_objects_async("notes")
-    assert sorted(listed) == [
-        "notes/plain.txt",
-        "notes/plain_moved.txt",
-        "notes/raw.bin",
-        "notes/readme.jsonl",
-        "notes/streamed.bin",
-    ]
-
-    meta = await backend.get_metadata_async("notes/plain_moved.txt")
-    assert meta["size"] == len(b"alpha-beta")
-
-    await backend.delete_async("notes/plain_moved.txt")
-    assert not await backend.exists_async("notes/plain_moved.txt")
-
-    await backend.write_bytes_async("folder/one.txt", b"1")
-    await backend.write_bytes_async("folder/sub/two.txt", b"2")
-    with pytest.raises(IsADirectoryError):
-        await backend.delete_async("folder", recursive=False)
-    assert await backend.exists_async("folder/one.txt") is True
-    await backend.delete_async("folder", recursive=True)
-    assert await backend.list_objects_async("folder") == []
 
 
 async def test_streaming_storage_response_chunks_match_across_sync_and_async_iteration() -> None:
@@ -966,8 +919,7 @@ async def test_object_store_backend_write_arrow_cursor_and_uri_qualified_globs(t
     cursor_part_1.close()
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-async def test_sqlspec_integrity_read_write_and_stream_options(asynchronous: bool) -> None:
+async def test_sqlspec_integrity_read_write_and_stream_options(mode: Literal["sync", "async"]) -> None:
     """SQLSpec ObjectStoreBackend advertises direct Arrow writes and enforces integrity options."""
     backend = SQLSpecObjectStoreBackend("memory://")
     assert backend.supports_direct_arrow_write("parquet") is True
@@ -980,80 +932,58 @@ async def test_sqlspec_integrity_read_write_and_stream_options(asynchronous: boo
     exp_crc = _RFC3720_DIGITS_CRC32C
     exp_md5 = hashlib.md5(payload).hexdigest()
 
-    if asynchronous:
-        await backend.write_bytes_async(
+    write_bytes = getattr(backend, f"write_bytes_{mode}")
+    read_bytes = getattr(backend, f"read_bytes_{mode}")
+    put_stream = getattr(backend, f"put_stream_{mode}")
+
+    await settle(
+        mode,
+        write_bytes(
             "bytes/item.bin",
             payload,
             checksum=True,
             expected_sha256=exp_sha,
             expected_crc32c=exp_crc,
             expected_md5=exp_md5,
-        )
-        assert await backend.read_bytes_async("bytes/item.bin", expected_sha256=exp_sha) == payload
-        with pytest.raises(IntegrityError):
-            await backend.read_bytes_async("bytes/item.bin", expected_sha256="0" * 64)
+        ),
+    )
+    assert await settle(mode, read_bytes("bytes/item.bin", expected_sha256=exp_sha)) == payload
+    with pytest.raises(IntegrityError):
+        await settle(mode, read_bytes("bytes/item.bin", expected_sha256="0" * 64))
 
-        async def async_chunks() -> AsyncIterator[bytes]:
-            yield payload[:4]
-            yield payload[4:]
+    async def async_chunks() -> AsyncIterator[bytes]:
+        yield payload[:4]
+        yield payload[4:]
 
-        stream_res = await backend.put_stream_async(
-            "stream/item.bin", async_chunks(), checksum=True, expected_sha256=exp_sha
-        )
-        assert (stream_res.sha256, stream_res.crc32c, stream_res.md5) == (exp_sha, exp_crc, exp_md5)
-    else:
-        backend.write_bytes_sync(
-            "bytes/item.bin",
-            payload,
-            checksum=True,
-            expected_sha256=exp_sha,
-            expected_crc32c=exp_crc,
-            expected_md5=exp_md5,
-        )
-        assert backend.read_bytes_sync("bytes/item.bin", expected_sha256=exp_sha) == payload
-        with pytest.raises(IntegrityError):
-            backend.read_bytes_sync("bytes/item.bin", expected_sha256="0" * 64)
-
-        stream_res = backend.put_stream_sync(
-            "stream/item.bin", [payload[:4], payload[4:]], checksum=True, expected_sha256=exp_sha
-        )
-        assert (stream_res.sha256, stream_res.crc32c, stream_res.md5) == (exp_sha, exp_crc, exp_md5)
+    chunks: Any = async_chunks() if mode == "async" else [payload[:4], payload[4:]]
+    stream_res = await settle(mode, put_stream("stream/item.bin", chunks, checksum=True, expected_sha256=exp_sha))
+    assert (stream_res.sha256, stream_res.crc32c, stream_res.md5) == (exp_sha, exp_crc, exp_md5)
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-async def test_sqlspec_arrow_write_options_normalization_and_validation(asynchronous: bool) -> None:
+async def test_sqlspec_arrow_write_options_normalization_and_validation(mode: Literal["sync", "async"]) -> None:
     """SQLSpec normalizes format_hint, write_options, and None compression while failing on bad kwargs."""
     backend = SQLSpecObjectStoreBackend("memory://")
     table = pa.table({"id": [1, 2, 3, 4], "city": ["nyc", "sfo", "lax", "sea"]})
+    write_arrow = getattr(backend, f"write_arrow_{mode}")
+    read_bytes = getattr(backend, f"read_bytes_{mode}")
+    read_arrow = getattr(backend, f"read_arrow_{mode}")
 
-    if asynchronous:
-        await backend.write_arrow_async(
+    await settle(
+        mode,
+        write_arrow(
             "norm/zstd.data",
             table,
             format_hint="parquet",
             compression="zstd",
             write_options={"row_group_size": 2},
             checksum=True,
-        )
-        raw = await backend.read_bytes_async("norm/zstd.data")
-        roundtrip = await backend.read_arrow_async("norm/zstd.data", file_format="parquet")
-        await backend.write_arrow_async("norm/default.parquet", table, compression=None)
-        with pytest.raises(TypeError):
-            await backend.write_arrow_async("norm/bad.parquet", table, unknown_parquet_codec_opt=True)
-    else:
-        backend.write_arrow_sync(
-            "norm/zstd.data",
-            table,
-            format_hint="parquet",
-            compression="zstd",
-            write_options={"row_group_size": 2},
-            checksum=True,
-        )
-        raw = backend.read_bytes_sync("norm/zstd.data")
-        roundtrip = backend.read_arrow_sync("norm/zstd.data", file_format="parquet")
-        backend.write_arrow_sync("norm/default.parquet", table, compression=None)
-        with pytest.raises(TypeError):
-            backend.write_arrow_sync("norm/bad.parquet", table, unknown_parquet_codec_opt=True)
+        ),
+    )
+    raw = await settle(mode, read_bytes("norm/zstd.data"))
+    roundtrip = await settle(mode, read_arrow("norm/zstd.data", file_format="parquet"))
+    await settle(mode, write_arrow("norm/default.parquet", table, compression=None))
+    with pytest.raises(TypeError):
+        await settle(mode, write_arrow("norm/bad.parquet", table, unknown_parquet_codec_opt=True))
 
     assert roundtrip.to_pydict() == table.to_pydict()
     meta = pq.ParquetFile(BytesIO(raw)).metadata
@@ -1061,9 +991,11 @@ async def test_sqlspec_arrow_write_options_normalization_and_validation(asynchro
     assert meta.row_group(0).column(0).compression == "ZSTD"
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("method", ["write_arrow", "write_arrow_cursor"])
-async def test_sqlspec_arrow_integrity_mismatch_preserves_prior_object(asynchronous: bool, method: str) -> None:
+async def test_sqlspec_arrow_integrity_mismatch_preserves_prior_object(
+    mode: Literal["sync", "async"],
+    method: str,
+) -> None:
     """SQLSpec Arrow write methods reject mismatched expected digests and preserve prior bytes."""
     backend = SQLSpecObjectStoreBackend("memory://")
     key = f"arrow/{method}.parquet"
@@ -1071,23 +1003,15 @@ async def test_sqlspec_arrow_integrity_mismatch_preserves_prior_object(asynchron
     backend.write_bytes_sync(key, sentinel)
     table = pa.table({"id": [1, 2, 3], "val": ["a", "b", "c"]})
     payload: Any = table if method == "write_arrow" else table.to_reader()
+    writer = getattr(backend, f"{method}_{mode}")
 
     with pytest.raises(IntegrityError):
-        if asynchronous:
-            if method == "write_arrow":
-                await backend.write_arrow_async(key, payload, expected_sha256="0" * 64)
-            else:
-                await backend.write_arrow_cursor_async(key, payload, expected_sha256="0" * 64)
-        elif method == "write_arrow":
-            backend.write_arrow_sync(key, payload, expected_sha256="0" * 64)
-        else:
-            backend.write_arrow_cursor_sync(key, payload, expected_sha256="0" * 64)
+        await settle(mode, writer(key, payload, expected_sha256="0" * 64))
 
     assert backend.read_bytes_sync(key) == sentinel
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-async def test_sqlspec_midstream_reader_failure_aborts_multipart_upload(asynchronous: bool) -> None:
+async def test_sqlspec_midstream_reader_failure_aborts_multipart_upload(mode: Literal["sync", "async"]) -> None:
     """Mid-stream RecordBatchReader failure aborts multipart upload and keeps prior bytes intact."""
     backend = SQLSpecObjectStoreBackend("memory://")
     key = "cursor/abort.parquet"
@@ -1100,18 +1024,16 @@ async def test_sqlspec_midstream_reader_failure_aborts_multipart_upload(asynchro
         raise RuntimeError("broken arrow reader")
 
     reader = pa.RecordBatchReader.from_batches(schema, failing_stream())
+    writer = getattr(backend, f"write_arrow_cursor_{mode}")
     with pytest.raises(RuntimeError, match="broken arrow reader"):
-        if asynchronous:
-            await backend.write_arrow_cursor_async(key, reader)
-        else:
-            backend.write_arrow_cursor_sync(key, reader)
+        await settle(mode, writer(key, reader))
 
     assert backend.read_bytes_sync(key) == prior
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 async def test_sqlspec_large_arrow_write_emits_bounded_chunks(
-    asynchronous: bool, monkeypatch: pytest.MonkeyPatch
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Direct SQLSpec Arrow writes stream 200k rows as bounded chunks instead of a monolithic buffer."""
     backend = SQLSpecObjectStoreBackend("memory://")
@@ -1124,7 +1046,7 @@ async def test_sqlspec_large_arrow_write_emits_bounded_chunks(
     )
     chunk_sizes: list[int] = []
 
-    if asynchronous:
+    if mode == "async":
         orig_async_put_stream = AsyncObjectStore.put_stream
 
         async def recording_async_put_stream(self: AsyncObjectStore, path: str, chunks: Any, **kwargs: Any) -> Any:
@@ -1137,8 +1059,6 @@ async def test_sqlspec_large_arrow_write_emits_bounded_chunks(
             return await orig_async_put_stream(self, path, tracked(), **kwargs)
 
         monkeypatch.setattr(AsyncObjectStore, "put_stream", recording_async_put_stream)
-        await backend.write_arrow_async("large/table.parquet", table, row_group_size=10_000)
-        read_back = await backend.read_arrow_async("large/table.parquet")
     else:
         orig_sync_put_stream = SyncObjectStore.put_stream
 
@@ -1152,8 +1072,9 @@ async def test_sqlspec_large_arrow_write_emits_bounded_chunks(
             return orig_sync_put_stream(self, path, tracked(), **kwargs)
 
         monkeypatch.setattr(SyncObjectStore, "put_stream", recording_sync_put_stream)
-        backend.write_arrow_sync("large/table.parquet", table, row_group_size=10_000)
-        read_back = backend.read_arrow_sync("large/table.parquet")
+
+    await settle(mode, getattr(backend, f"write_arrow_{mode}")("large/table.parquet", table, row_group_size=10_000))
+    read_back = await settle(mode, getattr(backend, f"read_arrow_{mode}")("large/table.parquet"))
 
     assert read_back.num_rows == row_count
     assert len(chunk_sizes) >= 20
@@ -1161,7 +1082,6 @@ async def test_sqlspec_large_arrow_write_emits_bounded_chunks(
 
 
 @pytest.mark.parametrize("adapter", ["sqlspec", "alchemy"])
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
     ("raw_format", "expected_kind"),
     [
@@ -1175,27 +1095,27 @@ async def test_sqlspec_large_arrow_write_emits_bounded_chunks(
     ],
 )
 async def test_arrow_adapters_normalize_case_insensitive_formats(
-    adapter: str, asynchronous: bool, raw_format: str, expected_kind: str
+    mode: Literal["sync", "async"],
+    adapter: str,
+    raw_format: str,
+    expected_kind: str,
 ) -> None:
     """SQLSpec and Alchemy Arrow writers normalize case-insensitive format names to Parquet, IPC, or CSV."""
     table = pa.table({"id": [1, 2], "tag": ["x", "y"]})
     if adapter == "sqlspec":
         sqlspec_backend = SQLSpecObjectStoreBackend("memory://")
-        if asynchronous:
-            await sqlspec_backend.write_arrow_async("items/out.parquet", table, file_format=raw_format)
-            raw = await sqlspec_backend.read_bytes_async("items/out.parquet")
-            decoded = await sqlspec_backend.read_arrow_async("items/out.parquet", file_format=raw_format)
-        else:
-            sqlspec_backend.write_arrow_sync("items/out.parquet", table, file_format=raw_format)
-            raw = sqlspec_backend.read_bytes_sync("items/out.parquet")
-            decoded = sqlspec_backend.read_arrow_sync("items/out.parquet", file_format=raw_format)
+        await settle(
+            mode, getattr(sqlspec_backend, f"write_arrow_{mode}")("items/out.parquet", table, file_format=raw_format)
+        )
+        raw = await settle(mode, getattr(sqlspec_backend, f"read_bytes_{mode}")("items/out.parquet"))
+        decoded = await settle(
+            mode, getattr(sqlspec_backend, f"read_arrow_{mode}")("items/out.parquet", file_format=raw_format)
+        )
         assert decoded.to_pydict() == table.to_pydict()
     else:
         alchemy_backend = AlchemyObjectStoreBackend(key="alchemy-fmt", fs="memory://")
-        if asynchronous:
-            await alchemy_backend.save_arrow_async("items/out.parquet", table, format=raw_format)
-        else:
-            alchemy_backend.save_arrow("items/out.parquet", table, format=raw_format)
+        save_fn = alchemy_backend.save_arrow_async if mode == "async" else alchemy_backend.save_arrow
+        await settle(mode, save_fn("items/out.parquet", table, format=raw_format))
         raw = bytes(alchemy_backend.sync_store.get("items/out.parquet"))
 
     assert (raw[:4] == b"PAR1" and raw[-4:] == b"PAR1") is (expected_kind == "parquet")
@@ -1204,30 +1124,31 @@ async def test_arrow_adapters_normalize_case_insensitive_formats(
 
 
 @pytest.mark.parametrize("adapter", ["sqlspec", "alchemy"])
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("bad_format", ["jsonl", "json", "orc"])
-async def test_arrow_adapters_reject_unsupported_formats(adapter: str, asynchronous: bool, bad_format: str) -> None:
+async def test_arrow_adapters_reject_unsupported_formats(
+    mode: Literal["sync", "async"],
+    adapter: str,
+    bad_format: str,
+) -> None:
     """SQLSpec and Alchemy Arrow methods reject non-Arrow formats instead of silently encoding IPC."""
     table = pa.table({"id": [1]})
     if adapter == "sqlspec":
         sqlspec_backend = SQLSpecObjectStoreBackend("memory://")
         with pytest.raises(ValueError, match="Unsupported Arrow format"):
-            if asynchronous:
-                await sqlspec_backend.write_arrow_async("items/out.parquet", table, file_format=bad_format)
-            else:
-                sqlspec_backend.write_arrow_sync("items/out.parquet", table, file_format=bad_format)
+            await settle(
+                mode,
+                getattr(sqlspec_backend, f"write_arrow_{mode}")("items/out.parquet", table, file_format=bad_format),
+            )
         with pytest.raises(ValueError, match="Unsupported Arrow format"):
-            if asynchronous:
-                await sqlspec_backend.read_arrow_async("items/out.parquet", file_format=bad_format)
-            else:
-                sqlspec_backend.read_arrow_sync("items/out.parquet", file_format=bad_format)
+            await settle(
+                mode,
+                getattr(sqlspec_backend, f"read_arrow_{mode}")("items/out.parquet", file_format=bad_format),
+            )
     else:
         alchemy_backend = AlchemyObjectStoreBackend(key="alchemy-bad-fmt", fs="memory://")
+        save_fn = alchemy_backend.save_arrow_async if mode == "async" else alchemy_backend.save_arrow
         with pytest.raises(ValueError, match="Unsupported Arrow format"):
-            if asynchronous:
-                await alchemy_backend.save_arrow_async("items/out.parquet", table, format=bad_format)
-            else:
-                alchemy_backend.save_arrow("items/out.parquet", table, format=bad_format)
+            await settle(mode, save_fn("items/out.parquet", table, format=bad_format))
 
 
 def _arrow_extension(file_format: ArrowWriteFormat) -> str:
@@ -1238,10 +1159,11 @@ def _arrow_extension(file_format: ArrowWriteFormat) -> str:
     return "ipc"
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("file_format", ["parquet", "arrow-ipc", "csv"])
 async def test_sqlspec_pipeline_and_backend_arrow_formats_roundtrip(
-    tmp_path: Path, asynchronous: bool, file_format: ArrowWriteFormat
+    mode: Literal["sync", "async"],
+    tmp_path: Path,
+    file_format: ArrowWriteFormat,
 ) -> None:
     """Sync/AsyncStoragePipeline and ObjectStoreBackend round-trip Parquet, Arrow IPC, and CSV."""
     registry = ObjectStoreRegistry()
@@ -1255,23 +1177,20 @@ async def test_sqlspec_pipeline_and_backend_arrow_formats_roundtrip(
     direct_key = f"direct/items.{ext}"
     cursor_key = f"cursor/items.{ext}"
 
-    if asynchronous:
-        async_pipeline = AsyncStoragePipeline(registry=registry)
-        write_tel = await async_pipeline.write_arrow(table, pipeline_dest, format_hint=file_format)
-        read_table, read_tel = await async_pipeline.read_arrow_async(pipeline_dest, file_format=file_format)
-        await backend.write_arrow_async(direct_key, table)
-        direct_table = await backend.read_arrow_async(direct_key)
-        await backend.write_arrow_cursor_async(cursor_key, table.to_reader(max_chunksize=2))
+    pipeline: Any = (
+        AsyncStoragePipeline(registry=registry) if mode == "async" else SyncStoragePipeline(registry=registry)
+    )
+    pipeline_read = pipeline.read_arrow_async if mode == "async" else pipeline.read_arrow
+    write_tel = await settle(mode, pipeline.write_arrow(table, pipeline_dest, format_hint=file_format))
+    read_table, read_tel = await settle(mode, pipeline_read(pipeline_dest, file_format=file_format))
+    await settle(mode, getattr(backend, f"write_arrow_{mode}")(direct_key, table))
+    direct_table = await settle(mode, getattr(backend, f"read_arrow_{mode}")(direct_key))
+    await settle(mode, getattr(backend, f"write_arrow_cursor_{mode}")(cursor_key, table.to_reader(max_chunksize=2)))
+    if mode == "async":
         streamed = [
             batch async for batch in backend.stream_arrow_async(cursor_key, file_format=file_format, batch_size=2)
         ]
     else:
-        sync_pipeline = SyncStoragePipeline(registry=registry)
-        write_tel = sync_pipeline.write_arrow(table, pipeline_dest, format_hint=file_format)
-        read_table, read_tel = sync_pipeline.read_arrow(pipeline_dest, file_format=file_format)
-        backend.write_arrow_sync(direct_key, table)
-        direct_table = backend.read_arrow_sync(direct_key)
-        backend.write_arrow_cursor_sync(cursor_key, table.to_reader(max_chunksize=2))
         streamed = list(backend.stream_arrow_sync(cursor_key, file_format=file_format, batch_size=2))
 
     assert write_tel.get("rows_processed") == 4
@@ -1284,8 +1203,11 @@ async def test_sqlspec_pipeline_and_backend_arrow_formats_roundtrip(
     if file_format == "csv":
         mem_store = SyncObjectStore("memory://")
         mem_backend = SQLSpecObjectStoreBackend(store=mem_store)
-        if asynchronous:
-            await mem_backend.write_arrow_async("custom.csv", table, write_options={"delimiter": ";"})
+        await settle(
+            mode,
+            getattr(mem_backend, f"write_arrow_{mode}")("custom.csv", table, write_options={"delimiter": ";"}),
+        )
+        if mode == "async":
             projected = [
                 batch
                 async for batch in mem_backend.stream_arrow_async(
@@ -1293,7 +1215,6 @@ async def test_sqlspec_pipeline_and_backend_arrow_formats_roundtrip(
                 )
             ]
         else:
-            mem_backend.write_arrow_sync("custom.csv", table, write_options={"delimiter": ";"})
             projected = list(
                 mem_backend.stream_arrow_sync(
                     "custom.csv", file_format="csv", batch_size=2, delimiter=";", columns=["id"]
@@ -1303,11 +1224,13 @@ async def test_sqlspec_pipeline_and_backend_arrow_formats_roundtrip(
         assert pa.Table.from_batches(projected).to_pydict() == {"id": [1, 2, 3, 4]}
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("file_format", ["parquet", "arrow-ipc", "csv"])
 @pytest.mark.parametrize("surface", ["pipeline", "backend_table", "backend_cursor", "if_not_exists"])
 async def test_sqlspec_arrow_overwrite_false_preserves_existing_object(
-    tmp_path: Path, asynchronous: bool, file_format: ArrowWriteFormat, surface: str
+    mode: Literal["sync", "async"],
+    tmp_path: Path,
+    file_format: ArrowWriteFormat,
+    surface: str,
 ) -> None:
     """overwrite=False and if_not_exists=True reject clobbering existing objects across all Arrow formats."""
     registry = ObjectStoreRegistry()
@@ -1319,57 +1242,39 @@ async def test_sqlspec_arrow_overwrite_false_preserves_existing_object(
     dest = f"alias://lake/{key}"
     initial = pa.table({"id": [1, 2], "name": ["keep-a", "keep-b"]})
     replacement = pa.table({"id": [99], "name": ["clobber"]})
+    pipeline_cls: Any = AsyncStoragePipeline if mode == "async" else SyncStoragePipeline
+    write_arrow = getattr(backend, f"write_arrow_{mode}")
+    write_cursor = getattr(backend, f"write_arrow_cursor_{mode}")
+    read_bytes = getattr(backend, f"read_bytes_{mode}")
+    read_arrow = getattr(backend, f"read_arrow_{mode}")
 
-    if asynchronous:
-        await backend.write_arrow_async(key, initial, file_format=file_format)
-        initial_bytes = await backend.read_bytes_async(key)
-        with pytest.raises(FileExistsError):
-            if surface == "pipeline":
-                await AsyncStoragePipeline(registry=registry).write_arrow(
-                    replacement, dest, format_hint=file_format, overwrite=False
-                )
-            elif surface == "backend_table":
-                await backend.write_arrow_async(key, replacement, file_format=file_format, overwrite=False)
-            elif surface == "backend_cursor":
-                await backend.write_arrow_cursor_async(
-                    key, replacement.to_reader(), file_format=file_format, overwrite=False
-                )
-            else:
-                await backend.write_arrow_async(key, replacement, file_format=file_format, if_not_exists=True)
-        assert await backend.read_bytes_async(key) == initial_bytes
-        assert (await backend.read_arrow_async(key, file_format=file_format)).to_pydict() == initial.to_pydict()
-
+    await settle(mode, write_arrow(key, initial, file_format=file_format))
+    initial_bytes = await settle(mode, read_bytes(key))
+    with pytest.raises(FileExistsError):
         if surface == "pipeline":
-            await AsyncStoragePipeline(registry=registry).write_arrow(
-                replacement, dest, format_hint=file_format, overwrite=True
+            await settle(
+                mode,
+                pipeline_cls(registry=registry).write_arrow(
+                    replacement, dest, format_hint=file_format, overwrite=False
+                ),
             )
+        elif surface == "backend_table":
+            await settle(mode, write_arrow(key, replacement, file_format=file_format, overwrite=False))
+        elif surface == "backend_cursor":
+            await settle(mode, write_cursor(key, replacement.to_reader(), file_format=file_format, overwrite=False))
         else:
-            await backend.write_arrow_async(key, replacement, file_format=file_format, overwrite=True)
-        assert (await backend.read_arrow_async(key, file_format=file_format)).to_pydict() == replacement.to_pydict()
+            await settle(mode, write_arrow(key, replacement, file_format=file_format, if_not_exists=True))
+    assert await settle(mode, read_bytes(key)) == initial_bytes
+    assert (await settle(mode, read_arrow(key, file_format=file_format))).to_pydict() == initial.to_pydict()
+
+    if surface == "pipeline":
+        await settle(
+            mode,
+            pipeline_cls(registry=registry).write_arrow(replacement, dest, format_hint=file_format, overwrite=True),
+        )
     else:
-        backend.write_arrow_sync(key, initial, file_format=file_format)
-        initial_bytes = backend.read_bytes_sync(key)
-        with pytest.raises(FileExistsError):
-            if surface == "pipeline":
-                SyncStoragePipeline(registry=registry).write_arrow(
-                    replacement, dest, format_hint=file_format, overwrite=False
-                )
-            elif surface == "backend_table":
-                backend.write_arrow_sync(key, replacement, file_format=file_format, overwrite=False)
-            elif surface == "backend_cursor":
-                backend.write_arrow_cursor_sync(key, replacement.to_reader(), file_format=file_format, overwrite=False)
-            else:
-                backend.write_arrow_sync(key, replacement, file_format=file_format, if_not_exists=True)
-        assert backend.read_bytes_sync(key) == initial_bytes
-        assert backend.read_arrow_sync(key, file_format=file_format).to_pydict() == initial.to_pydict()
-
-        if surface == "pipeline":
-            SyncStoragePipeline(registry=registry).write_arrow(
-                replacement, dest, format_hint=file_format, overwrite=True
-            )
-        else:
-            backend.write_arrow_sync(key, replacement, file_format=file_format, overwrite=True)
-        assert backend.read_arrow_sync(key, file_format=file_format).to_pydict() == replacement.to_pydict()
+        await settle(mode, write_arrow(key, replacement, file_format=file_format, overwrite=True))
+    assert (await settle(mode, read_arrow(key, file_format=file_format))).to_pydict() == replacement.to_pydict()
 
 
 @pytest.mark.parametrize("file_format", ["parquet", "arrow-ipc", "csv"])
@@ -1475,11 +1380,13 @@ async def test_sqlspec_arrow_midstream_failure_and_cancellation_abort_upload(
     ).to_pydict() == prior_table.to_pydict()
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("file_format", ["parquet", "arrow-ipc", "csv"])
 @pytest.mark.parametrize("surface", ["pipeline", "backend"])
 async def test_sqlspec_arrow_streaming_tracemalloc_peak_bounded(
-    tmp_path: Path, asynchronous: bool, file_format: ArrowWriteFormat, surface: str
+    mode: Literal["sync", "async"],
+    tmp_path: Path,
+    file_format: ArrowWriteFormat,
+    surface: str,
 ) -> None:
     """Multi-batch streaming keeps Python tracemalloc peak memory bounded well below total payload size."""
     registry = ObjectStoreRegistry()
@@ -1499,7 +1406,7 @@ async def test_sqlspec_arrow_streaming_tracemalloc_peak_bounded(
             yield pa.record_batch([ids, payloads], schema=schema)
 
     ext = _arrow_extension(file_format)
-    key = f"bounded/{surface}-{asynchronous}.{ext}"
+    key = f"bounded/{surface}-{mode}.{ext}"
     dest = f"alias://lake/{key}"
     wopts: dict[str, Any] | None = (
         {"row_group_size": 256, "use_dictionary": False} if file_format == "parquet" else None
@@ -1510,24 +1417,25 @@ async def test_sqlspec_arrow_streaming_tracemalloc_peak_bounded(
 
     tracemalloc.start()
     try:
-        if asynchronous:
-            if surface == "pipeline":
+        if surface == "pipeline":
+            if mode == "async":
                 await AsyncStoragePipeline(registry=registry).write_arrow_batches_async(
                     dest, reader, file_format=file_format, compression=comp, write_options=wopts
                 )
             else:
-                await backend.write_arrow_cursor_async(key, reader, file_format=file_format, **backend_extra)
-        elif surface == "pipeline":
-            SyncStoragePipeline(registry=registry).write_arrow_batches(
-                dest, reader, file_format=file_format, compression=comp, write_options=wopts
-            )
+                SyncStoragePipeline(registry=registry).write_arrow_batches(
+                    dest, reader, file_format=file_format, compression=comp, write_options=wopts
+                )
         else:
-            backend.write_arrow_cursor_sync(key, reader, file_format=file_format, **backend_extra)
+            await settle(
+                mode,
+                getattr(backend, f"write_arrow_cursor_{mode}")(key, reader, file_format=file_format, **backend_extra),
+            )
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
 
-    meta = await backend.get_metadata_async(key) if asynchronous else backend.get_metadata_sync(key)
+    meta = await settle(mode, getattr(backend, f"get_metadata_{mode}")(key))
     stored_size = int(cast("int", meta["size"]))
     assert stored_size >= 75 * 1024 * 1024
     assert peak < stored_size * 0.35
@@ -1539,88 +1447,92 @@ async def test_sqlspec_arrow_streaming_tracemalloc_peak_bounded(
 
 
 async def _run_arrow_format_surface(
+    mode: Literal["sync", "async"],
     backend: SQLSpecObjectStoreBackend,
-    surface: str,
+    operation: str,
     key: str,
     table: pa.Table,
     **kwargs: Any,
 ) -> pa.Table | None:
     """Invoke one Arrow read or write surface of the SQLSpec backend with extra keyword arguments."""
-    if surface == "write_sync":
-        backend.write_arrow_sync(key, table, **kwargs)
+    if operation == "write":
+        await settle(mode, getattr(backend, f"write_arrow_{mode}")(key, table, **kwargs))
         return None
-    if surface == "write_async":
-        await backend.write_arrow_async(key, table, **kwargs)
-        return None
-    if surface in {"cursor_sync", "cursor_async"}:
+    if operation == "cursor":
         sink = pa.BufferOutputStream()
         with pa.ipc.new_stream(sink, table.schema) as writer:
             writer.write_table(table)
         payload = sink.getvalue().to_pybytes()
-        if surface == "cursor_sync":
-            backend.write_arrow_cursor_sync(key, payload, **kwargs)
-        else:
-            await backend.write_arrow_cursor_async(key, payload, **kwargs)
+        await settle(mode, getattr(backend, f"write_arrow_cursor_{mode}")(key, payload, **kwargs))
         return None
-    if surface == "read_sync":
-        return backend.read_arrow_sync(key, **kwargs)
-    return await backend.read_arrow_async(key, **kwargs)
+    return cast("pa.Table", await settle(mode, getattr(backend, f"read_arrow_{mode}")(key, **kwargs)))
 
 
-@pytest.mark.parametrize("surface", _ARROW_FORMAT_SURFACES)
+@pytest.mark.parametrize("operation", _ARROW_FORMAT_OPS)
 @pytest.mark.parametrize(
     ("file_format", "format_hint"),
     [("parquet", "parquet"), ("arrow-ipc", "ipc"), ("arrow", "feather"), ("CSV", "csv")],
     ids=["parquet", "ipc-alias", "arrow-feather-alias", "csv-case"],
 )
 async def test_sqlspec_arrow_accepts_matching_file_format_and_format_hint(
-    surface: str, file_format: str, format_hint: str
+    mode: Literal["sync", "async"],
+    operation: str,
+    file_format: str,
+    format_hint: str,
 ) -> None:
     """Passing `file_format` and `format_hint` naming the same format reads and writes normally."""
-    backend = SQLSpecObjectStoreBackend(MemoryConfig(namespace=f"sqlspec-arrow-both-{surface}-{format_hint}"))
+    backend = SQLSpecObjectStoreBackend(MemoryConfig(namespace=f"sqlspec-arrow-both-{operation}-{mode}-{format_hint}"))
     table = pa.table({"id": [1, 2], "label": ["a", "b"]})
-    if surface.startswith("read"):
+    if operation == "read":
         backend.write_arrow_sync("data.bin", table, file_format=file_format)
 
     result = await _run_arrow_format_surface(
-        backend, surface, "data.bin", table, file_format=file_format, format_hint=format_hint
+        mode, backend, operation, "data.bin", table, file_format=file_format, format_hint=format_hint
     )
 
     stored = result if result is not None else backend.read_arrow_sync("data.bin", file_format=file_format)
     assert stored.equals(table)
 
 
-@pytest.mark.parametrize("surface", _ARROW_FORMAT_SURFACES)
+@pytest.mark.parametrize("operation", _ARROW_FORMAT_OPS)
 @pytest.mark.parametrize(
     ("file_format", "format_hint"),
     [("parquet", "csv"), ("csv", "arrow-ipc"), ("ipc", "parquet")],
 )
 async def test_sqlspec_arrow_rejects_conflicting_file_format_and_format_hint(
-    surface: str, file_format: str, format_hint: str
+    mode: Literal["sync", "async"],
+    operation: str,
+    file_format: str,
+    format_hint: str,
 ) -> None:
     """Conflicting `file_format` and `format_hint` raise `ValueError` naming both and write nothing."""
-    backend = SQLSpecObjectStoreBackend(MemoryConfig(namespace=f"sqlspec-arrow-conflict-{surface}-{file_format}"))
+    backend = SQLSpecObjectStoreBackend(
+        MemoryConfig(namespace=f"sqlspec-arrow-conflict-{operation}-{mode}-{file_format}")
+    )
     table = pa.table({"id": [1, 2]})
-    if surface.startswith("read"):
+    if operation == "read":
         backend.write_arrow_sync("data.bin", table, file_format=file_format)
 
     with pytest.raises(ValueError, match=rf"file_format='{file_format}'.*format_hint='{format_hint}'"):
         await _run_arrow_format_surface(
-            backend, surface, "data.bin", table, file_format=file_format, format_hint=format_hint
+            mode, backend, operation, "data.bin", table, file_format=file_format, format_hint=format_hint
         )
 
-    assert backend.exists_sync("data.bin") is surface.startswith("read")
+    assert backend.exists_sync("data.bin") is (operation == "read")
 
 
-@pytest.mark.parametrize("surface", ["write_sync", "write_async", "cursor_sync", "cursor_async"])
-async def test_sqlspec_arrow_overwrite_none_uses_default_overwrite(surface: str) -> None:
+@pytest.mark.parametrize("operation", ["write", "cursor"])
+async def test_sqlspec_arrow_overwrite_none_uses_default_overwrite(
+    mode: Literal["sync", "async"],
+    operation: str,
+) -> None:
     """`overwrite=None` means the default, so an existing object is replaced."""
-    backend = SQLSpecObjectStoreBackend(MemoryConfig(namespace=f"sqlspec-arrow-overwrite-none-{surface}"))
+    backend = SQLSpecObjectStoreBackend(MemoryConfig(namespace=f"sqlspec-arrow-overwrite-none-{operation}-{mode}"))
     original = pa.table({"id": [1]})
     replacement = pa.table({"id": [2, 3]})
     backend.write_arrow_sync("data.parquet", original)
 
-    await _run_arrow_format_surface(backend, surface, "data.parquet", replacement, overwrite=None)
+    await _run_arrow_format_surface(mode, backend, operation, "data.parquet", replacement, overwrite=None)
 
     assert backend.read_arrow_sync("data.parquet").equals(replacement)
 

@@ -16,11 +16,6 @@ default = []
 extension-module = ["pyo3/extension-module"]
 test-server = []
 
-[[test]]
-name = "wire_conformance"
-path = "tests/wire_conformance.rs"
-required-features = ["test-server"]
-
 [dependencies]
 arrow-array = { version = "=60.2.0", default-features = false }
 arrow-ipc = { version = "=60.2.0", default-features = false }
@@ -48,6 +43,7 @@ pyo3 = { workspace = true, features = ["auto-initialize"] }
 rcgen = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 vertebra-db = { path = "../vertebra-db", default-features = false, features = ["test-support"] }
+vertebra-test-support = { path = "../vertebra-test-support", features = ["broker", "loopback"] }
 
 [lints]
 workspace = true

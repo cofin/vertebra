@@ -31,13 +31,39 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: ci-full-${{ github.ref }}
+  group: >-
+    ci-full-${{ github.ref }}${{
+      (github.event_name == 'pull_request' &&
+       github.event.action == 'labeled' &&
+       github.event.label.name != 'full-ci' &&
+       github.event.label.name != 'macos' &&
+       github.event.label.name != 'windows')
+      && format('-ignored-{0}', github.run_id) || ''
+    }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   gate:
     runs-on: ubuntu-slim
     timeout-minutes: 5
+    if: >-
+      github.event_name != 'pull_request' ||
+      (
+        github.event.action == 'labeled' &&
+        (
+          github.event.label.name == 'full-ci' ||
+          github.event.label.name == 'macos' ||
+          github.event.label.name == 'windows'
+        )
+      ) ||
+      (
+        github.event.action != 'labeled' &&
+        (
+          contains(github.event.pull_request.labels.*.name, 'full-ci') ||
+          contains(github.event.pull_request.labels.*.name, 'macos') ||
+          contains(github.event.pull_request.labels.*.name, 'windows')
+        )
+      )
     outputs:
       should_run: ${{ steps.check.outputs.should_run }}
       run_macos: ${{ steps.check.outputs.run_macos }}
@@ -250,7 +276,7 @@ jobs:
           PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
           uv run --no-sync pytest -n auto --dist loadscope -m "not repo_meta" src/py/tests/unit -q
           uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework -q
-          uv run --no-sync pytest src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings -q
+          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings -q
 
   test-rust-macos:
     runs-on: macos-latest
@@ -329,11 +355,12 @@ jobs:
       - name: Install Python test and build dependencies
         if: steps.py-venv.outputs.cache-hit != 'true'
         run: uv sync --frozen --no-install-local --group dev
-      - name: Build vertebra-core and vertebra-server
+      - name: Build core, SQLite broker engine and server
         run: |
           PY_BIN="$(uv run --no-sync python -c 'import sys; print(sys.executable)' | tr -d '\r')"
           export PYO3_PYTHON="$PY_BIN"
           uv run --no-sync maturin develop --uv
+          uv run --no-sync maturin develop --uv -m src/rs/vertebra-sqlite/Cargo.toml
           cargo build --manifest-path src/rs/Cargo.toml -p vertebra-http --bin vertebra-server --features python,tls,compression
       - name: Run Windows Rust SHM and HTTP tests
         run: |
@@ -355,7 +382,7 @@ jobs:
           uv run --no-sync pytest src/py/tests/unit/extensions/broker/test_lease_broker.py -k "not async_driver_releases_async_broker_transport_lease_without_warnings and not multi_url_pool" -q --tb=short
           uv run --no-sync pytest src/py/tests/unit/extensions/broker/test_shm_broker.py -k "not broker_engine_discovery and not engine_capsules and not duckdb_broker_capsule" -q --tb=short
           uv run --no-sync pytest src/py/tests/unit/db/test_registry.py -k "test_first_process_creates_a_named_segment_and_exports_its_name or test_spawned_process_draws_on_the_parent_segment or test_named_segment_in_the_environment_is_attached or test_size_variables_bound_a_created_segment" -q --tb=short
-          uv run --no-sync pytest src/py/tests/unit/framework/test_queue_backends_and_channels.py -k "shared_queue or default_kind_by_platform" -q --tb=short
+          uv run --no-sync pytest src/py/tests/unit/framework/test_queue_backends_shm_memory.py -k "shared_queue or default_kind_by_platform" -q --tb=short
           uv run --no-sync pytest src/py/tests/unit/cli/test_cli_commands.py -k "windows_auto_topology" -q --tb=short
           uv run --no-sync pytest src/py/tests/unit/server/test_pubsub_bridge.py -q --tb=short
           uv run --no-sync pytest src/py/tests/integration/server/test_vertebra_server.py -k "shm_multi_worker" -q --tb=short

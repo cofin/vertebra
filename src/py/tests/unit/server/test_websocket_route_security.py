@@ -9,7 +9,7 @@ from typing import Any
 import msgspec
 import pytest
 
-from tests.unit.server._server_doubles import AsgiWebSocketPeer
+from tests._support.http import AsgiWebSocketPeer
 from vertebra.framework.app import Vertebra
 from vertebra.framework.exceptions import PermissionDeniedException
 from vertebra.framework.plugins import InitPlugin

@@ -11,7 +11,7 @@ from typing import Any, cast
 
 import pytest
 
-from tests.unit.server._server_doubles import _dispatch_collect, _make_request
+from tests._support.http import dispatch_collect, make_request
 from vertebra._vertebra import (
     DISCOVERY_HANDLER_ID,
     RawJsonResponse,
@@ -54,7 +54,7 @@ def test_partition_batch_sync_native_grouped() -> None:
         return {"ok": True}
 
     handlers = compile_handler_table({1: sync_handler})
-    batch = [_make_request(handler_id=1, request_id=10)]
+    batch = [make_request(handler_id=1, request_id=10)]
     result = partition_batch(batch, handlers, [])
 
     assert len(result.sync_native) == 1
@@ -73,7 +73,7 @@ def test_partition_batch_async_native_grouped() -> None:
         return {"ok": True}
 
     handlers = compile_handler_table({2: async_handler})
-    batch = [_make_request(handler_id=2, request_id=20)]
+    batch = [make_request(handler_id=2, request_id=20)]
     result = partition_batch(batch, handlers, [])
 
     assert len(result.async_native) == 1
@@ -98,7 +98,7 @@ def test_partition_batch_mount_grouped_by_prefix() -> None:
 
 def test_partition_batch_unmatched_for_404() -> None:
     """Requests matching neither native handlers nor mounts go to unmatched."""
-    batch = [_make_request(handler_id=999, request_id=1, path="/nowhere")]
+    batch = [make_request(handler_id=999, request_id=1, path="/nowhere")]
     result = partition_batch(batch, {}, [])
 
     assert len(result.unmatched) == 1
@@ -143,8 +143,8 @@ def test_dispatch_batch_sync_handlers_produce_responses() -> None:
 
     handlers = compile_handler_table({1: h1, 2: h2})
     batch = [
-        _make_request(handler_id=1, request_id=100),
-        _make_request(handler_id=2, request_id=200),
+        make_request(handler_id=1, request_id=100),
+        make_request(handler_id=2, request_id=200),
     ]
     plan = partition_batch(batch, handlers, [])
     with NativeSink() as sink:
@@ -174,13 +174,13 @@ def test_dispatch_batch_async_handlers_run_concurrently() -> None:
 
     handlers = compile_handler_table({1: slow_handler, 2: fast_handler})
     batch = [
-        _make_request(handler_id=1, request_id=10),
-        _make_request(handler_id=2, request_id=20),
+        make_request(handler_id=1, request_id=10),
+        make_request(handler_id=2, request_id=20),
     ]
     pool = EventLoopPool(size=2)
     try:
         plan = partition_batch(batch, handlers, [])
-        results = _dispatch_collect(plan, pool=pool)
+        results = dispatch_collect(plan, pool=pool)
         by_id = {r.request_id: r for r in results}
         assert by_id[10].body == b"slow"
         assert by_id[20].body == b"fast"
@@ -201,12 +201,12 @@ def test_dispatch_batch_mixed_batch_submits_all_groups() -> None:
 
     handlers = compile_handler_table({1: sync_h, 2: async_h})
     batch = [
-        _make_request(handler_id=2, request_id=1),
-        _make_request(handler_id=999, request_id=2, path="/404"),
-        _make_request(handler_id=1, request_id=3),
+        make_request(handler_id=2, request_id=1),
+        make_request(handler_id=999, request_id=2, path="/404"),
+        make_request(handler_id=1, request_id=3),
     ]
     plan = partition_batch(batch, handlers, [])
-    results = _dispatch_collect(plan)
+    results = dispatch_collect(plan)
     by_id = {r.request_id: r for r in results}
     assert len(by_id) == 3
     assert by_id[1].body == b"async_val"
@@ -225,11 +225,11 @@ def test_dispatch_batch_sync_handler_exception_returns_500() -> None:
 
     handlers = compile_handler_table({1: bad, 2: good})
     batch = [
-        _make_request(handler_id=1, request_id=10),
-        _make_request(handler_id=2, request_id=20),
+        make_request(handler_id=1, request_id=10),
+        make_request(handler_id=2, request_id=20),
     ]
     plan = partition_batch(batch, handlers, [])
-    results = _dispatch_collect(plan)
+    results = dispatch_collect(plan)
     assert results[0].status == 500
     assert results[0].request_id == 10
     assert results[1].status == 200
@@ -249,11 +249,11 @@ def test_dispatch_batch_async_handler_exception_returns_500() -> None:
 
     handlers = compile_handler_table({1: bad_async, 2: good_async})
     batch = [
-        _make_request(handler_id=1, request_id=10),
-        _make_request(handler_id=2, request_id=20),
+        make_request(handler_id=1, request_id=10),
+        make_request(handler_id=2, request_id=20),
     ]
     plan = partition_batch(batch, handlers, [])
-    results = _dispatch_collect(plan)
+    results = dispatch_collect(plan)
     by_id = {r.request_id: r for r in results}
     assert by_id[10].status == 500
     assert by_id[20].status == 200
@@ -294,7 +294,7 @@ def test_dispatch_batch_wsgi_mount_correlates_responses() -> None:
         Request.from_parts("GET", "/legacy/a", request_id=1, handler_id=_MOUNT_HANDLER_MASK | 0),
         Request.from_parts("GET", "/legacy/b", request_id=2, handler_id=_MOUNT_HANDLER_MASK | 0),
     ]
-    results = _dispatch_collect(partition_batch(batch, {}, mounts), mounts)
+    results = dispatch_collect(partition_batch(batch, {}, mounts), mounts)
     assert {resp.request_id: bytes(resp.body) for resp in results} == {1: b"/a", 2: b"/b"}
 
 
@@ -307,7 +307,7 @@ def test_dispatch_batch_wsgi_mount_exception_returns_500() -> None:
     mounts: list[tuple[str, Any, str]] = [("/legacy", WsgiAdapter(crashing_wsgi), "wsgi")]
     batch = [Request.from_parts("GET", "/legacy/crash", request_id=7, handler_id=_MOUNT_HANDLER_MASK | 0)]
     plan = partition_batch(batch, {}, mounts)
-    results = _dispatch_collect(plan, mounts)
+    results = dispatch_collect(plan, mounts)
     assert results[0].status == 500
     assert results[0].request_id == 7
 
@@ -325,8 +325,8 @@ def test_dispatch_batch_async_mode_spawns_and_submits_independently() -> None:
 
     handlers = compile_handler_table({1: slow_handler, 2: fast_handler})
     batch = [
-        _make_request(handler_id=1, request_id=10),
-        _make_request(handler_id=2, request_id=20),
+        make_request(handler_id=1, request_id=10),
+        make_request(handler_id=2, request_id=20),
     ]
     pool = EventLoopPool(size=1)
     try:
@@ -352,7 +352,7 @@ def test_dispatch_batch_async_mode_sync_handlers_submit_immediately() -> None:
         return {"ok": True}
 
     handlers = compile_handler_table({1: sync_h})
-    batch = [_make_request(handler_id=1, request_id=42)]
+    batch = [make_request(handler_id=1, request_id=42)]
     pool = EventLoopPool(size=1)
     try:
         plan = partition_batch(batch, handlers, [])
@@ -369,7 +369,7 @@ def test_dispatch_batch_async_mode_sync_handlers_submit_immediately() -> None:
 def test_dispatch_batch_async_mode_unmatched_submits_404() -> None:
     """Unmatched requests submit 404 immediately."""
     submitted: list[Response] = []
-    batch = [_make_request(handler_id=999, request_id=77, path="/missing")]
+    batch = [make_request(handler_id=999, request_id=77, path="/missing")]
     pool = EventLoopPool(size=1)
     try:
         plan = partition_batch(batch, {}, [])
@@ -393,7 +393,7 @@ def test_dispatch_batch_async_mode_error_handler_invoked_on_exception() -> None:
         return Response(status=422, body=str(exc).encode(), request_id=request.request_id)
 
     handlers = compile_handler_table({1: failing})
-    batch = [_make_request(handler_id=1, request_id=55)]
+    batch = [make_request(handler_id=1, request_id=55)]
     pool = EventLoopPool(size=1)
     try:
         plan = partition_batch(batch, handlers, [])
@@ -415,9 +415,9 @@ def test_dispatch_batch_returns_pre_built_response_passthrough() -> None:
         return Response(status=201, body=b"created")
 
     handlers = compile_handler_table({1: custom_resp})
-    batch = [_make_request(handler_id=1, request_id=88)]
+    batch = [make_request(handler_id=1, request_id=88)]
     plan = partition_batch(batch, handlers, [])
-    results = _dispatch_collect(plan)
+    results = dispatch_collect(plan)
     assert results[0].status == 201
     assert results[0].body == b"created"
     assert results[0].request_id == 88
@@ -469,7 +469,7 @@ def test_sync_native_batch_runs_inline_without_executor_or_double_execution() ->
     pool = EventLoopPool(size=1)
     try:
         single_dict_batch = [Request.from_parts("GET", "/json", b"", request_id=901, handler_id=2)]
-        single_results = _dispatch_collect(
+        single_results = dispatch_collect(
             partition_batch(single_dict_batch, compiled, []),
             pool=pool,
             executor=exec_spy,
@@ -485,7 +485,7 @@ def test_sync_native_batch_runs_inline_without_executor_or_double_execution() ->
             Request.from_parts("GET", "/b2", b"", request_id=903, handler_id=1),
             Request.from_parts("GET", "/j1", b"", request_id=904, handler_id=2),
         ]
-        multi_results = _dispatch_collect(
+        multi_results = dispatch_collect(
             partition_batch(multi_batch, compiled, []),
             pool=pool,
             executor=exec_spy,
@@ -540,9 +540,9 @@ def test_sync_to_thread_route_executes_once_on_executor() -> None:
     pool = EventLoopPool(size=1)
     try:
         batch = [
-            _make_request(handler_id=fast_id, request_id=101, path="/v1/fast"),
-            _make_request(handler_id=block_id, request_id=102, path="/blocking"),
-            _make_request(handler_id=router_id, request_id=103, path="/v1/slow"),
+            make_request(handler_id=fast_id, request_id=101, path="/v1/fast"),
+            make_request(handler_id=block_id, request_id=102, path="/blocking"),
+            make_request(handler_id=router_id, request_id=103, path="/v1/slow"),
         ]
         plan = partition_batch(batch, compiled, [])
         with NativeSink() as collector:
@@ -600,7 +600,7 @@ def test_async_dispatch_unpins_request_before_await() -> None:
     compiled = compile_handler_table({1: waiting_handler})
     pool = EventLoopPool(size=1)
     try:
-        req = _make_request(handler_id=1, request_id=707)
+        req = make_request(handler_id=1, request_id=707)
         weak_req = weakref.ref(req)
         plan = partition_batch([req], compiled, [])
         with NativeSink() as collector:
@@ -667,7 +667,7 @@ def test_dispatch_batch_worker_executor_lazy_init_and_reuse(
             compiled = compile_handler_table({1: async_route})
             with NativeSink() as collector:
                 for req_id in (1, 2, 3):
-                    plan = partition_batch([_make_request(handler_id=1, request_id=req_id)], compiled, [])
+                    plan = partition_batch([make_request(handler_id=1, request_id=req_id)], compiled, [])
                     dispatch_batch(plan, [], pool)
 
                 submitted = collector.wait_for(3)
@@ -686,7 +686,7 @@ def test_dispatch_batch_worker_executor_lazy_init_and_reuse(
                 handler_id = next(iter(compiled))
                 for req_id in (10, 11, 12):
                     plan = partition_batch(
-                        [_make_request(handler_id=handler_id, request_id=req_id, path="/work")], compiled, []
+                        [make_request(handler_id=handler_id, request_id=req_id, path="/work")], compiled, []
                     )
                     dispatch_batch(plan, [], pool)
 
@@ -714,7 +714,7 @@ def _drive_native(stream: Any, via_rust: bool) -> None:
             return stream
 
         compiled = compile_handler_table({1: sync_handler})
-        req = _make_request(handler_id=1, request_id=stream.request_id, path="/grpc")
+        req = make_request(handler_id=1, request_id=stream.request_id, path="/grpc")
         dispatch_batch(partition_batch([req], compiled, []), [], None)
         return
 
@@ -853,7 +853,7 @@ def test_dispatch_batch_raises_without_scheduler_for_async_handlers() -> None:
         return b"ok"
 
     compiled = compile_handler_table({1: hello})
-    plan = partition_batch([_make_request(handler_id=1, request_id=701, path="/hello")], compiled, [])
+    plan = partition_batch([make_request(handler_id=1, request_id=701, path="/hello")], compiled, [])
     with pytest.raises(RuntimeError, match="EventLoopPool scheduler"):
         dispatch_batch(
             plan, [], None, exception_context=ExceptionDispatchContext(before_send=(lambda resp, _req: resp,))
@@ -889,9 +889,9 @@ def test_dispatch_batch_middleware_pipeline_handles_mixed_native_and_mounts(use_
     handlers = compile_handler_table({1: sync_handler, 2: async_handler})
     mounts: list[tuple[str, Any, str]] = [("/legacy", mock_wsgi_mount, "wsgi")]
     batch = [
-        _make_request(handler_id=1, request_id=11, path="/sync"),
-        _make_request(handler_id=2, request_id=12, path="/async"),
-        _make_request(handler_id=999, request_id=13, path="/missing"),
+        make_request(handler_id=1, request_id=11, path="/sync"),
+        make_request(handler_id=2, request_id=12, path="/async"),
+        make_request(handler_id=999, request_id=13, path="/missing"),
         Request.from_parts("GET", "/legacy/item", request_id=14, handler_id=_MOUNT_HANDLER_MASK | 0),
     ]
     plan = partition_batch(batch, handlers, mounts)
@@ -985,9 +985,9 @@ def test_worker_process_batch_mixed_mount_reuses_precompiled_middleware_pipeline
     )
 
     batch = [
-        _make_request(handler_id=1, request_id=21, path="/sync"),
-        _make_request(handler_id=2, request_id=22, path="/async"),
-        _make_request(handler_id=999, request_id=23, path="/not-found"),
+        make_request(handler_id=1, request_id=21, path="/sync"),
+        make_request(handler_id=2, request_id=22, path="/async"),
+        make_request(handler_id=999, request_id=23, path="/not-found"),
         Request.from_parts("GET", "/mounted/check", request_id=24, handler_id=_MOUNT_HANDLER_MASK | 0),
     ]
     pool = EventLoopPool(size=1)
@@ -1036,7 +1036,7 @@ def test_dispatch_batch_raises_without_scheduler_when_middleware_configured(mode
         return await call_next(request)
 
     handlers = compile_handler_table({1: sync_handler})
-    plan = partition_batch([_make_request(handler_id=1, request_id=31, path="/ok")], handlers, [])
+    plan = partition_batch([make_request(handler_id=1, request_id=31, path="/ok")], handlers, [])
     pipeline = _compile_worker_middleware_pipeline(
         [noop_mw],
         handlers,
@@ -1368,8 +1368,8 @@ def test_raw_response_dispatch_preserves_wire_bytes() -> None:
         return RawMsgPackResponse(b"\x81\xa2id\x01", status=201, headers={"x-handler": "async"})
 
     handlers = compile_handler_table({1: json_handler, 2: pack_handler})
-    batch = [_make_request(handler_id=i, request_id=i) for i in (1, 2)]
-    sent = {response.request_id: response for response in _dispatch_collect(partition_batch(batch, handlers, []))}
+    batch = [make_request(handler_id=i, request_id=i) for i in (1, 2)]
+    sent = {response.request_id: response for response in dispatch_collect(partition_batch(batch, handlers, []))}
     assert (sent[1].status, sent[1].body) == (202, b'{ "id" : 1 }')
     assert (sent[2].status, sent[2].body) == (201, b"\x81\xa2id\x01")
     assert dict(sent[1].headers) == {b"x-handler": b"sync", b"content-type": b"application/json"}
@@ -1402,4 +1402,4 @@ async def test_middleware_awaits_mapping_subclasses_and_skips_plain_containers(m
     pipeline = _compile_worker_middleware_pipeline(
         (), compile_handler_table({1: handler}), ExceptionDispatchContext(), None
     )
-    assert bytes((await pipeline(_make_request())).body) == b"awaited"
+    assert bytes((await pipeline(make_request())).body) == b"awaited"

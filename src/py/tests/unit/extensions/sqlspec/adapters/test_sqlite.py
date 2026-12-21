@@ -1,6 +1,5 @@
 """Unit tests for Vertebra SQLSpec SQLite adapter."""
 
-import asyncio
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -10,11 +9,9 @@ import msgspec
 import pytest
 from sqlspec import SQLResult
 from sqlspec.core import SQL, ParameterStyle
-from sqlspec.core._pipeline import StatementPipelineRegistry
 from sqlspec.migrations.context import MigrationContext
 
-from tests.unit.db._doubles import settle
-from tests.unit.extensions.sqlspec._doubles import enter_context
+from tests._support import enter_context, settle
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQLiteDriver
 from vertebra.extensions.sqlspec.adapters.sqlite import (
@@ -41,23 +38,14 @@ from vertebra.extensions.sqlspec.adapters.sqlite.core import (
 from vertebra.extensions.sqlspec.adapters.sqlite.core import (
     extension_pragma_statements,
 )
-from vertebra.extensions.sqlspec.statement import build_cached_statement_config
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
 
 
-def test_sqlite_statement_config_uses_vertebra_json_codecs() -> None:
-    first = sqlite_default_statement_config()
-    second = sqlite_default_statement_config()
-    assert first.parameter_config is not second.parameter_config
-    assert first.parameter_config.json_serializer is encode_json
-    assert first.parameter_config.json_deserializer is decode_json
+def test_sqlite_core_julian_and_pragmas() -> None:
+    """Verify SQLite Julian Day timestamps, driver profile codecs, and PRAGMA rendering."""
     assert sqlite_driver_profile().extras["json_serializer"] is encode_json
     assert sqlite_driver_profile().extras["json_deserializer"] is decode_json
-
-
-def test_sqlite_core_julian_and_pragmas() -> None:
-    """Verify SQLite Julian Day timestamps and PRAGMA rendering."""
     now = datetime(2026, 11, 16, 12, 30, 0, tzinfo=UTC)
     julian = datetime_to_julian(now)
     assert julian is not None
@@ -76,56 +64,54 @@ def test_sqlite_core_julian_and_pragmas() -> None:
     assert "PRAGMA synchronous = NORMAL" in pragmas
 
 
-def test_sqlite_real_driver_execution_dictionary_and_litestar(tmp_path: Path) -> None:
-    """Execute real SQLite queries, transactions, DataDictionary inspection, and Litestar sessions."""
-    db_path = tmp_path / "sqlspec_unit.db"
-    cfg = SQLiteSyncConfig(
-        database=str(db_path),
+async def test_sqlite_real_driver_execution_dictionary_and_litestar(
+    tmp_path: Path,
+    mode: Literal["sync", "async"],
+) -> None:
+    """Execute real SQLite sync and async queries, transactions, DataDictionary inspection, and Litestar sessions."""
+    cfg_cls: type[Any] = SQLiteAsyncConfig if mode == "async" else SQLiteSyncConfig
+    driver_cls: type[Any] = SQLiteAsyncDriver if mode == "async" else SQLiteSyncDriver
+    dd_cls: type[Any] = SQLiteAsyncDataDictionary if mode == "async" else SQLiteSyncDataDictionary
+    cfg = cfg_cls(
+        database=str(tmp_path / f"sqlspec_unit_{mode}.db"),
         extension_config={"litestar": {"pragma_profile": True}},
     )
-    with cfg.provide_session() as driver:
-        assert isinstance(driver, SQLiteSyncDriver)
-        driver.execute_script("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, meta TEXT);")
-        driver.execute_many(
-            "INSERT INTO items (id, name, meta) VALUES (?, ?, ?)", [(1, "alpha", "{}"), (2, "beta", "{}")]
-        )
-        driver.commit()
+    try:
+        async with enter_context(mode, cfg.provide_session()) as driver:
+            assert isinstance(driver, driver_cls)
+            assert isinstance(driver.data_dictionary, dd_cls)
+            await settle(
+                mode,
+                driver.execute_script("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, meta TEXT);"),
+            )
+            await settle(
+                mode,
+                driver.execute_many(
+                    "INSERT INTO items (id, name, meta) VALUES (?, ?, ?)", [(1, "alpha", "{}"), (2, "beta", "{}")]
+                ),
+            )
+            await settle(mode, driver.commit())
+            assert await settle(
+                mode, driver.select_one("SELECT id, name FROM items WHERE id = :item_id", {"item_id": 2})
+            ) == {
+                "id": 2,
+                "name": "beta",
+            }
+            version = await settle(mode, driver.data_dictionary.get_version(driver))
+            assert version is not None and version.major >= 3
+            columns = await settle(mode, driver.data_dictionary.get_columns(driver, "items"))
+            assert [col["column_name"] for col in columns] == ["id", "name", "meta"]
 
-        row = driver.select_one("SELECT id, name FROM items WHERE id = :item_id", {"item_id": 2})
-        assert row == {"id": 2, "name": "beta"}
-
-        version = driver.data_dictionary.get_version(driver)
-        assert version is not None
-        assert version.major >= 3
-        columns = driver.data_dictionary.get_columns(driver, "items")
-        assert [col["column_name"] for col in columns] == ["id", "name", "meta"]
-
-    litestar_store = SQLiteLitestarStore(cfg)
-    assert isinstance(SQLiteSyncDataDictionary(), SQLiteSyncDataDictionary)
-
-    asyncio.run(litestar_store.create_table())
-    asyncio.run(litestar_store.set("sess-1", b"payload", expires_in=timedelta(seconds=60)))
-    assert asyncio.run(litestar_store.get("sess-1")) == b"payload"
-    asyncio.run(litestar_store.delete("sess-1"))
-    assert asyncio.run(litestar_store.get("sess-1")) is None
-
-    events_store = SQLiteEventQueueStore(cfg)
-    assert events_store._column_types() == ("TEXT", "TEXT", "TIMESTAMP")
-
-
-async def test_sqlite_real_async_driver_execution(tmp_path: Path) -> None:
-    """Verify real `SQLiteAsyncConfig` and `SQLiteAsyncDriver` async query and data-dictionary flows."""
-    cfg = SQLiteAsyncConfig(database=str(tmp_path / "async_unit.db"))
-    async with cfg.provide_session() as driver:
-        assert isinstance(driver, SQLiteAsyncDriver)
-        await driver.execute_script("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL);")
-        await driver.execute("INSERT INTO users (id, email) VALUES (?, ?)", (10, "a@example.com"))
-        await driver.commit()
-        found = await driver.select_one("SELECT email FROM users WHERE id = ?", (10,))
-        assert found == {"email": "a@example.com"}
-        version = await driver.data_dictionary.get_version(driver)
-        assert version is not None
-        assert isinstance(driver.data_dictionary, SQLiteAsyncDataDictionary)
+        if mode == "sync":
+            litestar_store = SQLiteLitestarStore(cfg)
+            await litestar_store.create_table()
+            await litestar_store.set("sess-1", b"payload", expires_in=timedelta(seconds=60))
+            assert await litestar_store.get("sess-1") == b"payload"
+            await litestar_store.delete("sess-1")
+            assert await litestar_store.get("sess-1") is None
+            assert SQLiteEventQueueStore(cfg)._column_types() == ("TEXT", "TEXT", "TIMESTAMP")
+    finally:
+        await settle(mode, cfg.close())
 
 
 @pytest.mark.parametrize(
@@ -190,95 +176,53 @@ def test_sqlite_default_statement_config_executes_qmark_only(
     assert compiled_params == expected_params
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_sqlite_named_parameters_round_trip_through_session(mode: str) -> None:
-    """Verify repeated `:name` bindings and literal `':x'` strings round-trip through SQLite sessions."""
-    if mode == "sync":
-        cfg = SQLiteSyncConfig(database=":memory:", share_pool=False)
-        with cfg.provide_session() as driver:
-            row = driver.select_one("select :a as a, :b as b, :a as c", {"a": 1, "b": 2})
-            assert row == {"a": 1, "b": 2, "c": 1}
-            literal_row = driver.select_one("select :a as a, ':x' as lit", {"a": 1})
-            assert literal_row == {"a": 1, "lit": ":x"}
-    else:
-        acfg = SQLiteAsyncConfig(database=":memory:", share_pool=False)
-        async with acfg.provide_session() as driver:
-            row = await driver.select_one("select :a as a, :b as b, :a as c", {"a": 1, "b": 2})
-            assert row == {"a": 1, "b": 2, "c": 1}
-            literal_row = await driver.select_one("select :a as a, ':x' as lit", {"a": 1})
-            assert literal_row == {"a": 1, "lit": ":x"}
-
-
-@pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_sqlite_named_execute_many_inserts_all_rows(mode: str) -> None:
-    """Verify `execute_many` with named dict batches inserts all rows and reports `rows_affected`."""
-    batch = [
-        {"a": 1, "b": "one"},
-        {"a": 2, "b": "two"},
-        {"a": 3, "b": "three"},
-    ]
-    if mode == "sync":
-        cfg = SQLiteSyncConfig(database=":memory:", share_pool=False)
-        with cfg.provide_session() as driver:
-            driver.execute_script("CREATE TABLE pairs (a INTEGER PRIMARY KEY, b TEXT NOT NULL);")
-            result = driver.execute_many("INSERT INTO pairs (a, b) VALUES (:a, :b)", batch)
-            assert result.rows_affected == 3
-            rows = driver.select("SELECT a, b FROM pairs ORDER BY a")
-            assert rows == batch
-    else:
-        acfg = SQLiteAsyncConfig(database=":memory:", share_pool=False)
-        async with acfg.provide_session() as driver:
-            await driver.execute_script("CREATE TABLE pairs (a INTEGER PRIMARY KEY, b TEXT NOT NULL);")
-            result = await driver.execute_many("INSERT INTO pairs (a, b) VALUES (:a, :b)", batch)
-            assert result.rows_affected == 3
-            rows = await driver.select("SELECT a, b FROM pairs ORDER BY a")
-            assert rows == batch
-
-
-@pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_sqlite_select_to_arrow_with_named_parameters(mode: str) -> None:
-    """Verify `select_to_arrow` with `:name` parameters returns the expected single row in sync and async modes."""
-    if mode == "sync":
-        cfg = SQLiteSyncConfig(database=":memory:", share_pool=False)
-        with cfg.provide_session() as driver:
-            arrow_result = driver.select_to_arrow("select :a as a", {"a": 7})
+async def test_sqlite_named_parameters_execute_many_and_arrow(mode: Literal["sync", "async"]) -> None:
+    """Verify `:name` bindings, literal strings, `execute_many`, and `select_to_arrow` round-trip in sync and async."""
+    cfg_cls: type[Any] = SQLiteAsyncConfig if mode == "async" else SQLiteSyncConfig
+    cfg = cfg_cls(database=":memory:", share_pool=False)
+    batch = [{"a": 1, "b": "one"}, {"a": 2, "b": "two"}, {"a": 3, "b": "three"}]
+    try:
+        async with enter_context(mode, cfg.provide_session()) as driver:
+            assert await settle(mode, driver.select_one("select :a as a, :b as b, :a as c", {"a": 1, "b": 2})) == {
+                "a": 1,
+                "b": 2,
+                "c": 1,
+            }
+            assert await settle(mode, driver.select_one("select :a as a, ':x' as lit", {"a": 1})) == {
+                "a": 1,
+                "lit": ":x",
+            }
+            await settle(mode, driver.execute_script("CREATE TABLE pairs (a INTEGER PRIMARY KEY, b TEXT NOT NULL);"))
+            res = await settle(mode, driver.execute_many("INSERT INTO pairs (a, b) VALUES (:a, :b)", batch))
+            assert res.rows_affected == 3
+            assert await settle(mode, driver.select("SELECT a, b FROM pairs ORDER BY a")) == batch
+            arrow_result = await settle(mode, driver.select_to_arrow("select :a as a", {"a": 7}))
             assert arrow_result.to_dict() == [{"a": 7}]
-    else:
-        acfg = SQLiteAsyncConfig(database=":memory:", share_pool=False)
-        async with acfg.provide_session() as driver:
-            arrow_result = await driver.select_to_arrow("select :a as a", {"a": 7})
-            assert arrow_result.to_dict() == [{"a": 7}]
+    finally:
+        await settle(mode, cfg.close())
 
 
-async def test_sqlite_concurrent_sessions_yield_distinct_drivers_and_share_shared_memory_broker() -> None:
+async def test_sqlite_concurrent_sessions_yield_distinct_drivers_and_share_shared_memory_broker(
+    mode: Literal["sync", "async"],
+) -> None:
     """Verify concurrent sessions yield distinct drivers while shared `:memory:` URIs reuse the registry broker."""
-    sync_cfg = SQLiteSyncConfig(
-        connection_config={"database": "file::memory:?cache=shared", "uri": True},
-        share_pool=True,
-    )
-    with sync_cfg.provide_session("primary", timeout=5) as drv1, sync_cfg.provide_session("primary") as drv2:
-        assert drv1 is not drv2
-        assert isinstance(drv1, SQLiteSyncDriver)
-        assert isinstance(drv2, SQLiteSyncDriver)
-        assert drv1.native_driver is drv2.native_driver
-        drv1.execute_script("CREATE TABLE IF NOT EXISTS shared_sync (id INTEGER PRIMARY KEY);")
-        drv1.execute("INSERT INTO shared_sync (id) VALUES (?)", (1,))
-        assert drv2.select_one("SELECT id FROM shared_sync WHERE id = ?", (1,)) == {"id": 1}
-    sync_cfg.close()
-
-    async_cfg = SQLiteAsyncConfig(
-        connection_config={"database": "file::memory:?cache=shared", "uri": True},
-        share_pool=True,
-    )
-    async with async_cfg.provide_session() as adrv1, async_cfg.provide_session() as adrv2:
-        assert adrv1 is not adrv2
-        assert isinstance(adrv1, SQLiteAsyncDriver)
-        assert isinstance(adrv2, SQLiteAsyncDriver)
-        assert adrv1.native_driver is adrv2.native_driver
-        await adrv1.execute_script("CREATE TABLE IF NOT EXISTS shared_async (id INTEGER PRIMARY KEY);")
-        await adrv1.execute("INSERT INTO shared_async (id) VALUES (?)", (2,))
-        assert await adrv2.select_one("SELECT id FROM shared_async WHERE id = ?", (2,)) == {"id": 2}
-    await async_cfg.close()
+    cfg_cls: type[Any] = SQLiteAsyncConfig if mode == "async" else SQLiteSyncConfig
+    driver_cls: type[Any] = SQLiteAsyncDriver if mode == "async" else SQLiteSyncDriver
+    cfg = cfg_cls(connection_config={"database": "file::memory:?cache=shared", "uri": True}, share_pool=True)
+    try:
+        async with (
+            enter_context(mode, cfg.provide_session("primary", timeout=5)) as drv1,
+            enter_context(mode, cfg.provide_session("primary")) as drv2,
+        ):
+            assert drv1 is not drv2
+            assert isinstance(drv1, driver_cls) and isinstance(drv2, driver_cls)
+            assert drv1.native_driver is drv2.native_driver
+            tbl = f"shared_{mode}"
+            await settle(mode, drv1.execute_script(f"CREATE TABLE IF NOT EXISTS {tbl} (id INTEGER PRIMARY KEY);"))
+            await settle(mode, drv1.execute(f"INSERT INTO {tbl} (id) VALUES (?)", (1,)))
+            assert await settle(mode, drv2.select_one(f"SELECT id FROM {tbl} WHERE id = ?", (1,))) == {"id": 1}
+    finally:
+        await settle(mode, cfg.close())
 
 
 @pytest.mark.parametrize("config_cls", [SQLiteSyncConfig, SQLiteAsyncConfig])
@@ -298,51 +242,41 @@ def test_sqlite_readonly_uri_rejects_non_deferred_transaction_mode(
         )
 
 
-async def test_sqlite_reset_session_on_release_and_connection_hooks(tmp_path: Path) -> None:
+async def test_sqlite_reset_session_on_release_and_connection_hooks(
+    tmp_path: Path,
+    mode: Literal["sync", "async"],
+) -> None:
     """Verify `reset_session_on_release=True` rolls back uncommitted work, cleans temp tables, and runs hooks."""
-    sync_hooks: list[Any] = []
-    sync_cfg = SQLiteSyncConfig(
-        database=str(tmp_path / "reset_sync.db"),
+    cfg_cls: type[Any] = SQLiteAsyncConfig if mode == "async" else SQLiteSyncConfig
+    hooks: list[Any] = []
+    cfg = cfg_cls(
+        database=str(tmp_path / f"reset_{mode}.db"),
         share_pool=False,
         reset_session_on_release=True,
-        driver_features={"pragmas": {"cache_size": -2000}, "on_connection_create": sync_hooks.append},
+        driver_features={"pragmas": {"cache_size": -2000}, "on_connection_create": hooks.append},
     )
-    with sync_cfg.provide_session() as drv:
-        drv.execute("CREATE TABLE t_reset (id INTEGER PRIMARY KEY);")
-        drv.begin()
-        drv.execute("INSERT INTO t_reset (id) VALUES (?)", (1,))
-        assert drv.native_driver.in_transaction is True
-    assert len(sync_hooks) == 1
-    with sync_cfg.provide_connection() as conn:
-        assert conn is sync_hooks[0]
-        assert conn.in_transaction is False
-        assert conn.select("SELECT id FROM t_reset") == []
-    sync_cfg.close()
-
-    async_hooks: list[Any] = []
-    async_cfg = SQLiteAsyncConfig(
-        database=str(tmp_path / "reset_async.db"),
-        share_pool=False,
-        reset_session_on_release=True,
-        driver_features={"pragmas": {"cache_size": -2000}, "on_connection_create": async_hooks.append},
-    )
-    async with async_cfg.provide_session() as adrv:
-        await adrv.execute("CREATE TABLE t_reset_async (id INTEGER PRIMARY KEY);")
-        await adrv.begin()
-        await adrv.execute("INSERT INTO t_reset_async (id) VALUES (?)", (1,))
-        assert adrv.native_driver.in_transaction is True
-    assert len(async_hooks) == 1
-    async with async_cfg.provide_connection() as aconn:
-        assert aconn is async_hooks[0]
-        assert aconn.in_transaction is False
-        assert await aconn.select("SELECT id FROM t_reset_async") == []
-    await async_cfg.close()
+    try:
+        async with enter_context(mode, cfg.provide_session()) as drv:
+            await settle(mode, drv.execute("CREATE TABLE t_reset (id INTEGER PRIMARY KEY);"))
+            await settle(mode, drv.begin())
+            await settle(mode, drv.execute("INSERT INTO t_reset (id) VALUES (?)", (1,)))
+            assert drv.native_driver.in_transaction is True
+        assert len(hooks) == 1
+        async with enter_context(mode, cfg.provide_connection()) as conn:
+            assert conn is hooks[0]
+            assert conn.in_transaction is False
+            assert await settle(mode, conn.select("SELECT id FROM t_reset")) == []
+    finally:
+        await settle(mode, cfg.close())
 
 
-async def test_sqlite_replicas_read_routing_and_select_to_storage(tmp_path: Path) -> None:
+async def test_sqlite_replicas_read_routing_and_select_to_storage(
+    tmp_path: Path,
+    mode: Literal["sync", "async"],
+) -> None:
     """Verify SQLite `replicas=` routes read sessions to read-only replicas and streams `select_to_storage`."""
-    primary_path = tmp_path / "primary.db"
-    replica_path = tmp_path / "replica.db"
+    primary_path = tmp_path / f"primary_{mode}.db"
+    replica_path = tmp_path / f"replica_{mode}.db"
     for db_file, label in ((primary_path, "from-primary"), (replica_path, "from-replica")):
         seed_cfg = SQLiteSyncConfig(database=str(db_file), share_pool=False)
         with seed_cfg.provide_session() as drv:
@@ -351,224 +285,135 @@ async def test_sqlite_replicas_read_routing_and_select_to_storage(tmp_path: Path
             drv.commit()
         seed_cfg.close()
 
-    sync_cfg = SQLiteSyncConfig(
-        database=str(primary_path),
-        share_pool=False,
-        replicas=[f"file:{replica_path}?mode=ro"],
-    )
-    assert sync_cfg.has_replicas is True
-    with sync_cfg.provide_replica_session() as rep_drv:
-        assert rep_drv.select_one("SELECT label FROM notes WHERE id = ?", (1,)) == {"label": "from-replica"}
-    routing = sync_cfg.provide_routing_session()
-    assert routing.select("SELECT label FROM notes WHERE id = ?", (1,)) == [{"label": "from-replica"}]
-    routing.execute("INSERT INTO notes (id, label) VALUES (2, 'written-primary')")
-    with sync_cfg.provide_session() as pri_drv:
-        assert pri_drv.select_one("SELECT label FROM notes WHERE id = ?", (2,)) == {"label": "written-primary"}
-        export_path = tmp_path / "sqlite_sync_export.parquet"
-        job = pri_drv.select_to_storage("SELECT id, label FROM notes", export_path, format_hint="parquet")
-        assert export_path.exists()
-        assert job.telemetry.get("rows_processed") == 2
-    sync_cfg.close()
-
-    async_cfg = SQLiteAsyncConfig(
-        database=str(primary_path),
-        share_pool=False,
-        replicas=[f"file:{replica_path}?mode=ro"],
-    )
-    assert async_cfg.has_replicas is True
-    async with async_cfg.provide_replica_session() as arep_drv:
-        assert await arep_drv.select_one("SELECT label FROM notes WHERE id = ?", (1,)) == {"label": "from-replica"}
-    arouting = async_cfg.provide_routing_session()
-    assert await arouting.select("SELECT label FROM notes WHERE id = ?", (1,)) == [{"label": "from-replica"}]
-    async with async_cfg.provide_session() as apri_drv:
-        async_export = tmp_path / "sqlite_async_export.parquet"
-        ajob = await apri_drv.select_to_storage("SELECT id, label FROM notes", async_export, format_hint="parquet")
-        assert async_export.exists()
-        assert ajob.telemetry.get("rows_processed") == 2
-    await async_cfg.close()
-
-
-@pytest.mark.parametrize("is_async_mode", [False, True])
-async def test_sqlite_reconcile_and_downgrade_live_stores(tmp_path: Path, is_async_mode: bool) -> None:
-    """Run live SQLite reconcile -> PRAGMAs/companion indexes -> Litestar & Events CRUD -> downgrade."""
-    db_path = tmp_path / ("reconcile_async.db" if is_async_mode else "reconcile_sync.db")
-    ext_cfg: dict[str, Any] = {
-        "litestar": {"session_table": "vtb_sessions", "pragma_profile": True},
-        "events": {"queue_table": "vtb_events", "pragma_profile": True},
-    }
-    if is_async_mode:
-        cfg = SQLiteAsyncConfig(database=str(db_path), extension_config=ext_cfg)
-        try:
-            async with cfg.provide_session() as driver:
-                ctx = MigrationContext(config=cfg, driver=driver)
-                awaitable = sqlite_reconcile.reconcile(ctx)
-                assert awaitable is not None
-                await awaitable
-                await driver.commit()
-
-                fk_row = await driver.select_one("PRAGMA foreign_keys")
-                assert next(iter(fk_row.values())) == 1
-                tables = {row["table_name"] for row in await driver.data_dictionary.get_tables(driver)}
-                assert {"vtb_sessions", "vtb_events"} <= tables
-
-                await driver.execute_script("DROP INDEX idx_vtb_sessions_expires_at;")
-                await driver.execute_script("DROP INDEX idx_vtb_events_channel_status;")
-                re_awaitable = sqlite_reconcile.reconcile(ctx)
-                assert re_awaitable is not None
-                await re_awaitable
-                await driver.commit()
-
-                lit_idx = await driver.data_dictionary.get_indexes(driver, table="vtb_sessions")
-                ev_idx = await driver.data_dictionary.get_indexes(driver, table="vtb_events")
-                assert any(
-                    row["index_name"] == "idx_vtb_sessions_expires_at" and row.get("is_partial") for row in lit_idx
-                )
-                assert any(row["index_name"] == "idx_vtb_events_channel_status" for row in ev_idx)
-
-                await driver.execute(
-                    "INSERT INTO vtb_events (event_id, channel, payload_json, status) VALUES (?, ?, ?, ?)",
-                    ("ev-1", "ch-a", '{"ok":true}', "pending"),
-                )
-                await driver.commit()
-                ev_row = await driver.select_one("SELECT channel, status FROM vtb_events WHERE event_id = ?", ("ev-1",))
-                assert ev_row == {"channel": "ch-a", "status": "pending"}
-
-            lit_store = SQLiteLitestarStore(cfg)
-            await lit_store.set("sess-a", b"hello", expires_in=timedelta(seconds=60))
-            assert await lit_store.get("sess-a") == b"hello"
-            await lit_store.delete("sess-a")
-            assert await lit_store.get("sess-a") is None
-
-            async with cfg.provide_session() as driver:
-                down_awaitable = sqlite_reconcile.downgrade(MigrationContext(config=cfg, driver=driver))
-                assert down_awaitable is not None
-                await down_awaitable
-                await driver.commit()
-                tables_after = {row["table_name"] for row in await driver.data_dictionary.get_tables(driver)}
-                assert "vtb_sessions" not in tables_after
-                assert "vtb_events" not in tables_after
-        finally:
-            await cfg.close()
-        return
-
-    sync_cfg = SQLiteSyncConfig(database=str(db_path), extension_config=ext_cfg)
+    cfg_cls: type[Any] = SQLiteAsyncConfig if mode == "async" else SQLiteSyncConfig
+    cfg = cfg_cls(database=str(primary_path), share_pool=False, replicas=[f"file:{replica_path}?mode=ro"])
     try:
-        with sync_cfg.provide_session() as driver:
-            ctx = MigrationContext(config=sync_cfg, driver=driver)
-            assert sqlite_reconcile.reconcile(ctx) is None
-            driver.commit()
+        assert cfg.has_replicas is True
+        async with enter_context(mode, cfg.provide_replica_session()) as rep_drv:
+            assert await settle(mode, rep_drv.select_one("SELECT label FROM notes WHERE id = ?", (1,))) == {
+                "label": "from-replica"
+            }
+        routing = cfg.provide_routing_session()
+        assert await settle(mode, routing.select("SELECT label FROM notes WHERE id = ?", (1,))) == [
+            {"label": "from-replica"}
+        ]
+        await settle(mode, routing.execute("INSERT INTO notes (id, label) VALUES (2, 'written-primary')"))
+        async with enter_context(mode, cfg.provide_session()) as pri_drv:
+            assert await settle(mode, pri_drv.select_one("SELECT label FROM notes WHERE id = ?", (2,))) == {
+                "label": "written-primary"
+            }
+            export_path = tmp_path / f"sqlite_{mode}_export.parquet"
+            job = await settle(
+                mode, pri_drv.select_to_storage("SELECT id, label FROM notes", export_path, format_hint="parquet")
+            )
+            assert export_path.exists()
+            assert job.telemetry.get("rows_processed") == 2
+    finally:
+        await settle(mode, cfg.close())
 
-            fk_row = driver.select_one("PRAGMA foreign_keys")
+
+async def test_sqlite_reconcile_and_downgrade_live_stores(
+    tmp_path: Path,
+    mode: Literal["sync", "async"],
+) -> None:
+    """Run live SQLite reconcile -> PRAGMAs/companion indexes -> Litestar & Events CRUD -> downgrade."""
+    cfg_cls: type[Any] = SQLiteAsyncConfig if mode == "async" else SQLiteSyncConfig
+    cfg = cfg_cls(
+        database=str(tmp_path / f"reconcile_{mode}.db"),
+        extension_config={
+            "litestar": {"session_table": "vtb_sessions", "pragma_profile": True},
+            "events": {"queue_table": "vtb_events", "pragma_profile": True},
+        },
+    )
+    reconcile_fn: Any = sqlite_reconcile.reconcile
+    downgrade_fn: Any = sqlite_reconcile.downgrade
+    try:
+        async with enter_context(mode, cfg.provide_session()) as driver:
+            ctx = MigrationContext(config=cfg, driver=driver)
+            assert await settle(mode, reconcile_fn(ctx)) is None
+            await settle(mode, driver.commit())
+
+            fk_row = await settle(mode, driver.select_one("PRAGMA foreign_keys"))
             assert next(iter(fk_row.values())) == 1
-            tables = {row["table_name"] for row in driver.data_dictionary.get_tables(driver)}
+            tables = {row["table_name"] for row in await settle(mode, driver.data_dictionary.get_tables(driver))}
             assert {"vtb_sessions", "vtb_events"} <= tables
 
-            driver.execute_script("DROP INDEX idx_vtb_sessions_expires_at;")
-            driver.execute_script("DROP INDEX idx_vtb_events_channel_status;")
-            assert sqlite_reconcile.reconcile(ctx) is None
-            driver.commit()
+            await settle(mode, driver.execute_script("DROP INDEX idx_vtb_sessions_expires_at;"))
+            await settle(mode, driver.execute_script("DROP INDEX idx_vtb_events_channel_status;"))
+            assert await settle(mode, reconcile_fn(ctx)) is None
+            await settle(mode, driver.commit())
 
-            lit_idx = driver.data_dictionary.get_indexes(driver, table="vtb_sessions")
-            ev_idx = driver.data_dictionary.get_indexes(driver, table="vtb_events")
+            lit_idx = await settle(mode, driver.data_dictionary.get_indexes(driver, table="vtb_sessions"))
+            ev_idx = await settle(mode, driver.data_dictionary.get_indexes(driver, table="vtb_events"))
             assert any(row["index_name"] == "idx_vtb_sessions_expires_at" and row.get("is_partial") for row in lit_idx)
             assert any(row["index_name"] == "idx_vtb_events_channel_status" for row in ev_idx)
 
-            driver.execute(
-                "INSERT INTO vtb_events (event_id, channel, payload_json, status) VALUES (?, ?, ?, ?)",
-                ("ev-1", "ch-a", '{"ok":true}', "pending"),
+            await settle(
+                mode,
+                driver.execute(
+                    "INSERT INTO vtb_events (event_id, channel, payload_json, status) VALUES (?, ?, ?, ?)",
+                    ("ev-1", "ch-a", '{"ok":true}', "pending"),
+                ),
             )
-            driver.commit()
-            ev_row = driver.select_one("SELECT channel, status FROM vtb_events WHERE event_id = ?", ("ev-1",))
-            assert ev_row == {"channel": "ch-a", "status": "pending"}
+            await settle(mode, driver.commit())
+            assert await settle(
+                mode, driver.select_one("SELECT channel, status FROM vtb_events WHERE event_id = ?", ("ev-1",))
+            ) == {
+                "channel": "ch-a",
+                "status": "pending",
+            }
 
-        lit_store = SQLiteLitestarStore(sync_cfg)
-        await lit_store.set("sess-s", b"sync-val", expires_in=timedelta(seconds=60))
-        assert await lit_store.get("sess-s") == b"sync-val"
+        lit_store = SQLiteLitestarStore(cfg)
+        await lit_store.set("sess-a", b"hello", expires_in=timedelta(seconds=60))
+        assert await lit_store.get("sess-a") == b"hello"
+        await lit_store.delete("sess-a")
+        assert await lit_store.get("sess-a") is None
 
-        with sync_cfg.provide_session() as driver:
-            assert sqlite_reconcile.downgrade(MigrationContext(config=sync_cfg, driver=driver)) is None
-            driver.commit()
-            tables_after = {row["table_name"] for row in driver.data_dictionary.get_tables(driver)}
-            assert "vtb_sessions" not in tables_after
-            assert "vtb_events" not in tables_after
+        async with enter_context(mode, cfg.provide_session()) as driver:
+            assert await settle(mode, downgrade_fn(MigrationContext(config=cfg, driver=driver))) is None
+            await settle(mode, driver.commit())
+            tables_after = {row["table_name"] for row in await settle(mode, driver.data_dictionary.get_tables(driver))}
+            assert "vtb_sessions" not in tables_after and "vtb_events" not in tables_after
     finally:
-        sync_cfg.close()
+        await settle(mode, cfg.close())
 
 
-@pytest.mark.parametrize("is_async_mode", [False, True])
-async def test_sqlite_add_extension_migrations_runner_integration(tmp_path: Path, is_async_mode: bool) -> None:
+async def test_sqlite_add_extension_migrations_runner_integration(
+    tmp_path: Path,
+    mode: Literal["sync", "async"],
+) -> None:
     """Verify `add_extension_migrations` discovers and runs SQLite reconcile/downgrade via MigrationCommands."""
     migrations_dir = tmp_path / "migrations"
     migrations_dir.mkdir()
-
-    if is_async_mode:
-        cfg = SQLiteAsyncConfig(
-            database=":memory:",
-            migration_config={"script_location": str(migrations_dir)},
-        )
-        cfg.add_extension_migrations(
-            "litestar",
-            "vertebra.extensions.sqlspec:adapters/sqlite",
-            settings={"session_table": "runner_sessions"},
-            migration_mode="reconcile",
-        )
-        cfg.add_extension_migrations(
-            "events",
-            "vertebra.extensions.sqlspec:adapters/sqlite",
-            settings={"queue_table": "runner_events"},
-            migration_mode="reconcile",
-        )
-        try:
-            commands = cfg.get_migration_commands()
-            assert [desc.name for desc in commands.extension_reconcilers] == ["litestar", "events"]
-            upgrade_res = commands.upgrade()
-            if upgrade_res is not None:
-                await upgrade_res
-            async with cfg.provide_session() as driver:
-                tables = {row["table_name"] for row in await driver.data_dictionary.get_tables(driver)}
-                assert {"runner_sessions", "runner_events"} <= tables
-            downgrade_res = commands.downgrade("base")
-            if downgrade_res is not None:
-                await downgrade_res
-            async with cfg.provide_session() as driver:
-                tables_after = {row["table_name"] for row in await driver.data_dictionary.get_tables(driver)}
-                assert not ({"runner_sessions", "runner_events"} & tables_after)
-        finally:
-            await cfg.close()
-        return
-
-    sync_cfg = SQLiteSyncConfig(
-        database=":memory:",
-        migration_config={"script_location": str(migrations_dir)},
-    )
-    sync_cfg.add_extension_migrations(
+    cfg_cls: type[Any] = SQLiteAsyncConfig if mode == "async" else SQLiteSyncConfig
+    cfg = cfg_cls(database=":memory:", migration_config={"script_location": str(migrations_dir)})
+    cfg.add_extension_migrations(
         "litestar",
         "vertebra.extensions.sqlspec:adapters/sqlite",
         settings={"session_table": "runner_sessions"},
         migration_mode="reconcile",
     )
-    sync_cfg.add_extension_migrations(
+    cfg.add_extension_migrations(
         "events",
         "vertebra.extensions.sqlspec:adapters/sqlite",
         settings={"queue_table": "runner_events"},
         migration_mode="reconcile",
     )
     try:
-        commands = sync_cfg.get_migration_commands()
+        commands = cfg.get_migration_commands()
         assert [desc.name for desc in commands.extension_reconcilers] == ["litestar", "events"]
-        commands.upgrade()
-        with sync_cfg.provide_session() as driver:
-            tables = {row["table_name"] for row in driver.data_dictionary.get_tables(driver)}
+        await settle(mode, commands.upgrade())
+        async with enter_context(mode, cfg.provide_session()) as driver:
+            tables = {row["table_name"] for row in await settle(mode, driver.data_dictionary.get_tables(driver))}
             assert {"runner_sessions", "runner_events"} <= tables
-        commands.downgrade("base")
-        with sync_cfg.provide_session() as driver:
-            tables_after = {row["table_name"] for row in driver.data_dictionary.get_tables(driver)}
+        await settle(mode, commands.downgrade("base"))
+        async with enter_context(mode, cfg.provide_session()) as driver:
+            tables_after = {row["table_name"] for row in await settle(mode, driver.data_dictionary.get_tables(driver))}
             assert not ({"runner_sessions", "runner_events"} & tables_after)
     finally:
-        sync_cfg.close()
+        await settle(mode, cfg.close())
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_raw_select_executor_skips_sql_result_and_preserves_wire_formats(
     mode: Literal["sync", "async"],
     monkeypatch: pytest.MonkeyPatch,
@@ -584,7 +429,7 @@ async def test_sqlite_raw_select_executor_skips_sql_result_and_preserves_wire_fo
         id: int
         name: str
 
-    cfg: SQLiteSyncConfig | SQLiteAsyncConfig = (
+    cfg: Any = (
         SQLiteSyncConfig(database=":memory:", share_pool=False)
         if mode == "sync"
         else SQLiteAsyncConfig(database=":memory:", share_pool=False)
@@ -679,7 +524,6 @@ async def test_sqlite_raw_select_executor_skips_sql_result_and_preserves_wire_fo
         await settle(mode, cfg.close())
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_raw_select_executor_disabled_for_subclass_overrides(mode: Literal["sync", "async"]) -> None:
     """Subclassing SQLite drivers with custom execute or with_cursor leaves _raw_select_executor unset."""
     execute_calls = 0
@@ -722,51 +566,3 @@ async def test_sqlite_raw_select_executor_disabled_for_subclass_overrides(mode: 
         assert execute_calls == 2
     finally:
         await settle(mode, native.close())
-
-
-def _custom_sqlite_json_serializer(value: Any) -> str:
-    return encode_json(value)
-
-
-@pytest.mark.parametrize(
-    "use_custom_serializer",
-    [
-        pytest.param(False, id="default_serializer"),
-        pytest.param(True, id="custom_serializer"),
-    ],
-)
-def test_sqlite_driver_profile_and_statement_config_reuse_identity(use_custom_serializer: bool) -> None:
-    """Verify repeated `driver_profile()` and profile-built configs match and share pipeline keys."""
-    first_profile = sqlite_driver_profile()
-    second_profile = sqlite_driver_profile()
-    assert first_profile.custom_type_coercions == second_profile.custom_type_coercions
-    assert first_profile.custom_type_coercions[type(None)] is second_profile.custom_type_coercions[type(None)]
-    assert first_profile.custom_type_coercions[type(None)](None) is None
-
-    serializer = _custom_sqlite_json_serializer if use_custom_serializer else None
-    first = build_cached_statement_config("sqlite", sqlite_driver_profile, json_serializer=serializer)
-    second = build_cached_statement_config("sqlite", sqlite_driver_profile, json_serializer=serializer)
-    first.freeze()
-    second.freeze()
-
-    assert first == second
-    assert hash(first) == hash(second)
-    assert first.parameter_config.type_coercion_map[type(None)] is second.parameter_config.type_coercion_map[type(None)]
-    assert first.parameter_config.type_coercion_map[type(None)](None) is None
-
-    registry = StatementPipelineRegistry()
-    first_processor = registry.resolve_processor(first)
-    second_processor = registry.resolve_processor(second)
-    assert first_processor is not None
-    assert first_processor is second_processor
-    assert registry._fingerprint_config(first) == registry._fingerprint_config(second)
-    assert len(registry._pipelines) == 1
-
-    if not use_custom_serializer:
-        default_first = sqlite_default_statement_config()
-        default_second = sqlite_default_statement_config()
-        default_first.freeze()
-        default_second.freeze()
-        assert default_first == default_second
-        assert hash(default_first) == hash(default_second)
-        assert registry.resolve_processor(default_first) is registry.resolve_processor(default_second)

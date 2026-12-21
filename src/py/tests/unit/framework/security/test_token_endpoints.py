@@ -1,15 +1,20 @@
 """Endpoint tests for the built-in refresh and logout routes served by ``SecurityPlugin(token_routes=...)``."""
 
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import jwt as pyjwt
 import pytest
 
-from tests.unit.framework.security._security_doubles import _cleared_cookie_names
+from tests._support.http import cleared_cookie_names, rsa_key_pair
+from tests.unit._wire import StubRequester
+from vertebra._vertebra import HttpResponse, Request
 from vertebra.framework import Vertebra, post
 from vertebra.framework.auth.local import LocalAccessTokenIssuer
+from vertebra.framework.exceptions import NotAuthorizedException, ServiceUnavailableException
 from vertebra.framework.security import (
     CsrfConfig,
     InvalidCredentials,
@@ -18,6 +23,8 @@ from vertebra.framework.security import (
     MemoryAccessTokenRevocationStore,
     MemoryRefreshTokenStore,
     MemorySecurityEpochStore,
+    OidcInvokerGuard,
+    PermissionDeniedError,
     Principal,
     PublicPolicy,
     RefreshTokenConfig,
@@ -34,6 +41,7 @@ from vertebra.framework.security import (
 from vertebra.framework.security.operations import OperationRateLimitGuard, RateLimitAttempt, RateLimitDecision
 from vertebra.testing import AsyncTestClient, TestResponse
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.serializers import encode_json_bytes
 
 _SIGNING_SECRET = b"token-endpoint-test-signing-secret-32b"
 _CSRF_SECRET = "token-endpoint-test-csrf-secret"
@@ -287,7 +295,7 @@ async def test_refresh_endpoint_maps_every_failure(case_id: str, mode: str) -> N
     assert response.headers["cache-control"] == "no-store"
     assert response.headers.get("retry-after") == case.retry_after
     expected_cleared = {"vtb_access", "vtb_refresh"} if case.clears_cookies and mode == "cookie" else set()
-    assert _cleared_cookie_names(response.get_headers("set-cookie")) == expected_cleared
+    assert cleared_cookie_names(response.get_headers("set-cookie")) == expected_cleared
     if not expected_cleared:
         assert response.get_headers("set-cookie") == []
 
@@ -414,3 +422,69 @@ def test_route_registered_after_construction_cannot_replace_builtin_endpoint(
         @app.route(path, http_method=method)
         def replacement() -> dict[str, bool]:
             return {"ok": True}
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_status"),
+    [
+        ("valid", 200),
+        ("missing_header", 401),
+        ("wrong_issuer", 401),
+        ("wrong_audience", 401),
+        ("wrong_email", 403),
+        ("case_mismatch_email", 403),
+        ("unverified_email", 403),
+        ("jwks_down", 503),
+    ],
+)
+async def test_oidc_invoker_guard(scenario: str, expected_status: int) -> None:
+    """OidcInvokerGuard returns 401, 403, or 503 according to token, issuer, email, and JWKS state."""
+    priv, jwk = rsa_key_pair("oidc-1")
+    now = int(time.time())
+    if scenario == "jwks_down":
+        client = StubRequester(lambda *_: HttpResponse(503))
+    else:
+        client = StubRequester(lambda *_: HttpResponse(200, content=encode_json_bytes({"keys": [jwk]})))
+
+    guard = OidcInvokerGuard(
+        audience="https://worker.example.com/push",
+        emails={"invoker@project.iam.gserviceaccount.com"},
+        async_client=client,
+    )
+    claims: dict[str, Any] = {
+        "iss": "https://accounts.google.com",
+        "aud": "https://worker.example.com/push",
+        "sub": "111222333",
+        "email": "invoker@project.iam.gserviceaccount.com",
+        "email_verified": True,
+        "iat": now,
+        "exp": now + 120,
+    }
+    if scenario == "wrong_issuer":
+        claims["iss"] = "https://other-issuer.example.com"
+    elif scenario == "wrong_audience":
+        claims["aud"] = "https://wrong.example.com"
+    elif scenario == "wrong_email":
+        claims["email"] = "attacker@project.iam.gserviceaccount.com"
+    elif scenario == "case_mismatch_email":
+        claims["email"] = "Invoker@project.iam.gserviceaccount.com"
+    elif scenario == "unverified_email":
+        claims["email_verified"] = False
+
+    token = pyjwt.encode(claims, priv, algorithm="RS256", headers={"kid": "oidc-1"})
+    headers = [] if scenario == "missing_header" else [("authorization", f"Bearer {token}")]
+    request = Request.from_parts("POST", "/push", b"", headers=headers)
+
+    if expected_status == 200:
+        assert await guard(request) is True
+        principal = await guard.verify_request(request)
+        assert principal.email == "invoker@project.iam.gserviceaccount.com"
+    elif expected_status == 401:
+        with pytest.raises(NotAuthorizedException):
+            await guard(request)
+    elif expected_status == 403:
+        with pytest.raises(PermissionDeniedError):
+            await guard(request)
+    else:
+        with pytest.raises(ServiceUnavailableException):
+            await guard(request)

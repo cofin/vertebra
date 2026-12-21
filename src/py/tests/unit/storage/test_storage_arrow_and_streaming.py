@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 
+from tests._support.storage import FailingNativeStore, FailingUpload, RecordingNativeStore
 from vertebra.db.arrow import ArrowCursor
 from vertebra.storage import (
     AsyncObjectStore,
@@ -667,59 +668,6 @@ async def test_storage_arrow_writers_roundtrip(file_format: str, key: str) -> No
         assert pa.Table.from_batches(batches).equals(table)
 
 
-class _ObservedArrowUpload:
-    """Record completion while delegating every operation to a real native upload."""
-
-    def __init__(self, native: Any, events: list[tuple[str, int]], asynchronous: bool) -> None:
-        self.native = native
-        self.events = events
-        self.asynchronous = asynchronous
-
-    def write_part(self, chunk: Any) -> Any:
-        self.events.append(("start", len(chunk)))
-        result = self.native.write_part(chunk)
-        if self.asynchronous:
-
-            async def complete() -> None:
-                await result
-                self.events.append(("part", len(chunk)))
-
-            return complete()
-        self.events.append(("part", len(chunk)))
-        return result
-
-    def complete(self) -> Any:
-        self.events.append(("complete", 0))
-        return self.native.complete()
-
-    def abort(self) -> Any:
-        self.events.append(("abort", 0))
-        return self.native.abort()
-
-
-class _ObservedArrowStore:
-    """Observe native multipart sessions without replacing the public store helper."""
-
-    def __init__(self, native: Any, events: list[tuple[str, int]], asynchronous: bool) -> None:
-        self.native = native
-        self.events = events
-        self.asynchronous = asynchronous
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self.native, name)
-
-    def create_multipart(self, *args: Any, **kwargs: Any) -> Any:
-        upload = self.native.create_multipart(*args, **kwargs)
-        self.events.append(("create", 0))
-        if self.asynchronous:
-
-            async def complete() -> Any:
-                return _ObservedArrowUpload(await upload, self.events, True)
-
-            return complete()
-        return _ObservedArrowUpload(upload, self.events, False)
-
-
 @pytest.mark.parametrize("file_format", ["arrow-ipc", "parquet"])
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("fail", [False, True])
@@ -733,7 +681,7 @@ async def test_storage_arrow_writer_demand_and_abort(
     closed: list[bool] = []
     base = SyncObjectStore("memory://")
     paired = base.to_async() if asynchronous else base
-    native = _ObservedArrowStore(paired._require_native(), events, asynchronous)
+    native = RecordingNativeStore(paired._require_native(), asynchronous, events=events)
 
     def batches() -> Iterator[Any]:
         try:
@@ -908,7 +856,7 @@ async def test_storage_arrow_writer_native_network_cancellation(
     )
     store = AsyncObjectStore(config)
     events: list[tuple[str, int]] = []
-    monkeypatch.setattr(store, "_native", _ObservedArrowStore(store._require_native(), events, True))
+    monkeypatch.setattr(store, "_native", RecordingNativeStore(store._require_native(), True, events=events))
 
     def batches() -> Iterator[Any]:
         try:
@@ -1016,58 +964,9 @@ async def test_storage_arrow_writer_waits_for_cancelled_codec_worker(file_format
             await task
 
 
-class _RecordingUpload:
-    """Record part lengths while delegating every multipart operation to a real native upload."""
-
-    def __init__(self, native: Any, parts: list[int], payloads: list[Any]) -> None:
-        self.native = native
-        self.parts = parts
-        self.payloads = payloads
-
-    def write_part(self, chunk: Any) -> Any:
-        self.parts.append(memoryview(chunk).nbytes)
-        self.payloads.append(chunk)
-        return self.native.write_part(chunk)
-
-    def complete(self) -> Any:
-        return self.native.complete()
-
-    def abort(self) -> Any:
-        return self.native.abort()
-
-
-class _RecordingNative:
-    """Record payload objects and multipart parts forwarded to a real native store."""
-
-    def __init__(self, native: Any, asynchronous: bool) -> None:
-        self.native = native
-        self.asynchronous = asynchronous
-        self.payloads: list[Any] = []
-        self.parts: list[int] = []
-        self.uploads = 0
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self.native, name)
-
-    def put(self, key: str, data: Any, **kwargs: Any) -> Any:
-        self.payloads.append(data)
-        return self.native.put(key, data, **kwargs)
-
-    def create_multipart(self, *args: Any, **kwargs: Any) -> Any:
-        upload = self.native.create_multipart(*args, **kwargs)
-        self.uploads += 1
-        if self.asynchronous:
-
-            async def resolve() -> Any:
-                return _RecordingUpload(await upload, self.parts, self.payloads)
-
-            return resolve()
-        return _RecordingUpload(upload, self.parts, self.payloads)
-
-
 def _recording_store(
     asynchronous: bool, monkeypatch: pytest.MonkeyPatch
-) -> tuple[SyncObjectStore | AsyncObjectStore, SyncObjectStore, _RecordingNative]:
+) -> tuple[SyncObjectStore | AsyncObjectStore, SyncObjectStore, RecordingNativeStore]:
     """Build a store whose native backend records forwarded payloads, plus a sync verifier.
 
     The recording native wraps the verifier's own backend, or the handle derived from it through
@@ -1075,7 +974,7 @@ def _recording_store(
     """
     base = SyncObjectStore(MemoryConfig())
     paired = base.to_async() if asynchronous else base.to_async().to_sync()
-    native = _RecordingNative(paired._require_native(), asynchronous)
+    native = RecordingNativeStore(paired._require_native(), asynchronous)
     monkeypatch.setattr(paired, "_native", native)
     return paired, base, native
 
@@ -1379,51 +1278,6 @@ def test_open_writer_rejects_non_positive_part_size(asynchronous: bool, part_siz
         store.open_writer("bad.bin", part_size=part_size)
 
 
-class _FailingUpload:
-    """Multipart upload double whose part writes raise a configured exception and record every call."""
-
-    def __init__(self, error: BaseException, asynchronous: bool) -> None:
-        self.error = error
-        self.asynchronous = asynchronous
-        self.calls: list[str] = []
-
-    def write_part(self, chunk: Any) -> Any:
-        self.calls.append("write_part")
-        if self.asynchronous:
-            return self._raise_async()
-        raise self.error
-
-    def complete(self) -> Any:
-        self.calls.append("complete")
-        return self.resolve(None)
-
-    def abort(self) -> Any:
-        self.calls.append("abort")
-        return self.resolve(None)
-
-    def resolve(self, value: Any) -> Any:
-        if not self.asynchronous:
-            return value
-
-        async def resolved() -> Any:
-            return value
-
-        return resolved()
-
-    async def _raise_async(self) -> None:
-        raise self.error
-
-
-class _FailingNative:
-    """Native store double that hands out a single failing multipart upload."""
-
-    def __init__(self, upload: _FailingUpload) -> None:
-        self.upload = upload
-
-    def create_multipart(self, *args: Any, **kwargs: Any) -> Any:
-        return self.upload.resolve(self.upload)
-
-
 @pytest.mark.parametrize(
     ("asynchronous", "error"),
     [
@@ -1437,8 +1291,8 @@ async def test_writer_part_failure_aborts_and_blocks_later_commit(
 ) -> None:
     """A failed or cancelled part write aborts the upload so a later close cannot commit a gapped object."""
     base = SyncObjectStore(MemoryConfig())
-    upload = _FailingUpload(error, asynchronous)
-    native = _FailingNative(upload)
+    upload = FailingUpload(error, asynchronous)
+    native = FailingNativeStore(upload)
     store = base.to_async() if asynchronous else base.to_async().to_sync()
     monkeypatch.setattr(store, "_native", native)
     wf = store.open_writer("failed.bin", part_size=4)

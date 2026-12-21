@@ -4,10 +4,7 @@ import contextlib
 from decimal import Decimal
 from typing import Any, cast
 
-import django
 import pytest
-from django.apps import apps
-from django.conf import settings
 from django.core.management.color import no_style
 from django.db import models
 from django.db.models import F, Q, Window
@@ -16,6 +13,7 @@ from django.db.models.functions import RowNumber
 from django.db.models.sql import InsertQuery, Query
 from django.db.utils import NotSupportedError
 
+from tests.unit.extensions.django._isolation import ensure_django_configured
 from vertebra.db.adapters.mssql.config import MSSQLConfig
 from vertebra.db.cloud import AzureEntraTokenProvider
 from vertebra.extensions.django.db.backends.mssql import DatabaseWrapper
@@ -40,20 +38,7 @@ from vertebra.extensions.django.db.backends.mssql.operations import MSSQLOperati
 from vertebra.extensions.django.db.backends.mssql.schema import MSSQLSchemaEditor
 from vertebra.typing import ImproperConfigurationError
 
-if not settings.configured:
-    settings.configure(
-        INSTALLED_APPS=[
-            "vertebra.extensions.django",
-        ],
-        TASKS={
-            "default": {
-                "BACKEND": "vertebra.extensions.django.tasks.TaskBackend",
-            }
-        },
-        USE_TZ=True,
-    )
-if not apps.ready:
-    django.setup()
+ensure_django_configured()
 
 
 class _SampleItem(models.Model):

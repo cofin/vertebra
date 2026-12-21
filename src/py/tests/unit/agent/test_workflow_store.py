@@ -12,7 +12,7 @@ from typing import Any
 import msgspec
 import pytest
 
-from tests.unit.agent._cache_doubles import YieldingCacheStore
+from tests._support.http import YieldingCacheStore
 from vertebra.agent import (
     AgentContext,
     CallerIdentity,

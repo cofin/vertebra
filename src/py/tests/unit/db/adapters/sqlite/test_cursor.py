@@ -11,7 +11,7 @@ import msgspec
 import pytest
 
 import vertebra.db.dbapi as dbapi_pkg
-from tests.unit.db._doubles import settle
+from tests._support import settle
 from vertebra._vertebra import (
     DatabaseError,
     IntegrityError,

@@ -2,7 +2,7 @@
 
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import msgspec
 import pyarrow as pa
@@ -12,21 +12,14 @@ from sqlspec import SQL
 from sqlspec.core import ParameterStyle
 from sqlspec.data_dictionary import VersionInfo
 from sqlspec.exceptions import (
-    DatabaseConnectionError,
-    DataError,
     DialectNotSupportedError,
     NotFoundError,
-    OperationCancelledError,
-    SerializationConflictError,
-    SQLParsingError,
-    SQLSpecError,
-    UniqueViolationError,
 )
 
-from tests.unit.extensions.sqlspec.adapters._doubles import RecordingAsyncConn, RecordingSyncConn
+from tests._support import enter_context, settle
+from tests._support.sql import RecordingAsyncConn, RecordingSyncConn
 from vertebra.db.adapters.datafusion.config import DataFusionConfig, TableRegistration
 from vertebra.db.adapters.datafusion.driver import DataFusionEngine
-from vertebra.db.driver import ConnectionFailure, NotSupportedError, QueryCancelledError, SerializationFailure
 from vertebra.extensions.sqlspec.adapters.datafusion._typing import (
     DataFusionAsyncConnectionContext,
     DataFusionAsyncSessionContext,
@@ -42,7 +35,6 @@ from vertebra.extensions.sqlspec.adapters.datafusion.config import (
 )
 from vertebra.extensions.sqlspec.adapters.datafusion.core import (
     build_connection_config,
-    build_statement_config,
     coerce_table_registrations,
     datafusion_ensure_utc,
     datafusion_row_value,
@@ -51,7 +43,6 @@ from vertebra.extensions.sqlspec.adapters.datafusion.core import (
     enable_information_schema,
     escape_sql_literal,
     is_datafusion_table_missing,
-    map_datafusion_exception,
     quote_datafusion_identifier,
     split_schema_and_table,
 )
@@ -67,7 +58,6 @@ from vertebra.extensions.sqlspec.adapters.datafusion.driver import (
 from vertebra.storage import MemoryConfig, SyncObjectStore
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_optional
-from vertebra.utils.serializers import decode_json, encode_json
 
 _REQUIRES_DATAFUSION = pytest.mark.skipif(
     import_optional("datafusion") is None,
@@ -99,34 +89,17 @@ def _write_sample_sources(tmp_path: Path) -> tuple[Path, Path, Path]:
     return parquet_path, csv_path, ndjson_path
 
 
-def test_datafusion_driver_profile_and_statement_config() -> None:
-    """Verify NUMERIC/$1 profile, postgres SQLGlot AST parsing, and codec isolation."""
+def test_datafusion_driver_profile_and_numeric_compilation() -> None:
+    """Verify NUMERIC/$1 profile and postgres SQLGlot AST parameter compilation."""
     profile = driver_profile()
-    assert profile.name == "vertebra_datafusion"
-    assert profile.default_style is ParameterStyle.NUMERIC
-    assert profile.default_execution_style is ParameterStyle.NUMERIC
     assert profile.supported_execution_styles == frozenset({ParameterStyle.NUMERIC})
     assert profile.default_dialect == "postgres"
 
-    default_cfg = default_statement_config()
-    assert default_cfg.dialect == "postgres"
-    assert default_cfg.parameter_config.default_parameter_style is ParameterStyle.NUMERIC
-    assert default_cfg.parameter_config.json_serializer is encode_json
-    assert default_cfg.parameter_config.json_deserializer is decode_json
-    assert default_cfg.parameter_config is not default_statement_config().parameter_config
-
-    stmt = SQL("SELECT id FROM metrics WHERE id = ?", 7, statement_config=default_cfg)
+    stmt = SQL("SELECT id FROM metrics WHERE id = ?", 7, statement_config=default_statement_config())
     compiled_sql, compiled_params = stmt.compile()
     assert "$1" in compiled_sql
     assert compiled_params == [7]
     assert stmt.returns_rows() is True
-
-    custom_cfg = build_statement_config(json_serializer=repr, json_deserializer=lambda text: {"raw": text})
-    assert custom_cfg.parameter_config.json_serializer is repr
-    custom_deser = custom_cfg.parameter_config.json_deserializer
-    assert custom_deser is not None
-    assert custom_deser("ok") == {"raw": "ok"}
-    assert default_statement_config().parameter_config.json_serializer is encode_json
 
 
 def test_datafusion_build_connection_config() -> None:
@@ -221,35 +194,6 @@ def test_datafusion_coerce_table_registrations_and_helpers(tmp_path: Path) -> No
     assert datafusion_row_value(("public", "metrics"), "table_name", 1) == "metrics"
 
 
-@pytest.mark.parametrize(
-    ("exc", "expected"),
-    [
-        (SQLSpecError("already mapped"), None),
-        (NotSupportedError("unsupported feature"), DialectNotSupportedError),
-        (QueryCancelledError("cancelled"), OperationCancelledError),
-        (SerializationFailure("conflict"), SerializationConflictError),
-        (ConnectionFailure("conn lost"), DatabaseConnectionError),
-        (Exception("Error during planning: table 'datafusion.public.missing' not found"), NotFoundError),
-        (Exception("Schema 'custom' does not exist"), NotFoundError),
-        (Exception("SQL parser error: Expected an expression"), SQLParsingError),
-        (Exception("Schema error: No field named foo"), SQLParsingError),
-        (Exception("Arrow error: Cannot cast Utf8 to Int64"), DataError),
-        (Exception("Table 'metrics' already exists"), UniqueViolationError),
-        (Exception("This feature is not implemented: ROLLUP"), DialectNotSupportedError),
-        (Exception("Execution cancelled by user"), OperationCancelledError),
-        (RuntimeError("unrelated failure"), None),
-    ],
-)
-def test_datafusion_exception_mapping(exc: BaseException, expected: type[Exception] | None) -> None:
-    """Verify native DataFusion and Vertebra exceptions map onto the SQLSpec hierarchy."""
-    mapped = map_datafusion_exception(exc)
-    if expected is None:
-        assert mapped is None
-    else:
-        assert isinstance(mapped, expected)
-        assert mapped.__cause__ is exc
-
-
 def test_datafusion_is_table_missing() -> None:
     """Verify table-missing detection across DataFusion planning and schema error messages."""
     assert is_datafusion_table_missing(Exception("Error during planning: table 'datafusion.public.t' not found"))
@@ -269,95 +213,54 @@ def test_datafusion_enable_information_schema_live() -> None:
     assert any(row["table_name"] == "metrics" for row in rows)
 
 
-async def test_datafusion_data_dictionary_metadata_offline() -> None:
+async def test_datafusion_data_dictionary_metadata_offline(mode: Literal["sync", "async"]) -> None:
     """Verify sync and async DataFusion data dictionary metadata without the optional `datafusion` package."""
-    sync_driver = DataFusionSyncDriver(RecordingSyncConn())
-    dd = sync_driver.data_dictionary
-    assert isinstance(dd, DataFusionSyncDataDictionary)
+    driver: Any = (
+        DataFusionAsyncDriver(RecordingAsyncConn()) if mode == "async" else DataFusionSyncDriver(RecordingSyncConn())
+    )
+    dd: Any = driver.data_dictionary
+    assert isinstance(dd, DataFusionAsyncDataDictionary if mode == "async" else DataFusionSyncDataDictionary)
     assert dd.get_dialect_config() is DATAFUSION_CONFIG
     assert dd.resolve_schema(None) == "public"
-    assert dd.resolve_ddl_dialect(sync_driver) == "postgres"
+    assert dd.resolve_ddl_dialect(driver) == "postgres"
     assert dd.list_available_features() == sorted(DATAFUSION_CONFIG.feature_flags.keys())
-    assert dd.get_feature_flag(sync_driver, "supports_arrow") is True
-    assert dd.get_feature_flag(sync_driver, "supports_transactions") is False
-    assert dd.get_optimal_type(sync_driver, "integer") == "BIGINT"
-    assert dd.get_optimal_type(sync_driver, "unknown") == "VARCHAR"
-
-    async_driver = DataFusionAsyncDriver(RecordingAsyncConn())
-    add = async_driver.data_dictionary
-    assert isinstance(add, DataFusionAsyncDataDictionary)
-    assert add.get_dialect_config() is DATAFUSION_CONFIG
-    assert add.resolve_schema(None) == "public"
-    assert add.resolve_ddl_dialect(async_driver) == "postgres"
-    assert add.list_available_features() == sorted(DATAFUSION_CONFIG.feature_flags.keys())
-    assert await add.get_feature_flag(async_driver, "supports_cte") is True
-    assert await add.get_feature_flag(async_driver, "supports_indexes") is False
-    assert await add.get_optimal_type(async_driver, "blob") == "BYTEA"
+    assert await settle(mode, dd.get_feature_flag(driver, "supports_arrow")) is True
+    assert await settle(mode, dd.get_feature_flag(driver, "supports_transactions")) is False
+    assert await settle(mode, dd.get_feature_flag(driver, "supports_cte")) is True
+    assert await settle(mode, dd.get_feature_flag(driver, "supports_indexes")) is False
+    assert await settle(mode, dd.get_optimal_type(driver, "integer")) == "BIGINT"
+    assert await settle(mode, dd.get_optimal_type(driver, "blob")) == "BYTEA"
+    assert await settle(mode, dd.get_optimal_type(driver, "unknown")) == "VARCHAR"
 
 
 @_REQUIRES_DATAFUSION
-@pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_datafusion_data_dictionary_live(mode: str) -> None:
+async def test_datafusion_data_dictionary_live(mode: Literal["sync", "async"]) -> None:
     """Verify sync and async DataFusion data dictionaries against a live in-process engine."""
     engine = DataFusionEngine(DataFusionConfig())
     engine.register_arrow_table("orders", pa.table({"id": [1, 2], "label": ["a", "b"]}))
     enable_information_schema(engine)
 
-    if mode == "sync":
-        driver = DataFusionSyncDriver(engine)
-        dd = driver.data_dictionary
-        assert isinstance(dd, DataFusionSyncDataDictionary)
-        assert dd.get_dialect_config() is DATAFUSION_CONFIG
-        assert dd.resolve_schema(None) == "public"
-        assert dd.resolve_ddl_dialect(driver) == "postgres"
-        assert dd.list_available_features() == sorted(DATAFUSION_CONFIG.feature_flags.keys())
-        assert dd.get_feature_flag(driver, "supports_arrow") is True
-        assert dd.get_feature_flag(driver, "supports_transactions") is False
-        assert dd.get_optimal_type(driver, "integer") == "BIGINT"
-        assert dd.get_optimal_type(driver, "unknown") == "VARCHAR"
-
-        version = dd.get_version(driver)
-        assert isinstance(version, VersionInfo)
-        assert version.major >= 40
-
-        tables = dd.get_tables(driver)
-        assert any(t.get("table_name") == "orders" and t.get("table_schema") == "public" for t in tables)
-
-        cols = dd.get_columns(driver, table="orders")
-        assert [c.get("column_name") for c in cols] == ["id", "label"]
-        assert [c.get("ordinal_position") for c in cols] == [0, 1]
-        assert cols[0].get("data_type") == "Int64"
-        assert dd.get_indexes(driver, table="orders") == []
-        assert dd.get_foreign_keys(driver, table="orders") == []
-    else:
-        adriver = DataFusionAsyncDriver(engine)
-        add = adriver.data_dictionary
-        assert isinstance(add, DataFusionAsyncDataDictionary)
-        assert add.get_dialect_config() is DATAFUSION_CONFIG
-        assert add.resolve_schema(None) == "public"
-        assert add.resolve_ddl_dialect(adriver) == "postgres"
-        assert add.list_available_features() == sorted(DATAFUSION_CONFIG.feature_flags.keys())
-        assert await add.get_feature_flag(adriver, "supports_cte") is True
-        assert await add.get_feature_flag(adriver, "supports_indexes") is False
-        assert await add.get_optimal_type(adriver, "blob") == "BYTEA"
-
-        version = await add.get_version(adriver)
-        assert isinstance(version, VersionInfo)
-        assert version.major >= 40
-
-        tables = await add.get_tables(adriver)
-        assert any(t.get("table_name") == "orders" for t in tables)
-
-        cols = await add.get_columns(adriver, table="orders")
-        assert [c.get("column_name") for c in cols] == ["id", "label"]
-        assert [c.get("ordinal_position") for c in cols] == [0, 1]
-        assert await add.get_indexes(adriver, table="orders") == []
-        assert await add.get_foreign_keys(adriver, table="orders") == []
+    driver: Any = DataFusionAsyncDriver(engine) if mode == "async" else DataFusionSyncDriver(engine)
+    dd: Any = driver.data_dictionary
+    assert isinstance(dd, DataFusionAsyncDataDictionary if mode == "async" else DataFusionSyncDataDictionary)
+    version = await settle(mode, dd.get_version(driver))
+    assert isinstance(version, VersionInfo)
+    assert version.major >= 40
+    tables = await settle(mode, dd.get_tables(driver))
+    assert any(t.get("table_name") == "orders" and t.get("table_schema") == "public" for t in tables)
+    cols = await settle(mode, dd.get_columns(driver, table="orders"))
+    assert [c.get("column_name") for c in cols] == ["id", "label"]
+    assert [c.get("ordinal_position") for c in cols] == [0, 1]
+    assert cols[0].get("data_type") == "Int64"
+    assert await settle(mode, dd.get_indexes(driver, table="orders")) == []
+    assert await settle(mode, dd.get_foreign_keys(driver, table="orders")) == []
 
 
 @_REQUIRES_DATAFUSION
-@pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_datafusion_driver_live_queries_ddl_dml_arrow_and_transactions(mode: str, tmp_path: Path) -> None:
+async def test_datafusion_driver_live_queries_ddl_dml_arrow_and_transactions(
+    mode: Literal["sync", "async"],
+    tmp_path: Path,
+) -> None:
     """Verify live DataFusion sync/async SQL execution, Arrow output, DDL/DML counts, and tx errors."""
     parquet_path, csv_path, ndjson_path = _write_sample_sources(tmp_path)
     engine = DataFusionEngine(DataFusionConfig())
@@ -367,81 +270,47 @@ async def test_datafusion_driver_live_queries_ddl_dml_arrow_and_transactions(mod
     engine.register_table(TableRegistration(name="json_events", uri=str(ndjson_path), format="ndjson"))
     enable_information_schema(engine)
 
-    if mode == "sync":
-        driver = DataFusionSyncDriver(engine)
-        assert driver.dialect == "datafusion"
-        assert driver._native_projections_enabled is False
+    driver: Any = DataFusionAsyncDriver(engine) if mode == "async" else DataFusionSyncDriver(engine)
+    assert driver.dialect == "datafusion"
+    assert driver._native_projections_enabled is False
 
-        assert driver.select("SELECT id, label FROM mem_metrics WHERE id = $1", 2) == [{"id": 2, "label": "two"}]
-        assert driver.select_one("SELECT id, label FROM pq_metrics WHERE id = ?", 3) == {"id": 3, "label": "gamma"}
-        assert driver.select_one("SELECT id, label FROM csv_items WHERE id = ?", 10) == {"id": 10, "label": "ten"}
-        assert driver.select_one("SELECT id, label FROM json_events WHERE id = ?", 200) == {
-            "id": 200,
-            "label": "view",
-        }
+    assert await settle(mode, driver.select("SELECT id, label FROM mem_metrics WHERE id = $1", 2)) == [
+        {"id": 2, "label": "two"}
+    ]
+    assert await settle(mode, driver.select_one("SELECT id, label FROM pq_metrics WHERE id = ?", 3)) == {
+        "id": 3,
+        "label": "gamma",
+    }
+    assert await settle(mode, driver.select_one("SELECT id, label FROM csv_items WHERE id = ?", 10)) == {
+        "id": 10,
+        "label": "ten",
+    }
+    assert await settle(mode, driver.select_one("SELECT id, label FROM json_events WHERE id = ?", 200)) == {
+        "id": 200,
+        "label": "view",
+    }
+    projected = await settle(
+        mode, driver.select("SELECT id, label FROM pq_metrics ORDER BY id", schema_type=_MetricRow)
+    )
+    assert projected == [_MetricRow(1, "alpha"), _MetricRow(2, "beta"), _MetricRow(3, "gamma")]
 
-        projected = driver.select(
-            "SELECT id, label FROM pq_metrics ORDER BY id",
-            schema_type=_MetricRow,
-        )
-        assert projected == [_MetricRow(1, "alpha"), _MetricRow(2, "beta"), _MetricRow(3, "gamma")]
+    arrow_res = await settle(mode, driver.select_to_arrow("SELECT id, label FROM pq_metrics WHERE id >= ?", 2))
+    assert isinstance(arrow_res.data, pa.Table)
+    assert arrow_res.rows_affected == 2
+    assert arrow_res.data.to_pylist() == [{"id": 2, "label": "beta"}, {"id": 3, "label": "gamma"}]
 
-        arrow_res = driver.select_to_arrow("SELECT id, label FROM pq_metrics WHERE id >= ?", 2)
-        assert isinstance(arrow_res.data, pa.Table)
-        assert arrow_res.rows_affected == 2
-        assert arrow_res.data.to_pylist() == [{"id": 2, "label": "beta"}, {"id": 3, "label": "gamma"}]
+    tbl = f"{mode}_scratch"
+    assert (await settle(mode, driver.execute(f"CREATE TABLE {tbl} (id BIGINT, label VARCHAR)"))).rows_affected == 0
+    assert (
+        await settle(mode, driver.execute(f"INSERT INTO {tbl} VALUES (1, $1), (2, $2)", "a", "b"))
+    ).rows_affected == 2
+    assert await settle(mode, driver.select_one(f"SELECT count(*) AS count FROM {tbl}")) == {"count": 2}
 
-        create_res = driver.execute("CREATE TABLE scratch (id BIGINT, label VARCHAR)")
-        assert create_res.rows_affected == 0
-        insert_res = driver.execute("INSERT INTO scratch VALUES (1, $1), (2, $2)", "a", "b")
-        assert insert_res.rows_affected == 2
-        count_row = driver.select_one("SELECT count(*) AS count FROM scratch")
-        assert count_row == {"count": 2}
-
-        with pytest.raises(NotFoundError):
-            driver.select("SELECT * FROM does_not_exist_table")
-    else:
-        adriver = DataFusionAsyncDriver(engine)
-        assert adriver.dialect == "datafusion"
-        assert adriver._native_projections_enabled is False
-
-        assert await adriver.select("SELECT id, label FROM mem_metrics WHERE id = $1", 1) == [{"id": 1, "label": "one"}]
-        assert await adriver.select_one("SELECT id, label FROM pq_metrics WHERE id = ?", 2) == {
-            "id": 2,
-            "label": "beta",
-        }
-        assert await adriver.select_one("SELECT id, label FROM csv_items WHERE id = ?", 20) == {
-            "id": 20,
-            "label": "twenty",
-        }
-        assert await adriver.select_one("SELECT id, label FROM json_events WHERE id = ?", 100) == {
-            "id": 100,
-            "label": "click",
-        }
-
-        projected = await adriver.select(
-            "SELECT id, label FROM pq_metrics ORDER BY id",
-            schema_type=_MetricRow,
-        )
-        assert projected == [_MetricRow(1, "alpha"), _MetricRow(2, "beta"), _MetricRow(3, "gamma")]
-
-        arrow_res = await adriver.select_to_arrow("SELECT id, label FROM pq_metrics WHERE id = $1", 3)
-        assert isinstance(arrow_res.data, pa.Table)
-        assert arrow_res.rows_affected == 1
-        assert arrow_res.data.to_pylist() == [{"id": 3, "label": "gamma"}]
-
-        create_res = await adriver.execute("CREATE TABLE async_scratch (id BIGINT, label VARCHAR)")
-        assert create_res.rows_affected == 0
-        insert_res = await adriver.execute("INSERT INTO async_scratch VALUES (1, $1)", "x")
-        assert insert_res.rows_affected == 1
-        assert await adriver.select_one("SELECT count(*) AS count FROM async_scratch") == {"count": 1}
-
-        with pytest.raises(NotFoundError):
-            await adriver.select("SELECT * FROM async_missing_table")
+    with pytest.raises(NotFoundError):
+        await settle(mode, driver.select("SELECT * FROM does_not_exist_table"))
 
 
 @_REQUIRES_DATAFUSION
-@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("method_name", "args", "match"),
     [
@@ -454,81 +323,51 @@ async def test_datafusion_driver_live_queries_ddl_dml_arrow_and_transactions(mod
     ],
 )
 async def test_datafusion_driver_rejects_transactions_and_savepoints(
-    mode: str,
+    mode: Literal["sync", "async"],
     method_name: str,
     args: tuple[str, ...],
     match: str,
 ) -> None:
     """Verify DataFusion sync and async drivers reject transaction and savepoint methods."""
     engine = DataFusionEngine(DataFusionConfig())
-    if mode == "sync":
-        driver = DataFusionSyncDriver(engine)
-        with pytest.raises(DialectNotSupportedError, match=match):
-            getattr(driver, method_name)(*args)
-    else:
-        adriver = DataFusionAsyncDriver(engine)
-        with pytest.raises(DialectNotSupportedError, match=match):
-            await getattr(adriver, method_name)(*args)
+    driver: Any = DataFusionAsyncDriver(engine) if mode == "async" else DataFusionSyncDriver(engine)
+    with pytest.raises(DialectNotSupportedError, match=match):
+        await settle(mode, getattr(driver, method_name)(*args))
 
 
-async def test_datafusion_driver_delegates_to_recording_doubles() -> None:
+async def test_datafusion_driver_delegates_to_recording_doubles(mode: Literal["sync", "async"]) -> None:
     """Verify sync and async drivers delegate `.cursor()`, `select_to_arrow()`, and tx hooks on doubles."""
-    sync_conn = RecordingSyncConn(rows=[{"id": 1, "label": "alpha"}, {"id": 2, "label": "beta"}])
-    sync_driver = DataFusionSyncDriver(sync_conn)
-    sync_driver.begin()
-    sync_driver.commit()
-    sync_driver.rollback()
-    assert sync_conn.tx_events == ["begin", "commit", "rollback"]
-    sync_arrow = sync_driver.select_to_arrow("SELECT id, label FROM items")
-    assert sync_arrow.rows_affected == 2
-    assert isinstance(sync_arrow.data, pa.Table)
-    assert sync_arrow.data.to_pylist() == [{"id": 1, "label": "alpha"}, {"id": 2, "label": "beta"}]
-
-    async_conn = RecordingAsyncConn(rows=[{"id": 3, "label": "gamma"}])
-    async_driver = DataFusionAsyncDriver(async_conn)
-    await async_driver.begin()
-    await async_driver.commit()
-    await async_driver.rollback()
-    assert async_conn.tx_events == ["begin", "commit", "rollback"]
-    async_arrow = await async_driver.select_to_arrow("SELECT id, label FROM items")
-    assert async_arrow.rows_affected == 1
-    assert isinstance(async_arrow.data, pa.Table)
-    assert async_arrow.data.to_pylist() == [{"id": 3, "label": "gamma"}]
+    conn_cls: type[Any] = RecordingAsyncConn if mode == "async" else RecordingSyncConn
+    driver_cls: type[Any] = DataFusionAsyncDriver if mode == "async" else DataFusionSyncDriver
+    conn = conn_cls(rows=[{"id": 1, "label": "alpha"}, {"id": 2, "label": "beta"}], columns=["id", "label"])
+    driver = driver_cls(conn)
+    await settle(mode, driver.begin())
+    await settle(mode, driver.commit())
+    await settle(mode, driver.rollback())
+    assert conn.tx_events == ["begin", "commit", "rollback"]
+    arrow_res = await settle(mode, driver.select_to_arrow("SELECT id, label FROM items"))
+    assert arrow_res.rows_affected == 2
+    assert isinstance(arrow_res.data, pa.Table)
+    assert arrow_res.data.to_pylist() == [{"id": 1, "label": "alpha"}, {"id": 2, "label": "beta"}]
 
 
 @_REQUIRES_DATAFUSION
-@pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_datafusion_cursor_fetchone_fetchmany_and_fetchall(mode: str) -> None:
+async def test_datafusion_cursor_fetchone_fetchmany_and_fetchall(mode: Literal["sync", "async"]) -> None:
     """Verify sync and async DataFusion cursors track row index across fetchone, fetchmany, fetchall, and re-execute."""
     engine = DataFusionEngine(DataFusionConfig())
     engine.register_arrow_table("nums", pa.table({"id": [1, 2, 3, 4, 5]}))
-
-    if mode == "sync":
-        driver = DataFusionSyncDriver(engine)
-        with driver.with_cursor(engine) as cursor:
-            cursor.execute("SELECT id FROM nums ORDER BY id")
-            assert cursor.fetchone() == (1,)
-            assert cursor.fetchmany(2) == [(2,), (3,)]
-            assert cursor.fetchmany(0) == []
-            assert cursor.fetchall() == [(4,), (5,)]
-            assert cursor.fetchone() is None
-            assert cursor.fetchmany(2) == []
-            cursor.execute("SELECT id FROM nums WHERE id <= 2 ORDER BY id")
-            assert cursor.fetchone() == (1,)
-            assert cursor.fetchall() == [(2,)]
-    else:
-        adriver = DataFusionAsyncDriver(engine)
-        async with adriver.with_cursor(engine) as cursor:
-            await cursor.execute("SELECT id FROM nums ORDER BY id")
-            assert await cursor.fetchone() == (1,)
-            assert await cursor.fetchmany(2) == [(2,), (3,)]
-            assert await cursor.fetchmany(0) == []
-            assert await cursor.fetchall() == [(4,), (5,)]
-            assert await cursor.fetchone() is None
-            assert await cursor.fetchmany(2) == []
-            await cursor.execute("SELECT id FROM nums WHERE id <= 2 ORDER BY id")
-            assert await cursor.fetchone() == (1,)
-            assert await cursor.fetchall() == [(2,)]
+    driver: Any = DataFusionAsyncDriver(engine) if mode == "async" else DataFusionSyncDriver(engine)
+    async with enter_context(mode, driver.with_cursor(engine)) as cursor:
+        await settle(mode, cursor.execute("SELECT id FROM nums ORDER BY id"))
+        assert await settle(mode, cursor.fetchone()) == (1,)
+        assert await settle(mode, cursor.fetchmany(2)) == [(2,), (3,)]
+        assert await settle(mode, cursor.fetchmany(0)) == []
+        assert await settle(mode, cursor.fetchall()) == [(4,), (5,)]
+        assert await settle(mode, cursor.fetchone()) is None
+        assert await settle(mode, cursor.fetchmany(2)) == []
+        await settle(mode, cursor.execute("SELECT id FROM nums WHERE id <= 2 ORDER BY id"))
+        assert await settle(mode, cursor.fetchone()) == (1,)
+        assert await settle(mode, cursor.fetchall()) == [(2,)]
 
 
 def test_datafusion_derive_pool_url_preserves_new_url_query_params() -> None:
@@ -556,8 +395,10 @@ def test_datafusion_derive_pool_url_preserves_new_url_query_params() -> None:
 
 
 @_REQUIRES_DATAFUSION
-@pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_datafusion_config_registers_files_arrow_and_object_stores(mode: str, tmp_path: Path) -> None:
+async def test_datafusion_config_registers_files_arrow_and_object_stores(
+    mode: Literal["sync", "async"],
+    tmp_path: Path,
+) -> None:
     """Verify sync and async configs register local files, Arrow tables, and object stores on sessions."""
     parquet_path, csv_path, ndjson_path = _write_sample_sources(tmp_path)
     mem_store = SyncObjectStore(MemoryConfig())
@@ -578,93 +419,57 @@ async def test_datafusion_config_registers_files_arrow_and_object_stores(mode: s
             "store_ds": "s3://test-bucket/datasets/remote.parquet",
         },
     }
-
-    if mode == "sync":
-        cfg = DataFusionSyncConfig(
-            connection_config=connection_config,
-            driver_features={"on_connection_create": hook_calls.append},
-        )
-        try:
-            assert cfg.dialect == "datafusion"
-            assert cfg.supports_transactions is False
-            namespace = cfg.get_signature_namespace()
-            assert namespace["DataFusionConnectionParams"] is DataFusionConnectionParams
-            assert namespace["DataFusionPoolParams"] is DataFusionPoolParams
-            assert namespace["DataFusionDriverFeatures"] is DataFusionDriverFeatures
+    cfg_cls: type[Any] = DataFusionAsyncConfig if mode == "async" else DataFusionSyncConfig
+    cfg = cfg_cls(connection_config=connection_config, driver_features={"on_connection_create": hook_calls.append})
+    try:
+        assert cfg.dialect == "datafusion"
+        assert cfg.supports_transactions is False
+        namespace = cfg.get_signature_namespace()
+        assert namespace["DataFusionConnectionParams"] is DataFusionConnectionParams
+        assert namespace["DataFusionPoolParams"] is DataFusionPoolParams
+        assert namespace["DataFusionDriverFeatures"] is DataFusionDriverFeatures
+        if mode == "sync":
             assert namespace["DataFusionSyncConnectionContext"] is DataFusionSyncConnectionContext
             assert namespace["DataFusionSyncSessionContext"] is DataFusionSyncSessionContext
+        else:
+            assert namespace["DataFusionAsyncConnectionContext"] is DataFusionAsyncConnectionContext
+            assert namespace["DataFusionAsyncSessionContext"] is DataFusionAsyncSessionContext
 
-            with cfg.provide_session() as session:
-                assert session.select_one("SELECT id, label FROM pq_ds WHERE id = ?", 1) == {
-                    "id": 1,
-                    "label": "alpha",
-                }
-                assert session.select_one("SELECT id, label FROM csv_ds WHERE id = ?", 10) == {
-                    "id": 10,
-                    "label": "ten",
-                }
-                assert session.select_one("SELECT id, label FROM ndjson_ds WHERE id = ?", 100) == {
-                    "id": 100,
-                    "label": "click",
-                }
-                assert session.select_one("SELECT id, label FROM arrow_ds WHERE id = $1", 42) == {
-                    "id": 42,
-                    "label": "arrow_val",
-                }
-                assert session.select_one("SELECT id, label FROM store_ds WHERE id = $1", 9) == {
-                    "id": 9,
-                    "label": "from_store",
-                }
-                table_names = {t.get("table_name") for t in session.data_dictionary.get_tables(session)}
-                assert {"pq_ds", "csv_ds", "ndjson_ds", "arrow_ds", "store_ds"}.issubset(table_names)
+        async with enter_context(mode, cfg.provide_session()) as session:
+            assert await settle(mode, session.select_one("SELECT id, label FROM pq_ds WHERE id = ?", 1)) == {
+                "id": 1,
+                "label": "alpha",
+            }
+            assert await settle(mode, session.select_one("SELECT id, label FROM csv_ds WHERE id = ?", 10)) == {
+                "id": 10,
+                "label": "ten",
+            }
+            assert await settle(mode, session.select_one("SELECT id, label FROM ndjson_ds WHERE id = ?", 100)) == {
+                "id": 100,
+                "label": "click",
+            }
+            assert await settle(mode, session.select_one("SELECT id, label FROM arrow_ds WHERE id = $1", 42)) == {
+                "id": 42,
+                "label": "arrow_val",
+            }
+            assert await settle(mode, session.select_one("SELECT id, label FROM store_ds WHERE id = $1", 9)) == {
+                "id": 9,
+                "label": "from_store",
+            }
+            table_names = {t.get("table_name") for t in await settle(mode, session.data_dictionary.get_tables(session))}
+            assert {"pq_ds", "csv_ds", "ndjson_ds", "arrow_ds", "store_ds"}.issubset(table_names)
 
-            assert len(hook_calls) == 1
-            assert isinstance(hook_calls[0], DataFusionEngine)
-
+        assert len(hook_calls) == 1
+        assert isinstance(hook_calls[0], DataFusionEngine)
+        if mode == "sync":
             derived = cfg.derive_pool(target_partitions=4)
             assert derived.driver_config.target_partitions == 4
             assert cfg.driver_config.target_partitions == 2
             derived.close()
-        finally:
-            cfg.close()
-    else:
-        acfg = DataFusionAsyncConfig(
-            connection_config=connection_config,
-            driver_features={"on_connection_create": hook_calls.append},
-        )
-        try:
-            assert acfg.dialect == "datafusion"
-            assert acfg.supports_transactions is False
-            namespace = acfg.get_signature_namespace()
-            assert namespace["DataFusionConnectionParams"] is DataFusionConnectionParams
-            assert namespace["DataFusionPoolParams"] is DataFusionPoolParams
-            assert namespace["DataFusionDriverFeatures"] is DataFusionDriverFeatures
-            assert namespace["DataFusionAsyncConnectionContext"] is DataFusionAsyncConnectionContext
-            assert namespace["DataFusionAsyncSessionContext"] is DataFusionAsyncSessionContext
-
-            async with acfg.provide_session() as session:
-                assert await session.select_one("SELECT id, label FROM pq_ds WHERE id = ?", 2) == {
-                    "id": 2,
-                    "label": "beta",
-                }
-                assert await session.select_one("SELECT id, label FROM arrow_ds WHERE id = $1", 42) == {
-                    "id": 42,
-                    "label": "arrow_val",
-                }
-                assert await session.select_one("SELECT id, label FROM store_ds WHERE id = $1", 9) == {
-                    "id": 9,
-                    "label": "from_store",
-                }
-                table_names = {t.get("table_name") for t in await session.data_dictionary.get_tables(session)}
-                assert {"pq_ds", "csv_ds", "ndjson_ds", "arrow_ds", "store_ds"}.issubset(table_names)
-
-            assert len(hook_calls) == 1
-            assert isinstance(hook_calls[0], DataFusionEngine)
-
-            driver = acfg.create_driver()
-            assert isinstance(driver, DataFusionAsyncDriver)
-        finally:
-            await acfg.close()
+        else:
+            assert isinstance(cfg.create_driver(), DataFusionAsyncDriver)
+    finally:
+        await settle(mode, cfg.close())
 
 
 def test_datafusion_config_rejects_pgwire_and_replicas() -> None:

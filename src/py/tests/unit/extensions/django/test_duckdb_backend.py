@@ -6,16 +6,14 @@ import uuid
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
-import django
 import pytest
-from django.conf import settings
 from django.core.management.color import no_style
 from django.db import models
 from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.models.functions import TruncDate, TruncTime
 from django.db.models.sql import InsertQuery, Query
-from django.test import override_settings
 
+from tests.unit.extensions.django._isolation import ensure_django_configured, isolated_django_settings
 from vertebra.db.adapters.duckdb.config import DuckDBConfig
 from vertebra.extensions.django.db.backends.duckdb import DatabaseWrapper as ExportedDatabaseWrapper
 from vertebra.extensions.django.db.backends.duckdb.base import (
@@ -34,18 +32,7 @@ from vertebra.extensions.django.db.backends.duckdb.schema import DuckDBSchemaEdi
 if TYPE_CHECKING:
     from pathlib import Path
 
-if not settings.configured:
-    settings.configure(
-        INSTALLED_APPS=[
-            "vertebra.extensions.django",
-        ],
-        TASKS={
-            "default": {
-                "BACKEND": "vertebra.extensions.django.tasks.TaskBackend",
-            }
-        },
-    )
-    django.setup()
+ensure_django_configured()
 
 
 def _make_wrapper(settings_dict: dict[str, Any] | None = None) -> DatabaseWrapper:
@@ -243,7 +230,7 @@ def test_duckdb_operations_and_features() -> None:
         'CAST(("ts" + (INTERVAL 1 SECOND * %s)) AS DATE)',
         (7200,),
     )
-    with override_settings(USE_TZ=False):
+    with isolated_django_settings(USE_TZ=False):
         assert ops._convert_field_to_tz('"ts"', [], "UTC+02:00") == ('"ts"', ())
     assert ops.date_trunc_sql("day", '"ts"', []) == ('DATE_TRUNC(%s, "ts")', ("day",))
     assert ops.datetime_trunc_sql("hour", '"ts"', [], None) == ('DATE_TRUNC(%s, "ts")', ("hour",))
@@ -656,12 +643,15 @@ def test_duckdb_operations_convert_field_to_tz_uses_at_time_zone_for_iana() -> N
     wrapper = _make_wrapper()
     try:
         ops = DuckDBOperations(wrapper)
-        with override_settings(USE_TZ=True, TIME_ZONE="UTC"):
+        with isolated_django_settings(USE_TZ=True, TIME_ZONE="UTC"):
             sql, params = ops._convert_field_to_tz("created_at", [], "America/New_York")
             assert sql == "((created_at AT TIME ZONE %s) AT TIME ZONE %s)"
             assert params == ("UTC", "America/New_York")
 
-        with override_settings(USE_TZ=True, TIME_ZONE="UTC"), pytest.raises(ValueError, match="Unknown timezone"):
+        with (
+            isolated_django_settings(USE_TZ=True, TIME_ZONE="UTC"),
+            pytest.raises(ValueError, match="Unknown timezone"),
+        ):
             ops._convert_field_to_tz("created_at", [], "Invalid/Zone_Name")
     finally:
         wrapper.close()

@@ -7,15 +7,14 @@ from types import GenericAlias, MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import attrs
-import django
 import msgspec
 import pyarrow as pa
 import pydantic
 import pytest
-from django.conf import settings
 from django.db import models
 from django.db.backends.base.base import BaseDatabaseWrapper
 
+from tests.unit.extensions.django._isolation import ensure_django_configured
 from vertebra._vertebra import hydrate_rows_vectorcall, orm_to_struct_vectorcall
 from vertebra.db import DatabaseRegistry, provide_driver
 from vertebra.db.adapters.bigquery import BigQueryConfig
@@ -64,18 +63,7 @@ from vertebra.utils.serializers import get_pydantic_type_adapter
 if TYPE_CHECKING:
     from pathlib import Path
 
-if not settings.configured:
-    settings.configure(
-        INSTALLED_APPS=[
-            "vertebra.extensions.django",
-        ],
-        TASKS={
-            "default": {
-                "BACKEND": "vertebra.extensions.django.tasks.TaskBackend",
-            }
-        },
-    )
-    django.setup()
+ensure_django_configured()
 
 
 class OrderRecord(msgspec.Struct, frozen=True, gc=False):

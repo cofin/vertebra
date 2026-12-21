@@ -10,6 +10,7 @@ from django.apps import apps as django_apps
 from django.conf import settings as django_settings
 from django.core.handlers.wsgi import WSGIHandler
 
+from tests.unit.extensions.django._isolation import isolated_django_settings
 from vertebra import Vertebra
 from vertebra.cli.plugin_registry import (
     _extract_offload_config_json,
@@ -172,37 +173,26 @@ def test_django_handler_integration_exports_offload_config(
     static_dir = tmp_path / "static"
     static_dir.mkdir()
     monkeypatch.delenv("VERTEBRA_OFFLOAD_CONFIG", raising=False)
-    if not django_settings.configured:
-        django_settings.configure(
-            MIDDLEWARE=["django.middleware.gzip.GZipMiddleware"],
-            CORS_ALLOWED_ORIGINS=["https://django.example.test"],
-            STATIC_URL="/static/",
-            STATIC_ROOT=str(static_dir),
-        )
-    else:
-        monkeypatch.setattr(
-            django_settings,
-            "MIDDLEWARE",
-            ["django.middleware.gzip.GZipMiddleware"],
-            raising=False,
-        )
-        monkeypatch.setattr(django_settings, "CORS_ALLOWED_ORIGINS", ["https://django.example.test"], raising=False)
-        monkeypatch.setattr(django_settings, "STATIC_URL", "/static/", raising=False)
-        monkeypatch.setattr(django_settings, "STATIC_ROOT", str(static_dir), raising=False)
+    with isolated_django_settings(
+        MIDDLEWARE=["django.middleware.gzip.GZipMiddleware"],
+        CORS_ALLOWED_ORIGINS=["https://django.example.test"],
+        STATIC_URL="/static/",
+        STATIC_ROOT=str(static_dir),
+    ):
         monkeypatch.delattr(django_settings, "_vertebra_plugin", raising=False)
         monkeypatch.delattr(django_settings, "_vertebra_offload_config_json", raising=False)
         if django_apps.ready:
             with contextlib.suppress(LookupError):
                 monkeypatch.setattr(django_apps.get_app_config("vertebra_django"), "plugin", None, raising=False)
 
-    handler = WSGIHandler()
-    with enter_app_server_lifespan(handler) as offload:
-        assert offload is not None
-        parsed = decode_json(offload)
-        assert parsed["compression"]["backend"] == "gzip"
-        assert parsed["cors"]["allow_origins"] == ["https://django.example.test"]
-        assert parsed["static_mounts"][0]["path_prefix"] == "/static"
-        assert _extract_offload_config_json(handler) == offload
+        handler = WSGIHandler()
+        with enter_app_server_lifespan(handler) as offload:
+            assert offload is not None
+            parsed = decode_json(offload)
+            assert parsed["compression"]["backend"] == "gzip"
+            assert parsed["cors"]["allow_origins"] == ["https://django.example.test"]
+            assert parsed["static_mounts"][0]["path_prefix"] == "/static"
+            assert _extract_offload_config_json(handler) == offload
 
 
 def test_duplicate_prefix_raises(monkeypatch: pytest.MonkeyPatch) -> None:

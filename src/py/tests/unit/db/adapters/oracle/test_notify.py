@@ -4,10 +4,7 @@ from collections import deque
 
 import pytest
 
-from tests.unit.db.adapters.oracle._doubles import (
-    _reserve_closed_local_port,
-    _StubAsyncOracleClient,
-)
+from tests._support.sql_adapters.oracle import StubAsyncOracleClient, reserve_closed_local_port
 from vertebra.db.adapters.oracle import (
     AsyncOracleDriver,
 )
@@ -43,7 +40,7 @@ async def test_oracle_notification_and_listener_exports_validation_and_fail_loud
     assert notification.payload == b'{"event":"created"}'
     assert notification.enqueued_at_epoch_ms == 1700000000000
 
-    closed_port = _reserve_closed_local_port()
+    closed_port = reserve_closed_local_port()
     client = _oracle.AsyncOracleClient(
         host="127.0.0.1",
         port=closed_port,
@@ -93,7 +90,7 @@ async def test_oracle_notification_and_listener_exports_validation_and_fail_loud
 
 async def test_enqueue_propagates_worker_connection_errors() -> None:
     client = _oracle.AsyncOracleClient(
-        host="127.0.0.1", port=_reserve_closed_local_port(), user="app", password="secret", connect_timeout=0.5
+        host="127.0.0.1", port=reserve_closed_local_port(), user="app", password="secret", connect_timeout=0.5
     )
     try:
         with pytest.raises(ConnectionFailure) as exc:
@@ -143,7 +140,7 @@ def test_validate_oracle_channel_name_rejects_invalid_identifiers(
 
 async def test_oracle_notification_source_protocol_publish_subscribe_listen_and_change_feed() -> None:
     """Verify notification source protocol compliance, publish/subscribe/listen, and ChangeFeed envelopes."""
-    async_stub = _StubAsyncOracleClient()
+    async_stub = StubAsyncOracleClient()
     async with AsyncOracleDriver(client=async_stub) as driver:
         source = driver.notification_source(
             OracleNotifyConfig(queue_prefix="VTB_AQ_", poll_timeout=0.05),
@@ -199,7 +196,7 @@ async def test_oracle_notification_source_reconnect_backoff_and_cancellation_cle
 
     monkeypatch.setattr("vertebra.db.adapters.oracle.notify.asyncio.sleep", fake_sleep)
 
-    async_stub = _StubAsyncOracleClient(listener_fail_modes=("transient", "transient", None))
+    async_stub = StubAsyncOracleClient(listener_fail_modes=("transient", "transient", None))
     async_stub.aq_queues["VTB_AQ_RECOVER"] = deque(
         [
             _oracle.OracleNotification(

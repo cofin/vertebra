@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pytest
 
-from tests.unit.db._doubles import settle
+from tests._support import settle
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQLiteDriver
 from vertebra.db.adapters.sqlite.queue import AsyncSQLiteQueueStore, SyncSQLiteQueueStore
 from vertebra.db.driver.capabilities import (

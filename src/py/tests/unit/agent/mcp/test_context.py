@@ -8,7 +8,7 @@ from typing import Annotated, Any, cast
 import msgspec
 import pytest
 
-from tests.unit.agent.mcp._doubles import _init_session, _stateless_request
+from tests._support.http import init_mcp_session, stateless_mcp_request
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.guards import RequireRoles
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS
@@ -44,7 +44,7 @@ def _stateless_with_caps(
     meta = dict(fields.get("_meta") or {})
     meta[CLIENT_CAPABILITIES_META] = capabilities
     fields["_meta"] = meta
-    return _stateless_request(method, params=fields, request_id=request_id)
+    return stateless_mcp_request(method, params=fields, request_id=request_id)
 
 
 class _DeployOptions(msgspec.Struct):
@@ -90,15 +90,15 @@ async def test_mcp_context_injection_coexists_with_agent_context_across_surfaces
 
     caller = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t1"))
     async with mcp:
-        h1, b1 = _stateless_request("tools/call", params={"name": "mcp_tool_fn", "arguments": {"value": "ok"}})
+        h1, b1 = stateless_mcp_request("tools/call", params={"name": "mcp_tool_fn", "arguments": {"value": "ok"}})
         r1 = await mcp.core.handle(MCPHttpRequest(method="POST", path="/mcp", headers=h1, body=b1, context=caller))
         assert decode_json(r1.body)["result"]["content"][0]["text"] == "mcp:ok:alice:prod-eu"
 
-        h2, b2 = _stateless_request("tools/call", params={"name": "agent_tool_fn", "arguments": {"value": "ok"}})
+        h2, b2 = stateless_mcp_request("tools/call", params={"name": "agent_tool_fn", "arguments": {"value": "ok"}})
         r2 = await mcp.core.handle(MCPHttpRequest(method="POST", path="/mcp", headers=h2, body=b2, context=caller))
         assert decode_json(r2.body)["result"]["content"][0]["text"] == "agent:ok:alice"
 
-        spoof_h, spoof_b = _stateless_request(
+        spoof_h, spoof_b = stateless_mcp_request(
             "tools/call",
             params={"name": "mcp_tool_fn", "arguments": {"value": "ok", "ctx": "forged"}},
         )
@@ -107,15 +107,15 @@ async def test_mcp_context_injection_coexists_with_agent_context_across_surfaces
         )
         assert decode_json(spoof_r.body)["error"]["code"] == INVALID_PARAMS
 
-        rh, rb = _stateless_request("resources/read", params={"uri": "cfg://cluster"})
+        rh, rb = stateless_mcp_request("resources/read", params={"uri": "cfg://cluster"})
         rr = await mcp.core.handle(MCPHttpRequest(method="POST", path="/mcp", headers=rh, body=rb, context=caller))
         assert decode_json(rr.body)["result"]["contents"][0]["text"] == "res:alice:prod-eu"
 
-        th, tb = _stateless_request("resources/read", params={"uri": "cfg://service/payments"})
+        th, tb = stateless_mcp_request("resources/read", params={"uri": "cfg://service/payments"})
         tr = await mcp.core.handle(MCPHttpRequest(method="POST", path="/mcp", headers=th, body=tb, context=caller))
         assert decode_json(tr.body)["result"]["contents"][0]["text"] == "tmpl:payments:alice"
 
-        ph, pb = _stateless_request("prompts/get", params={"name": "cluster_prompt", "arguments": {"topic": "slo"}})
+        ph, pb = stateless_mcp_request("prompts/get", params={"name": "cluster_prompt", "arguments": {"topic": "slo"}})
         pr = await mcp.core.handle(MCPHttpRequest(method="POST", path="/mcp", headers=ph, body=pb, context=caller))
         assert decode_json(pr.body)["result"]["messages"][0]["content"]["text"] == "prompt:slo:alice:prod-eu"
 
@@ -139,8 +139,8 @@ async def test_mcp_context_logging_level_filtering_isolation_and_progress() -> N
 
     alice_ctx = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t1"))
     bob_ctx = AgentContext(identity=CallerIdentity(user_id="bob", tenant_id="t2"))
-    alice_sid = await _init_session(mcp.core, context=alice_ctx)
-    bob_sid = await _init_session(mcp.core, context=bob_ctx)
+    alice_sid = await init_mcp_session(mcp.core, context=alice_ctx)
+    bob_sid = await init_mcp_session(mcp.core, context=bob_ctx)
 
     set_level_resp = await mcp.core.handle(
         MCPHttpRequest(
@@ -260,7 +260,7 @@ async def test_mcp_context_read_resource_enforces_caller_identity_and_guards() -
     viewer = AgentContext(identity=CallerIdentity(user_id="viewer-1", roles=("viewer",)))
     admin = AgentContext(identity=CallerIdentity(user_id="admin-1", roles=("admin",)))
 
-    hdrs, body = _stateless_request("tools/call", params={"name": "inspect_vault", "arguments": {}})
+    hdrs, body = stateless_mcp_request("tools/call", params={"name": "inspect_vault", "arguments": {}})
     denied = await mcp.core.handle(MCPHttpRequest(method="POST", path="/mcp", headers=hdrs, body=body, context=viewer))
     assert denied.status == 200
     assert decode_json(denied.body)["error"]["code"] == PERMISSION_DENIED
@@ -439,7 +439,7 @@ async def test_mcp_context_elicit_sample_roots_in_stateful_session() -> None:
         }
 
     caller = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t1"))
-    sid = await _init_session(mcp.core, capabilities=_FULL_CAPS, context=caller)
+    sid = await init_mcp_session(mcp.core, capabilities=_FULL_CAPS, context=caller)
 
     call_resp = await mcp.core.handle(
         MCPHttpRequest(
@@ -567,7 +567,7 @@ async def test_declarative_elicit_annotations_across_protocol_eras(mode: str) ->
         "approval": {"action": "accept"},
         "note": "direct",
     }
-    direct_h, direct_b = _stateless_request("tools/call", params={"name": "deploy", "arguments": direct_args})
+    direct_h, direct_b = stateless_mcp_request("tools/call", params={"name": "deploy", "arguments": direct_args})
     direct_resp = decode_json(
         (
             await mcp.core.handle(
@@ -653,7 +653,7 @@ async def test_declarative_elicit_annotations_across_protocol_eras(mode: str) ->
         )
         assert declined_resp["error"]["code"] == INVALID_PARAMS
     else:
-        sid = await _init_session(mcp.core, capabilities=_FULL_CAPS, context=caller)
+        sid = await init_mcp_session(mcp.core, capabilities=_FULL_CAPS, context=caller)
         resp = await mcp.core.handle(
             MCPHttpRequest(
                 method="POST",

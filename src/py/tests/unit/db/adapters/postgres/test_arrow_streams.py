@@ -25,7 +25,7 @@ import pytest
 
 import vertebra._vertebra as native_vertebra
 import vertebra.db.adapters.postgres._native as native_pg
-from tests.unit.db._doubles import settle
+from tests._support import settle
 from tests.unit.db.adapters.postgres._doubles.data_peers import (
     _CUSTOM_ENUM_OID,
     _TEXT_OID,

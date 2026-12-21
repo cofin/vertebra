@@ -4,7 +4,7 @@ from base64 import b64encode
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
 from hashlib import sha256
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from urllib.parse import urlsplit
 
 import msgspec
@@ -16,6 +16,7 @@ from vertebra.agent.agents import Agent, AgentMessage, ProviderReplay
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool, ToolCall, ToolResult
 from vertebra.agent.providers._history import WireHistoryMemo
+from vertebra.agent.providers.anthropic import AnthropicProvider
 from vertebra.agent.providers.chat import ChatProfile, OpenAICompatibleProvider, OpenRouterProvider
 from vertebra.agent.providers.ollama import OllamaProvider
 from vertebra.agent.providers.types import BinaryPart, FileUriPart, ModelCapabilities, ServiceTier, TextPart
@@ -1234,3 +1235,229 @@ async def test_t03_chat_keyless_local_hosted_keys_limits_and_tool_call_ids(
     _ = [b async for b in openrouter.stream_chat_batches((AgentMessage(role="user", content="hi"),), (), "")]
     assert or_client.calls[0]["headers"]["Authorization"] == "Bearer or-key"
     assert or_client.calls[0]["max_frame_bytes"] == 2048
+
+
+class _AnthropicFakeSummary:
+    usage = (3, 2, 0, 0, None)
+    cost_usd = None
+    complete = True
+    finish_reason = "end_turn"
+    response_model = "claude-sonnet"
+    tool_calls: list[Any] = []
+    replay = None
+    continuation_token = None
+
+
+class _AnthropicFakeBatch:
+    def __init__(self) -> None:
+        self.deltas = [("delta", "ok")]
+        self.first = True
+        self.summary = _AnthropicFakeSummary()
+
+
+class _AnthropicFakeStream:
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def next_batch(self) -> _AnthropicFakeBatch:
+        return _AnthropicFakeBatch()
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _AnthropicCapturingClient:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.closed = False
+
+    def provider_stream(self, url: str, **kwargs: Any) -> _AnthropicFakeStream:
+        self.calls.append({"url": url, **kwargs})
+        return _AnthropicFakeStream()
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.parametrize("bad_beta", [[""], ["   "], ["a,b"], ["bad\r\nheader"]])
+def test_anthropic_rejects_invalid_beta_headers(bad_beta: list[str]) -> None:
+    """Reject empty, whitespace, comma-separated, and CRLF anthropic_beta entries without echoing them."""
+    with pytest.raises(ValueError) as beta_err:
+        AnthropicProvider("claude", api_key="k", anthropic_beta=bad_beta)
+    assert "bad" not in str(beta_err.value)
+
+
+@pytest.mark.parametrize(
+    "reserved",
+    ["Host", "X-API-Key", "Anthropic-Version", "Anthropic-Beta", "Authorization", "Content-Type"],
+)
+def test_anthropic_rejects_reserved_extra_headers(reserved: str) -> None:
+    """Reject reserved Anthropic extra header names without echoing the header value."""
+    secret_val = "TOP_SECRET_HEADER_VALUE_42"
+    with pytest.raises(ValueError) as res_err:
+        AnthropicProvider("claude", api_key="k", extra_headers={reserved: secret_val})
+    assert secret_val not in str(res_err.value)
+
+
+async def test_anthropic_headers_are_validated_copied_and_protected() -> None:
+    """Copy beta/extra headers, omit beta by default, reject reserved/invalid values without echoing them."""
+    secret_val = "TOP_SECRET_HEADER_VALUE_42"
+    with pytest.raises(ValueError) as bare_err:
+        AnthropicProvider("claude", api_key="k", anthropic_beta="prompt-caching-2024-07-31")
+    assert "prompt-caching" not in str(bare_err.value)
+
+    with pytest.raises(ValueError) as dup_err:
+        AnthropicProvider("claude", api_key="k", extra_headers={"X-Trace": secret_val, "x-trace": "other"})
+    assert secret_val not in str(dup_err.value)
+
+    with pytest.raises(ValueError) as crlf_err:
+        AnthropicProvider("claude", api_key="k", extra_headers={"X-Custom": f"{secret_val}\r\nX-Injected: 1"})
+    assert secret_val not in str(crlf_err.value)
+
+    with pytest.raises(ValueError):
+        AnthropicProvider("claude", api_key="k", extra_headers={"Bad Header": "ok"})
+
+    betas = ["beta-one", "beta-two", "beta-one"]
+    extras = {"X-Tenant": "acme"}
+    client = _AnthropicCapturingClient()
+    async with AnthropicProvider(
+        "claude",
+        base_url="http://127.0.0.1:9999/v1",
+        anthropic_beta=betas,
+        extra_headers=extras,
+        client=cast("AsyncHttpClient", client),
+        max_frame_bytes=4096,
+        max_buffered_bytes=8192,
+        timeout_s=3.0,
+        max_hops=4,
+    ) as provider:
+        betas.append("mutated-beta")
+        extras["X-Tenant"] = "mutated"
+
+        with pytest.raises(ValueError, match="tool_call_id"):
+            [
+                b
+                async for b in provider.stream_chat_batches(
+                    (AgentMessage(role="tool", tool_call_id="  ", content="x"),), (), ""
+                )
+            ]
+        assert client.calls == []
+
+        batches = [b async for b in provider.stream_chat_batches((AgentMessage(role="user", content="hi"),), (), "")]
+        assert batches
+        assert len(client.calls) == 1
+        call = client.calls[0]
+        assert call["headers"]["anthropic-beta"] == "beta-one,beta-two"
+        assert call["headers"]["X-Tenant"] == "acme"
+        assert "x-api-key" not in call["headers"]
+        assert call["max_frame_bytes"] == 4096
+        assert call["max_buffered_bytes"] == 8192
+        assert call["timeout_s"] == 3.0
+
+    default_client = _AnthropicCapturingClient()
+    default_provider = AnthropicProvider(
+        "claude", base_url="http://127.0.0.1:9999/v1", client=cast("AsyncHttpClient", default_client)
+    )
+    [b async for b in default_provider.stream_chat_batches((AgentMessage(role="user", content="hi"),), (), "")]
+    assert "anthropic-beta" not in default_client.calls[0]["headers"]
+
+
+class _OllamaFakeSummary:
+    usage = (3, 2, 0, 0, None)
+    cost_usd = None
+    complete = True
+    finish_reason = "stop"
+    response_model = "llama3"
+    tool_calls: list[Any] = []
+    replay = None
+    continuation_token = None
+
+
+class _OllamaFakeBatch:
+    def __init__(self) -> None:
+        self.deltas = [("delta", "ok")]
+        self.first = True
+        self.summary = _OllamaFakeSummary()
+
+
+class _OllamaFakeStream:
+    def __init__(self) -> None:
+        self._done = False
+        self.closed = False
+
+    async def next_batch(self) -> _OllamaFakeBatch:
+        self._done = True
+        return _OllamaFakeBatch()
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _OllamaCapturingClient:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.closed = False
+
+    def provider_stream(self, url: str, **kwargs: Any) -> _OllamaFakeStream:
+        self.calls.append({"url": url, **kwargs})
+        return _OllamaFakeStream()
+
+    def close(self) -> None:
+        self.closed = True
+
+
+async def test_ollama_correlates_named_tool_results_and_enforces_ids_and_limits() -> None:
+    """Reject missing/blank tool_call_id before I/O, correlate names by call ID, and forward limits outside body."""
+    client = _OllamaCapturingClient()
+    async with OllamaProvider(
+        "llama3",
+        base_url="http://127.0.0.1:11434",
+        client=cast("AsyncHttpClient", client),
+        max_frame_bytes=4096,
+        max_buffered_bytes=8192,
+        timeout_s=5.0,
+        max_hops=3,
+    ) as provider:
+        missing_id: Sequence[AgentMessage] = (AgentMessage(role="tool", name="lookup", content="val"),)
+        with pytest.raises(ValueError, match="tool_call_id"):
+            [b async for b in provider.stream_chat_batches(missing_id, (), "")]
+        assert client.calls == []
+
+        blank_id: Sequence[AgentMessage] = (
+            AgentMessage(role="tool", name="lookup", tool_call_id="   ", content="val"),
+        )
+        with pytest.raises(ValueError, match="tool_call_id"):
+            [b async for b in provider.stream_chat_batches(blank_id, (), "")]
+        assert client.calls == []
+
+        unknown_id: Sequence[AgentMessage] = (AgentMessage(role="tool", tool_call_id="call-unknown", content="val"),)
+        with pytest.raises(ValueError, match="tool name"):
+            [b async for b in provider.stream_chat_batches(unknown_id, (), "")]
+        assert client.calls == []
+
+        correlated: Sequence[AgentMessage] = (
+            AgentMessage(role="user", content="check"),
+            AgentMessage(
+                role="assistant",
+                content="",
+                tool_calls=(ToolCall(id="call-1", name="weather", arguments={"city": "NYC"}),),
+            ),
+            AgentMessage(
+                role="tool",
+                tool_call_id="call-1",
+                tool_result=ToolResult(call_id="call-1", name="", output={"temp": 72}),
+            ),
+        )
+        batches = [b async for b in provider.stream_chat_batches(correlated, (), "")]
+        assert batches
+        assert len(client.calls) == 1
+        call = client.calls[0]
+        assert "Authorization" not in call["headers"]
+        assert call["max_frame_bytes"] == 4096
+        assert call["max_buffered_bytes"] == 8192
+        assert call["timeout_s"] == 5.0
+        body = decode_json(call["body"])
+        assert "max_frame_bytes" not in body
+        assert "max_hops" not in body
+        assert body["messages"][-1]["tool_name"] == "weather"
+    assert not client.closed

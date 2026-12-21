@@ -73,10 +73,7 @@ sources:
     title: "Telemetry logger unit tests (src/py/tests/unit/telemetry/test_logger.py)"
   - id: src-tests-unit-telemetry-test-otel-py
     resource: repo:src/py/tests/unit/telemetry/test_otel.py
-    title: "Telemetry OTel, span ring, pool, event-loop, and GenAI unit tests (src/py/tests/unit/telemetry/test_otel.py)"
-  - id: src-tests-unit-telemetry-test-db-propagation-py
-    resource: repo:src/py/tests/unit/telemetry/test_db_propagation.py
-    title: "Telemetry DB propagation unit tests (src/py/tests/unit/telemetry/test_db_propagation.py)"
+    title: "Telemetry OTel, span ring, pool, event-loop, DB trace propagation, and GenAI unit tests (src/py/tests/unit/telemetry/test_otel.py)"
   - id: src-tests-unit-telemetry-test-plugin-py
     resource: repo:src/py/tests/unit/telemetry/test_plugin.py
     title: "Telemetry plugin unit tests (src/py/tests/unit/telemetry/test_plugin.py)"
@@ -91,7 +88,7 @@ sources:
 - `TelemetryPlugin` supports optional native OpenTelemetry `TracerProvider` and `MeterProvider` integration, invokes `on_open_span_evicted` outside `_open_spans_lock` prior to replacement insertion (setting `vertebra.span.evicted=True` on evicted SDK spans), and closes open spans and `http.server.active_requests` on direct-submit streaming responses via `_RequestSpanHook.on_direct_submit`.
 <!-- truth: end -->
 
-Telemetry spans `vertebra-core` and `vertebra-py` Rust FFI primitives, the Python [`vertebra.telemetry`](../../../../../src/py/vertebra/telemetry/__init__.py)[^src-telemetry-init-py] package, and the TypeScript `@vertebra/client/telemetry` subpath. In production Python code, `vertebra.telemetry` is consumed across `vertebra.agent` (`AgentTelemetryRecorder`, `AgentRuntime`, `AgentChatController`, `MCPStreamableHttpClient`, and `MCPToolBridge`), `vertebra.cli` and `vertebra.supervisor` (`logging_setup.py`), `vertebra.db` (`_common.py` and the BigQuery and Spanner adapters via `TraceContext` and `SqlTracePropagator`), `vertebra.embeddings` (`GenAiUsage`), `vertebra.extensions` (`broker/plugin.py` `DbPoolRecorder` and `apex/openapi.py` `inject_w3c_trace_context`), `vertebra.framework.queues` (`TraceContext` propagation), and `vertebra.server.lanes` (`SpanData`, `SpanExporter`, `TraceContext`), with unit coverage across [`test_logger.py`](../../../../../src/py/tests/unit/telemetry/test_logger.py)[^src-tests-unit-telemetry-test-logger-py], [`test_otel.py`](../../../../../src/py/tests/unit/telemetry/test_otel.py)[^src-tests-unit-telemetry-test-otel-py] (covering trace context, span rings, DB pool, event-loop, and GenAI recorders), [`test_db_propagation.py`](../../../../../src/py/tests/unit/telemetry/test_db_propagation.py)[^src-tests-unit-telemetry-test-db-propagation-py], and [`test_plugin.py`](../../../../../src/py/tests/unit/telemetry/test_plugin.py)[^src-tests-unit-telemetry-test-plugin-py].
+Telemetry spans `vertebra-core` and `vertebra-py` Rust FFI primitives, the Python [`vertebra.telemetry`](../../../../../src/py/vertebra/telemetry/__init__.py)[^src-telemetry-init-py] package, and the TypeScript `@vertebra/client/telemetry` subpath. In production Python code, `vertebra.telemetry` is consumed across `vertebra.agent` (`AgentTelemetryRecorder`, `AgentRuntime`, `AgentChatController`, `MCPStreamableHttpClient`, and `MCPToolBridge`), `vertebra.cli` and `vertebra.supervisor` (`logging_setup.py`), `vertebra.db` (`_common.py` and the BigQuery and Spanner adapters via `TraceContext` and `SqlTracePropagator`), `vertebra.embeddings` (`GenAiUsage`), `vertebra.extensions` (`broker/plugin.py` `DbPoolRecorder` and `apex/openapi.py` `inject_w3c_trace_context`), `vertebra.framework.queues` (`TraceContext` propagation), and `vertebra.server.lanes` (`SpanData`, `SpanExporter`, `TraceContext`), with unit coverage across [`test_logger.py`](../../../../../src/py/tests/unit/telemetry/test_logger.py)[^src-tests-unit-telemetry-test-logger-py], [`test_otel.py`](../../../../../src/py/tests/unit/telemetry/test_otel.py)[^src-tests-unit-telemetry-test-otel-py] (covering trace context, span rings, DB pool, event-loop, DB trace propagation, and GenAI recorders), and [`test_plugin.py`](../../../../../src/py/tests/unit/telemetry/test_plugin.py)[^src-tests-unit-telemetry-test-plugin-py].
 
 ## 1. Rust Primitives (`vertebra-core`, `vertebra-py`)
 
@@ -154,8 +151,7 @@ Provenance sources: [^src-vertebra-http-src-access-log-rs].
 [^src-telemetry-db-propagation-py]: `src/py/vertebra/telemetry/db_propagation.py` — Python implementation module (src/py/vertebra/telemetry/db_propagation.py).
 [^src-src-telemetry-ts]: `src/ts/vertebra-client/src/telemetry.ts` — TypeScript client module (src/ts/vertebra-client/src/telemetry.ts).
 [^src-tests-unit-telemetry-test-logger-py]: `src/py/tests/unit/telemetry/test_logger.py` — Telemetry logger unit tests (src/py/tests/unit/telemetry/test_logger.py).
-[^src-tests-unit-telemetry-test-otel-py]: `src/py/tests/unit/telemetry/test_otel.py` — Telemetry OTel, span ring, pool, event-loop, and GenAI unit tests.
-[^src-tests-unit-telemetry-test-db-propagation-py]: `src/py/tests/unit/telemetry/test_db_propagation.py` — Telemetry DB propagation unit tests (src/py/tests/unit/telemetry/test_db_propagation.py).
+[^src-tests-unit-telemetry-test-otel-py]: `src/py/tests/unit/telemetry/test_otel.py` — Telemetry OTel, span ring, pool, event-loop, DB trace propagation, and GenAI unit tests.
 [^src-tests-unit-telemetry-test-plugin-py]: `src/py/tests/unit/telemetry/test_plugin.py` — Telemetry plugin unit tests (src/py/tests/unit/telemetry/test_plugin.py).
 
 [^agent-genai-telemetry]: `src/py/vertebra/agent/telemetry.py` — agent model and tool observability with optional SDK export.

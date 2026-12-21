@@ -8,7 +8,7 @@ from typing import Literal
 
 import pytest
 
-from tests.unit.db._doubles import settle
+from tests._support import settle
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, PostgreSQLConfig, SyncPostgreSQLDriver
 from vertebra.db.adapters.postgres.options import build_native_client_options
 from vertebra.db.driver import DatabaseError

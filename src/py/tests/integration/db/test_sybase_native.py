@@ -1,6 +1,7 @@
 """Live SAP ASE / Sybase (TDS 5.0) native protocol, codec, Arrow, cursor, and transaction suite."""
 
 import os
+from collections.abc import Callable
 from datetime import date, datetime
 from decimal import Decimal
 
@@ -47,9 +48,10 @@ def sybase_config(request: pytest.FixtureRequest) -> SybaseConfig:
 async def test_sybase_autocommit_ddl_and_transactions(
     sybase_config: SybaseConfig,
     mode: str,
+    unique_table_name: Callable[..., str],
 ) -> None:
     """Verify autocommit DDL avoids Sybase error 2762 and ``transaction()`` commits and rolls back cleanly."""
-    table = f"vtb_live_sybase_tx_{mode}"
+    table = unique_table_name(f"syb_tx_{mode[0]}", max_len=30)
     ddl = f"CREATE TABLE {table} (id INT PRIMARY KEY, label VARCHAR(64) NOT NULL)"
 
     if mode == "sync":
@@ -93,9 +95,10 @@ async def test_sybase_autocommit_ddl_and_transactions(
 async def test_sybase_types_roundtrip_and_cached_dynamic_statements(
     sybase_config: SybaseConfig,
     mode: str,
+    unique_table_name: Callable[..., str],
 ) -> None:
     """Verify exact numeric, money, unichar, date, datetime, bigdatetime, NULL round trips and dynamic cache reuse."""
-    table = f"vtb_live_sybase_types_{mode}"
+    table = unique_table_name(f"syb_typ_{mode[0]}", max_len=30)
     ddl = (
         f"CREATE TABLE {table} ("
         "id INT PRIMARY KEY, "
@@ -195,9 +198,10 @@ async def test_sybase_types_roundtrip_and_cached_dynamic_statements(
 async def test_sybase_zero_row_arrow_connect_database_and_cursors(
     sybase_config: SybaseConfig,
     mode: str,
+    unique_table_name: Callable[..., str],
 ) -> None:
     """Verify zero-row ``select_to_arrow`` schema, ``connect_database('master')``, and PEP 249 cursor methods."""
-    table = f"vtb_live_sybase_cur_{mode}"
+    table = unique_table_name(f"syb_cur_{mode[0]}", max_len=30)
     ddl = f"CREATE TABLE {table} (id INT PRIMARY KEY, label VARCHAR(32) NOT NULL)"
 
     if mode == "sync":

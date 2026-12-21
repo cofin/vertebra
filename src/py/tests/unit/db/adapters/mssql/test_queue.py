@@ -6,7 +6,7 @@ from typing import Any, Literal, cast
 
 import pytest
 
-from tests.unit.db._doubles import settle
+from tests._support import settle
 from vertebra.db.adapters.mssql import AsyncMSSQLQueueStore, SyncMSSQLQueueStore
 from vertebra.db.driver.capabilities import (
     AsyncQueueCancelRequestCapable,

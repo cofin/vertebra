@@ -7,8 +7,8 @@ from typing import Any, Literal
 import msgspec
 import pytest
 
+from tests._support.http import DummyMockModel
 from tests.async_helpers import sleep_forever
-from tests.unit.agent._doubles import DummyMockModel
 from vertebra.agent import (
     Agent,
     AgentContext,

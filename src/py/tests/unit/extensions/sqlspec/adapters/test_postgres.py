@@ -2,17 +2,18 @@
 
 import contextlib
 from collections.abc import Sequence
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar, Literal, cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from tests._support import enter_context, settle
+from tests._support.sql import TrackingStream
 from tests.unit.db.adapters.postgres._doubles.ports import (
     FakeAsyncPostgresPool,
     FakePostgresCluster,
     FakeSyncPostgresPool,
 )
-from tests.unit.extensions.sqlspec._doubles import TrackingStream
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, PostgreSQLConfig, SyncPostgreSQLDriver
 from vertebra.db.adapters.postgres.types import PostgresQueryResult
 from vertebra.extensions.sqlspec.adapters import (
@@ -27,8 +28,6 @@ from vertebra.extensions.sqlspec.adapters import (
 )
 from vertebra.extensions.sqlspec.adapters.oracle import (
     OracleAsyncConfig,
-    OracleConnectionParams,
-    OracleDriverFeatures,
     OracleSyncConfig,
 )
 from vertebra.extensions.sqlspec.adapters.postgres import (
@@ -40,13 +39,13 @@ from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver
 from vertebra.typing import ImproperConfigurationError
 
 
-@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
-async def test_postgres_inherits_direct_cached_calls(async_mode: bool) -> None:
+async def test_postgres_inherits_direct_cached_calls(mode: Literal["sync", "async"]) -> None:
     """The PostgreSQL adapter registers the native pair without a cursor wrapper."""
-    driver_type = SQLSpecPostgresAsyncDriver if async_mode else SQLSpecPostgresSyncDriver
-    base = BaseAsyncDriver if async_mode else BaseSyncDriver
+    is_async = mode == "async"
+    driver_type = SQLSpecPostgresAsyncDriver if is_async else SQLSpecPostgresSyncDriver
+    base = BaseAsyncDriver if is_async else BaseSyncDriver
     native = Mock(spec=["execute_with_description", "execute_dml", "cursor"])
-    make_call = AsyncMock if async_mode else Mock
+    make_call = AsyncMock if is_async else Mock
     native.execute_with_description = make_call(return_value=([(7,)], ("n",)))
     native.execute_dml = make_call(return_value=(2, None))
     driver = driver_type(native)
@@ -54,10 +53,8 @@ async def test_postgres_inherits_direct_cached_calls(async_mode: bool) -> None:
     fetch, dml, _ = driver._cache_hit_state
     assert fetch is native.execute_with_description
     assert dml is native.execute_dml
-    rows = fetch("SELECT 7 AS n", ())
-    update = dml("UPDATE t SET n = 7", ())
-    assert (await rows if async_mode else rows) == ([(7,)], ("n",))
-    assert (await update if async_mode else update) == (2, None)
+    assert await settle(mode, fetch("SELECT 7 AS n", ())) == ([(7,)], ("n",))
+    assert await settle(mode, dml("UPDATE t SET n = 7", ())) == (2, None)
     native.cursor.assert_not_called()
 
 
@@ -134,10 +131,9 @@ class _ResettableFakePostgresCluster(FakePostgresCluster):
         )
 
 
-@pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("raise_on_exit", [False, True], ids=["clean-exit", "error-exit"])
 async def test_postgres_configs_distinct_sessions_stream_close_and_reset_on_release(
-    is_async_mode: bool,
+    mode: Literal["sync", "async"],
     raise_on_exit: bool,
 ) -> None:
     """PostgresSyncConfig and PostgresAsyncConfig create distinct drivers, close streams, rollback, reset, and mark closed."""
@@ -154,93 +150,49 @@ async def test_postgres_configs_distinct_sessions_stream_close_and_reset_on_rele
         "server_settings": {"TimeZone": "UTC"},
     }
     pool_params: PostgresPoolParams = {"min_size": 1, "max_size": 4}
+    native_cls: type[Any] = AsyncPostgreSQLDriver if mode == "async" else SyncPostgreSQLDriver
+    pool_cls: type[Any] = FakeAsyncPostgresPool if mode == "async" else FakeSyncPostgresPool
+    cfg_cls: type[Any] = PostgresAsyncConfig if mode == "async" else PostgresSyncConfig
+    driver_cls: type[Any] = SQLSpecPostgresAsyncDriver if mode == "async" else SQLSpecPostgresSyncDriver
 
-    if not is_async_mode:
-        native_sync = SyncPostgreSQLDriver(
-            PostgreSQLConfig(dsn="postgresql://localhost:5432/app"),
-            pool=FakeSyncPostgresPool(cluster),
-        )
-        cfg = PostgresSyncConfig(
-            conn_params,
-            pool_config=pool_params,
-            connection_instance=native_sync,
-            share_pool=False,
-            driver_features=features,
-        )
-        assert cfg.driver_config.max_prepared_statements == 64
-        assert cfg.driver_config.max_size == 4
-        assert cfg.driver_config.session_gucs.get("TimeZone") == "UTC"
-
-        stream = TrackingStream()
-        with (
-            pytest.raises(RuntimeError, match="session failure") if raise_on_exit else contextlib.nullcontext(),
-            cfg.provide_session() as d1,
-            cfg.provide_session() as d2,
-        ):
-            assert d1 is not d2
-            assert isinstance(d1, SQLSpecPostgresSyncDriver)
-            d1._register_open_stream(stream)
-            d1.begin()
-            assert d1.connection.in_transaction is True
-            if raise_on_exit:
-                raise RuntimeError("session failure")
-        assert stream.closed_errors == [raise_on_exit]
-        assert d1.connection is not native_sync
-        assert d2.connection is not native_sync
-        assert native_sync.in_transaction is False
-        assert sum(1 for sql, _, _ in cluster.recorded_queries if sql == "RESET ALL") == 2
-
-        with cfg.provide_connection() as conn:
-            assert conn is native_sync
-            conn.begin()
-            assert conn.in_transaction is True
-        assert native_sync.in_transaction is False
-        assert sum(1 for sql, _, _ in cluster.recorded_queries if sql == "RESET ALL") == 3
-        cfg.close()
-        return
-
-    native_async = AsyncPostgreSQLDriver(
-        PostgreSQLConfig(dsn="postgresql://localhost:5432/app"),
-        pool=FakeAsyncPostgresPool(cluster),
-    )
-    async_cfg = PostgresAsyncConfig(
+    native = native_cls(PostgreSQLConfig(dsn="postgresql://localhost:5432/app"), pool=pool_cls(cluster))
+    cfg = cfg_cls(
         conn_params,
         pool_config=pool_params,
-        connection_instance=native_async,
+        connection_instance=native,
         share_pool=False,
         driver_features=features,
     )
-    assert async_cfg.driver_config.max_prepared_statements == 64
-    assert async_cfg.driver_config.max_size == 4
+    assert cfg.driver_config.max_prepared_statements == 64
+    assert cfg.driver_config.max_size == 4
+    assert cfg.driver_config.session_gucs.get("TimeZone") == "UTC"
 
-    async_stream = TrackingStream()
-    with pytest.raises(RuntimeError, match="async session failure") if raise_on_exit else contextlib.nullcontext():
-        async with async_cfg.provide_session() as a1, async_cfg.provide_session() as a2:
-            assert a1 is not a2
-            assert isinstance(a1, SQLSpecPostgresAsyncDriver)
-            a1._register_open_stream(async_stream)
-            await a1.begin()
-            assert a1.connection.in_transaction is True
+    stream = TrackingStream()
+    with pytest.raises(RuntimeError, match="session failure") if raise_on_exit else contextlib.nullcontext():
+        async with enter_context(mode, cfg.provide_session()) as d1, enter_context(mode, cfg.provide_session()) as d2:
+            assert d1 is not d2
+            assert isinstance(d1, driver_cls)
+            d1._register_open_stream(stream)
+            await settle(mode, d1.begin())
+            assert d1.connection.in_transaction is True
             if raise_on_exit:
-                raise RuntimeError("async session failure")
-    assert async_stream.closed_errors == [raise_on_exit]
-    assert a1.connection is not native_async
-    assert a2.connection is not native_async
-    assert native_async.in_transaction is False
+                raise RuntimeError("session failure")
+    assert stream.closed_errors == [raise_on_exit]
+    assert d1.connection is not native and d2.connection is not native
+    assert native.in_transaction is False
     assert sum(1 for sql, _, _ in cluster.recorded_queries if sql == "RESET ALL") == 2
 
-    async with async_cfg.provide_connection() as async_conn:
-        assert async_conn is native_async
-        await async_conn.begin()
-        assert async_conn.in_transaction is True
-    assert native_async.in_transaction is False
+    async with enter_context(mode, cfg.provide_connection()) as conn:
+        assert conn is native
+        await settle(mode, conn.begin())
+        assert conn.in_transaction is True
+    assert native.in_transaction is False
     assert sum(1 for sql, _, _ in cluster.recorded_queries if sql == "RESET ALL") == 3
-    await async_cfg.close()
+    await settle(mode, cfg.close())
 
 
-@pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
 async def test_postgres_provide_session_and_connection_forward_args_and_route_replicas(
-    is_async_mode: bool,
+    mode: Literal["sync", "async"],
 ) -> None:
     """PostgresSyncConfig and PostgresAsyncConfig forward session/connection kwargs, route replicas, and preserve direct state."""
     primary_cluster = _ResettableFakePostgresCluster()
@@ -251,157 +203,82 @@ async def test_postgres_provide_session_and_connection_forward_args_and_route_re
     replica_cluster._conn.commit()
 
     features: PostgresDriverFeatures = {"reset_session_on_release": True, "pooler_mode": "transaction"}
+    spy_ctx: type[Any] = _PostgresForwardingSpyAsyncContext if mode == "async" else _PostgresForwardingSpySyncContext
+    cfg_cls: type[Any] = PostgresAsyncConfig if mode == "async" else PostgresSyncConfig
+    native_cls: type[Any] = AsyncPostgreSQLDriver if mode == "async" else SyncPostgreSQLDriver
+    pool_cls: type[Any] = FakeAsyncPostgresPool if mode == "async" else FakeSyncPostgresPool
+    spy_ctx.recorded = []
 
-    if not is_async_mode:
-        _PostgresForwardingSpySyncContext.recorded = []
-
-        class _SpyPostgresSyncConfig(PostgresSyncConfig):
-            __slots__ = ()
-            _session_context_class: ClassVar[type[Any]] = _PostgresForwardingSpySyncContext
-            _connection_context_class: ClassVar[type[Any]] = _PostgresForwardingSpySyncContext
-
-        spy_sync = _SpyPostgresSyncConfig(
-            dsn="postgresql://primary.internal:6432/app",
-            share_pool=False,
-        )
-        with spy_sync.provide_session("read-only", timeout=12) as sess_val:
-            assert str(sess_val) == "forwarded-sync"
-        with spy_sync.provide_connection("direct", isolation="REPEATABLE READ") as conn_val:
-            assert str(conn_val) == "forwarded-sync"
-        assert _PostgresForwardingSpySyncContext.recorded[0][0] == ("read-only",)
-        assert _PostgresForwardingSpySyncContext.recorded[0][1]["timeout"] == 12
-        assert _PostgresForwardingSpySyncContext.recorded[1][0] == ("direct",)
-        assert _PostgresForwardingSpySyncContext.recorded[1][1]["isolation"] == "REPEATABLE READ"
-
-        primary_native = SyncPostgreSQLDriver(
-            PostgreSQLConfig(
-                dsn="postgresql://pgbouncer.internal:6432/app",
-                direct_dsn="postgresql://primary-direct.internal:5432/app",
-                pooler_mode="transaction",
-            ),
-            pool=FakeSyncPostgresPool(primary_cluster),
-        )
-        replica_native = SyncPostgreSQLDriver(
-            PostgreSQLConfig(
-                dsn="postgresql://replica-pooler.internal:6432/app",
-                direct_dsn="postgresql://replica-direct.internal:5432/app",
-                pooler_mode="transaction",
-            ),
-            pool=FakeSyncPostgresPool(replica_cluster),
-        )
-        replica_cfg = PostgresSyncConfig(
-            replica_native.config,
-            connection_instance=replica_native,
-            share_pool=False,
-            is_replica=True,
-            driver_features=features,
-        )
-        primary_cfg = PostgresSyncConfig(
-            primary_native.config,
-            connection_instance=primary_native,
-            share_pool=False,
-            replicas=[replica_cfg],
-            driver_features=features,
-        )
-        with primary_cfg.provide_replica_session() as rep_driver:
-            rows = rep_driver.select("SELECT id FROM pg_routes")
-            assert rows == [{"id": 99}]
-        assert len(primary_cluster.recorded_queries) == 0
-
-        routing = primary_cfg.provide_routing_session()
-        assert routing.select("SELECT id FROM pg_routes") == [{"id": 99}]
-        routing.execute("INSERT INTO pg_routes VALUES ($1)", 7)
-        assert any("INSERT INTO pg_routes" in sql for sql, _, _ in primary_cluster.recorded_queries)
-
-        direct_cfg = primary_cfg.derive_direct_config()
-        assert direct_cfg.driver_config.dsn == "postgresql://primary-direct.internal:5432/app"
-        assert direct_cfg.driver_config.pooler_mode == "session"
-        assert direct_cfg.driver_features.get("reset_session_on_release") is True
-        assert direct_cfg.has_replicas is True
-        direct_replica = direct_cfg.replica_groups["default"].specs[0].config
-        assert direct_replica.is_replica is True
-        assert direct_replica.driver_config.dsn == "postgresql://replica-direct.internal:5432/app"
-        assert direct_replica.driver_features.get("reset_session_on_release") is True
-        primary_cfg.close()
-        return
-
-    _PostgresForwardingSpyAsyncContext.recorded = []
-
-    class _SpyPostgresAsyncConfig(PostgresAsyncConfig):
-        __slots__ = ()
-        _session_context_class: ClassVar[type[Any]] = _PostgresForwardingSpyAsyncContext
-        _connection_context_class: ClassVar[type[Any]] = _PostgresForwardingSpyAsyncContext
-
-    spy_async = _SpyPostgresAsyncConfig(
-        dsn="postgresql://primary.internal:6432/app",
-        share_pool=False,
+    spy_cls: Any = type(
+        "_SpyPostgresConfig",
+        (cfg_cls,),
+        {"__slots__": (), "_session_context_class": spy_ctx, "_connection_context_class": spy_ctx},
     )
-    async with spy_async.provide_session("read-only", timeout=12) as async_sess_val:
-        assert str(async_sess_val) == "forwarded-async"
-    async with spy_async.provide_connection("direct", isolation="SERIALIZABLE") as async_conn_val:
-        assert str(async_conn_val) == "forwarded-async"
-    assert _PostgresForwardingSpyAsyncContext.recorded[0][0] == ("read-only",)
-    assert _PostgresForwardingSpyAsyncContext.recorded[0][1]["timeout"] == 12
-    assert _PostgresForwardingSpyAsyncContext.recorded[1][0] == ("direct",)
-    assert _PostgresForwardingSpyAsyncContext.recorded[1][1]["isolation"] == "SERIALIZABLE"
+    spy_cfg = spy_cls(dsn="postgresql://primary.internal:6432/app", share_pool=False)
+    async with enter_context(mode, spy_cfg.provide_session("read-only", timeout=12)) as sess_val:
+        assert str(sess_val) == f"forwarded-{mode}"
+    async with enter_context(mode, spy_cfg.provide_connection("direct", isolation="REPEATABLE READ")) as conn_val:
+        assert str(conn_val) == f"forwarded-{mode}"
+    assert spy_ctx.recorded[0][0] == ("read-only",)
+    assert spy_ctx.recorded[0][1]["timeout"] == 12
+    assert spy_ctx.recorded[1][0] == ("direct",)
+    assert spy_ctx.recorded[1][1]["isolation"] == "REPEATABLE READ"
 
-    primary_async_native = AsyncPostgreSQLDriver(
+    primary_native = native_cls(
         PostgreSQLConfig(
             dsn="postgresql://pgbouncer.internal:6432/app",
             direct_dsn="postgresql://primary-direct.internal:5432/app",
             pooler_mode="transaction",
         ),
-        pool=FakeAsyncPostgresPool(primary_cluster),
+        pool=pool_cls(primary_cluster),
     )
-    replica_async_native = AsyncPostgreSQLDriver(
+    replica_native = native_cls(
         PostgreSQLConfig(
             dsn="postgresql://replica-pooler.internal:6432/app",
             direct_dsn="postgresql://replica-direct.internal:5432/app",
             pooler_mode="transaction",
         ),
-        pool=FakeAsyncPostgresPool(replica_cluster),
+        pool=pool_cls(replica_cluster),
     )
-    replica_async_cfg = PostgresAsyncConfig(
-        replica_async_native.config,
-        connection_instance=replica_async_native,
+    replica_cfg = cfg_cls(
+        replica_native.config,
+        connection_instance=replica_native,
         share_pool=False,
         is_replica=True,
         driver_features=features,
     )
-    primary_async_cfg = PostgresAsyncConfig(
-        primary_async_native.config,
-        connection_instance=primary_async_native,
+    primary_cfg = cfg_cls(
+        primary_native.config,
+        connection_instance=primary_native,
         share_pool=False,
-        replicas=[replica_async_cfg],
+        replicas=[replica_cfg],
         driver_features=features,
     )
-    async with primary_async_cfg.provide_replica_session() as async_rep_driver:
-        async_rows = await async_rep_driver.select("SELECT id FROM pg_routes")
-        assert async_rows == [{"id": 99}]
+    async with enter_context(mode, primary_cfg.provide_replica_session()) as rep_driver:
+        assert await settle(mode, rep_driver.select("SELECT id FROM pg_routes")) == [{"id": 99}]
     assert len(primary_cluster.recorded_queries) == 0
 
-    async_routing = primary_async_cfg.provide_routing_session()
-    assert await async_routing.select("SELECT id FROM pg_routes") == [{"id": 99}]
-    await async_routing.execute("INSERT INTO pg_routes VALUES ($1)", 7)
+    routing = primary_cfg.provide_routing_session()
+    assert await settle(mode, routing.select("SELECT id FROM pg_routes")) == [{"id": 99}]
+    await settle(mode, routing.execute("INSERT INTO pg_routes VALUES ($1)", 7))
     assert any("INSERT INTO pg_routes" in sql for sql, _, _ in primary_cluster.recorded_queries)
 
-    direct_async_cfg = primary_async_cfg.derive_direct_config()
-    assert direct_async_cfg.driver_config.dsn == "postgresql://primary-direct.internal:5432/app"
-    assert direct_async_cfg.driver_config.pooler_mode == "session"
-    assert direct_async_cfg.driver_features.get("reset_session_on_release") is True
-    assert direct_async_cfg.has_replicas is True
-    direct_async_replica = direct_async_cfg.replica_groups["default"].specs[0].config
-    assert direct_async_replica.is_replica is True
-    assert direct_async_replica.driver_config.dsn == "postgresql://replica-direct.internal:5432/app"
-    assert direct_async_replica.driver_features.get("reset_session_on_release") is True
-    await primary_async_cfg.close()
+    direct_cfg = primary_cfg.derive_direct_config()
+    assert direct_cfg.driver_config.dsn == "postgresql://primary-direct.internal:5432/app"
+    assert direct_cfg.driver_config.pooler_mode == "session"
+    assert direct_cfg.driver_features.get("reset_session_on_release") is True
+    assert direct_cfg.has_replicas is True
+    direct_replica = direct_cfg.replica_groups["default"].specs[0].config
+    assert direct_replica.is_replica is True
+    assert direct_replica.driver_config.dsn == "postgresql://replica-direct.internal:5432/app"
+    assert direct_replica.driver_features.get("reset_session_on_release") is True
+    await settle(mode, primary_cfg.close())
 
 
 @pytest.mark.parametrize("engine", ["postgres", "oracle"])
-@pytest.mark.parametrize("is_async_mode", [False, True])
 async def test_postgres_and_oracle_session_cleanup_surfaces_rollback_and_chains_notes(
     engine: str,
-    is_async_mode: bool,
+    mode: Literal["sync", "async"],
 ) -> None:
     """Postgres and Oracle session contexts surface rollback failures with engine labels and keep body errors primary."""
     expected_label = "PostgreSQL" if engine == "postgres" else "Oracle"
@@ -418,7 +295,7 @@ async def test_postgres_and_oracle_session_cleanup_surfaces_rollback_and_chains_
         def rollback(self) -> None:
             self.rollbacks += 1
             if self._fail_rollback:
-                raise RuntimeError(f"{engine} sync rollback boom")
+                raise RuntimeError(f"{engine} {mode} rollback boom")
             self.in_transaction = False
 
         def close(self) -> None:
@@ -426,118 +303,73 @@ async def test_postgres_and_oracle_session_cleanup_surfaces_rollback_and_chains_
 
     class _AsyncRollbackConn:
         def __init__(self, *, fail_rollback: bool) -> None:
-            self.in_transaction = False
-            self._fail_rollback = fail_rollback
-            self.rollbacks = 0
+            self._inner = _SyncRollbackConn(fail_rollback=fail_rollback)
+
+        @property
+        def in_transaction(self) -> bool:
+            return self._inner.in_transaction
+
+        @property
+        def rollbacks(self) -> int:
+            return self._inner.rollbacks
 
         async def begin(self) -> None:
-            self.in_transaction = True
+            self._inner.begin()
 
         async def rollback(self) -> None:
-            self.rollbacks += 1
-            if self._fail_rollback:
-                raise RuntimeError(f"{engine} async rollback boom")
-            self.in_transaction = False
+            self._inner.rollback()
 
         async def close(self) -> None:
             return None
 
+    conn_cls: type[Any] = _AsyncRollbackConn if mode == "async" else _SyncRollbackConn
+
     def _build_config(conn: Any) -> Any:
         if engine == "postgres":
-            pg_params: PostgresConnectionParams = {"dsn": "postgresql://localhost:5432/app"}
-            pg_features: PostgresDriverFeatures = {"reset_session_on_release": True}
-            if is_async_mode:
-                return PostgresAsyncConfig(
-                    pg_params,
-                    connection_instance=conn,
-                    share_pool=False,
-                    driver_features=pg_features,
-                )
-            return PostgresSyncConfig(
-                pg_params,
+            cfg_cls: type[Any] = PostgresAsyncConfig if mode == "async" else PostgresSyncConfig
+            return cfg_cls(
+                {"dsn": "postgresql://localhost:5432/app"},
                 connection_instance=conn,
                 share_pool=False,
-                driver_features=pg_features,
+                driver_features={"reset_session_on_release": True},
             )
-        ora_params: OracleConnectionParams = {
-            "host": "ora.internal",
-            "port": 1521,
-            "service_name": "FREEPDB1",
-            "user": "app_user",
-            "password": "test-token-placeholder",
-        }
-        ora_features: OracleDriverFeatures = {"reset_session_on_release": True}
-        if is_async_mode:
-            return OracleAsyncConfig(
-                ora_params,
-                connection_instance=conn,
-                share_pool=False,
-                driver_features=ora_features,
-            )
-        return OracleSyncConfig(
-            ora_params,
+        ora_cls: type[Any] = OracleAsyncConfig if mode == "async" else OracleSyncConfig
+        return ora_cls(
+            {
+                "host": "ora.internal",
+                "port": 1521,
+                "service_name": "FREEPDB1",
+                "user": "app_user",
+                "password": "test-token-placeholder",
+            },
             connection_instance=conn,
             share_pool=False,
-            driver_features=ora_features,
+            driver_features={"reset_session_on_release": True},
         )
 
-    if not is_async_mode:
-        clean_conn = _SyncRollbackConn(fail_rollback=False)
-        clean_cfg = _build_config(clean_conn)
-        with clean_cfg.provide_session() as clean_drv:
-            clean_drv.begin()
-        assert clean_conn.rollbacks == 1
-        assert clean_conn.in_transaction is False
+    clean_conn = conn_cls(fail_rollback=False)
+    async with enter_context(mode, _build_config(clean_conn).provide_session()) as clean_drv:
+        await settle(mode, clean_drv.begin())
+    assert clean_conn.rollbacks == 1 and clean_conn.in_transaction is False
 
-        fail_only_conn = _SyncRollbackConn(fail_rollback=True)
-        fail_only_cfg = _build_config(fail_only_conn)
-        with (
-            pytest.raises(RuntimeError, match=f"{engine} sync rollback boom") as rb_exc_info,
-            fail_only_cfg.provide_session() as fail_drv,
-        ):
-            fail_drv.begin()
-        assert any(expected_label in note for note in (rb_exc_info.value.__notes__ or []))
+    with pytest.raises(RuntimeError, match=f"{engine} {mode} rollback boom") as rb_exc_info:
+        async with enter_context(mode, _build_config(conn_cls(fail_rollback=True)).provide_session()) as fail_drv:
+            await settle(mode, fail_drv.begin())
+    assert any(expected_label in note for note in (rb_exc_info.value.__notes__ or []))
 
-        body_and_rb_conn = _SyncRollbackConn(fail_rollback=True)
-        body_and_rb_cfg = _build_config(body_and_rb_conn)
-        with (
-            pytest.raises(ValueError, match="body boom") as body_exc_info,
-            body_and_rb_cfg.provide_session() as body_drv,
-        ):
-            body_drv.begin()
+    with pytest.raises(ValueError, match="body boom") as body_exc_info:
+        async with enter_context(mode, _build_config(conn_cls(fail_rollback=True)).provide_session()) as body_drv:
+            await settle(mode, body_drv.begin())
             raise ValueError("body boom")
-        notes = body_exc_info.value.__notes__ or []
-        assert any(expected_label in note and f"{engine} sync rollback boom" in note for note in notes)
-        return
-
-    clean_async_conn = _AsyncRollbackConn(fail_rollback=False)
-    clean_async_cfg = _build_config(clean_async_conn)
-    async with clean_async_cfg.provide_session() as clean_async_drv:
-        await clean_async_drv.begin()
-    assert clean_async_conn.rollbacks == 1
-    assert clean_async_conn.in_transaction is False
-
-    fail_async_conn = _AsyncRollbackConn(fail_rollback=True)
-    fail_async_cfg = _build_config(fail_async_conn)
-    with pytest.raises(RuntimeError, match=f"{engine} async rollback boom") as async_rb_exc_info:
-        async with fail_async_cfg.provide_session() as fail_async_drv:
-            await fail_async_drv.begin()
-    assert any(expected_label in note for note in (async_rb_exc_info.value.__notes__ or []))
-
-    body_async_conn = _AsyncRollbackConn(fail_rollback=True)
-    body_async_cfg = _build_config(body_async_conn)
-    with pytest.raises(ValueError, match="async body boom") as async_body_exc_info:
-        async with body_async_cfg.provide_session() as body_async_drv:
-            await body_async_drv.begin()
-            raise ValueError("async body boom")
-    async_notes = async_body_exc_info.value.__notes__ or []
-    assert any(expected_label in note and f"{engine} async rollback boom" in note for note in async_notes)
+    assert any(
+        expected_label in note and f"{engine} {mode} rollback boom" in note
+        for note in (body_exc_info.value.__notes__ or [])
+    )
 
 
 _OMITTED_STRATEGY: Any = object()
 
 
-@pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
     ("strategy", "expected_sql"),
     [
@@ -551,7 +383,7 @@ _OMITTED_STRATEGY: Any = object()
     ids=["omitted", "reset-all", "reset-all-lower", "discard-all", "discard-all-lower", "disabled-none"],
 )
 async def test_postgres_session_reset_statement_strategy(
-    is_async_mode: bool,
+    mode: Literal["sync", "async"],
     strategy: Any,
     expected_sql: str | None,
 ) -> None:
@@ -566,97 +398,50 @@ async def test_postgres_session_reset_statement_strategy(
         direct_dsn="postgresql://primary-direct.internal:5432/app",
         pooler_mode="transaction",
     )
+    native_cls: type[Any] = AsyncPostgreSQLDriver if mode == "async" else SyncPostgreSQLDriver
+    pool_cls: type[Any] = FakeAsyncPostgresPool if mode == "async" else FakeSyncPostgresPool
+    cfg_cls: type[Any] = PostgresAsyncConfig if mode == "async" else PostgresSyncConfig
 
-    if not is_async_mode:
-        native_sync = SyncPostgreSQLDriver(pg_config, pool=FakeSyncPostgresPool(cluster))
-        cfg = PostgresSyncConfig(
-            pg_config,
-            connection_instance=native_sync,
-            share_pool=False,
-            driver_features=cast("PostgresDriverFeatures", features),
-        )
-        assert cfg.driver_features.get("session_reset_statement") == expected_sql
-
-        with cfg.provide_session() as driver:
-            driver.begin()
-            assert driver.connection.in_transaction is True
-        assert native_sync.in_transaction is False
-
-        with cfg.provide_connection() as conn:
-            conn.begin()
-            assert conn.in_transaction is True
-        assert native_sync.in_transaction is False
-
-        reset_queries = [q for q, _, _ in cluster.recorded_queries if q in ("RESET ALL", "DISCARD ALL")]
-        if expected_sql is None:
-            assert reset_queries == []
-        else:
-            assert reset_queries == [expected_sql, expected_sql]
-
-        direct_cfg = cfg.derive_direct_config()
-        assert "session_reset_statement" in direct_cfg.driver_features
-        assert direct_cfg.driver_features["session_reset_statement"] == expected_sql
-
-        derived_same_dsn = cfg.derive_pool(max_size=8)
-        assert "session_reset_statement" in derived_same_dsn.driver_features
-        assert derived_same_dsn.driver_features["session_reset_statement"] == expected_sql
-
-        derived_new_dsn = cfg.derive_pool(dsn="postgresql://replica.internal:5432/app")
-        assert "session_reset_statement" in derived_new_dsn.driver_features
-        assert derived_new_dsn.driver_features["session_reset_statement"] == expected_sql
-
-        cfg.close()
-        return
-
-    native_async = AsyncPostgreSQLDriver(pg_config, pool=FakeAsyncPostgresPool(cluster))
-    async_cfg = PostgresAsyncConfig(
+    native = native_cls(pg_config, pool=pool_cls(cluster))
+    cfg = cfg_cls(
         pg_config,
-        connection_instance=native_async,
+        connection_instance=native,
         share_pool=False,
         driver_features=cast("PostgresDriverFeatures", features),
     )
-    assert async_cfg.driver_features.get("session_reset_statement") == expected_sql
+    assert cfg.driver_features.get("session_reset_statement") == expected_sql
 
-    async with async_cfg.provide_session() as async_driver:
-        await async_driver.begin()
-        assert async_driver.connection.in_transaction is True
-    assert native_async.in_transaction is False
+    async with enter_context(mode, cfg.provide_session()) as driver:
+        await settle(mode, driver.begin())
+        assert driver.connection.in_transaction is True
+    assert native.in_transaction is False
 
-    async with async_cfg.provide_connection() as async_conn:
-        await async_conn.begin()
-        assert async_conn.in_transaction is True
-    assert native_async.in_transaction is False
+    async with enter_context(mode, cfg.provide_connection()) as conn:
+        await settle(mode, conn.begin())
+        assert conn.in_transaction is True
+    assert native.in_transaction is False
 
     reset_queries = [q for q, _, _ in cluster.recorded_queries if q in ("RESET ALL", "DISCARD ALL")]
-    if expected_sql is None:
-        assert reset_queries == []
-    else:
-        assert reset_queries == [expected_sql, expected_sql]
+    assert reset_queries == ([] if expected_sql is None else [expected_sql, expected_sql])
 
-    direct_async_cfg = async_cfg.derive_direct_config()
-    assert "session_reset_statement" in direct_async_cfg.driver_features
-    assert direct_async_cfg.driver_features["session_reset_statement"] == expected_sql
-
-    derived_async_same_dsn = async_cfg.derive_pool(max_size=8)
-    assert "session_reset_statement" in derived_async_same_dsn.driver_features
-    assert derived_async_same_dsn.driver_features["session_reset_statement"] == expected_sql
-
-    derived_async_new_dsn = async_cfg.derive_pool(dsn="postgresql://replica.internal:5432/app")
-    assert "session_reset_statement" in derived_async_new_dsn.driver_features
-    assert derived_async_new_dsn.driver_features["session_reset_statement"] == expected_sql
-
-    await async_cfg.close()
+    for derived in (
+        cfg.derive_direct_config(),
+        cfg.derive_pool(max_size=8),
+        cfg.derive_pool(dsn="postgresql://replica.internal:5432/app"),
+    ):
+        assert "session_reset_statement" in derived.driver_features
+        assert derived.driver_features["session_reset_statement"] == expected_sql
+    await settle(mode, cfg.close())
 
 
-@pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("invalid_statement", ["", "RESET", "DISCARD", "SELECT 1", 123, True])
 def test_postgres_session_reset_statement_rejects_invalid_values(
-    is_async_mode: bool,
+    mode: Literal["sync", "async"],
     invalid_statement: Any,
 ) -> None:
     """Invalid session_reset_statement values raise ImproperConfigurationError during config init and derivation."""
     config_cls: type[PostgresSyncConfig | PostgresAsyncConfig] = (
-        PostgresAsyncConfig if is_async_mode else PostgresSyncConfig
+        PostgresAsyncConfig if mode == "async" else PostgresSyncConfig
     )
     with pytest.raises(ImproperConfigurationError, match="session_reset_statement"):
         config_cls(

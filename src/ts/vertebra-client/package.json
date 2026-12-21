@@ -94,6 +94,7 @@
     "lint": "biome check .",
     "lint:fix": "biome check --write --unsafe .",
     "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json"
   },
   "peerDependencies": {
@@ -125,6 +126,7 @@
     "@biomejs/biome": "^2.6.11",
     "@types/node": "^26.6.12",
     "@types/react": "^19.3.3",
+    "@vitest/coverage-v8": "^5.1.2",
     "jsdom": "^31.2.0",
     "react": "^19.3.1",
     "svelte": "^5.61.0",

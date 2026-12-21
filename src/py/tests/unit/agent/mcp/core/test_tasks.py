@@ -5,9 +5,7 @@ from typing import Any
 
 import pytest
 
-from tests.unit.agent.mcp._doubles import (
-    _rpc_payload,
-)
+from tests._support.http import rpc_payload
 from vertebra.agent.core.context import (
     AgentContext,
     CallerIdentity,
@@ -57,7 +55,7 @@ async def test_mcp_tasks_store_and_async_promotion() -> None:
     ctx = AgentContext(identity=identity)
 
     promoted_res = (
-        await _rpc_payload(
+        await rpc_payload(
             service,
             "tools/call",
             {

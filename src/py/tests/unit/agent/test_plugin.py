@@ -15,9 +15,7 @@ import pytest
 from litestar.testing import create_test_client
 
 import vertebra.agent.providers as agent_providers
-from tests.unit.agent.mcp._doubles import (
-    _stateless_request,
-)
+from tests._support.http import stateless_mcp_request
 from vertebra._vertebra import Request as NativeRequest
 from vertebra.agent import (
     A2AConfig,
@@ -375,7 +373,7 @@ async def test_native_app_agent_plugin_routes_through_mcp_core_and_unifies_well_
         request = NativeRequest.from_parts(method, "/mcp", body, headers=list(headers.items()))
         return await compile_handler_spec(route_map[(method, "/mcp")]).invoker(request)
 
-    discovery_headers, discovery_body = _stateless_request("server/discover")
+    discovery_headers, discovery_body = stateless_mcp_request("server/discover")
     status_disc, headers_disc, body_disc = await request("POST", body=discovery_body, headers=discovery_headers)
     assert status_disc == 200
     assert "ETag" in headers_disc
@@ -392,7 +390,7 @@ async def test_native_app_agent_plugin_routes_through_mcp_core_and_unifies_well_
     assert status_get == 405
     assert "POST" in headers_get.get("Allow", "")
 
-    notification_headers, notification_body = _stateless_request("notifications/cancelled", request_id=None)
+    notification_headers, notification_body = stateless_mcp_request("notifications/cancelled", request_id=None)
     status_notif, _, body_notif = await request("POST", body=notification_body, headers=notification_headers)
     assert status_notif == 202
     assert body_notif == b""
@@ -810,7 +808,7 @@ async def test_agent_plugin_mounts_mcp_server_facade_and_runs_lifespan(host: str
     assert plugin.mcp_service is mcp_server.core
     assert plugin.mcp_registry is mcp_server.registry
 
-    call_headers, call_body = _stateless_request("tools/call", params={"name": "active_region", "arguments": {}})
+    call_headers, call_body = stateless_mcp_request("tools/call", params={"name": "active_region", "arguments": {}})
 
     if host == "native":
         app = Vertebra(plugins=[plugin])

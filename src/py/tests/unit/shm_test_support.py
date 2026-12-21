@@ -12,12 +12,17 @@ import importlib
 import mmap
 import os
 import sys
+import threading
 import uuid
+from contextvars import ContextVar, Token
 from typing import Any, Final
 
 _POSIXSHMEM: Final[Any | None] = importlib.import_module("_posixshmem") if sys.platform != "win32" else None
 _WIN32_FILE_MAP_READ: Final = 0x0004
 _WIN32_HELD_SECTIONS: dict[str, mmap.mmap] = {}
+_SHM_NAME_SINK_LOCK: Final[threading.Lock] = threading.Lock()
+_SHM_NAME_SINK: Final[ContextVar[list[str] | None]] = ContextVar("_shm_name_sink", default=None)
+_ACTIVE_SHM_NAME_SINKS: Final[list[tuple[Token[list[str] | None], list[str]]]] = []
 
 
 def _release_win32_held_sections() -> None:
@@ -92,11 +97,33 @@ def _win32_kernel32() -> Any:
     raise RuntimeError(msg)
 
 
+def bind_shm_name_sink(sink: list[str]) -> Token[list[str] | None]:
+    """Bind a list sink to record names issued by ``unique_shm_name`` during a test.
+
+    Tracks the sink in both a ``ContextVar`` and a lock-protected active stack so raw
+    ``threading.Thread`` workers that do not copy context variables still record names.
+    """
+    token = _SHM_NAME_SINK.set(sink)
+    with _SHM_NAME_SINK_LOCK:
+        _ACTIVE_SHM_NAME_SINKS.append((token, sink))
+    return token
+
+
+def reset_shm_name_sink(token: Token[list[str] | None]) -> None:
+    """Restore the previous shared-memory name sink binding."""
+    with _SHM_NAME_SINK_LOCK:
+        for idx in range(len(_ACTIVE_SHM_NAME_SINKS) - 1, -1, -1):
+            if _ACTIVE_SHM_NAME_SINKS[idx][0] is token:
+                del _ACTIVE_SHM_NAME_SINKS[idx]
+                break
+    _SHM_NAME_SINK.reset(token)
+
+
 def unique_shm_name(tag: str) -> str:
     """Return a unique POSIX shared-memory name that fits the 31-byte macOS limit.
 
     Args:
-        tag: Short ASCII label identifying the test (at most 12 bytes).
+        tag: Short ASCII label identifying the test (at most 13 bytes).
 
     Returns:
         A name shaped like ``/vtb-<tag>-<12 hex>``.
@@ -108,6 +135,12 @@ def unique_shm_name(tag: str) -> str:
     if len(name.encode()) > 31:
         msg = f"shared-memory test tag {tag!r} is too long for the macOS 31-byte name limit"
         raise ValueError(msg)
+    sink = _SHM_NAME_SINK.get()
+    with _SHM_NAME_SINK_LOCK:
+        if sink is None and _ACTIVE_SHM_NAME_SINKS:
+            sink = _ACTIVE_SHM_NAME_SINKS[-1][1]
+        if sink is not None:
+            sink.append(name)
     return name
 
 

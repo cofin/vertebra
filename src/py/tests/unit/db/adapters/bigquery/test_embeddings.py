@@ -7,7 +7,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 
-from tests.unit.db.adapters.bigquery._doubles import MockBigQueryRestServer
+from tests._support.sql_adapters.bigquery import MockBigQueryRestServer
 from vertebra.db.adapters.bigquery import (
     AsyncBigQueryDriver,
     BigQueryConfig,

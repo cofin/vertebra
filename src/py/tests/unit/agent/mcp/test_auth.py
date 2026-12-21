@@ -14,8 +14,8 @@ from jwt.algorithms import RSAAlgorithm
 from litestar import Litestar
 from litestar.testing import AsyncTestClient
 
+from tests._support.http import NativeRoutes, stateless_mcp_json
 from tests.unit._wire import StubRequester, WireRequest, WireResponse, WireServer
-from tests.unit.agent.mcp._native_doubles import NativeRoutes, stateless
 from vertebra._vertebra import AsyncHttpClient, HttpResponse
 from vertebra.agent.core.context import CallerIdentity
 from vertebra.agent.mcp.auth import (
@@ -171,7 +171,7 @@ async def test_mcp_native_bearer_challenge_metadata_and_scope_step_up(caplog: py
     )
     app.mcp_registry.register_tool(lambda: "private-tool-result")
     routes = NativeRoutes(app)
-    headers, body = stateless("server/discover", **{"Origin": "https://web.example", "X-User-Id": "spoofed"})
+    headers, body = stateless_mcp_json("server/discover", **{"Origin": "https://web.example", "X-User-Id": "spoofed"})
     status, response_headers, raw = await routes.request("POST", "/mcp", headers, body)
     assert status == 401 and not raw
     assert response_headers["www-authenticate"] == (
@@ -499,7 +499,7 @@ async def test_litestar_fallback_serves_the_same_oauth_challenge_and_metadata() 
     app = Litestar(plugins=[plugin])
 
     async with AsyncTestClient(app=app, base_url="https://mcp.example") as client:
-        headers, body = stateless("tools/list")
+        headers, body = stateless_mcp_json("tools/list")
         rejected = await client.post("/mcp", headers=headers, content=body)
         assert rejected.status_code == 401
         assert "resource_metadata=" in rejected.headers["WWW-Authenticate"]

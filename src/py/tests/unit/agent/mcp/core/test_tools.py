@@ -3,17 +3,13 @@
 import asyncio
 import dataclasses
 import datetime
-from collections.abc import AsyncGenerator, Generator, Mapping
+from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
 from typing import Annotated, Any
 
 import msgspec
 import pytest
 
-from tests.unit.agent.mcp._doubles import (
-    _post_mcp,
-    _rpc_payload,
-    _stateless_request,
-)
+from tests._support.http import post_mcp, rpc_payload, stateless_mcp_request
 from vertebra.agent.agents import Agent
 from vertebra.agent.confirmation import AsyncConfirmationGate, SyncConfirmationGate
 from vertebra.agent.core.context import (
@@ -39,15 +35,22 @@ from vertebra.agent.mcp import (
     CONFIRMATION_TOKEN_META_KEY,
     PERMISSION_DENIED,
     RATE_LIMITED,
+    AsyncSkillSource,
     BlobContent,
     CacheMRTRStore,
     MCPConfig,
     MCPCore,
+    MCPHttpHandler,
     MCPHttpRequest,
+    MCPSkillsConfig,
     MRTRManager,
     PromptArgument,
     PromptMessage,
+    Skill,
+    SkillCatalog,
     SkillController,
+    SkillFile,
+    SkillIntegrityError,
     TextContent,
     ToolCallOutput,
     ToolRegistry,
@@ -55,8 +58,10 @@ from vertebra.agent.mcp import (
     mcp_tool,
 )
 from vertebra.agent.mcp._core.base import CONFIRMED_ACTION_CONTEXT_KEY
+from vertebra.agent.mcp.client import MCPStreamableHttpClient
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
 from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
+from vertebra.agent.mcp.skills_binding import SkillsBinding
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.agent.runtime import AgentRuntime, ModelDelta, TurnRequest
 from vertebra.cache import AsyncCacheStore
@@ -99,24 +104,24 @@ async def test_mcp_service_tools_list_and_call() -> None:
     service.registry.register_tool(media)
     service.registry.register_tool(profile)
 
-    tools_res = (await _rpc_payload(service, "tools/list", context=AgentContext()))["result"]
+    tools_res = (await rpc_payload(service, "tools/list", context=AgentContext()))["result"]
     assert len(tools_res["tools"]) == 3
     tool_names = [t["name"] for t in tools_res["tools"]]
     assert "calc_add" in tool_names
     assert "get_media" in tool_names
     assert "get_profile" in tool_names
 
-    add_res = (await _rpc_payload(service, "tools/call", {"name": "calc_add", "arguments": {"a": 10, "b": 25}}))[
+    add_res = (await rpc_payload(service, "tools/call", {"name": "calc_add", "arguments": {"a": 10, "b": 25}}))[
         "result"
     ]
     assert add_res["isError"] is False
     assert add_res["content"][0]["text"] == "35"
 
-    media_res = (await _rpc_payload(service, "tools/call", {"name": "get_media", "arguments": {}}))["result"]
+    media_res = (await rpc_payload(service, "tools/call", {"name": "get_media", "arguments": {}}))["result"]
     assert media_res["content"][0]["type"] == "blob"
     assert media_res["content"][0]["data"] == "YmluYXJ5"
 
-    prof_res = (await _rpc_payload(service, "tools/call", {"name": "get_profile", "arguments": {}}))["result"]
+    prof_res = (await rpc_payload(service, "tools/call", {"name": "get_profile", "arguments": {}}))["result"]
     assert prof_res["structuredContent"] == {"name": "Alice", "role": "Admin"}
 
     txt = TextContent(text="hello")
@@ -277,7 +282,7 @@ async def test_struct_tool_output_encodes_once_and_text_matches_structured() -> 
         return result
 
     core.registry.register_tool(get_report)
-    output = (await _rpc_payload(core, "tools/call", {"name": "get_report", "arguments": {}}))["result"]
+    output = (await rpc_payload(core, "tools/call", {"name": "get_report", "arguments": {}}))["result"]
     assert output["structuredContent"] == decode_json(encode_json_bytes(result))
     assert decode_json(output["content"][0]["text"].encode()) == output["structuredContent"]
 
@@ -441,7 +446,7 @@ async def test_mcp_gate_approval_precedes_elicitation_and_marks_the_execution_co
     elicit_meta = stateless_request_meta(capabilities={"elicitation": {"form": {}}})
 
     async def _call(request_id: int, name: str, arguments: dict[str, Any], **extra: Any) -> dict[str, Any]:
-        response = await _post_mcp(
+        response = await post_mcp(
             core,
             {
                 "jsonrpc": "2.0",
@@ -497,22 +502,22 @@ async def test_mcp_stateless_single_round_trip_mrtr_confirmation_and_dry_run_byp
     alice = AgentContext(CallerIdentity(user_id="alice", tenant_id="t1", auth_scheme="jwt"))
     bob = AgentContext(CallerIdentity(user_id="bob", tenant_id="t1", auth_scheme="jwt"))
 
-    dry_headers, dry_body = _stateless_request(
+    dry_headers, dry_body = stateless_mcp_request(
         "tools/call",
         params={"name": "deploy_release", "arguments": {"version": "1.0", "dry_run": True}},
         request_id=1,
     )
-    dry_resp = await _post_mcp(core, dry_body, headers=dry_headers, context=alice)
+    dry_resp = await post_mcp(core, dry_body, headers=dry_headers, context=alice)
     assert dry_resp.status == 200
     assert decode_json(dry_resp.body)["result"]["structuredContent"] == {"version": "1.0", "dry_run": True}
     assert len(executed) == 1
 
-    no_elicit_headers, no_elicit_body = _stateless_request(
+    no_elicit_headers, no_elicit_body = stateless_mcp_request(
         "tools/call",
         params={"name": "deploy_release", "arguments": {"version": "2.0", "dry_run": False}},
         request_id=2,
     )
-    no_elicit_resp = await _post_mcp(core, no_elicit_body, headers=no_elicit_headers, context=alice)
+    no_elicit_resp = await post_mcp(core, no_elicit_body, headers=no_elicit_headers, context=alice)
     assert no_elicit_resp.status == 200
     no_elicit_payload = decode_json(no_elicit_resp.body)
     assert no_elicit_payload["error"]["code"] == CONFIRMATION_REQUIRED
@@ -530,7 +535,7 @@ async def test_mcp_stateless_single_round_trip_mrtr_confirmation_and_dry_run_byp
         "Mcp-Method": "tools/call",
         "Mcp-Name": "deploy_release",
     }
-    challenge_resp = await _post_mcp(
+    challenge_resp = await post_mcp(
         core,
         {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": call_params},
         headers=elicit_headers,
@@ -543,7 +548,7 @@ async def test_mcp_stateless_single_round_trip_mrtr_confirmation_and_dry_run_byp
     request_state = challenge_result["requestState"]
     assert len(executed) == 1
 
-    tampered_resp = await _post_mcp(
+    tampered_resp = await post_mcp(
         core,
         {
             "jsonrpc": "2.0",
@@ -561,7 +566,7 @@ async def test_mcp_stateless_single_round_trip_mrtr_confirmation_and_dry_run_byp
     )
     assert decode_json(tampered_resp.body)["error"]["code"] == INVALID_PARAMS
 
-    wrong_owner_resp = await _post_mcp(
+    wrong_owner_resp = await post_mcp(
         core,
         {
             "jsonrpc": "2.0",
@@ -579,7 +584,7 @@ async def test_mcp_stateless_single_round_trip_mrtr_confirmation_and_dry_run_byp
     assert decode_json(wrong_owner_resp.body)["error"]["code"] == INVALID_PARAMS
     assert len(executed) == 1
 
-    accept_resp = await _post_mcp(
+    accept_resp = await post_mcp(
         core,
         {
             "jsonrpc": "2.0",
@@ -598,14 +603,14 @@ async def test_mcp_stateless_single_round_trip_mrtr_confirmation_and_dry_run_byp
     assert decode_json(accept_resp.body)["result"]["structuredContent"] == {"version": "2.0", "dry_run": False}
     assert len(executed) == 2
 
-    decline_challenge = await _post_mcp(
+    decline_challenge = await post_mcp(
         core,
         {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": call_params},
         headers=elicit_headers,
         context=alice,
     )
     decline_state = decode_json(decline_challenge.body)["result"]["requestState"]
-    decline_resp = await _post_mcp(
+    decline_resp = await post_mcp(
         core,
         {
             "jsonrpc": "2.0",
@@ -623,14 +628,14 @@ async def test_mcp_stateless_single_round_trip_mrtr_confirmation_and_dry_run_byp
     assert decode_json(decline_resp.body)["error"]["code"] == CONFIRMATION_REQUIRED
     assert len(executed) == 2
 
-    cancel_challenge = await _post_mcp(
+    cancel_challenge = await post_mcp(
         core,
         {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": call_params},
         headers=elicit_headers,
         context=alice,
     )
     cancel_state = decode_json(cancel_challenge.body)["result"]["requestState"]
-    cancel_resp = await _post_mcp(
+    cancel_resp = await post_mcp(
         core,
         {
             "jsonrpc": "2.0",
@@ -746,12 +751,12 @@ async def test_mcp_tool_exception_is_redacted_and_output_schema_checked() -> Non
         )
     )
 
-    err_res = (await _rpc_payload(core, "tools/call", {"name": "explode", "arguments": {}}))["result"]
+    err_res = (await rpc_payload(core, "tools/call", {"name": "explode", "arguments": {}}))["result"]
     assert err_res["isError"] is True
     assert err_res["content"] == [{"type": "text", "text": "Tool execution failed"}]
     assert "sensitive" not in err_res["content"][0]["text"]
 
-    mismatch_res = (await _rpc_payload(core, "tools/call", {"name": "bad_obj", "arguments": {}}))["result"]
+    mismatch_res = (await rpc_payload(core, "tools/call", {"name": "bad_obj", "arguments": {}}))["result"]
     assert mismatch_res["isError"] is True
     assert "structuredContent" not in mismatch_res
     await core.aclose()
@@ -782,14 +787,14 @@ async def test_format_tool_output_skips_structured_content_for_raw_blocks_and_er
     core.registry.register_tool(err_result)
     core.registry.register_tool(ok_result)
 
-    block_output = (await _rpc_payload(core, "tools/call", {"name": "raw_block", "arguments": {}}))["result"]
+    block_output = (await rpc_payload(core, "tools/call", {"name": "raw_block", "arguments": {}}))["result"]
     assert "structuredContent" not in block_output
 
-    error_output = (await _rpc_payload(core, "tools/call", {"name": "err_result", "arguments": {}}))["result"]
+    error_output = (await rpc_payload(core, "tools/call", {"name": "err_result", "arguments": {}}))["result"]
     assert error_output["isError"] is True
     assert "structuredContent" not in error_output
 
-    ok_output = (await _rpc_payload(core, "tools/call", {"name": "ok_result", "arguments": {}}))["result"]
+    ok_output = (await rpc_payload(core, "tools/call", {"name": "ok_result", "arguments": {}}))["result"]
     assert ok_output["structuredContent"] == {"status": "ok"}
 
 
@@ -1020,11 +1025,11 @@ async def test_mcp_core_native_di_resolution_lifo_teardown_and_tasks() -> None:
     core.bind_di(registry)
     core.registry.register_tool(di_query)
 
-    listed = (await _rpc_payload(core, "tools/list"))["result"]["tools"]
+    listed = (await rpc_payload(core, "tools/list"))["result"]["tools"]
     assert list(listed[0]["inputSchema"]["properties"].keys()) == ["q"]
 
     caller = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t1"))
-    call_res = await _rpc_payload(core, "tools/call", {"name": "di_query", "arguments": {"q": "hello"}}, context=caller)
+    call_res = await rpc_payload(core, "tools/call", {"name": "di_query", "arguments": {"q": "hello"}}, context=caller)
     assert call_res["result"]["structuredContent"] == {
         "q": "hello",
         "env": "prod",
@@ -1035,7 +1040,7 @@ async def test_mcp_core_native_di_resolution_lifo_teardown_and_tasks() -> None:
     }
     assert events == ["app:enter", "req:enter", "handler:enter", "tool:hello", "handler:exit", "req:exit"]
 
-    spoof_res = await _rpc_payload(
+    spoof_res = await rpc_payload(
         core,
         "tools/call",
         {"name": "di_query", "arguments": {"q": "bad", "token": "forged"}},
@@ -1044,7 +1049,7 @@ async def test_mcp_core_native_di_resolution_lifo_teardown_and_tasks() -> None:
     assert spoof_res["error"]["code"] == INVALID_PARAMS
     assert events == ["app:enter", "req:enter", "handler:enter", "tool:hello", "handler:exit", "req:exit"]
 
-    task_res = await _rpc_payload(
+    task_res = await rpc_payload(
         core,
         "tools/call",
         {
@@ -1089,7 +1094,7 @@ async def test_agent_plugin_native_mount_binds_app_di_registry() -> None:
     assert plugin.mcp_service._di_registry is app.dependency_registry
     assert plugin.mcp_service._app_di_context is app.dependency_context
 
-    res = await _rpc_payload(plugin.mcp_service, "tools/call", {"name": "say_hi", "arguments": {"who": "ada"}})
+    res = await rpc_payload(plugin.mcp_service, "tools/call", {"name": "say_hi", "arguments": {"who": "ada"}})
     assert res["result"]["content"][0]["text"] == "hi ada"
     await plugin.mcp_service.aclose()
 
@@ -1127,7 +1132,7 @@ async def test_frozen_agent_context_meta_and_fork_preservation() -> None:
     caller = AgentContext(identity=CallerIdentity(user_id="u1", tenant_id="t1"))
     assert caller.meta is None
 
-    res = await _rpc_payload(
+    res = await rpc_payload(
         core,
         "tools/call",
         {
@@ -1141,7 +1146,7 @@ async def test_frozen_agent_context_meta_and_fork_preservation() -> None:
     assert caller.meta is None
     assert len(observed) == 1
 
-    task_res = await _rpc_payload(
+    task_res = await rpc_payload(
         core,
         "tools/call",
         {
@@ -1305,19 +1310,19 @@ async def test_closure_local_di_type_dependency_stripped_from_schema_and_resolve
     core.registry.register_tool(local_svc_tool)
 
     try:
-        listed = (await _rpc_payload(core, "tools/list"))["result"]["tools"]
+        listed = (await rpc_payload(core, "tools/list"))["result"]["tools"]
         by_name = {entry["name"]: entry for entry in listed}
         assert list(by_name["closure_svc_tool"]["inputSchema"]["properties"].keys()) == ["text"]
         assert list(by_name["local_svc_tool"]["inputSchema"]["properties"].keys()) == ["text"]
 
-        closure_res = await _rpc_payload(
+        closure_res = await rpc_payload(
             core,
             "tools/call",
             {"name": "closure_svc_tool", "arguments": {"text": "alpha"}},
         )
         assert closure_res["result"]["content"][0]["text"] == "closure:alpha"
 
-        local_res = await _rpc_payload(
+        local_res = await rpc_payload(
             core,
             "tools/call",
             {"name": "local_svc_tool", "arguments": {"text": "beta"}},
@@ -1352,7 +1357,7 @@ async def test_tool_preserves_resolvable_dependency_hints(use_instance: bool) ->
     core.bind_di(DIRegistry({Service: Provider(Service, key=Service, scope="app")}))
     core.registry.register_tool(target)
     try:
-        response = await _rpc_payload(core, "tools/call", {"name": "format", "arguments": {"text": "ok"}})
+        response = await rpc_payload(core, "tools/call", {"name": "format", "arguments": {"text": "ok"}})
         assert response["result"]["content"][0]["text"] == "bound:ok"
     finally:
         await core.aclose()
@@ -1397,3 +1402,182 @@ def test_freeze_request_meta_handles_tuples_sets_dags_and_rejects_cycles() -> No
     holder["loop"] = (holder,)
     with pytest.raises(ValueError, match="Cyclic reference in request metadata"):
         freeze_request_meta(holder)
+
+
+async def test_mcp_skills_catalog_and_integrity_error() -> None:
+    """Verify progressive skill disclosure, directory reading, and SHA-256 integrity verification."""
+    skill = Skill.build(
+        name="oracle-expert",
+        description="Oracle DB skills",
+        body="# Oracle Expert Skill\nInstructions here.",
+        files={
+            "SKILL.md": "# Oracle Expert Skill\nInstructions here.",
+            "references/cheatsheet.txt": "SQL*Plus commands",
+        },
+        frontmatter={"name": "oracle-expert", "tags": ["oracle", "db"]},
+    )
+    catalog = SkillCatalog(skills=[skill])
+    service = MCPCore(skill_catalog=catalog)
+
+    ctx = AgentContext()
+    skills_list = (await rpc_payload(service, "skills/list", context=ctx))["result"]
+    assert len(skills_list["skills"]) == 1
+    assert skills_list["skills"][0]["name"] == "oracle-expert"
+
+    skill_get = (await rpc_payload(service, "skills/get", {"name": "oracle-expert"}, context=ctx))["result"]
+    assert skill_get["skill"]["name"] == "oracle-expert"
+    assert "references/cheatsheet.txt" in skill_get["skill"]["files"]
+
+    dir_read = (await rpc_payload(service, "resources/directory/read", {"uri": "skill://oracle-expert"}, context=ctx))[
+        "result"
+    ]
+    assert "SKILL.md" in dir_read["files"]
+
+    file_read = (
+        await rpc_payload(
+            service, "resources/read", {"uri": "skill://oracle-expert/references/cheatsheet.txt"}, context=ctx
+        )
+    )["result"]
+    assert file_read["contents"][0]["text"] == "SQL*Plus commands"
+
+    tampered_file = skill.files["references/cheatsheet.txt"]
+    bad_file = type(tampered_file)(
+        path=tampered_file.path,
+        digest="sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        size_bytes=tampered_file.size_bytes,
+        mime_type=tampered_file.mime_type,
+        content_bytes=b"tampered content",
+    )
+    tampered_skill = Skill(
+        name=skill.name,
+        description=skill.description,
+        body=skill.body,
+        files={"references/cheatsheet.txt": bad_file},
+    )
+    bad_catalog = SkillCatalog(skills=[tampered_skill])
+    with pytest.raises(SkillIntegrityError):
+        await bad_catalog.read_file("skill://oracle-expert/references/cheatsheet.txt")
+
+
+async def test_mcp_skills_read_file_and_client_methods() -> None:
+    """MCPCore exposes SEP-2640 skills/read_file and MCPStreamableHttpClient supports read_skill_file and set_logging_level."""
+    skill = Skill.build(
+        "deploy",
+        "Deployment playbook",
+        body="# Deploy\nRun checks.",
+        files={"SKILL.md": "# Deploy\nRun checks.", "notes/check.txt": "all good"},
+    )
+    catalog = SkillCatalog([skill])
+    core = MCPCore(config=MCPConfig(skills_enabled=True, logging=True), skill_catalog=catalog)
+
+    async def in_memory_transport(_url: str, headers: dict[str, str], body: bytes) -> tuple[int, dict[str, str], bytes]:
+        resp = await core.handle(MCPHttpRequest(method="POST", path="/mcp", headers=headers, body=body))
+        return resp.status, resp.headers, resp.body
+
+    ctx = AgentContext()
+    res_by_name = (
+        await rpc_payload(core, "skills/read_file", {"name": "deploy", "path": "notes/check.txt"}, context=ctx)
+    )["result"]
+    assert res_by_name["contents"][0]["text"] == "all good"
+    res_by_uri = (await rpc_payload(core, "skills/read_file", {"uri": "skill://deploy/SKILL.md"}, context=ctx))[
+        "result"
+    ]
+    assert "Run checks." in res_by_uri["contents"][0]["text"]
+
+    trav_res = await rpc_payload(core, "skills/read_file", {"name": "deploy", "path": "../secret.txt"}, context=ctx)
+    assert trav_res["error"]["code"] == INVALID_PARAMS
+
+    client = MCPStreamableHttpClient("https://mcp.example.com/mcp", mode="session", transport=in_memory_transport)
+    read_res = await client.read_skill_file("deploy", "notes/check.txt")
+    assert read_res["contents"][0]["text"] == "all good"
+    log_res = await client.set_logging_level("warning")
+    assert isinstance(log_res, dict)
+    with pytest.raises(ValueError, match="Invalid MCP log level"):
+        await client.set_logging_level("verbose")
+
+    await core.aclose()
+
+
+class _TenantAsyncSkillSource:
+    def __init__(self) -> None:
+        self._skills_by_tenant: dict[str, list[Skill]] = {
+            "acme": [
+                Skill.from_content(
+                    "---\nname: acme-runbook\ndescription: Acme ops\n---\nAcme instructions",
+                    files={"notes/ops.txt": "acme-only"},
+                )
+            ],
+            "globex": [
+                Skill.from_content(
+                    "---\nname: globex-runbook\ndescription: Globex ops\n---\nGlobex instructions",
+                    files={"notes/ops.txt": "globex-only"},
+                )
+            ],
+        }
+
+    async def list_skills(self, context: AgentContext | None) -> Sequence[Skill]:
+        tenant = context.identity.tenant_id if context is not None else "default"
+        return list(self._skills_by_tenant.get(tenant, ()))
+
+    async def get_skill(self, context: AgentContext | None, name: str) -> Skill | None:
+        for skill in await self.list_skills(context):
+            if skill.name == name:
+                return skill
+        return None
+
+    async def read_file(self, context: AgentContext | None, skill: Skill, file: SkillFile) -> bytes:
+        del context, skill
+        assert file.content_bytes is not None
+        return file.content_bytes
+
+
+async def test_mcp_core_dynamic_async_skill_source_per_request_isolation_and_well_known() -> None:
+    """Dynamic AsyncSkillSource serves per-tenant skills in session/stateless modes and is omitted from well-known."""
+    source = _TenantAsyncSkillSource()
+    assert isinstance(source, AsyncSkillSource)
+    catalog = SkillCatalog.from_config(MCPSkillsConfig(paths=(), sources=(source,)))
+    assert catalog.has_dynamic_sources is True
+
+    core = MCPCore(config=MCPConfig(skills_enabled=True), skill_catalog=catalog)
+    handler = MCPHttpHandler(core)
+    assert handler.well_known()["skills"] == []
+
+    acme_ctx = AgentContext(identity=CallerIdentity(user_id="u1", tenant_id="acme"))
+    globex_ctx = AgentContext(identity=CallerIdentity(user_id="u2", tenant_id="globex"))
+
+    acme_list = (await rpc_payload(core, "skills/list", context=acme_ctx))["result"]["skills"]
+    globex_list = (await rpc_payload(core, "skills/list", context=globex_ctx))["result"]["skills"]
+    assert [s["name"] for s in acme_list] == ["acme-runbook"]
+    assert [s["name"] for s in globex_list] == ["globex-runbook"]
+
+    acme_read = (
+        await rpc_payload(
+            core,
+            "skills/read_file",
+            {"name": "acme-runbook", "path": "notes/ops.txt"},
+            context=acme_ctx,
+        )
+    )["result"]
+    assert acme_read["contents"][0]["text"] == "acme-only"
+
+    cross_get = await rpc_payload(core, "skills/get", {"name": "acme-runbook"}, context=globex_ctx)
+    assert cross_get["error"]["code"] == INVALID_PARAMS
+
+    acme_res = (await rpc_payload(core, "resources/list", context=acme_ctx))["result"]["resources"]
+    assert any(r["uri"] == "skill://acme-runbook/notes/ops.txt" for r in acme_res)
+    assert not any("globex-runbook" in r["uri"] for r in acme_res)
+
+    acme_dir = (await rpc_payload(core, "resources/directory/read", {"uri": "skill://acme-runbook"}, context=acme_ctx))[
+        "result"
+    ]["files"]
+    assert "notes/ops.txt" in acme_dir
+
+    binding = SkillsBinding(catalog)
+    stateless_acme = (await binding.list_skills({}, acme_ctx))["skills"]
+    stateless_globex = (await binding.list_skills({}, globex_ctx))["skills"]
+    assert [entry["frontmatter"]["name"] for entry in stateless_acme] == ["acme-runbook"]
+    assert [entry["frontmatter"]["name"] for entry in stateless_globex] == ["globex-runbook"]
+    stateless_read = await binding.read_resource({"uri": "skill://globex-runbook/notes/ops.txt"}, globex_ctx)
+    assert stateless_read["contents"][0]["text"] == "globex-only"
+
+    await core.aclose()

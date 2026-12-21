@@ -1,15 +1,16 @@
 """Clientless pytest-databases Docker harnesses for database, cache, and storage integration tests."""
 
+import importlib.util
 import os
 import platform
-from collections.abc import Generator, Mapping
-from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Final
 from urllib.parse import quote
 
 import pytest
 
-from tests.integration.conformance_gate import ConformanceGate, ServiceVersionMatrix
+from tests._identifiers import _sanitize_worker_id, make_unique_identifier
+from tests.integration.conformance_gate import ServiceVersionMatrix
 from vertebra.db.adapters.db2 import DB2Config
 from vertebra.db.adapters.mongodb import MongoDBConfig, SyncMongoDBDriver
 from vertebra.db.adapters.mssql import MSSQLConfig
@@ -36,144 +37,53 @@ if TYPE_CHECKING:
     from pytest_databases.docker.valkey import ValkeyService
     from pytest_databases.types import PostgresServiceProtocol, PostgresXdistIsolationLevel
 
-_ZERO_SKIP_ENV = "VERTEBRA_CONFORMANCE_POSTGRES_REQUIRE_ZERO_SKIPS"
-_INTEGRATION_ROOT = Path(__file__).resolve().parent
-_GATE_STASH_KEY = pytest.StashKey[ConformanceGate]()
+_CANDIDATE_DB_PLUGINS: Final[tuple[str, ...]] = (
+    "pytest_databases.docker.postgres",
+    "pytest_databases.embedded.postgres",
+    "pytest_databases.docker.pgbouncer",
+    "pytest_databases.docker.cockroachdb",
+    "pytest_databases.docker.mysql",
+    "pytest_databases.docker.mariadb",
+    "pytest_databases.docker.oracle",
+    "pytest_databases.docker.mssql",
+    "pytest_databases.docker.db2",
+    "pytest_databases.docker.mongodb",
+    "pytest_databases.docker.sybase",
+    "pytest_databases.docker.redis",
+    "pytest_databases.docker.valkey",
+    "pytest_databases.docker.rustfs",
+    "pytest_databases.docker.seaweedfs",
+    "pytest_databases.docker.garage",
+    "pytest_databases.docker.floci",
+    "pytest_databases.docker.azure_blob",
+    "pytest_databases.docker.maildotnull",
+    "pytest_databases.docker.mailpit",
+    "pytest_databases.docker.spanner",
+    "pytest_databases.docker.bigquery",
+)
+
+
+def _register_database_plugins(config: pytest.Config) -> None:
+    """Register installed ``pytest_databases`` plugins on ``config`` during integration runs."""
+    if importlib.util.find_spec("pytest_databases") is None:
+        return
+    for plugin in _CANDIDATE_DB_PLUGINS:
+        if config.pluginmanager.has_plugin(plugin):
+            continue
+        if importlib.util.find_spec(plugin) is None:
+            continue
+        config.pluginmanager.import_plugin(plugin)
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Register conformance markers and initialize the active ``ConformanceGate``."""
-    config.addinivalue_line(
-        "markers",
-        "driver_engine(engine): mark integration test with its target database driver engine",
-    )
-    config.addinivalue_line(
-        "markers",
-        "conformance(engine): mark integration test with its target conformance database engine",
-    )
-    config.stash[_GATE_STASH_KEY] = ConformanceGate.from_environ(os.environ)
-
-
-def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Filter integration items to the requested ``VERTEBRA_CONFORMANCE_ENGINES`` lane."""
-    gate = config.stash.get(_GATE_STASH_KEY, None)
-    if gate is None or not gate.active:
-        return
-    selected: list[pytest.Item] = []
-    deselected: list[pytest.Item] = []
-    for item in items:
-        if gate.selects(item, _INTEGRATION_ROOT):
-            selected.append(item)
-        else:
-            deselected.append(item)
-    if deselected:
-        config.hook.pytest_deselected(items=deselected)
-        items[:] = selected
-
-
-@pytest.hookimpl(hookwrapper=True)
-def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[None]) -> Generator[None, Any, None]:
-    """Record setup and call outcomes for items matching ``VERTEBRA_CONFORMANCE_ENGINES``."""
-    _ = call
-    outcome = yield
-    gate = item.config.stash.get(_GATE_STASH_KEY, None)
-    if gate is not None and gate.active:
-        report: pytest.TestReport = outcome.get_result()
-        gate.record(item.nodeid, ConformanceGate.item_engines(item), report)
-
-
-def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
-    """Fail the pytest session when ``ConformanceGate`` records skips, xfails, or zero runs."""
-    _ = exitstatus
-    gate = session.config.stash.get(_GATE_STASH_KEY, None)
-    if gate is not None and gate.active and gate.failures():
-        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+    """Register database plugins for integration tests."""
+    _register_database_plugins(config)
 
 
 def _postgres_config_from_service(service: "PostgresServiceProtocol") -> PostgreSQLConfig:
     """Build a ``PostgreSQLConfig`` from a ``pytest-databases`` PostgreSQL service."""
     dsn = f"postgresql://{service.user}:{service.password}@{service.host}:{service.port}/{service.database}"
     return PostgreSQLConfig(dsn=dsn)
-
-
-def is_postgres_conformance_nodeid(nodeid: str) -> bool:
-    """Return True when ``nodeid`` belongs to PostgreSQL conformance or live acceptance tests."""
-    lowered = nodeid.lower()
-    if "postgres" not in lowered:
-        return False
-    if "test_driver_conformance.py" in lowered or "test_multiprocess_pool_sharing.py" in lowered:
-        return "[postgres" in lowered or "-postgres" in lowered
-    return (
-        "test_postgres_replication_live.py" in lowered
-        or "test_postgres_native_features_live.py" in lowered
-        or "test_postgres_command_deadlines.py" in lowered
-        or "test_postgres_queue_live.py" in lowered
-    )
-
-
-def evaluate_postgres_zero_skip_gate(
-    terminalreporter: Any,
-    *,
-    env: Mapping[str, str] | None = None,
-) -> str | None:
-    """Return a failure reason when ``VERTEBRA_CONFORMANCE_POSTGRES_REQUIRE_ZERO_SKIPS=1`` detects gaps."""
-    resolved_env = os.environ if env is None else env
-    if resolved_env.get(_ZERO_SKIP_ENV, "").strip() != "1":
-        return None
-    stats = getattr(terminalreporter, "stats", {})
-    if not isinstance(stats, Mapping):
-        return f"{_ZERO_SKIP_ENV}=1 failed: unavailable terminal reporter stats"
-
-    skipped: list[str] = []
-    for report in stats.get("skipped", ()):
-        nodeid = str(getattr(report, "nodeid", ""))
-        if is_postgres_conformance_nodeid(nodeid):
-            skipped.append(nodeid)
-
-    deselected: list[str] = []
-    for item in stats.get("deselected", ()):
-        nodeid = str(getattr(item, "nodeid", item))
-        if is_postgres_conformance_nodeid(nodeid):
-            deselected.append(nodeid)
-
-    executed: set[str] = set()
-    for outcome in ("passed", "failed", "error", "xfailed", "xpassed"):
-        for report in stats.get(outcome, ()):
-            nodeid = str(getattr(report, "nodeid", ""))
-            if not is_postgres_conformance_nodeid(nodeid):
-                continue
-            when = getattr(report, "when", "call")
-            if outcome != "passed" or when == "call":
-                executed.add(nodeid)
-
-    if skipped:
-        sample = ", ".join(skipped[:5])
-        return f"{_ZERO_SKIP_ENV}=1 rejected {len(skipped)} skipped PostgreSQL test(s): {sample}"
-    if deselected:
-        sample = ", ".join(deselected[:5])
-        return f"{_ZERO_SKIP_ENV}=1 rejected {len(deselected)} deselected PostgreSQL test(s): {sample}"
-    if not executed:
-        return f"{_ZERO_SKIP_ENV}=1 failed: 0 PostgreSQL conformance tests executed"
-    return None
-
-
-def pytest_terminal_summary(terminalreporter: Any, exitstatus: int, config: pytest.Config) -> None:
-    """Fail the pytest session when zero-skip conformance enforcement detects skips or zero runs."""
-    _ = exitstatus
-    failures: list[str] = []
-    pg_failure = evaluate_postgres_zero_skip_gate(terminalreporter)
-    if pg_failure is not None:
-        failures.append(pg_failure)
-    gate = config.stash.get(_GATE_STASH_KEY, None)
-    if gate is not None and gate.active:
-        failures.extend(gate.failures())
-    if not failures:
-        return
-    for failure in failures:
-        terminalreporter.write_sep("=", failure, red=True, bold=True)
-    session = getattr(terminalreporter, "_session", None)
-    if session is not None:
-        session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 @pytest.fixture(scope="session")
@@ -185,6 +95,27 @@ def postgres_gucs() -> dict[str, str]:
         "full_page_writes": "off",
         "checkpoint_timeout": "1h",
     }
+
+
+@pytest.fixture(scope="session")
+def worker_table_prefix(worker_id: str) -> str:
+    """Return a session-scoped SQL-safe table prefix derived from the xdist worker id."""
+    return f"vtb_{_sanitize_worker_id(worker_id)}"
+
+
+@pytest.fixture
+def unique_table_name(worker_table_prefix: str) -> Callable[..., str]:
+    """Return a factory producing worker-prefixed unique SQL identifiers."""
+
+    def _factory(stem: str = "tbl", *, max_len: int = 63, uppercase: bool = False) -> str:
+        return make_unique_identifier(
+            worker_table_prefix,
+            stem,
+            max_len=max_len,
+            uppercase=uppercase,
+        )
+
+    return _factory
 
 
 @pytest.fixture(scope="session")

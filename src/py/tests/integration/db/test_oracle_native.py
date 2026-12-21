@@ -5,6 +5,7 @@ import inspect
 import os
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -71,16 +72,18 @@ def oracle_config(request: pytest.FixtureRequest) -> OracleConfig:
 
 async def test_oracle_26ai_oson_and_vector_roundtrip_and_similarity_search(
     oracle_config: OracleConfig,
+    unique_table_name: Callable[..., str],
 ) -> None:
     """Verify Oracle 26ai `JSON`/`OSON` and `VECTOR` roundtrips plus `OracleEmbeddingPushdown.similarity_search`."""
+    table = unique_table_name("ora_vec", max_len=30)
     view_cfg = msgspec.structs.replace(
         oracle_config,
         driver_features=OracleDriverFeatures(vector_return_format="vector_view"),
     )
     async with AsyncOracleDriver(oracle_config) as list_driver, AsyncOracleDriver(view_cfg) as driver:
-        await driver.execute("DROP TABLE IF EXISTS vtb_ora_native_vec PURGE")
+        await driver.execute(f"DROP TABLE IF EXISTS {table} PURGE")
         await driver.execute(
-            "CREATE TABLE vtb_ora_native_vec ("
+            f"CREATE TABLE {table} ("
             "id NUMBER(19) PRIMARY KEY, "
             "doc_json JSON, "
             "embedding VECTOR(3, FLOAT32), "
@@ -89,7 +92,7 @@ async def test_oracle_26ai_oson_and_vector_roundtrip_and_similarity_search(
         )
         try:
             await driver.execute(
-                "INSERT INTO vtb_ora_native_vec (id, doc_json, embedding, vec_i8) VALUES (:1, :2, :3, :4)",
+                f"INSERT INTO {table} (id, doc_json, embedding, vec_i8) VALUES (:1, :2, :3, :4)",
                 (
                     1,
                     {"title": "espresso", "tags": ["arabica", "dark"], "score": 98},
@@ -98,7 +101,7 @@ async def test_oracle_26ai_oson_and_vector_roundtrip_and_similarity_search(
                 ),
             )
             await driver.execute(
-                "INSERT INTO vtb_ora_native_vec (id, doc_json, embedding, vec_i8) VALUES (:1, :2, :3, :4)",
+                f"INSERT INTO {table} (id, doc_json, embedding, vec_i8) VALUES (:1, :2, :3, :4)",
                 (
                     2,
                     ["decaf", {"origin": "colombia"}],
@@ -107,7 +110,7 @@ async def test_oracle_26ai_oson_and_vector_roundtrip_and_similarity_search(
                 ),
             )
 
-            rows = await driver.select("SELECT id, doc_json, embedding, vec_i8 FROM vtb_ora_native_vec ORDER BY id ASC")
+            rows = await driver.select(f"SELECT id, doc_json, embedding, vec_i8 FROM {table} ORDER BY id ASC")
             assert len(rows) == 2
             assert rows[0]["id"] == 1
             assert rows[0]["doc_json"] == {"title": "espresso", "tags": ["arabica", "dark"], "score": 98}
@@ -124,7 +127,7 @@ async def test_oracle_26ai_oson_and_vector_roundtrip_and_similarity_search(
             assert rows[1]["id"] == 2
             assert rows[1]["doc_json"] == ["decaf", {"origin": "colombia"}]
 
-            list_rows = await list_driver.select("SELECT id, embedding, vec_i8 FROM vtb_ora_native_vec ORDER BY id ASC")
+            list_rows = await list_driver.select(f"SELECT id, embedding, vec_i8 FROM {table} ORDER BY id ASC")
             assert list_rows[0]["embedding"] == pytest.approx([1.0, 0.0, 0.0])
             assert list_rows[0]["vec_i8"] == [10, -5, 3]
 
@@ -136,7 +139,7 @@ async def test_oracle_26ai_oson_and_vector_roundtrip_and_similarity_search(
             )
             nearest = await pushdown.similarity_search(
                 VectorView.from_f32([1.0, 0.0, 0.0]),
-                table="vtb_ora_native_vec",
+                table=table,
                 embedding_column="embedding",
                 top_k=1,
                 metric="cosine",
@@ -145,7 +148,7 @@ async def test_oracle_26ai_oson_and_vector_roundtrip_and_similarity_search(
             assert nearest[0]["id"] == 1
             assert float(nearest[0]["distance"]) == pytest.approx(0.0, abs=1e-6)
         finally:
-            await driver.execute("DROP TABLE IF EXISTS vtb_ora_native_vec PURGE")
+            await driver.execute(f"DROP TABLE IF EXISTS {table} PURGE")
 
 
 async def test_oracle_26ai_arrow_shm_cursor_above_threshold(
@@ -174,55 +177,54 @@ async def test_oracle_26ai_arrow_shm_cursor_above_threshold(
 
 async def test_oracle_26ai_dml_returning_into_single_roundtrip(
     oracle_config: OracleConfig,
+    unique_table_name: Callable[..., str],
 ) -> None:
     """Verify `INSERT ... RETURNING ... INTO` binds out-variables and returns row values in one round trip."""
+    table = unique_table_name("ora_ret", max_len=30)
     async with AsyncOracleDriver(oracle_config) as driver:
-        await driver.execute("DROP TABLE IF EXISTS vtb_ora_native_ret PURGE")
-        await driver.execute(
-            "CREATE TABLE vtb_ora_native_ret (id NUMBER(19) PRIMARY KEY, label VARCHAR2(255) NOT NULL)"
-        )
+        await driver.execute(f"DROP TABLE IF EXISTS {table} PURGE")
+        await driver.execute(f"CREATE TABLE {table} (id NUMBER(19) PRIMARY KEY, label VARCHAR2(255) NOT NULL)")
         try:
             row = await driver.select_one(
-                "INSERT INTO vtb_ora_native_ret (id, label) VALUES (:id, :label) "
-                "RETURNING id, label INTO :out_id, :out_label",
+                f"INSERT INTO {table} (id, label) VALUES (:id, :label) RETURNING id, label INTO :out_id, :out_label",
                 {"id": 42, "label": "returned-item"},
             )
             assert int(row["id"]) == 42
             assert row["label"] == "returned-item"
 
             raw_res = await driver._client.execute(
-                "INSERT INTO vtb_ora_native_ret (id, label) VALUES (:id, :label) "
-                "RETURNING id, label INTO :out_id, :out_label",
+                f"INSERT INTO {table} (id, label) VALUES (:id, :label) RETURNING id, label INTO :out_id, :out_label",
                 {"id": 43, "label": "second-item"},
             )
             assert isinstance(raw_res.out_binds, dict)
             assert int(raw_res.out_binds["out_id"]) == 43
             assert raw_res.out_binds["out_label"] == "second-item"
         finally:
-            await driver.execute("DROP TABLE IF EXISTS vtb_ora_native_ret PURGE")
+            await driver.execute(f"DROP TABLE IF EXISTS {table} PURGE")
 
 
 async def test_oracle_26ai_pipeline_delayed_commit_rolls_back_on_caller_error(
     oracle_config: OracleConfig,
+    unique_table_name: Callable[..., str],
 ) -> None:
     """Verify delayed-commit `pipeline()` rolls back earlier DML when post-`results()` validation raises."""
+    sync_table = unique_table_name("ora_ps", max_len=30)
+    async_table = unique_table_name("ora_pa", max_len=30)
     with SyncOracleDriver(oracle_config) as sync_driver:
-        sync_driver.execute("DROP TABLE IF EXISTS vtb_ora_native_pipe PURGE")
-        sync_driver.execute(
-            "CREATE TABLE vtb_ora_native_pipe (id NUMBER(19) PRIMARY KEY, label VARCHAR2(255) NOT NULL)"
-        )
+        sync_driver.execute(f"DROP TABLE IF EXISTS {sync_table} PURGE")
+        sync_driver.execute(f"CREATE TABLE {sync_table} (id NUMBER(19) PRIMARY KEY, label VARCHAR2(255) NOT NULL)")
         try:
             sync_driver.execute(
-                "INSERT INTO vtb_ora_native_pipe (id, label) VALUES (:1, :2)",
+                f"INSERT INTO {sync_table} (id, label) VALUES (:1, :2)",
                 (1, "baseline"),
             )
             with pytest.raises(NotFoundError), sync_driver.pipeline() as pipe:
                 pipe.execute(
-                    "INSERT INTO vtb_ora_native_pipe (id, label) VALUES (:1, :2)",
+                    f"INSERT INTO {sync_table} (id, label) VALUES (:1, :2)",
                     (2, "must-rollback-sync"),
                 )
                 pipe.select(
-                    "SELECT id, label FROM vtb_ora_native_pipe WHERE id = :1",
+                    f"SELECT id, label FROM {sync_table} WHERE id = :1",
                     (999,),
                 )
                 sync_results = pipe.results()
@@ -230,29 +232,29 @@ async def test_oracle_26ai_pipeline_delayed_commit_rolls_back_on_caller_error(
                 if not sync_results[1]:
                     raise NotFoundError("Missing required row after pipeline flush")
 
-            count_sync = sync_driver.select_value("SELECT COUNT(*) FROM vtb_ora_native_pipe")
+            count_sync = sync_driver.select_value(f"SELECT COUNT(*) FROM {sync_table}")
             assert int(count_sync) == 1
         finally:
-            sync_driver.execute("DROP TABLE IF EXISTS vtb_ora_native_pipe PURGE")
+            sync_driver.execute(f"DROP TABLE IF EXISTS {sync_table} PURGE")
 
     async with AsyncOracleDriver(oracle_config) as async_driver:
-        await async_driver.execute("DROP TABLE IF EXISTS vtb_ora_native_pipe_async PURGE")
+        await async_driver.execute(f"DROP TABLE IF EXISTS {async_table} PURGE")
         await async_driver.execute(
-            "CREATE TABLE vtb_ora_native_pipe_async (id NUMBER(19) PRIMARY KEY, label VARCHAR2(255) NOT NULL)"
+            f"CREATE TABLE {async_table} (id NUMBER(19) PRIMARY KEY, label VARCHAR2(255) NOT NULL)"
         )
         try:
             await async_driver.execute(
-                "INSERT INTO vtb_ora_native_pipe_async (id, label) VALUES (:1, :2)",
+                f"INSERT INTO {async_table} (id, label) VALUES (:1, :2)",
                 (1, "baseline"),
             )
             with pytest.raises(NotFoundError):
                 async with async_driver.pipeline() as pipe:
                     pipe.execute(
-                        "INSERT INTO vtb_ora_native_pipe_async (id, label) VALUES (:1, :2)",
+                        f"INSERT INTO {async_table} (id, label) VALUES (:1, :2)",
                         (2, "must-rollback-async"),
                     )
                     pipe.select(
-                        "SELECT id, label FROM vtb_ora_native_pipe_async WHERE id = :1",
+                        f"SELECT id, label FROM {async_table} WHERE id = :1",
                         (999,),
                     )
                     async_results = await pipe.results()
@@ -260,10 +262,10 @@ async def test_oracle_26ai_pipeline_delayed_commit_rolls_back_on_caller_error(
                     if not async_results[1]:
                         raise NotFoundError("Missing required row after async pipeline flush")
 
-            count_async = await async_driver.select_value("SELECT COUNT(*) FROM vtb_ora_native_pipe_async")
+            count_async = await async_driver.select_value(f"SELECT COUNT(*) FROM {async_table}")
             assert int(count_async) == 1
         finally:
-            await async_driver.execute("DROP TABLE IF EXISTS vtb_ora_native_pipe_async PURGE")
+            await async_driver.execute(f"DROP TABLE IF EXISTS {async_table} PURGE")
 
 
 async def test_oracle_26ai_vpd_client_identifier_reset_across_rollback(
@@ -373,8 +375,10 @@ async def test_oracle_26ai_out_of_band_cancel_aborts_sleep(
 
 async def test_oracle_26ai_plsql_out_binds_and_subhour_tz_roundtrip(
     oracle_config: OracleConfig,
+    unique_table_name: Callable[..., str],
 ) -> None:
     """Verify PL/SQL `OUT` binds and negative sub-hour `TIMESTAMP WITH TIME ZONE` roundtrips."""
+    table = unique_table_name("ora_tz", max_len=30)
     async with AsyncOracleDriver(oracle_config) as driver:
         plsql_res = await driver._client.execute(
             "BEGIN :out_total := :lhs + :rhs; :out_label := UPPER(:tag); END;",
@@ -383,33 +387,31 @@ async def test_oracle_26ai_plsql_out_binds_and_subhour_tz_roundtrip(
         )
         assert plsql_res.out_binds == {"out_total": 42, "out_label": "VERTEBRA"}
 
-        await driver.execute("DROP TABLE IF EXISTS vtb_ora_native_tstz PURGE")
-        await driver.execute(
-            "CREATE TABLE vtb_ora_native_tstz (id NUMBER(19) PRIMARY KEY, ts TIMESTAMP WITH TIME ZONE)"
-        )
+        await driver.execute(f"DROP TABLE IF EXISTS {table} PURGE")
+        await driver.execute(f"CREATE TABLE {table} (id NUMBER(19) PRIMARY KEY, ts TIMESTAMP WITH TIME ZONE)")
         try:
             neg_half_hour = timezone(timedelta(minutes=-30))
             sample = datetime(2026, 1, 1, 0, 15, 30, 125000, tzinfo=neg_half_hour)
-            await driver.execute("INSERT INTO vtb_ora_native_tstz (id, ts) VALUES (:1, :2)", (1, sample))
-            fetched = await driver.select_value("SELECT ts FROM vtb_ora_native_tstz WHERE id = :1", (1,))
+            await driver.execute(f"INSERT INTO {table} (id, ts) VALUES (:1, :2)", (1, sample))
+            fetched = await driver.select_value(f"SELECT ts FROM {table} WHERE id = :1", (1,))
             assert isinstance(fetched, datetime)
             assert fetched.tzinfo is not None
             assert fetched == sample
         finally:
-            await driver.execute("DROP TABLE IF EXISTS vtb_ora_native_tstz PURGE")
+            await driver.execute(f"DROP TABLE IF EXISTS {table} PURGE")
 
 
 async def test_oracle_26ai_aq_raw_binary_notification_and_clean_close(
     oracle_config: OracleConfig,
+    unique_table_name: Callable[..., str],
 ) -> None:
     """Verify live `DBMS_AQ` raw binary notification enqueue/dequeue and prompt listener cancellation on `close()`."""
-    qtable = "VTB_AQ_NATIVE_QT"
-    qname = "VTB_AQ_NATIVE_Q"
+    qtable = f"VTB_AQ_{unique_table_name('qt', max_len=21, uppercase=True).removeprefix('VTB_')}"
+    qname = f"VTB_AQ_{unique_table_name('q', max_len=21, uppercase=True).removeprefix('VTB_')}"
     cleanup_plsql = (
-        "BEGIN "
-        f"  BEGIN DBMS_AQADM.STOP_QUEUE(queue_name => '{qname}'); EXCEPTION WHEN OTHERS THEN NULL; END; "
-        f"  BEGIN DBMS_AQADM.DROP_QUEUE(queue_name => '{qname}'); EXCEPTION WHEN OTHERS THEN NULL; END; "
-        f"  BEGIN DBMS_AQADM.DROP_QUEUE_TABLE(queue_table => '{qtable}', force => TRUE); EXCEPTION WHEN OTHERS THEN NULL; END; "
+        "DECLARE n NUMBER; BEGIN "
+        f"SELECT COUNT(*) INTO n FROM USER_QUEUE_TABLES WHERE QUEUE_TABLE = '{qtable}'; "
+        f"IF n > 0 THEN DBMS_AQADM.DROP_QUEUE_TABLE(queue_table => '{qtable}', force => TRUE); END IF; "
         "END;"
     )
     setup_plsql = (
@@ -422,11 +424,10 @@ async def test_oracle_26ai_aq_raw_binary_notification_and_clean_close(
     binary_payload = b"\x00\xff\xfevtb-aq-binary\x00\x80"
 
     async with AsyncOracleDriver(oracle_config) as driver:
-        await driver.execute(cleanup_plsql)
-        await driver.execute(setup_plsql)
         notify_cfg = OracleNotifyConfig(wait_timeout_seconds=30, poll_timeout=0.5)
         source = AsyncOracleNotificationSource(driver, notify_cfg)
         try:
+            await driver.execute(setup_plsql)
             msg_id = await source.publish_aq(qname, binary_payload)
             assert len(msg_id) == 32
 
@@ -459,21 +460,23 @@ async def test_oracle_26ai_aq_raw_binary_notification_and_clean_close(
                     await aq_aclose()
                 assert (time.monotonic() - source_close_start) < 4.0
         finally:
-            await source.close()
-            await driver.execute(cleanup_plsql)
+            try:
+                await source.close()
+            finally:
+                await driver.execute(cleanup_plsql)
 
 
 async def test_oracle_26ai_aq_wait_timeout_seconds_idle_liveness_and_delivery(
     oracle_config: OracleConfig,
+    unique_table_name: Callable[..., str],
 ) -> None:
     """Verify ``OracleNotifyConfig(wait_timeout_seconds=2)`` probes liveness across an idle window and delivers messages."""
-    qtable = "VTB_AQ_LIVENESS_QT"
-    qname = "VTB_AQ_LIVENESS_Q"
+    qtable = f"VTB_AQ_{unique_table_name('lqt', max_len=21, uppercase=True).removeprefix('VTB_')}"
+    qname = f"VTB_AQ_{unique_table_name('lq', max_len=21, uppercase=True).removeprefix('VTB_')}"
     cleanup_plsql = (
-        "BEGIN "
-        f"  BEGIN DBMS_AQADM.STOP_QUEUE(queue_name => '{qname}'); EXCEPTION WHEN OTHERS THEN NULL; END; "
-        f"  BEGIN DBMS_AQADM.DROP_QUEUE(queue_name => '{qname}'); EXCEPTION WHEN OTHERS THEN NULL; END; "
-        f"  BEGIN DBMS_AQADM.DROP_QUEUE_TABLE(queue_table => '{qtable}', force => TRUE); EXCEPTION WHEN OTHERS THEN NULL; END; "
+        "DECLARE n NUMBER; BEGIN "
+        f"SELECT COUNT(*) INTO n FROM USER_QUEUE_TABLES WHERE QUEUE_TABLE = '{qtable}'; "
+        f"IF n > 0 THEN DBMS_AQADM.DROP_QUEUE_TABLE(queue_table => '{qtable}', force => TRUE); END IF; "
         "END;"
     )
     setup_plsql = (
@@ -486,11 +489,10 @@ async def test_oracle_26ai_aq_wait_timeout_seconds_idle_liveness_and_delivery(
     payload = b"vtb-aq-after-idle-liveness-probe"
 
     async with AsyncOracleDriver(oracle_config) as driver:
-        await driver.execute(cleanup_plsql)
-        await driver.execute(setup_plsql)
         notify_cfg = OracleNotifyConfig(wait_timeout_seconds=2, poll_timeout=0.5)
         source = AsyncOracleNotificationSource(driver, notify_cfg)
         try:
+            await driver.execute(setup_plsql)
             stream = source.listen_aq(qname)
             try:
                 await asyncio.sleep(2.4)
@@ -506,8 +508,10 @@ async def test_oracle_26ai_aq_wait_timeout_seconds_idle_liveness_and_delivery(
                     await aclose()
                 assert (time.monotonic() - close_start) < 2.0
         finally:
-            await source.close()
-            await driver.execute(cleanup_plsql)
+            try:
+                await source.close()
+            finally:
+                await driver.execute(cleanup_plsql)
 
 
 def test_sync_single_call_client_matches_cursor(oracle_config: OracleConfig) -> None:
@@ -579,6 +583,7 @@ def test_sync_single_call_pool_recovers_after_statement_error(oracle_config: Ora
 
 def test_sync_single_call_execute_dml_unique_violation_raises_integrity_error(
     oracle_config: OracleConfig,
+    unique_table_name: Callable[..., str],
 ) -> None:
     """Verify `SyncOracleClient.execute_dml` maps a unique constraint violation to `IntegrityError`."""
     mod = ensure_module(
@@ -588,7 +593,7 @@ def test_sync_single_call_execute_dml_unique_violation_raises_integrity_error(
         extra="oracle",
     )
     client = mod.SyncOracleClient(**oracle_config.to_client_kwargs())
-    table = "vtb_ora_sync_sc_uniq"
+    table = unique_table_name("ora_unq", max_len=30)
     try:
         client.connect()
         client.execute_dml(f"DROP TABLE IF EXISTS {table} PURGE")
@@ -609,7 +614,10 @@ def test_sync_single_call_execute_dml_unique_violation_raises_integrity_error(
         client.close()
 
 
-def test_pool_release_reset_autocommit_dml_visible(oracle_config: OracleConfig) -> None:
+def test_pool_release_reset_autocommit_dml_visible(
+    oracle_config: OracleConfig,
+    unique_table_name: Callable[..., str],
+) -> None:
     """Verify pooled autocommit DML commits cleanly and stays visible from a second connection."""
     mod = ensure_module(
         "vertebra.db.adapters.oracle._native",
@@ -620,7 +628,7 @@ def test_pool_release_reset_autocommit_dml_visible(oracle_config: OracleConfig) 
     _, pool_kwargs = OracleConfig.resolve_pool_kwargs(oracle_config, {"min_size": 1, "max_size": 1})
     pool = mod.SyncOraclePool(**pool_kwargs)
     observer = mod.SyncOracleClient(**oracle_config.to_client_kwargs())
-    table = "vtb_ora_pool_reset_dml"
+    table = unique_table_name("ora_dml", max_len=30)
     try:
         observer.connect()
         observer.execute_dml(f"DROP TABLE IF EXISTS {table} PURGE")
@@ -640,7 +648,10 @@ def test_pool_release_reset_autocommit_dml_visible(oracle_config: OracleConfig) 
         pool.close()
 
 
-def test_pool_release_reset_abandoned_transaction_rolled_back(oracle_config: OracleConfig) -> None:
+def test_pool_release_reset_abandoned_transaction_rolled_back(
+    oracle_config: OracleConfig,
+    unique_table_name: Callable[..., str],
+) -> None:
     """Verify releasing a pooled connection with an uncommitted transaction rolls back the insert."""
     mod = ensure_module(
         "vertebra.db.adapters.oracle._native",
@@ -651,7 +662,7 @@ def test_pool_release_reset_abandoned_transaction_rolled_back(oracle_config: Ora
     _, pool_kwargs = OracleConfig.resolve_pool_kwargs(oracle_config, {"min_size": 1, "max_size": 1})
     pool = mod.SyncOraclePool(**pool_kwargs)
     observer = mod.SyncOracleClient(**oracle_config.to_client_kwargs())
-    table = "vtb_ora_pool_reset_abandon"
+    table = unique_table_name("ora_abd", max_len=30)
     try:
         observer.connect()
         observer.execute_dml(f"DROP TABLE IF EXISTS {table} PURGE")
@@ -675,7 +686,10 @@ def test_pool_release_reset_abandoned_transaction_rolled_back(oracle_config: Ora
         pool.close()
 
 
-def test_pool_release_reset_select_for_update_releases_row_lock(oracle_config: OracleConfig) -> None:
+def test_pool_release_reset_select_for_update_releases_row_lock(
+    oracle_config: OracleConfig,
+    unique_table_name: Callable[..., str],
+) -> None:
     """Verify pooled `SELECT ... FOR UPDATE` rolls back on release so another session updates without blocking."""
     mod = ensure_module(
         "vertebra.db.adapters.oracle._native",
@@ -687,7 +701,7 @@ def test_pool_release_reset_select_for_update_releases_row_lock(oracle_config: O
     pool = mod.SyncOraclePool(**pool_kwargs)
     observer_kwargs = {**oracle_config.to_client_kwargs(), "call_timeout_ms": 5000}
     observer = mod.SyncOracleClient(**observer_kwargs)
-    table = "vtb_ora_pool_reset_lock"
+    table = unique_table_name("ora_lck", max_len=30)
     try:
         observer.connect()
         observer.execute_dml(f"DROP TABLE IF EXISTS {table} PURGE")
@@ -860,6 +874,7 @@ async def test_async_single_call_pool_cancel_returns_connection(
 
 async def test_async_single_call_pool_dml_and_abandoned_transaction(
     oracle_config: OracleConfig,
+    unique_table_name: Callable[..., str],
 ) -> None:
     """Verify async pooled autocommit DML commits while an abandoned async transaction rolls back on release."""
     mod = ensure_module(
@@ -871,7 +886,7 @@ async def test_async_single_call_pool_dml_and_abandoned_transaction(
     _, pool_kwargs = OracleConfig.resolve_pool_kwargs(oracle_config, {"min_size": 1, "max_size": 1})
     pool = mod.AsyncOraclePool(**pool_kwargs)
     observer = mod.AsyncOracleClient(**oracle_config.to_client_kwargs())
-    table = "vtb_ora_async_pool_sc_dml"
+    table = unique_table_name("ora_adml", max_len=30)
     try:
         await observer.connect()
         await observer.execute_dml(f"DROP TABLE IF EXISTS {table} PURGE")
@@ -925,24 +940,28 @@ async def test_async_single_call_pool_concurrent_gather(
 
 async def test_oracle_26ai_queue_store_extra_columns_and_cancel_requests(
     oracle_config: OracleConfig,
+    unique_table_name: Callable[..., str],
 ) -> None:
     """Verify application columns round-trip and one renew_claims statement reports every renewed job and its flag."""
-    tables = ("vtb_ora_q_jobs", "vtb_ora_q_leases", "vtb_ora_q_keys")
+    jobs_table = unique_table_name("ora_qj", max_len=30)
+    leases_table = unique_table_name("ora_ql", max_len=30)
+    keys_table = unique_table_name("ora_qk", max_len=30)
+    tables = (jobs_table, leases_table, keys_table)
     async with AsyncOracleDriver(oracle_config) as driver:
         for table in tables:
             await driver.execute(f"DROP TABLE IF EXISTS {table} PURGE")
         store = AsyncOracleQueueStore(
             driver,
-            table_name="vtb_ora_q_jobs",
-            lease_table_name="vtb_ora_q_leases",
-            unique_keys_table_name="vtb_ora_q_keys",
+            table_name=jobs_table,
+            lease_table_name=leases_table,
+            unique_keys_table_name=keys_table,
             extra_columns=(QueueExtraColumn("execution_id"),),
             cancel_request_column="cancel_requested",
         )
         try:
             await store.ensure_schema()
             await store.ensure_schema()
-            await driver.execute("ALTER TABLE vtb_ora_q_jobs ADD (execution_id VARCHAR2(64) NOT NULL)")
+            await driver.execute(f"ALTER TABLE {jobs_table} ADD (execution_id VARCHAR2(64) NOT NULL)")
             for index in range(3):
                 await store.enqueue(
                     QueueEntry(

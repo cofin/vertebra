@@ -5,16 +5,13 @@ from typing import Literal
 
 import pytest
 
+from tests._support.sql_adapters.oracle import StubAsyncOracleClient, StubSyncOracleClient
 from tests.unit.db._pipeline_contract import (
     PIPELINE_EXIT_SCENARIOS,
     PipelineExitScenario,
     PipelineSql,
     run_async_pipeline_exit,
     run_sync_pipeline_exit,
-)
-from tests.unit.db.adapters.oracle._doubles import (
-    _StubAsyncOracleClient,
-    _StubSyncOracleClient,
 )
 from vertebra.db.adapters.oracle import (
     AsyncOracleDriver,
@@ -47,7 +44,7 @@ async def test_sync_and_async_pipeline_delayed_commit_on_clean_exit() -> None:
         _oracle.OraclePipelineOutcome("completed", row_res),
     ]
 
-    sync_stub = _StubSyncOracleClient()
+    sync_stub = StubSyncOracleClient()
     sync_stub.queued_pipeline.append(outcomes)
     with SyncOracleDriver(client=sync_stub) as driver:
         assert isinstance(driver, SyncPipelineCapable)
@@ -70,7 +67,7 @@ async def test_sync_and_async_pipeline_delayed_commit_on_clean_exit() -> None:
         events = driver.transaction_events
         assert events == ("BEGIN", "COMMIT")
 
-    async_stub = _StubAsyncOracleClient()
+    async_stub = StubAsyncOracleClient()
     async_stub.queued_pipeline.append(outcomes)
     async with AsyncOracleDriver(client=async_stub) as async_driver:
         assert isinstance(async_driver, AsyncPipelineCapable)
@@ -106,7 +103,7 @@ async def test_pipeline_rolls_back_when_caller_raises_after_results() -> None:
         _oracle.OraclePipelineOutcome("completed", row_res),
     ]
 
-    sync_stub = _StubSyncOracleClient()
+    sync_stub = StubSyncOracleClient()
     sync_stub.queued_pipeline.append(outcomes)
     with SyncOracleDriver(client=sync_stub) as driver:
         with pytest.raises(ValueError, match="hydration failed"), driver.pipeline() as pipe:
@@ -124,7 +121,7 @@ async def test_pipeline_rolls_back_when_caller_raises_after_results() -> None:
         batch_calls = [c for c in sync_stub.calls if c[0] == "execute_pipeline_batch"]
         assert len(batch_calls) == 2
 
-    async_stub = _StubAsyncOracleClient()
+    async_stub = StubAsyncOracleClient()
     async_stub.queued_pipeline.append(outcomes)
     async with AsyncOracleDriver(client=async_stub) as async_driver:
         with pytest.raises(ValueError, match="hydration failed"):
@@ -139,7 +136,7 @@ async def test_pipeline_rolls_back_when_caller_raises_after_results() -> None:
 
 async def test_pipeline_nested_inside_transaction_uses_oracle_savepoint_without_release() -> None:
     """Verify nested pipeline inside transaction() uses SAVEPOINT _vtb_pipe_<n> without RELEASE SAVEPOINT."""
-    sync_stub = _StubSyncOracleClient()
+    sync_stub = StubSyncOracleClient()
     with SyncOracleDriver(client=sync_stub) as driver:
         with driver.transaction():
             with driver.pipeline() as pipe1:
@@ -171,7 +168,7 @@ async def test_pipeline_nested_inside_transaction_uses_oracle_savepoint_without_
             "COMMIT",
         ]
 
-    async_stub = _StubAsyncOracleClient()
+    async_stub = StubAsyncOracleClient()
     async with AsyncOracleDriver(client=async_stub) as async_driver, async_driver.transaction():
         async with async_driver.pipeline() as apipe1:
             apipe1.execute("INSERT INTO items (id, label) VALUES (2, 'inner_ok')")
@@ -200,7 +197,7 @@ async def test_pipeline_mid_batch_error_marks_subsequent_skipped_and_rolls_back(
         _oracle.OraclePipelineOutcome("skipped", None, None),
     ]
 
-    sync_stub = _StubSyncOracleClient()
+    sync_stub = StubSyncOracleClient()
     sync_stub.queued_pipeline.append(mid_batch)
     with SyncOracleDriver(client=sync_stub) as driver:
         with pytest.raises(IntegrityError) as exc_info, driver.pipeline() as pipe:
@@ -213,7 +210,7 @@ async def test_pipeline_mid_batch_error_marks_subsequent_skipped_and_rolls_back(
         assert tuple(o.status for o in driver.last_pipeline_outcomes) == ("completed", "error", "skipped")
         assert driver.transaction_events == ("BEGIN", "ROLLBACK")
 
-    async_stub = _StubAsyncOracleClient()
+    async_stub = StubAsyncOracleClient()
     async_stub.queued_pipeline.append(mid_batch)
     async with AsyncOracleDriver(client=async_stub) as async_driver:
         with pytest.raises(IntegrityError) as aexc_info:
@@ -229,7 +226,7 @@ async def test_pipeline_mid_batch_error_marks_subsequent_skipped_and_rolls_back(
 
 def _assert_oracle_pipeline_stub_contract(
     driver: SyncOracleDriver | AsyncOracleDriver,
-    stub: _StubSyncOracleClient | _StubAsyncOracleClient,
+    stub: StubSyncOracleClient | StubAsyncOracleClient,
     scenario: PipelineExitScenario,
 ) -> None:
     """Verify Oracle stub batch calls and transaction event log for a pipeline exit scenario."""
@@ -280,12 +277,12 @@ async def test_oracle_pipeline_exit_contract(
         select="",
     )
     if mode == "sync":
-        sync_stub = _StubSyncOracleClient()
+        sync_stub = StubSyncOracleClient()
         with SyncOracleDriver(client=sync_stub) as driver:
             run_sync_pipeline_exit(driver, scenario, sql)
             _assert_oracle_pipeline_stub_contract(driver, sync_stub, scenario)
         return
-    async_stub = _StubAsyncOracleClient()
+    async_stub = StubAsyncOracleClient()
     async with AsyncOracleDriver(client=async_stub) as async_driver:
         await run_async_pipeline_exit(async_driver, scenario, sql)
         _assert_oracle_pipeline_stub_contract(async_driver, async_stub, scenario)

@@ -9,8 +9,8 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
 
+from tests._support.http import DummyMockModel
 from tests.unit._wire import StubRequester, WireRequest, WireResponse, WireServer
-from tests.unit.agent._doubles import DummyMockModel
 from vertebra.agent import (
     Agent,
     AgentContext,

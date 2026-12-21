@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from tests.unit.framework.security._security_doubles import _status_route
+from tests._support.http import status_route
 from vertebra._vertebra import Request, SharedCache
 from vertebra.cache import AsyncCacheStore
 from vertebra.framework import TooManyRequestsException
@@ -43,7 +43,7 @@ def test_rate_limit_guard_refills_up_to_capacity_over_real_time() -> None:
 def _limited_route(rate_limit: RateLimitConfig, path: str = "/limited") -> Any:
     """Return the compiled spec of a GET route behind a SecurityPlugin rate limit with no plugin-level exclusions."""
     plugin = SecurityPlugin(SecurityConfig(rate_limit=rate_limit, exclude_paths=()))
-    return _status_route(Vertebra(plugins=[plugin]), "GET", path)
+    return status_route(Vertebra(plugins=[plugin]), "GET", path)
 
 
 def test_security_plugin_rate_limit_reports_seconds_until_next_token_and_keys_by_proxy_hop() -> None:
@@ -285,7 +285,7 @@ async def test_security_plugin_store_url_enforces_shared_quotas_and_cleans_up(ba
         )
         plugin = SecurityPlugin(SecurityConfig(rate_limit=rl_cfg, exclude_paths=()))
         app = Vertebra(plugins=[plugin])
-        spec = _status_route(app, "GET", "/limited")
+        spec = status_route(app, "GET", "/limited")
         store = app.state["rate_limit_store"]
         assert isinstance(store, CacheRateLimitStore)
         assert isinstance(store, RateLimitStore)
@@ -319,8 +319,8 @@ async def test_security_plugin_store_url_enforces_shared_quotas_and_cleans_up(ba
         )
         app_a = Vertebra(plugins=[SecurityPlugin(SecurityConfig(rate_limit=rl_cfg_a, exclude_paths=()))])
         app_b = Vertebra(plugins=[SecurityPlugin(SecurityConfig(rate_limit=rl_cfg_b, exclude_paths=()))])
-        spec_a = _status_route(app_a, "GET", "/limited")
-        spec_b = _status_route(app_b, "GET", "/limited")
+        spec_a = status_route(app_a, "GET", "/limited")
+        spec_b = status_route(app_b, "GET", "/limited")
 
         req_shared = Request.from_parts("GET", "/limited", b"", headers=[("x-forwarded-for", "203.0.113.7")])
         req_other = Request.from_parts("GET", "/limited", b"", headers=[("x-forwarded-for", "203.0.113.99")])

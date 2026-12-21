@@ -2,15 +2,16 @@
 
 import contextlib
 import os
-import uuid
-from collections.abc import Mapping
+import warnings
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any, cast
 from urllib.parse import quote
 
 import django
 import pytest
-from django.apps import apps
 from django.conf import settings
+from django.db import connections
+from django.test import override_settings
 from pytest_databases.docker.bigquery import BigQueryService
 from pytest_databases.docker.spanner import SpannerService
 from sqlalchemy import (
@@ -45,18 +46,34 @@ _LIVE_BIGQUERY_ENV = "VERTEBRA_LIVE_BIGQUERY"
 
 
 @pytest.fixture(autouse=True)
-def _ensure_django_setup(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Configure Django with ``USE_TZ=True`` on demand rather than at module import time."""
+def _ensure_django_setup() -> Iterator[None]:
+    """Configure Django once per worker and scope ``USE_TZ=True`` via ``override_settings``."""
     if not settings.configured:
         settings.configure(
             INSTALLED_APPS=["vertebra.extensions.django"],
             TASKS={"default": {"BACKEND": "vertebra.extensions.django.tasks.TaskBackend"}},
+            DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
             USE_TZ=True,
         )
-    if not apps.ready:
         django.setup()
-    if not settings.USE_TZ:
-        monkeypatch.setattr(settings, "USE_TZ", True)
+    with override_settings(USE_TZ=True):
+        yield
+
+
+@contextlib.contextmanager
+def _scoped_database_settings(db_settings: dict[str, Any]) -> Iterator[None]:
+    """Scope ``DATABASES['default']`` via ``override_settings`` and close Django connections on exit."""
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r"Overriding setting DATABASES can lead to unexpected behavior\.",
+            category=UserWarning,
+        )
+        with override_settings(DATABASES={"default": db_settings}):
+            try:
+                yield
+            finally:
+                connections.close_all()
 
 
 def _requested_conformance_engines(environ: Mapping[str, str] | None = None) -> frozenset[str]:
@@ -146,9 +163,12 @@ def _bigquery_table(dataset: str, table_name: str) -> tuple[MetaData, Table]:
 
 
 @pytest.mark.driver_engine("spanner")
-def test_spanner_sync_sqlalchemy_emulator_roundtrip(live_spanner_service: SpannerService) -> None:
+def test_spanner_sync_sqlalchemy_emulator_roundtrip(
+    live_spanner_service: SpannerService,
+    unique_table_name: Callable[..., str],
+) -> None:
     """Verify SyncSpannerDialect DDL, CRUD, isolation levels, and reflection against the Spanner emulator."""
-    table_name = f"vtb_sp_sync_{uuid.uuid4().hex[:10]}"
+    table_name = unique_table_name("sp_sync")
     metadata, items, idx = _spanner_table(table_name)
     dsn = (
         f"spanner+vtb://{live_spanner_service.project}/"
@@ -203,9 +223,12 @@ def test_spanner_sync_sqlalchemy_emulator_roundtrip(live_spanner_service: Spanne
 
 
 @pytest.mark.driver_engine("spanner")
-async def test_spanner_async_sqlalchemy_emulator_roundtrip(live_spanner_service: SpannerService) -> None:
+async def test_spanner_async_sqlalchemy_emulator_roundtrip(
+    live_spanner_service: SpannerService,
+    unique_table_name: Callable[..., str],
+) -> None:
     """Verify AsyncSpannerDialect DDL, CRUD, isolation levels, and reflection against the Spanner emulator."""
-    table_name = f"vtb_sp_async_{uuid.uuid4().hex[:10]}"
+    table_name = unique_table_name("sp_async")
     metadata, items, idx = _spanner_table(table_name)
     dsn = (
         f"spanner+vtb_async://{live_spanner_service.project}/"
@@ -277,53 +300,60 @@ async def test_spanner_async_sqlalchemy_emulator_roundtrip(live_spanner_service:
 
 
 @pytest.mark.driver_engine("spanner")
-def test_spanner_django_backend_emulator_roundtrip(live_spanner_service: SpannerService) -> None:
+def test_spanner_django_backend_emulator_roundtrip(
+    live_spanner_service: SpannerService,
+    unique_table_name: Callable[..., str],
+) -> None:
     """Verify Django Spanner DatabaseWrapper connects via HOST/PORT, executes DDL/DML, and introspects."""
-    table_name = f"vtb_sp_dj_{uuid.uuid4().hex[:10]}"
-    wrapper = SpannerDatabaseWrapper(
-        {
-            "PROJECT": live_spanner_service.project,
-            "INSTANCE": live_spanner_service.instance_name,
-            "NAME": live_spanner_service.database_name,
-            "HOST": live_spanner_service.host,
-            "PORT": live_spanner_service.port,
-            "OPTIONS": {
-                "admin_endpoint": f"http://{live_spanner_service.rest_endpoint}",
-                "share_pool": False,
-            },
-        }
-    )
-    cfg = wrapper.get_connection_params()["config"]
-    assert cfg.endpoint == f"http://{live_spanner_service.endpoint}"
-    wrapper.connect()
-    try:
-        cursor = wrapper.create_cursor()
+    table_name = unique_table_name("sp_dj")
+    db_settings: dict[str, Any] = {
+        "ENGINE": "vertebra.extensions.django.db.backends.spanner",
+        "PROJECT": live_spanner_service.project,
+        "INSTANCE": live_spanner_service.instance_name,
+        "NAME": live_spanner_service.database_name,
+        "HOST": live_spanner_service.host,
+        "PORT": live_spanner_service.port,
+        "OPTIONS": {
+            "admin_endpoint": f"http://{live_spanner_service.rest_endpoint}",
+            "share_pool": False,
+        },
+    }
+    with _scoped_database_settings(db_settings):
+        wrapper = SpannerDatabaseWrapper(db_settings)
+        cfg = wrapper.get_connection_params()["config"]
+        assert cfg.endpoint == f"http://{live_spanner_service.endpoint}"
+        wrapper.connect()
         try:
-            cursor.execute("SELECT %s, %s", [7, "ok"])
-            assert cursor.fetchone() == (7, "ok")
-            cursor.execute(
-                f"CREATE TABLE `{table_name}` (id INT64 NOT NULL, name STRING(64) NOT NULL) PRIMARY KEY (id)"
-            )
-            cursor.execute(f"INSERT INTO `{table_name}` (id, name) VALUES (%s, %s)", [1, "alpha"])
-            cursor.execute(f"SELECT id, name FROM `{table_name}` WHERE id = %s", [1])
-            assert cursor.fetchall() == [(1, "alpha")]
-            assert table_name in wrapper.introspection.table_names(cursor)
-            desc = wrapper.introspection.get_table_description(cursor, table_name)
-            assert [field.name for field in desc] == ["id", "name"]
-        finally:
+            cursor = wrapper.create_cursor()
             try:
-                with contextlib.suppress(Exception):
-                    cursor.execute(f"DROP TABLE `{table_name}`")
+                cursor.execute("SELECT %s, %s", [7, "ok"])
+                assert cursor.fetchone() == (7, "ok")
+                cursor.execute(
+                    f"CREATE TABLE `{table_name}` (id INT64 NOT NULL, name STRING(64) NOT NULL) PRIMARY KEY (id)"
+                )
+                cursor.execute(f"INSERT INTO `{table_name}` (id, name) VALUES (%s, %s)", [1, "alpha"])
+                cursor.execute(f"SELECT id, name FROM `{table_name}` WHERE id = %s", [1])
+                assert cursor.fetchall() == [(1, "alpha")]
+                assert table_name in wrapper.introspection.table_names(cursor)
+                desc = wrapper.introspection.get_table_description(cursor, table_name)
+                assert [field.name for field in desc] == ["id", "name"]
             finally:
-                cursor.close()
-    finally:
-        wrapper.close()
+                try:
+                    with contextlib.suppress(Exception):
+                        cursor.execute(f"DROP TABLE `{table_name}`")
+                finally:
+                    cursor.close()
+        finally:
+            wrapper.close()
 
 
 @pytest.mark.driver_engine("bigquery")
-def test_bigquery_sync_sqlalchemy_emulator_roundtrip(live_bigquery_service: BigQueryService) -> None:
+def test_bigquery_sync_sqlalchemy_emulator_roundtrip(
+    live_bigquery_service: BigQueryService,
+    unique_table_name: Callable[..., str],
+) -> None:
     """Verify SyncBigQueryDialect query, parameterized SQL, and DDL/DML against the BigQuery emulator."""
-    table_name = f"vtb_bq_sync_{uuid.uuid4().hex[:10]}"
+    table_name = unique_table_name("bq_sync")
     metadata, items = _bigquery_table(live_bigquery_service.dataset, table_name)
     dsn = f"bigquery+vtb://{live_bigquery_service.project}/{live_bigquery_service.dataset}"
     engine = create_engine(
@@ -347,9 +377,12 @@ def test_bigquery_sync_sqlalchemy_emulator_roundtrip(live_bigquery_service: BigQ
 
 
 @pytest.mark.driver_engine("bigquery")
-async def test_bigquery_async_sqlalchemy_emulator_roundtrip(live_bigquery_service: BigQueryService) -> None:
+async def test_bigquery_async_sqlalchemy_emulator_roundtrip(
+    live_bigquery_service: BigQueryService,
+    unique_table_name: Callable[..., str],
+) -> None:
     """Verify AsyncBigQueryDialect query, parameterized SQL, and DDL/DML against the BigQuery emulator."""
-    table_name = f"vtb_bq_async_{uuid.uuid4().hex[:10]}"
+    table_name = unique_table_name("bq_async")
     metadata, items = _bigquery_table(live_bigquery_service.dataset, table_name)
     dsn = f"bigquery+vtb_async://{live_bigquery_service.project}/{live_bigquery_service.dataset}"
     engine = create_async_engine(
@@ -377,39 +410,43 @@ async def test_bigquery_async_sqlalchemy_emulator_roundtrip(live_bigquery_servic
 
 
 @pytest.mark.driver_engine("bigquery")
-def test_bigquery_django_backend_emulator_roundtrip(live_bigquery_service: BigQueryService) -> None:
+def test_bigquery_django_backend_emulator_roundtrip(
+    live_bigquery_service: BigQueryService,
+    unique_table_name: Callable[..., str],
+) -> None:
     """Verify Django BigQuery DatabaseWrapper executes SELECT 1, parameterized SQL, and DDL/DML."""
-    table_name = f"`{live_bigquery_service.dataset}`.`vtb_bq_dj_{uuid.uuid4().hex[:10]}`"
-    wrapper = BigQueryDatabaseWrapper(
-        {
-            "PROJECT": live_bigquery_service.project,
-            "NAME": live_bigquery_service.dataset,
-            "OPTIONS": {
-                "rest_endpoint": live_bigquery_service.endpoint,
-                "share_pool": False,
-            },
-        }
-    )
-    wrapper.connect()
-    try:
-        cursor = wrapper.create_cursor()
+    table_name = f"`{live_bigquery_service.dataset}`.`{unique_table_name('bq_dj')}`"
+    db_settings: dict[str, Any] = {
+        "ENGINE": "vertebra.extensions.django.db.backends.bigquery",
+        "PROJECT": live_bigquery_service.project,
+        "NAME": live_bigquery_service.dataset,
+        "OPTIONS": {
+            "rest_endpoint": live_bigquery_service.endpoint,
+            "share_pool": False,
+        },
+    }
+    with _scoped_database_settings(db_settings):
+        wrapper = BigQueryDatabaseWrapper(db_settings)
+        wrapper.connect()
         try:
-            cursor.execute("SELECT 1")
-            assert cursor.fetchone() == (1,)
-            cursor.execute("SELECT %s", [42])
-            assert cursor.fetchone() == (42,)
-            cursor.execute(f"CREATE TABLE {table_name} (id INT64 NOT NULL, name STRING NOT NULL)")
-            cursor.execute(f"INSERT INTO {table_name} (id, name) VALUES (%s, %s)", [1, "alpha"])
-            cursor.execute(f"SELECT id, name FROM {table_name} WHERE id = %s", [1])
-            assert cursor.fetchall() == [(1, "alpha")]
-        finally:
+            cursor = wrapper.create_cursor()
             try:
-                with contextlib.suppress(Exception):
-                    cursor.execute(f"DROP TABLE IF EXISTS {table_name}")
+                cursor.execute("SELECT 1")
+                assert cursor.fetchone() == (1,)
+                cursor.execute("SELECT %s", [42])
+                assert cursor.fetchone() == (42,)
+                cursor.execute(f"CREATE TABLE {table_name} (id INT64 NOT NULL, name STRING NOT NULL)")
+                cursor.execute(f"INSERT INTO {table_name} (id, name) VALUES (%s, %s)", [1, "alpha"])
+                cursor.execute(f"SELECT id, name FROM {table_name} WHERE id = %s", [1])
+                assert cursor.fetchall() == [(1, "alpha")]
             finally:
-                cursor.close()
-    finally:
-        wrapper.close()
+                try:
+                    with contextlib.suppress(Exception):
+                        cursor.execute(f"DROP TABLE IF EXISTS {table_name}")
+                finally:
+                    cursor.close()
+        finally:
+            wrapper.close()
 
 
 @pytest.mark.parametrize(

@@ -9,7 +9,7 @@ from typing import Any, Self
 
 import pytest
 
-from tests.unit.db._doubles import ConformingAsyncChangeSource, ConformingNotificationSource
+from tests._support.sql import ConformingAsyncChangeSource, ConformingNotificationSource
 from vertebra._vertebra import VectorBatchView, VectorView
 from vertebra.db import (
     ChangeEvent,

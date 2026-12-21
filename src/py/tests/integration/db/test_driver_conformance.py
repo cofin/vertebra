@@ -5,7 +5,7 @@ import os
 import sys
 import time
 import uuid
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -139,10 +139,10 @@ class ConformanceItemRow(FrozenBaseStruct, frozen=True, gc=False):
     """Optional integer quantity."""
 
 
-_ITEMS_DDL = "CREATE TABLE vtb_conformance_items (id BIGINT PRIMARY KEY, label TEXT NOT NULL, amount BIGINT)"
+_ITEMS_DDL = "CREATE TABLE {table} (id BIGINT PRIMARY KEY, label TEXT NOT NULL, amount BIGINT)"
 
 _TYPES_DDL = (
-    "CREATE TABLE vtb_conformance_types ("
+    "CREATE TABLE {table} ("
     "id BIGINT PRIMARY KEY, "
     "val_int BIGINT, "
     "val_float DOUBLE PRECISION, "
@@ -155,10 +155,10 @@ _TYPES_DDL = (
     ")"
 )
 
-_DUCKDB_ITEMS_DDL = "CREATE TABLE vtb_conformance_items (id BIGINT PRIMARY KEY, label VARCHAR NOT NULL, amount BIGINT)"
+_DUCKDB_ITEMS_DDL = "CREATE TABLE {table} (id BIGINT PRIMARY KEY, label VARCHAR NOT NULL, amount BIGINT)"
 
 _DUCKDB_TYPES_DDL = (
-    "CREATE TABLE vtb_conformance_types ("
+    "CREATE TABLE {table} ("
     "id BIGINT PRIMARY KEY, "
     "val_int BIGINT, "
     "val_float DOUBLE, "
@@ -172,7 +172,7 @@ _DUCKDB_TYPES_DDL = (
 )
 
 _POSTGRES_TYPES_DDL = (
-    "CREATE TABLE vtb_conformance_types ("
+    "CREATE TABLE {table} ("
     "id BIGINT PRIMARY KEY, "
     "val_int BIGINT, "
     "val_float DOUBLE PRECISION, "
@@ -185,12 +185,10 @@ _POSTGRES_TYPES_DDL = (
     ")"
 )
 
-_MYSQL_ITEMS_DDL = (
-    "CREATE TABLE vtb_conformance_items (id BIGINT PRIMARY KEY, label VARCHAR(255) NOT NULL, amount BIGINT)"
-)
+_MYSQL_ITEMS_DDL = "CREATE TABLE {table} (id BIGINT PRIMARY KEY, label VARCHAR(255) NOT NULL, amount BIGINT)"
 
 _MYSQL_TYPES_DDL = (
-    "CREATE TABLE vtb_conformance_types ("
+    "CREATE TABLE {table} ("
     "id BIGINT PRIMARY KEY, "
     "val_int BIGINT, "
     "val_float DOUBLE, "
@@ -203,10 +201,10 @@ _MYSQL_TYPES_DDL = (
     ")"
 )
 
-_BIGQUERY_ITEMS_DDL = "CREATE TABLE vtb_conformance_items (id INT64, label STRING NOT NULL, amount INT64)"
+_BIGQUERY_ITEMS_DDL = "CREATE TABLE {table} (id INT64, label STRING NOT NULL, amount INT64)"
 
 _BIGQUERY_TYPES_DDL = (
-    "CREATE TABLE vtb_conformance_types ("
+    "CREATE TABLE {table} ("
     "id INT64, "
     "val_int INT64, "
     "val_float FLOAT64, "
@@ -219,10 +217,10 @@ _BIGQUERY_TYPES_DDL = (
     ")"
 )
 
-_DATABRICKS_ITEMS_DDL = "CREATE TABLE vtb_conformance_items (id BIGINT, label STRING NOT NULL, amount BIGINT)"
+_DATABRICKS_ITEMS_DDL = "CREATE TABLE {table} (id BIGINT, label STRING NOT NULL, amount BIGINT)"
 
 _DATABRICKS_TYPES_DDL = (
-    "CREATE TABLE vtb_conformance_types ("
+    "CREATE TABLE {table} ("
     "id BIGINT, "
     "val_int BIGINT, "
     "val_float DOUBLE, "
@@ -236,11 +234,11 @@ _DATABRICKS_TYPES_DDL = (
 )
 
 _SPANNER_ITEMS_DDL = (
-    "CREATE TABLE vtb_conformance_items (id INT64 NOT NULL, label STRING(MAX) NOT NULL, amount INT64) PRIMARY KEY (id)"
+    "CREATE TABLE {table} (id INT64 NOT NULL, label STRING(MAX) NOT NULL, amount INT64) PRIMARY KEY (id)"
 )
 
 _SPANNER_TYPES_DDL = (
-    "CREATE TABLE vtb_conformance_types ("
+    "CREATE TABLE {table} ("
     "id INT64 NOT NULL, "
     "val_int INT64, "
     "val_float FLOAT64, "
@@ -253,12 +251,10 @@ _SPANNER_TYPES_DDL = (
     ") PRIMARY KEY (id)"
 )
 
-_MSSQL_ITEMS_DDL = (
-    "CREATE TABLE vtb_conformance_items (id BIGINT PRIMARY KEY, label NVARCHAR(255) NOT NULL, amount BIGINT)"
-)
+_MSSQL_ITEMS_DDL = "CREATE TABLE {table} (id BIGINT PRIMARY KEY, label NVARCHAR(255) NOT NULL, amount BIGINT)"
 
 _MSSQL_TYPES_DDL = (
-    "CREATE TABLE vtb_conformance_types ("
+    "CREATE TABLE {table} ("
     "id BIGINT PRIMARY KEY, "
     "val_int BIGINT, "
     "val_float FLOAT, "
@@ -271,12 +267,10 @@ _MSSQL_TYPES_DDL = (
     ")"
 )
 
-_SYBASE_ITEMS_DDL = (
-    "CREATE TABLE vtb_conformance_items (id BIGINT PRIMARY KEY, label UNIVARCHAR(255) NOT NULL, amount BIGINT NULL)"
-)
+_SYBASE_ITEMS_DDL = "CREATE TABLE {table} (id BIGINT PRIMARY KEY, label UNIVARCHAR(255) NOT NULL, amount BIGINT NULL)"
 
 _SYBASE_TYPES_DDL = (
-    "CREATE TABLE vtb_conformance_types ("
+    "CREATE TABLE {table} ("
     "id BIGINT PRIMARY KEY, "
     "val_int BIGINT NULL, "
     "val_float FLOAT NULL, "
@@ -289,12 +283,10 @@ _SYBASE_TYPES_DDL = (
     ")"
 )
 
-_ORACLE_ITEMS_DDL = (
-    "CREATE TABLE vtb_conformance_items (id NUMBER(19) PRIMARY KEY, label VARCHAR2(255) NOT NULL, amount NUMBER(19))"
-)
+_ORACLE_ITEMS_DDL = "CREATE TABLE {table} (id NUMBER(19) PRIMARY KEY, label VARCHAR2(255) NOT NULL, amount NUMBER(19))"
 
 _ORACLE_TYPES_DDL = (
-    "CREATE TABLE vtb_conformance_types ("
+    "CREATE TABLE {table} ("
     "id NUMBER(19) PRIMARY KEY, "
     "val_int NUMBER(19), "
     "val_float BINARY_DOUBLE, "
@@ -307,12 +299,10 @@ _ORACLE_TYPES_DDL = (
     ")"
 )
 
-_DB2_ITEMS_DDL = (
-    "CREATE TABLE vtb_conformance_items (id BIGINT NOT NULL PRIMARY KEY, label VARCHAR(255) NOT NULL, amount BIGINT)"
-)
+_DB2_ITEMS_DDL = "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, label VARCHAR(255) NOT NULL, amount BIGINT)"
 
 _DB2_TYPES_DDL = (
-    "CREATE TABLE vtb_conformance_types ("
+    "CREATE TABLE {table} ("
     "id BIGINT NOT NULL PRIMARY KEY, "
     "val_int BIGINT, "
     "val_float DOUBLE, "
@@ -344,9 +334,13 @@ class EngineConformanceSpec(FrozenBaseStruct, frozen=True, gc=False):
     placeholder_style: str = "qmark"
     """Positional placeholder syntax (`qmark`, `dollar`, `colon`, `at_p`, `at_upper_p`)."""
     items_ddl: str = _ITEMS_DDL
-    """Engine-specific DDL statement provisioning `vtb_conformance_items`."""
+    """Engine-specific DDL template provisioning the conformance items table."""
     types_ddl: str = _TYPES_DDL
-    """Engine-specific DDL statement provisioning `vtb_conformance_types`."""
+    """Engine-specific DDL template provisioning the conformance types table."""
+    items_table: str = "vtb_conformance_items"
+    """Per-test items table name rendered into `items_ddl`."""
+    types_table: str = "vtb_conformance_types"
+    """Per-test types table name rendered into `types_ddl`."""
     supports_pipeline: bool = False
     """Whether the driver pair implements `SyncPipelineCapable` and `AsyncPipelineCapable`."""
     duplicate_or_constraint_sql: tuple[str, tuple[Any, ...]] | None = None
@@ -361,6 +355,14 @@ class EngineConformanceSpec(FrozenBaseStruct, frozen=True, gc=False):
     """Environment variable names providing live external or emulator DSNs."""
     container_fixture: str | None = None
     """Optional `pytest-databases` configuration fixture in `conftest.py` used when `VERTEBRA_CONFORMANCE_DOCKER=1`."""
+
+    def render_items_ddl(self) -> str:
+        """Render the engine-specific items table DDL using `self.items_table`."""
+        return self.items_ddl.format(table=self.items_table)
+
+    def render_types_ddl(self) -> str:
+        """Render the engine-specific types table DDL using `self.types_table`."""
+        return self.types_ddl.format(table=self.types_table)
 
     def bind_scalar_case(self, type_case: "ScalarTypeCase") -> Any:
         """Encode `type_case.input_value` for engines requiring explicit `JSON` parameter descriptors."""
@@ -643,7 +645,7 @@ ENGINE_SPECS: tuple[EngineConformanceSpec, ...] = (
         items_ddl=_BIGQUERY_ITEMS_DDL,
         types_ddl=_BIGQUERY_TYPES_DDL,
         duplicate_or_constraint_sql=(
-            "INSERT INTO vtb_conformance_items (id, label, amount) VALUES (?, ?, ?)",
+            "INSERT INTO {table} (id, label, amount) VALUES (?, ?, ?)",
             (1, None, 20),
         ),
         constraint_error_types=(BigQueryError,),
@@ -990,45 +992,93 @@ async def _collect_async_batches(stream: AsyncIterator[Any]) -> list[Any]:
     return [batch async for batch in stream]
 
 
+def _drop_conformance_tables_sync(
+    driver: SyncDatabaseDriver[Any],
+    spec: EngineConformanceSpec,
+) -> None:
+    """Drop per-test conformance tables synchronously across all supported SQL dialects."""
+    tables = (spec.items_table, spec.types_table)
+    if isinstance(driver, SyncSpannerDriver):
+        with contextlib.suppress(DatabaseError, SpannerError):
+            driver.update_ddl([f"DROP TABLE IF EXISTS {table}" for table in tables])
+        return
+    if isinstance(driver, SyncOracleDriver):
+        for table in tables:
+            with contextlib.suppress(DatabaseError):
+                driver.execute(f"DROP TABLE IF EXISTS {table} PURGE")
+        return
+    if isinstance(driver, SyncSybaseDriver):
+        for table in tables:
+            with contextlib.suppress(DatabaseError):
+                driver.execute(f"IF OBJECT_ID('{table}') IS NOT NULL DROP TABLE {table}")
+        return
+    for table in tables:
+        with contextlib.suppress(DatabaseError, BigQueryError, SpannerError):
+            driver.execute(f"DROP TABLE IF EXISTS {table}")
+
+
+async def _drop_conformance_tables_async(
+    driver: AsyncDatabaseDriver[Any],
+    spec: EngineConformanceSpec,
+) -> None:
+    """Drop per-test conformance tables asynchronously across all supported SQL dialects."""
+    tables = (spec.items_table, spec.types_table)
+    if isinstance(driver, AsyncSpannerDriver):
+        with contextlib.suppress(DatabaseError, SpannerError):
+            await driver.update_ddl([f"DROP TABLE IF EXISTS {table}" for table in tables])
+        return
+    if isinstance(driver, AsyncOracleDriver):
+        for table in tables:
+            with contextlib.suppress(DatabaseError):
+                await driver.execute(f"DROP TABLE IF EXISTS {table} PURGE")
+        return
+    if isinstance(driver, AsyncSybaseDriver):
+        for table in tables:
+            with contextlib.suppress(DatabaseError):
+                await driver.execute(f"IF OBJECT_ID('{table}') IS NOT NULL DROP TABLE {table}")
+        return
+    for table in tables:
+        with contextlib.suppress(DatabaseError, BigQueryError, SpannerError):
+            await driver.execute(f"DROP TABLE IF EXISTS {table}")
+
+
 @pytest.fixture(params=_build_live_engine_params())
 def sync_sql_driver(
     request: pytest.FixtureRequest,
     tmp_path: Path,
+    unique_table_name: Callable[..., str],
 ) -> Iterator[tuple[EngineConformanceSpec, SyncDatabaseDriver[Any]]]:
     """Open, verify, and provision a live synchronous SQL/analytical driver for conformance testing."""
     spec: EngineConformanceSpec = request.param
     config = _resolve_live_config(spec, tmp_path, request)
+    run_spec = structs.replace(
+        spec,
+        items_table=unique_table_name("ci", max_len=30),
+        types_table=unique_table_name("ct", max_len=30),
+    )
     registry = DatabaseRegistry()
     driver = provide_driver(config, sync=True, registry=registry)
-    assert isinstance(driver, spec.sync_driver_cls)
+    assert isinstance(driver, run_spec.sync_driver_cls)
     driver.connect()
     try:
-        assert driver.select_value(spec.probe_sql, value_type=int) == 1
-        if isinstance(driver, SyncSpannerDriver):
-            driver.update_ddl(
-                [
-                    "DROP TABLE IF EXISTS vtb_conformance_items",
-                    "DROP TABLE IF EXISTS vtb_conformance_types",
-                    spec.items_ddl,
-                    spec.types_ddl,
-                ]
-            )
-        elif isinstance(driver, SyncOracleDriver):
-            driver.execute("DROP TABLE IF EXISTS vtb_conformance_items PURGE")
-            driver.execute("DROP TABLE IF EXISTS vtb_conformance_types PURGE")
-            driver.execute(spec.items_ddl)
-            driver.execute(spec.types_ddl)
-        elif isinstance(driver, SyncSybaseDriver):
-            driver.execute("IF OBJECT_ID('vtb_conformance_items') IS NOT NULL DROP TABLE vtb_conformance_items")
-            driver.execute("IF OBJECT_ID('vtb_conformance_types') IS NOT NULL DROP TABLE vtb_conformance_types")
-            driver.execute(spec.items_ddl)
-            driver.execute(spec.types_ddl)
-        else:
-            driver.execute("DROP TABLE IF EXISTS vtb_conformance_items")
-            driver.execute("DROP TABLE IF EXISTS vtb_conformance_types")
-            driver.execute(spec.items_ddl)
-            driver.execute(spec.types_ddl)
-        yield spec, driver
+        assert driver.select_value(run_spec.probe_sql, value_type=int) == 1
+        try:
+            if isinstance(driver, SyncSpannerDriver):
+                driver.update_ddl(
+                    [
+                        f"DROP TABLE IF EXISTS {run_spec.items_table}",
+                        f"DROP TABLE IF EXISTS {run_spec.types_table}",
+                        run_spec.render_items_ddl(),
+                        run_spec.render_types_ddl(),
+                    ]
+                )
+            else:
+                _drop_conformance_tables_sync(driver, run_spec)
+                driver.execute(run_spec.render_items_ddl())
+                driver.execute(run_spec.render_types_ddl())
+            yield run_spec, driver
+        finally:
+            _drop_conformance_tables_sync(driver, run_spec)
     finally:
         driver.close()
 
@@ -1037,41 +1087,39 @@ def sync_sql_driver(
 async def async_sql_driver(
     request: pytest.FixtureRequest,
     tmp_path: Path,
+    unique_table_name: Callable[..., str],
 ) -> AsyncIterator[tuple[EngineConformanceSpec, AsyncDatabaseDriver[Any]]]:
     """Open, verify, and provision a live asynchronous SQL/analytical driver for conformance testing."""
     spec: EngineConformanceSpec = request.param
     config = _resolve_live_config(spec, tmp_path, request)
+    run_spec = structs.replace(
+        spec,
+        items_table=unique_table_name("ci", max_len=30),
+        types_table=unique_table_name("ct", max_len=30),
+    )
     registry = DatabaseRegistry()
     driver = provide_driver(config, sync=False, registry=registry)
-    assert isinstance(driver, spec.async_driver_cls)
+    assert isinstance(driver, run_spec.async_driver_cls)
     await driver.connect()
     try:
-        assert await driver.select_value(spec.probe_sql, value_type=int) == 1
-        if isinstance(driver, AsyncSpannerDriver):
-            await driver.update_ddl(
-                [
-                    "DROP TABLE IF EXISTS vtb_conformance_items",
-                    "DROP TABLE IF EXISTS vtb_conformance_types",
-                    spec.items_ddl,
-                    spec.types_ddl,
-                ]
-            )
-        elif isinstance(driver, AsyncOracleDriver):
-            await driver.execute("DROP TABLE IF EXISTS vtb_conformance_items PURGE")
-            await driver.execute("DROP TABLE IF EXISTS vtb_conformance_types PURGE")
-            await driver.execute(spec.items_ddl)
-            await driver.execute(spec.types_ddl)
-        elif isinstance(driver, AsyncSybaseDriver):
-            await driver.execute("IF OBJECT_ID('vtb_conformance_items') IS NOT NULL DROP TABLE vtb_conformance_items")
-            await driver.execute("IF OBJECT_ID('vtb_conformance_types') IS NOT NULL DROP TABLE vtb_conformance_types")
-            await driver.execute(spec.items_ddl)
-            await driver.execute(spec.types_ddl)
-        else:
-            await driver.execute("DROP TABLE IF EXISTS vtb_conformance_items")
-            await driver.execute("DROP TABLE IF EXISTS vtb_conformance_types")
-            await driver.execute(spec.items_ddl)
-            await driver.execute(spec.types_ddl)
-        yield spec, driver
+        assert await driver.select_value(run_spec.probe_sql, value_type=int) == 1
+        try:
+            if isinstance(driver, AsyncSpannerDriver):
+                await driver.update_ddl(
+                    [
+                        f"DROP TABLE IF EXISTS {run_spec.items_table}",
+                        f"DROP TABLE IF EXISTS {run_spec.types_table}",
+                        run_spec.render_items_ddl(),
+                        run_spec.render_types_ddl(),
+                    ]
+                )
+            else:
+                await _drop_conformance_tables_async(driver, run_spec)
+                await driver.execute(run_spec.render_items_ddl())
+                await driver.execute(run_spec.render_types_ddl())
+            yield run_spec, driver
+        finally:
+            await _drop_conformance_tables_async(driver, run_spec)
     finally:
         await driver.close()
 
@@ -1131,12 +1179,12 @@ def test_sync_scalar_and_structured_types(
     """Synchronous drivers round-trip all mandatory scalar and structured Python values."""
     spec, driver = sync_sql_driver
     inserted = driver.execute(
-        spec.format_sql(f"INSERT INTO vtb_conformance_types (id, {type_case.column}) VALUES (?, ?)"),
+        spec.format_sql(f"INSERT INTO {spec.types_table} (id, {type_case.column}) VALUES (?, ?)"),
         (1, spec.bind_scalar_case(type_case)),
     )
     assert inserted == 1
     actual = driver.select_value(
-        spec.format_sql(f"SELECT {type_case.column} FROM vtb_conformance_types WHERE id = ?"),
+        spec.format_sql(f"SELECT {type_case.column} FROM {spec.types_table} WHERE id = ?"),
         (1,),
         value_type=type_case.value_type,
     )
@@ -1151,12 +1199,12 @@ async def test_async_scalar_and_structured_types(
     """Asynchronous drivers round-trip all mandatory scalar and structured Python values."""
     spec, driver = async_sql_driver
     inserted = await driver.execute(
-        spec.format_sql(f"INSERT INTO vtb_conformance_types (id, {type_case.column}) VALUES (?, ?)"),
+        spec.format_sql(f"INSERT INTO {spec.types_table} (id, {type_case.column}) VALUES (?, ?)"),
         (1, spec.bind_scalar_case(type_case)),
     )
     assert inserted == 1
     actual = await driver.select_value(
-        spec.format_sql(f"SELECT {type_case.column} FROM vtb_conformance_types WHERE id = ?"),
+        spec.format_sql(f"SELECT {type_case.column} FROM {spec.types_table} WHERE id = ?"),
         (1,),
         value_type=type_case.value_type,
     )
@@ -1168,7 +1216,8 @@ def test_sync_execution_contract(
 ) -> None:
     """Synchronous drivers satisfy `execute*` and `select*` return shapes and `NotFoundError` semantics."""
     spec, driver = sync_sql_driver
-    insert_sql = spec.format_sql("INSERT INTO vtb_conformance_items (id, label, amount) VALUES (?, ?, ?)")
+    items_table = spec.items_table
+    insert_sql = spec.format_sql(f"INSERT INTO {items_table} (id, label, amount) VALUES (?, ?, ?)")
     single_count = driver.execute(
         insert_sql,
         (1, "alpha", 10),
@@ -1183,10 +1232,10 @@ def test_sync_execution_contract(
     assert isinstance(batch_count, int)
     assert batch_count == 2
 
-    tuples = driver.execute_tuples("SELECT id, label FROM vtb_conformance_items ORDER BY id")
+    tuples = driver.execute_tuples(f"SELECT id, label FROM {items_table} ORDER BY id")
     assert tuples == [(1, "alpha"), (2, "beta"), (3, "gamma")]
 
-    by_id_sql = spec.format_sql("SELECT id, label FROM vtb_conformance_items WHERE id = ?")
+    by_id_sql = spec.format_sql(f"SELECT id, label FROM {items_table} WHERE id = ?")
     described = driver.execute_with_description(by_id_sql, (1,))
     assert isinstance(described, tuple)
     assert len(described) == 2
@@ -1194,7 +1243,7 @@ def test_sync_execution_contract(
     assert rows == [(1, "alpha")]
     assert _lowercase_columns(cols) == ("id", "label")
 
-    le_sql = spec.format_sql("SELECT id, label, amount FROM vtb_conformance_items WHERE id <= ? ORDER BY id")
+    le_sql = spec.format_sql(f"SELECT id, label, amount FROM {items_table} WHERE id <= ? ORDER BY id")
     dict_rows = driver.select(le_sql, (2,))
     assert dict_rows == [
         {"id": 1, "label": "alpha", "amount": 10},
@@ -1212,7 +1261,7 @@ def test_sync_execution_contract(
     ]
 
     found = driver.select_one(
-        spec.format_sql("SELECT id, label, amount FROM vtb_conformance_items WHERE id = ?"),
+        spec.format_sql(f"SELECT id, label, amount FROM {items_table} WHERE id = ?"),
         (1,),
         schema_type=ConformanceItemRow,
     )
@@ -1229,7 +1278,7 @@ def test_sync_execution_contract(
         "label": "beta",
     }
 
-    amount_sql = spec.format_sql("SELECT amount FROM vtb_conformance_items WHERE id = ?")
+    amount_sql = spec.format_sql(f"SELECT amount FROM {items_table} WHERE id = ?")
     assert driver.select_value(amount_sql, (2,)) == 20
     assert driver.select_value(amount_sql, (3,)) is None
     with pytest.raises(NotFoundError):
@@ -1241,7 +1290,8 @@ async def test_async_execution_contract(
 ) -> None:
     """Asynchronous drivers satisfy `execute*` and `select*` return shapes and `NotFoundError` semantics."""
     spec, driver = async_sql_driver
-    insert_sql = spec.format_sql("INSERT INTO vtb_conformance_items (id, label, amount) VALUES (?, ?, ?)")
+    items_table = spec.items_table
+    insert_sql = spec.format_sql(f"INSERT INTO {items_table} (id, label, amount) VALUES (?, ?, ?)")
     single_count = await driver.execute(
         insert_sql,
         (1, "alpha", 10),
@@ -1256,10 +1306,10 @@ async def test_async_execution_contract(
     assert isinstance(batch_count, int)
     assert batch_count == 2
 
-    tuples = await driver.execute_tuples("SELECT id, label FROM vtb_conformance_items ORDER BY id")
+    tuples = await driver.execute_tuples(f"SELECT id, label FROM {items_table} ORDER BY id")
     assert tuples == [(1, "alpha"), (2, "beta"), (3, "gamma")]
 
-    by_id_sql = spec.format_sql("SELECT id, label FROM vtb_conformance_items WHERE id = ?")
+    by_id_sql = spec.format_sql(f"SELECT id, label FROM {items_table} WHERE id = ?")
     described = await driver.execute_with_description(by_id_sql, (1,))
     assert isinstance(described, tuple)
     assert len(described) == 2
@@ -1267,7 +1317,7 @@ async def test_async_execution_contract(
     assert rows == [(1, "alpha")]
     assert _lowercase_columns(cols) == ("id", "label")
 
-    le_sql = spec.format_sql("SELECT id, label, amount FROM vtb_conformance_items WHERE id <= ? ORDER BY id")
+    le_sql = spec.format_sql(f"SELECT id, label, amount FROM {items_table} WHERE id <= ? ORDER BY id")
     dict_rows = await driver.select(le_sql, (2,))
     assert dict_rows == [
         {"id": 1, "label": "alpha", "amount": 10},
@@ -1285,7 +1335,7 @@ async def test_async_execution_contract(
     ]
 
     found = await driver.select_one(
-        spec.format_sql("SELECT id, label, amount FROM vtb_conformance_items WHERE id = ?"),
+        spec.format_sql(f"SELECT id, label, amount FROM {items_table} WHERE id = ?"),
         (1,),
         schema_type=ConformanceItemRow,
     )
@@ -1302,7 +1352,7 @@ async def test_async_execution_contract(
         "label": "beta",
     }
 
-    amount_sql = spec.format_sql("SELECT amount FROM vtb_conformance_items WHERE id = ?")
+    amount_sql = spec.format_sql(f"SELECT amount FROM {items_table} WHERE id = ?")
     assert await driver.select_value(amount_sql, (2,)) == 20
     assert await driver.select_value(amount_sql, (3,)) is None
     with pytest.raises(NotFoundError):
@@ -1314,16 +1364,14 @@ def test_sync_transaction_commit_and_rollback(
 ) -> None:
     """Synchronous `with driver.transaction():` commits clean blocks and rolls back on exception."""
     spec, driver = sync_sql_driver
-    insert_sql = spec.format_sql("INSERT INTO vtb_conformance_items (id, label, amount) VALUES (?, ?, ?)")
+    items_table = spec.items_table
+    insert_sql = spec.format_sql(f"INSERT INTO {items_table} (id, label, amount) VALUES (?, ?, ?)")
     with driver.transaction():
         driver.execute(
             insert_sql,
             (10, "committed", 100),
         )
-    assert (
-        driver.select_value(spec.format_sql("SELECT label FROM vtb_conformance_items WHERE id = ?"), (10,))
-        == "committed"
-    )
+    assert driver.select_value(spec.format_sql(f"SELECT label FROM {items_table} WHERE id = ?"), (10,)) == "committed"
 
     with pytest.raises(_RollbackSentinelError), driver.transaction():
         driver.execute(
@@ -1332,9 +1380,7 @@ def test_sync_transaction_commit_and_rollback(
         )
         raise _RollbackSentinelError("abort transaction")
 
-    assert (
-        driver.select_one_or_none(spec.format_sql("SELECT id FROM vtb_conformance_items WHERE id = ?"), (11,)) is None
-    )
+    assert driver.select_one_or_none(spec.format_sql(f"SELECT id FROM {items_table} WHERE id = ?"), (11,)) is None
 
 
 async def test_async_transaction_commit_and_rollback(
@@ -1342,14 +1388,15 @@ async def test_async_transaction_commit_and_rollback(
 ) -> None:
     """Asynchronous `async with driver.transaction():` commits clean blocks and rolls back on exception."""
     spec, driver = async_sql_driver
-    insert_sql = spec.format_sql("INSERT INTO vtb_conformance_items (id, label, amount) VALUES (?, ?, ?)")
+    items_table = spec.items_table
+    insert_sql = spec.format_sql(f"INSERT INTO {items_table} (id, label, amount) VALUES (?, ?, ?)")
     async with driver.transaction():
         await driver.execute(
             insert_sql,
             (10, "committed", 100),
         )
     assert (
-        await driver.select_value(spec.format_sql("SELECT label FROM vtb_conformance_items WHERE id = ?"), (10,))
+        await driver.select_value(spec.format_sql(f"SELECT label FROM {items_table} WHERE id = ?"), (10,))
         == "committed"
     )
 
@@ -1361,10 +1408,7 @@ async def test_async_transaction_commit_and_rollback(
             )
             raise _RollbackSentinelError("abort transaction")
 
-    assert (
-        await driver.select_one_or_none(spec.format_sql("SELECT id FROM vtb_conformance_items WHERE id = ?"), (11,))
-        is None
-    )
+    assert await driver.select_one_or_none(spec.format_sql(f"SELECT id FROM {items_table} WHERE id = ?"), (11,)) is None
 
 
 def test_sync_typed_database_errors(
@@ -1372,15 +1416,17 @@ def test_sync_typed_database_errors(
 ) -> None:
     """Synchronous drivers map constraint violations and invalid SQL to `DatabaseError` subclasses."""
     spec, driver = sync_sql_driver
-    insert_sql = spec.format_sql("INSERT INTO vtb_conformance_items (id, label, amount) VALUES (?, ?, ?)")
+    items_table = spec.items_table
+    insert_sql = spec.format_sql(f"INSERT INTO {items_table} (id, label, amount) VALUES (?, ?, ?)")
     driver.execute(
         insert_sql,
         (1, "primary", 10),
     )
-    constraint_sql, constraint_params = spec.duplicate_or_constraint_sql or (
-        "INSERT INTO vtb_conformance_items (id, label, amount) VALUES (?, ?, ?)",
+    constraint_template, constraint_params = spec.duplicate_or_constraint_sql or (
+        "INSERT INTO {table} (id, label, amount) VALUES (?, ?, ?)",
         (1, "duplicate", 20),
     )
+    constraint_sql = constraint_template.format(table=items_table)
     with pytest.raises(spec.constraint_error_types) as dup_exc:
         driver.execute(
             spec.format_sql(constraint_sql),
@@ -1398,15 +1444,17 @@ async def test_async_typed_database_errors(
 ) -> None:
     """Asynchronous drivers map constraint violations and invalid SQL to `DatabaseError` subclasses."""
     spec, driver = async_sql_driver
-    insert_sql = spec.format_sql("INSERT INTO vtb_conformance_items (id, label, amount) VALUES (?, ?, ?)")
+    items_table = spec.items_table
+    insert_sql = spec.format_sql(f"INSERT INTO {items_table} (id, label, amount) VALUES (?, ?, ?)")
     await driver.execute(
         insert_sql,
         (1, "primary", 10),
     )
-    constraint_sql, constraint_params = spec.duplicate_or_constraint_sql or (
-        "INSERT INTO vtb_conformance_items (id, label, amount) VALUES (?, ?, ?)",
+    constraint_template, constraint_params = spec.duplicate_or_constraint_sql or (
+        "INSERT INTO {table} (id, label, amount) VALUES (?, ?, ?)",
         (1, "duplicate", 20),
     )
+    constraint_sql = constraint_template.format(table=items_table)
     with pytest.raises(spec.constraint_error_types) as dup_exc:
         await driver.execute(
             spec.format_sql(constraint_sql),
@@ -1424,6 +1472,7 @@ def test_sync_arrow_data_plane_roundtrip(
 ) -> None:
     """Synchronous drivers support `load_from_arrow`, `select_to_arrow`, and `stream_arrow_batches`."""
     spec, driver = sync_sql_driver
+    items_table = spec.items_table
     source = pa.Table.from_pylist(
         [
             {"id": 1, "label": "arrow_a", "amount": 11},
@@ -1433,17 +1482,17 @@ def test_sync_arrow_data_plane_roundtrip(
     )
     if spec.engine == "sybase":
         with pytest.raises(NotSupportedError):
-            driver.load_from_arrow("vtb_conformance_items", source)
+            driver.load_from_arrow(items_table, source)
         driver.execute_many(
-            spec.format_sql("INSERT INTO vtb_conformance_items (id, label, amount) VALUES (?, ?, ?)"),
+            spec.format_sql(f"INSERT INTO {items_table} (id, label, amount) VALUES (?, ?, ?)"),
             [(1, "arrow_a", 11), (2, "arrow_b", 22), (3, "arrow_c", 33)],
         )
     else:
-        loaded = driver.load_from_arrow("vtb_conformance_items", source)
+        loaded = driver.load_from_arrow(items_table, source)
         assert loaded == 3
 
     with driver.select_to_arrow(
-        "SELECT id, label, amount FROM vtb_conformance_items ORDER BY id",
+        f"SELECT id, label, amount FROM {items_table} ORDER BY id",
         threshold_rows=1,
     ) as cursor:
         assert isinstance(cursor, ArrowCursor)
@@ -1454,13 +1503,13 @@ def test_sync_arrow_data_plane_roundtrip(
             {"id": 3, "label": "arrow_c", "amount": 33},
         ]
         if spec.engine != "sybase":
-            driver.execute("DELETE FROM vtb_conformance_items WHERE 1=1")
-            reloaded = driver.load_from_arrow("vtb_conformance_items", cursor)
+            driver.execute(f"DELETE FROM {items_table} WHERE 1=1")
+            reloaded = driver.load_from_arrow(items_table, cursor)
             assert reloaded == 3
 
     batches = list(
         driver.stream_arrow_batches(
-            "SELECT id, label, amount FROM vtb_conformance_items ORDER BY id",
+            f"SELECT id, label, amount FROM {items_table} ORDER BY id",
             batch_size=2,
         )
     )
@@ -1473,6 +1522,7 @@ async def test_async_arrow_data_plane_roundtrip(
 ) -> None:
     """Asynchronous drivers support `load_from_arrow`, `select_to_arrow`, and `stream_arrow_batches`."""
     spec, driver = async_sql_driver
+    items_table = spec.items_table
     source = pa.Table.from_pylist(
         [
             {"id": 1, "label": "arrow_a", "amount": 11},
@@ -1482,17 +1532,17 @@ async def test_async_arrow_data_plane_roundtrip(
     )
     if spec.engine == "sybase":
         with pytest.raises(NotSupportedError):
-            await driver.load_from_arrow("vtb_conformance_items", source)
+            await driver.load_from_arrow(items_table, source)
         await driver.execute_many(
-            spec.format_sql("INSERT INTO vtb_conformance_items (id, label, amount) VALUES (?, ?, ?)"),
+            spec.format_sql(f"INSERT INTO {items_table} (id, label, amount) VALUES (?, ?, ?)"),
             [(1, "arrow_a", 11), (2, "arrow_b", 22), (3, "arrow_c", 33)],
         )
     else:
-        loaded = await driver.load_from_arrow("vtb_conformance_items", source)
+        loaded = await driver.load_from_arrow(items_table, source)
         assert loaded == 3
 
     with await driver.select_to_arrow(
-        "SELECT id, label, amount FROM vtb_conformance_items ORDER BY id",
+        f"SELECT id, label, amount FROM {items_table} ORDER BY id",
         threshold_rows=1,
     ) as cursor:
         assert isinstance(cursor, ArrowCursor)
@@ -1503,13 +1553,13 @@ async def test_async_arrow_data_plane_roundtrip(
             {"id": 3, "label": "arrow_c", "amount": 33},
         ]
         if spec.engine != "sybase":
-            await driver.execute("DELETE FROM vtb_conformance_items WHERE 1=1")
-            reloaded = await driver.load_from_arrow("vtb_conformance_items", cursor)
+            await driver.execute(f"DELETE FROM {items_table} WHERE 1=1")
+            reloaded = await driver.load_from_arrow(items_table, cursor)
             assert reloaded == 3
 
     batches = await _collect_async_batches(
         driver.stream_arrow_batches(
-            "SELECT id, label, amount FROM vtb_conformance_items ORDER BY id",
+            f"SELECT id, label, amount FROM {items_table} ORDER BY id",
             batch_size=2,
         )
     )
@@ -1546,11 +1596,12 @@ def test_sync_pipeline_capability(
         assert not isinstance(driver, SyncPipelineCapable)
         return
     assert isinstance(driver, SyncPipelineCapable)
-    insert_sql = spec.format_sql("INSERT INTO vtb_conformance_items (id, label, amount) VALUES (?, ?, ?)")
+    items_table = spec.items_table
+    insert_sql = spec.format_sql(f"INSERT INTO {items_table} (id, label, amount) VALUES (?, ?, ?)")
     with driver.pipeline() as pipe:
         pipe.execute(insert_sql, (1, "piped_a", 5))
         pipe.execute(insert_sql, (2, "piped_b", 6))
-        pipe.select("SELECT id, label FROM vtb_conformance_items ORDER BY id")
+        pipe.select(f"SELECT id, label FROM {items_table} ORDER BY id")
         results = pipe.results()
     assert len(results) == 3
     assert results[2] == [{"id": 1, "label": "piped_a"}, {"id": 2, "label": "piped_b"}]
@@ -1565,11 +1616,12 @@ async def test_async_pipeline_capability(
         assert not isinstance(driver, AsyncPipelineCapable)
         return
     assert isinstance(driver, AsyncPipelineCapable)
-    insert_sql = spec.format_sql("INSERT INTO vtb_conformance_items (id, label, amount) VALUES (?, ?, ?)")
+    items_table = spec.items_table
+    insert_sql = spec.format_sql(f"INSERT INTO {items_table} (id, label, amount) VALUES (?, ?, ?)")
     async with driver.pipeline() as pipe:
         pipe.execute(insert_sql, (1, "piped_a", 5))
         pipe.execute(insert_sql, (2, "piped_b", 6))
-        pipe.select("SELECT id, label FROM vtb_conformance_items ORDER BY id")
+        pipe.select(f"SELECT id, label FROM {items_table} ORDER BY id")
         results = await pipe.results()
     assert len(results) == 3
     assert results[2] == [{"id": 1, "label": "piped_a"}, {"id": 2, "label": "piped_b"}]
@@ -1732,34 +1784,42 @@ def _resolve_cache_config(
 def test_sync_cache_roundtrip_and_pipeline(
     cache_spec: CacheConformanceSpec,
     request: pytest.FixtureRequest,
+    unique_table_name: Callable[..., str],
 ) -> None:
     """Synchronous `Redis` and `Valkey` drivers support CRUD, TTL, `scan`, and pipelining."""
+    prefix = unique_table_name("cache")
+    alpha_key = f"{prefix}:alpha"
+    beta_key = f"{prefix}:beta"
+    gamma_key = f"{prefix}:gamma"
     driver = cache_spec.sync_driver_cls(_resolve_cache_config(cache_spec, request))
     try:
-        driver.delete("vtb:alpha")
-        driver.delete("vtb:beta")
-        driver.delete("vtb:gamma")
-        driver.set("vtb:alpha", "one", ex=60)
-        driver.set("vtb:beta", b"two")
-        assert driver.get("vtb:alpha") == b"one"
-        assert driver.pttl("vtb:alpha") > 0
-        cursor, keys = driver.scan(match="vtb:*")
+        driver.delete(alpha_key)
+        driver.delete(beta_key)
+        driver.delete(gamma_key)
+        driver.set(alpha_key, "one", ex=60)
+        driver.set(beta_key, b"two")
+        assert driver.get(alpha_key) == b"one"
+        assert driver.pttl(alpha_key) > 0
+        cursor, keys = driver.scan(match=f"{prefix}:*")
         assert cursor == 0
-        assert sorted(keys) == ["vtb:alpha", "vtb:beta"]
+        assert sorted(keys) == [alpha_key, beta_key]
 
         replies = driver.execute_pipeline(
             [
-                ("SET", "vtb:gamma", "three"),
-                ("GET", "vtb:gamma"),
-                ("DEL", "vtb:beta"),
+                ("SET", gamma_key, "three"),
+                ("GET", gamma_key),
+                ("DEL", beta_key),
             ]
         )
         assert replies[1] == b"three"
-        assert driver.get("vtb:beta") is None
-        assert driver.delete("vtb:alpha") is True
-        assert driver.delete("vtb:alpha") is False
-        driver.delete("vtb:gamma")
+        assert driver.get(beta_key) is None
+        assert driver.delete(alpha_key) is True
+        assert driver.delete(alpha_key) is False
+        driver.delete(gamma_key)
     finally:
+        for key in (alpha_key, beta_key, gamma_key):
+            with contextlib.suppress(DatabaseError):
+                driver.delete(key)
         driver.close()
 
 
@@ -1767,34 +1827,42 @@ def test_sync_cache_roundtrip_and_pipeline(
 async def test_async_cache_roundtrip_and_pipeline(
     cache_spec: CacheConformanceSpec,
     request: pytest.FixtureRequest,
+    unique_table_name: Callable[..., str],
 ) -> None:
     """Asynchronous `Redis` and `Valkey` drivers support CRUD, TTL, `scan`, and pipelining."""
+    prefix = unique_table_name("cache")
+    alpha_key = f"{prefix}:alpha"
+    beta_key = f"{prefix}:beta"
+    gamma_key = f"{prefix}:gamma"
     driver = cache_spec.async_driver_cls(_resolve_cache_config(cache_spec, request))
     try:
-        await driver.delete("vtb:alpha")
-        await driver.delete("vtb:beta")
-        await driver.delete("vtb:gamma")
-        await driver.set("vtb:alpha", "one", ex=60)
-        await driver.set("vtb:beta", b"two")
-        assert await driver.get("vtb:alpha") == b"one"
-        assert await driver.pttl("vtb:alpha") > 0
-        cursor, keys = await driver.scan(match="vtb:*")
+        await driver.delete(alpha_key)
+        await driver.delete(beta_key)
+        await driver.delete(gamma_key)
+        await driver.set(alpha_key, "one", ex=60)
+        await driver.set(beta_key, b"two")
+        assert await driver.get(alpha_key) == b"one"
+        assert await driver.pttl(alpha_key) > 0
+        cursor, keys = await driver.scan(match=f"{prefix}:*")
         assert cursor == 0
-        assert sorted(keys) == ["vtb:alpha", "vtb:beta"]
+        assert sorted(keys) == [alpha_key, beta_key]
 
         replies = await driver.execute_pipeline(
             [
-                ("SET", "vtb:gamma", "three"),
-                ("GET", "vtb:gamma"),
-                ("DEL", "vtb:beta"),
+                ("SET", gamma_key, "three"),
+                ("GET", gamma_key),
+                ("DEL", beta_key),
             ]
         )
         assert replies[1] == b"three"
-        assert await driver.get("vtb:beta") is None
-        assert await driver.delete("vtb:alpha") is True
-        assert await driver.delete("vtb:alpha") is False
-        await driver.delete("vtb:gamma")
+        assert await driver.get(beta_key) is None
+        assert await driver.delete(alpha_key) is True
+        assert await driver.delete(alpha_key) is False
+        await driver.delete(gamma_key)
     finally:
+        for key in (alpha_key, beta_key, gamma_key):
+            with contextlib.suppress(DatabaseError):
+                await driver.delete(key)
         await driver.close()
 
 

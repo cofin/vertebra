@@ -27,7 +27,6 @@ jobs:
       ci: ${{ steps.filter.outputs.ci }}
       is_main: ${{ steps.scope.outputs.is_main }}
       run_full: ${{ steps.scope.outputs.run_full }}
-      need_native_build: ${{ steps.scope.outputs.need_native_build }}
       run_postgres: ${{ steps.scope.outputs.run_postgres }}
       run_oracle: ${{ steps.scope.outputs.run_oracle }}
       has_db_matrix: ${{ steps.scope.outputs.has_db_matrix }}
@@ -41,8 +40,10 @@ jobs:
       - uses: dorny/paths-filter@v4
         id: filter
         with:
+          predicate-quantifier: 'some-with-excludes'
           filters: |
             python:
+              - 'conftest.py'
               - 'src/py/**'
               - 'tools/**'
               - 'pyproject.toml'
@@ -59,6 +60,7 @@ jobs:
               - 'src/rs/vertebra-*/Cargo.toml'
               - 'src/rs/vertebra-*/pyproject.toml'
               - 'src/rs/vertebra-*/**'
+              - '!src/rs/vertebra-test-support/**'
               - 'tools/scripts/*wheel*.py'
               - 'tools/scripts/build_server_binary.py'
               - 'tools/scripts/build_ci_wheels.py'
@@ -89,8 +91,10 @@ jobs:
               - 'src/py/vertebra/extensions/alchemy/**'
               - 'src/py/vertebra/extensions/sqlalchemy/**'
               - 'src/py/vertebra/extensions/django/db/**'
+              - 'conftest.py'
               - 'src/py/tests/integration/conftest.py'
               - 'src/py/tests/integration/conformance_gate.py'
+              - 'src/py/tests/integration/conformance_plugin.py'
               - 'src/py/tests/integration/db/test_driver_conformance.py'
               - 'src/rs/Cargo.toml'
               - 'src/rs/Cargo.lock'
@@ -137,8 +141,6 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref }}
-          F_RUST: ${{ steps.filter.outputs.rust }}
-          F_PACKAGING: ${{ steps.filter.outputs.packaging }}
           F_CI: ${{ steps.filter.outputs.ci }}
           F_DB_CORE: ${{ steps.filter.outputs.db_core }}
           F_DB_PG: ${{ steps.filter.outputs.db_postgres }}
@@ -158,14 +160,6 @@ jobs:
           is_main = event_name == "push" and ref_name == "refs/heads/main"
           run_full = event_name == "workflow_dispatch"
           all_dbs = is_main or run_full or os.environ["F_DB_CORE"] == "true" or os.environ["F_CI"] == "true"
-
-          need_native_build = (
-              is_main
-              or run_full
-              or os.environ["F_RUST"] == "true"
-              or os.environ["F_PACKAGING"] == "true"
-              or os.environ["F_CI"] == "true"
-          )
 
           run_postgres = all_dbs or os.environ["F_DB_PG"] == "true"
           run_oracle = all_dbs or os.environ["F_DB_ORACLE"] == "true"
@@ -198,7 +192,6 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"is_main={b(is_main)}\n")
               fh.write(f"run_full={b(run_full)}\n")
-              fh.write(f"need_native_build={b(need_native_build)}\n")
               fh.write(f"run_postgres={b(run_postgres)}\n")
               fh.write(f"run_oracle={b(run_oracle)}\n")
               fh.write(f"has_db_matrix={b(bool(db_rows))}\n")
@@ -356,11 +349,10 @@ jobs:
         with:
           name: ts-bundle
           path: src
-      - name: Run TypeScript tests
-        working-directory: src/ts/vertebra-client
+      - name: Run TypeScript tests with coverage thresholds
         run: |
-          bun install --frozen-lockfile
-          NODE_OPTIONS="${NODE_OPTIONS:+${NODE_OPTIONS} }--localstorage-file=${TMPDIR:-/tmp}/vertebra-vitest-localstorage" bun run test
+          (cd src/ts/vertebra-client && bun install --frozen-lockfile)
+          make ts-coverage
 
   build-docs:
     runs-on: ubuntu-slim
@@ -423,9 +415,9 @@ jobs:
           path: |
             dist/wheels
             dist/sdist
-          key: dev-wheels-${{ runner.os }}-py3.14-${{ hashFiles('src/rs/**/*.rs', 'src/rs/**/Cargo.toml', 'src/rs/**/pyproject.toml', 'src/rs/Cargo.lock') }}
+          key: dev-wheels-${{ runner.os }}-py3.14-${{ hashFiles('pyproject.toml', 'src/rs/**/*.rs', 'src/rs/**/Cargo.toml', 'src/rs/**/pyproject.toml', 'src/rs/Cargo.lock', '!src/rs/vertebra-test-support/**', 'tools/scripts/build_ci_wheels.py', 'tools/scripts/build_server_binary.py', '.github/actions/setup-rust-build/action.yml', 'rust-toolchain*', 'src/rs/rust-toolchain*') }}
       - uses: $/.github/actions/setup-rust-build
-        if: steps.wheels-cache.outputs.cache-hit != 'true' || needs.changes.outputs.need_native_build == 'true'
+        if: steps.wheels-cache.outputs.cache-hit != 'true'
         with:
           shared-key: "vertebra-dev"
           save-cache: ${{ github.ref == 'refs/heads/main' }}
@@ -454,7 +446,7 @@ jobs:
         if: steps.py314-venv.outputs.cache-hit != 'true'
         run: uv sync --frozen --no-install-local --group dev
       - name: Build native wheels, sdists, and server binary for Python 3.14
-        if: steps.wheels-cache.outputs.cache-hit != 'true' || needs.changes.outputs.need_native_build == 'true'
+        if: steps.wheels-cache.outputs.cache-hit != 'true'
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_INCREMENTAL: "0"
@@ -469,7 +461,7 @@ jobs:
           PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
           make stubtest
       - name: Report sccache stats
-        if: (steps.wheels-cache.outputs.cache-hit != 'true' || needs.changes.outputs.need_native_build == 'true') && vars.SCCACHE_BACKEND != ''
+        if: steps.wheels-cache.outputs.cache-hit != 'true' && vars.SCCACHE_BACKEND != ''
         run: sccache --show-stats || true
       - name: Upload built wheels (3.14)
         uses: actions/upload-artifact@v7
@@ -494,6 +486,7 @@ jobs:
     needs: [changes, build-native-canary]
     if: >-
       !cancelled() &&
+      needs.changes.result == 'success' &&
       needs.build-native-canary.result == 'success' &&
       (
         needs.changes.outputs.run_full == 'true' ||
@@ -536,17 +529,31 @@ jobs:
         run: uv sync --frozen --no-install-local --extra server --group test
       - name: Install prebuilt 3.14 wheels
         run: PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
-      - name: Run Python 3.14 canary tests with sys.monitoring coverage
+      - name: Run Python 3.14 canary tests with sys.monitoring branch coverage
         run: |
-          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/unit --cov --cov-report= -q
-          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework --cov --cov-append --cov-report= -q
-          uv run --no-sync pytest src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings --cov --cov-append --cov-report= -q
+          rm -f .coverage .coverage.* coverage.xml coverage.json
+          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/unit --cov --cov-report= --cov-fail-under=0 -q
+          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework --cov --cov-append --cov-report= --cov-fail-under=0 -q
+          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings --cov --cov-append --cov-report= --cov-fail-under=0 -q
+          for f in .coverage.*; do if [ -e "$f" ]; then uv run --no-sync coverage combine --append; break; fi; done
           uv run --no-sync coverage xml -i
+          uv run --no-sync coverage json -i -o coverage.json
+          uv run --no-sync coverage report -i
+          uv run --no-sync python tools/scripts/check_coverage_thresholds.py \
+            --python-json coverage.json \
+            --min-line 85 \
+            --min-branch 71 \
+            --strict-path src/py/vertebra/extensions/sqlspec/driver:90 \
+            --strict-path src/py/vertebra/extensions/sqlspec/native.py:90
+      - name: Run SQLSpec microbenchmark regression gate
+        run: PYTHONPATH="src/py:." uv run --no-sync python -m tools.benchmarks.sqlspec_micro --check
       - name: Upload coverage
         uses: actions/upload-artifact@v7
         with:
           name: python-coverage
-          path: coverage.xml
+          path: |
+            coverage.xml
+            coverage.json
           retention-days: 7
 
   build-native-matrix:
@@ -582,9 +589,9 @@ jobs:
         uses: actions/cache@v6
         with:
           path: dist/wheels
-          key: dev-wheels-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('src/rs/**/*.rs', 'src/rs/**/Cargo.toml', 'src/rs/**/pyproject.toml', 'src/rs/Cargo.lock') }}
+          key: dev-wheels-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('pyproject.toml', 'src/rs/**/*.rs', 'src/rs/**/Cargo.toml', 'src/rs/**/pyproject.toml', 'src/rs/Cargo.lock', '!src/rs/vertebra-test-support/**', 'tools/scripts/build_ci_wheels.py', 'tools/scripts/build_server_binary.py', '.github/actions/setup-rust-build/action.yml', 'rust-toolchain*', 'src/rs/rust-toolchain*') }}
       - uses: $/.github/actions/setup-rust-build
-        if: steps.wheels-cache.outputs.cache-hit != 'true' || needs.changes.outputs.need_native_build == 'true'
+        if: steps.wheels-cache.outputs.cache-hit != 'true'
         with:
           shared-key: "vertebra-dev"
           save-cache: false
@@ -620,7 +627,7 @@ jobs:
           fi
           uv sync --frozen --no-install-local --group dev
       - name: Build native wheels and server binary for Python ${{ matrix.python-version }}
-        if: steps.wheels-cache.outputs.cache-hit != 'true' || needs.changes.outputs.need_native_build == 'true'
+        if: steps.wheels-cache.outputs.cache-hit != 'true'
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_INCREMENTAL: "0"
@@ -648,6 +655,7 @@ jobs:
     needs: [changes, build-native-matrix]
     if: >-
       !cancelled() &&
+      needs.changes.result == 'success' &&
       needs.build-native-matrix.result == 'success' &&
       (
         needs.changes.outputs.run_full == 'true' ||
@@ -702,11 +710,11 @@ jobs:
           uv sync --frozen --no-install-local --extra server --group test
       - name: Install prebuilt wheels
         run: PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
-      - name: Run Python tests (excluding repo_meta already checked on canary)
+      - name: Run Python tests
         run: |
           uv run --no-sync pytest -n auto --dist loadscope -m "not repo_meta" src/py/tests/unit -q
           uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework -q
-          uv run --no-sync pytest src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings -q
+          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings -q
 
   verify-wheels:
     runs-on: ubuntu-latest
@@ -714,6 +722,7 @@ jobs:
     needs: [changes, build-native-canary, canary-python]
     if: >-
       !cancelled() &&
+      needs.changes.result == 'success' &&
       needs.build-native-canary.result == 'success' &&
       (needs.canary-python.result == 'success' || needs.canary-python.result == 'skipped') &&
       (
@@ -755,12 +764,13 @@ jobs:
 
   test-rust:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     needs: [changes, lint-rust, canary-python]
     if: >-
       !cancelled() &&
-      (needs.lint-rust.result == 'success' || needs.lint-rust.result == 'skipped') &&
-      (needs.canary-python.result == 'success' || needs.canary-python.result == 'skipped') &&
+      needs.changes.result == 'success' &&
+      needs.lint-rust.result == 'success' &&
+      needs.canary-python.result == 'success' &&
       (
         needs.changes.outputs.run_full == 'true' ||
         needs.changes.outputs.rust == 'true' ||
@@ -775,6 +785,7 @@ jobs:
           persist-credentials: false
       - uses: $/.github/actions/setup-rust-build
         with:
+          components: "llvm-tools-preview"
           targets: "x86_64-pc-windows-msvc"
           shared-key: "vertebra-dev"
           save-cache: false
@@ -782,10 +793,29 @@ jobs:
           sccache-bucket: ${{ vars.SCCACHE_BUCKET }}
           sccache-endpoint: ${{ vars.SCCACHE_ENDPOINT }}
           sccache-region: ${{ vars.SCCACHE_REGION || 'auto' }}
-      - name: Install cargo-nextest
+      - name: Restore and cache Rust llvm-cov target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src/rs -> target/llvm-cov-target"
+          shared-key: "vertebra-llvm-cov"
+          cache-targets: true
+          cache-bin: false
+          cache-on-failure: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Drop incomplete bundled DuckDB source trees from llvm-cov cache
+        run: |
+          if [ -d src/rs/target/llvm-cov-target ]; then
+            find src/rs/target/llvm-cov-target -maxdepth 3 -type d -name duckdb-sources -print0 | while IFS= read -r -d '' sources; do
+              for tree in "$sources"/*/; do
+                [ -d "$tree" ] || continue
+                [ -f "$tree/.complete" ] || rm -rf "$tree"
+              done
+            done
+          fi
+      - name: Install cargo-nextest and cargo-llvm-cov
         uses: taiki-e/install-action@v2
         with:
-          tool: nextest
+          tool: nextest,cargo-llvm-cov
       - uses: $/.github/actions/setup-python-env
         with:
           python-version: "3.14"
@@ -803,7 +833,9 @@ jobs:
       - name: Check Windows target portability
         working-directory: src/rs
         run: cargo check -p vertebra-core --target x86_64-pc-windows-msvc --no-default-features
-      - name: Run Rust workspace tests with cargo-nextest
+      - name: Run Rust workspace tests with coverage and enforce crate thresholds
+        run: make rs-coverage
+      - name: Run Rust doc tests and non-http3 checks
         run: |
           rm -rf /dev/shm/test-* /dev/shm/*vertebra* 2>/dev/null || true
           PY_BIN="$(realpath "$PWD/.venv/bin/python")"
@@ -815,10 +847,16 @@ jobs:
           export LD_LIBRARY_PATH="${PY_LIB}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           export PYO3_PYTHON="$PY_BIN"
           cd src/rs
-          cargo nextest run --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server --no-fail-fast
           cargo test --doc --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server
           cargo nextest run -p vertebra-http --features tls,compression --lib config::tests
           cargo nextest run -p vertebra-http --features tls,compression --test it test_run_with_listener_fails_loud_without_http3_feature
+      - name: Upload Rust coverage
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-coverage
+          path: lcov.info
+          retention-days: 7
 
   postgres-conformance:
     runs-on: ubuntu-latest
@@ -826,6 +864,7 @@ jobs:
     needs: [changes, build-native-canary, canary-python]
     if: >-
       !cancelled() &&
+      needs.changes.result == 'success' &&
       needs.build-native-canary.result == 'success' &&
       (needs.canary-python.result == 'success' || needs.canary-python.result == 'skipped') &&
       needs.changes.outputs.run_postgres == 'true'
@@ -883,6 +922,7 @@ jobs:
     needs: [changes, build-native-canary, canary-python]
     if: >-
       !cancelled() &&
+      needs.changes.result == 'success' &&
       needs.build-native-canary.result == 'success' &&
       (needs.canary-python.result == 'success' || needs.canary-python.result == 'skipped') &&
       needs.changes.outputs.has_db_matrix == 'true'
@@ -932,6 +972,7 @@ jobs:
     needs: [changes, build-native-canary, canary-python]
     if: >-
       !cancelled() &&
+      needs.changes.result == 'success' &&
       needs.build-native-canary.result == 'success' &&
       (needs.canary-python.result == 'success' || needs.canary-python.result == 'skipped') &&
       needs.changes.outputs.run_oracle == 'true'

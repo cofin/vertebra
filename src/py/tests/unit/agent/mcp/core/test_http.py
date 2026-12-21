@@ -4,11 +4,7 @@ from typing import Any, cast
 
 import pytest
 
-from tests.unit.agent.mcp._doubles import (
-    _post_mcp,
-    _registry_tool,
-    _stateless_request,
-)
+from tests._support.http import post_mcp, registry_tool, stateless_mcp_request
 from vertebra.agent.core.context import (
     AgentContext,
     CallerIdentity,
@@ -47,14 +43,14 @@ async def test_mcp_http_handler_conformance_and_negative_cases() -> None:
     handler = MCPHttpHandler(core)
 
     default_core = MCPCore()
-    cross_origin_default = await _post_mcp(
+    cross_origin_default = await post_mcp(
         default_core,
         b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
         headers={"Origin": "https://evil.example.com", "Host": "api.example.com"},
     )
     assert cross_origin_default.status == 403
 
-    same_origin_default = await _post_mcp(
+    same_origin_default = await post_mcp(
         default_core,
         b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
         headers={"Origin": "https://api.example.com", "Host": "api.example.com"},
@@ -79,7 +75,7 @@ async def test_mcp_http_handler_conformance_and_negative_cases() -> None:
     assert proto_status == 400
     assert decode_json(proto_body)["error"]["code"] == UNSUPPORTED_PROTOCOL_VERSION
 
-    meta_proto_resp = await _post_mcp(
+    meta_proto_resp = await post_mcp(
         core,
         {
             "jsonrpc": "2.0",
@@ -113,18 +109,18 @@ async def test_mcp_http_handler_conformance_and_negative_cases() -> None:
     assert get_status == 405
     assert "POST" in get_headers.get("Allow", "")
 
-    notif_resp = await _post_mcp(
+    notif_resp = await post_mcp(
         core, b'{"jsonrpc":"2.0","method":"notifications/initialized"}', headers={"Origin": "https://app.example.com"}
     )
     assert notif_resp.status == 202
     assert notif_resp.body == b""
 
-    batch_resp = await _post_mcp(
+    batch_resp = await post_mcp(
         core, b'[{"jsonrpc":"2.0","id":1,"method":"tools/list"}]', headers={"Origin": "https://app.example.com"}
     )
     assert batch_resp.status == 400
 
-    discovery_headers, discovery_body = _stateless_request("server/discover")
+    discovery_headers, discovery_body = stateless_mcp_request("server/discover")
     discover_status, discover_headers, _ = await _hpost(
         {**discovery_headers, "Origin": "https://app.example.com"},
         discovery_body,
@@ -133,7 +129,7 @@ async def test_mcp_http_handler_conformance_and_negative_cases() -> None:
     etag = discover_headers.get("ETag")
     assert etag is not None
 
-    _, new_id_body = _stateless_request("server/discover", request_id=2)
+    _, new_id_body = stateless_mcp_request("server/discover", request_id=2)
     not_mod_status, _, not_mod_body = await _hpost(
         {**discovery_headers, "Origin": "https://app.example.com", "If-None-Match": etag},
         new_id_body,
@@ -237,27 +233,27 @@ def _catalog_core(tool_count: int = 3) -> tuple[MCPCore, list[str]]:
     registry = _RecordingRegistry()
     core = MCPCore(registry=registry)
     for index in range(tool_count):
-        registry.register_tool(_registry_tool(f"tool_{index:02}"))
+        registry.register_tool(registry_tool(f"tool_{index:02}"))
     return core, registry.projected
 
 
 async def test_stateless_tools_list_serves_cached_page_bytes_and_answers_304_first() -> None:
     """A warm tools/list returns identical bytes without projecting tools, and a matching ETag gets 304."""
     core, projected = _catalog_core()
-    first = await _post_mcp(core, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    first = await post_mcp(core, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
     built = len(projected)
-    second = await _post_mcp(core, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    second = await post_mcp(core, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
     assert first.status == second.status == 200
     assert first.body == second.body
     assert len(projected) == built == 3
     etag = first.headers["ETag"]
     assert second.headers["ETag"] == etag
-    not_modified = await _post_mcp(
+    not_modified = await post_mcp(
         core, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, headers={"If-None-Match": etag}
     )
     assert (not_modified.status, not_modified.body, not_modified.headers["ETag"]) == (304, b"", etag)
     assert len(projected) == built
-    star = await _post_mcp(
+    star = await post_mcp(
         core, {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}, headers={"If-None-Match": "*"}
     )
     assert star.status == 304
@@ -266,9 +262,9 @@ async def test_stateless_tools_list_serves_cached_page_bytes_and_answers_304_fir
 async def test_stateless_page_cache_rebuilds_after_registration_and_matches_uncached_body() -> None:
     """A registration invalidates the page, and the cached body equals a freshly built one."""
     core, _ = _catalog_core()
-    first = await _post_mcp(core, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
-    core.registry.register_tool(_registry_tool("tool_new"))
-    refreshed = await _post_mcp(
+    first = await post_mcp(core, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    core.registry.register_tool(registry_tool("tool_new"))
+    refreshed = await post_mcp(
         core,
         {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
         headers={"If-None-Match": first.headers["ETag"]},
@@ -277,9 +273,9 @@ async def test_stateless_page_cache_rebuilds_after_registration_and_matches_unca
     names = [item["name"] for item in decode_json(refreshed.body)["result"]["tools"]]
     assert names[-1] == "tool_new"
     assert refreshed.headers["ETag"] != first.headers["ETag"]
-    cached = await _post_mcp(core, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    cached = await post_mcp(core, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
     core._pages.clear()
-    rebuilt = await _post_mcp(core, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    rebuilt = await post_mcp(core, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
     assert decode_json(cached.body) == decode_json(rebuilt.body)
 
 
@@ -289,9 +285,9 @@ async def test_stateless_pages_share_bytes_across_owners_with_owner_scoped_etags
     alice = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t"))
     bob = AgentContext(identity=CallerIdentity(user_id="bob", tenant_id="t"))
     frame = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
-    for_alice = await _post_mcp(core, frame, context=alice)
+    for_alice = await post_mcp(core, frame, context=alice)
     built = len(projected)
-    for_bob = await _post_mcp(core, frame, context=bob)
+    for_bob = await post_mcp(core, frame, context=bob)
     assert for_alice.body == for_bob.body
     assert len(projected) == built
     assert for_alice.headers["ETag"] != for_bob.headers["ETag"]
@@ -301,24 +297,24 @@ async def test_session_tool_call_skips_registry_etag_and_session_list_answers_30
     """Session-mode tools/call reads no registry ETag; tools/list with a matching ETag gets 304."""
     recording = _RecordingDigestCache()
     core = MCPCore(registry=ToolRegistry(schema_cache=cast("Any", recording)))
-    core.registry.register_tool(_registry_tool("echo"))
-    init = await _post_mcp(
+    core.registry.register_tool(registry_tool("echo"))
+    init = await post_mcp(
         core,
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
         headers={"MCP-Protocol-Version": "2025-11-25"},
     )
     session_headers = {"Mcp-Session-Id": init.headers["Mcp-Session-Id"], "MCP-Protocol-Version": "2025-11-25"}
     recording.etag_reads = 0
-    called = await _post_mcp(
+    called = await post_mcp(
         core,
         {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "echo", "arguments": {"value": "x"}}},
         headers=session_headers,
     )
     assert called.status == 200
     assert recording.etag_reads == 0
-    listed = await _post_mcp(core, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"}, headers=session_headers)
+    listed = await post_mcp(core, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"}, headers=session_headers)
     assert listed.status == 200
-    cached = await _post_mcp(
+    cached = await post_mcp(
         core,
         {"jsonrpc": "2.0", "id": 4, "method": "tools/list"},
         headers={**session_headers, "If-None-Match": listed.headers["ETag"]},

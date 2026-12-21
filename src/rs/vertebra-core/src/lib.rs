@@ -43,6 +43,8 @@ pub mod transport;
 pub mod util;
 pub mod vector;
 pub mod webtransport_ipc;
+#[cfg(test)]
+mod wire_proptests;
 
 // Re-exports for ergonomics
 pub use bridge::{

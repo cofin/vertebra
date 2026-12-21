@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
+from tests._support.resp_server import Resp3FakeServer
+from tests._support.resp_server import resp3_server as resp3_server
 from vertebra._vertebra import LeaseBroker, SharedCache
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.cache.keys import _ENVELOPE_MAGIC, _decode_envelope, _encode_envelope
@@ -21,8 +23,6 @@ from vertebra.utils.serializers import encode_msgpack_bytes
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
     from pathlib import Path
-
-    from tests.unit.conftest import Resp3FakeServer
 
 
 @contextmanager

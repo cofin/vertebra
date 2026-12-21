@@ -12,7 +12,6 @@ from email.message import MIMEPart
 from types import MappingProxyType, ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-import django
 import jwt
 import msgspec
 import pydantic
@@ -27,6 +26,7 @@ from django.template import Context, Engine
 from django.utils import deprecation as django_deprecation
 
 import vertebra.extensions.django.db.backends as django_backends
+from tests.unit.extensions.django._isolation import ensure_django_configured
 from vertebra._vertebra import AsgiProtocol, AsgiScope, Request, WsgiEnviron, run_wsgi_callable
 from vertebra.agent.mcp.client import mcp_request_headers
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
@@ -95,18 +95,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-if not settings.configured:
-    settings.configure(
-        INSTALLED_APPS=[
-            "vertebra.extensions.django",
-        ],
-        TASKS={
-            "default": {
-                "BACKEND": "vertebra.extensions.django.tasks.TaskBackend",
-            }
-        },
-    )
-    django.setup()
+ensure_django_configured()
 
 
 class OrderInput(msgspec.Struct, frozen=True, gc=False):

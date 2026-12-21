@@ -15,8 +15,8 @@ import pytest
 from click.testing import CliRunner
 from sqlspec.adapters.aiosqlite import AiosqliteConfig
 
+from tests._support.http import JWT_SECRET, hs256_token, rsa_key_pair
 from tests.unit._wire import StubRequester
-from tests.unit.framework.security._security_doubles import _JWT_SECRET, _hs256_token, _rsa_pair
 from vertebra._vertebra import HttpResponse, Request, Response
 from vertebra.cli import cli
 from vertebra.cli.plugin_registry import VertebraEnv
@@ -594,7 +594,7 @@ def test_security_headers_csp_nonce_inertia_and_per_route_override() -> None:
 
 def test_read_request_context_uses_request_client_ip() -> None:
     """_read_request_context reads request.client[0] instead of hardcoding 127.0.0.1."""
-    plugin = SecurityPlugin(jwt_auth=JWTAuthGuard(_JWT_SECRET))
+    plugin = SecurityPlugin(jwt_auth=JWTAuthGuard(JWT_SECRET))
     app = Vertebra(plugins=[plugin])
 
     @app.get("/ip")
@@ -652,7 +652,7 @@ async def test_csrf_public_cookie_issuance_and_header_credential_exemption_5_con
             binding_cookie="vtb-binding",
             mechanisms=(session_auth,),
         ),
-        jwt_auth=JWTAuthGuard(_JWT_SECRET),
+        jwt_auth=JWTAuthGuard(JWT_SECRET),
     )
 
     @get("/csrf-token", auth=public(issue_csrf_cookie=True))
@@ -680,7 +680,7 @@ async def test_csrf_public_cookie_issuance_and_header_credential_exemption_5_con
     assert plan.csrf_required is True
     assert plan.csrf_exempt_header_credentials is True
 
-    bearer_token = _hs256_token({"sub": "api-client"})
+    bearer_token = hs256_token({"sub": "api-client"})
     auth_header = ("authorization", f"Bearer {bearer_token}")
 
     async with AsyncTestClient(app) as client:
@@ -771,12 +771,12 @@ async def test_csrf_public_cookie_issuance_and_header_credential_exemption_5_con
 async def test_jwt_and_jwks_revocation_identity_and_authorization_resolvers() -> None:
     """JWTAuthGuard and JWKSVerifier enforce jti presence, revocation 401, store outage 503, and resolvers."""
     revocation_store = MemoryAccessTokenRevocationStore()
-    guard = JWTAuthGuard(_JWT_SECRET, revocation=revocation_store)
+    guard = JWTAuthGuard(JWT_SECRET, revocation=revocation_store)
     assert guard.require_jti is True
 
-    valid_tok = _hs256_token({"sub": "alice", "jti": "jti-1"})
-    no_jti_tok = _hs256_token({"sub": "alice"})
-    revoked_tok = _hs256_token({"sub": "alice", "jti": "jti-revoked"})
+    valid_tok = hs256_token({"sub": "alice", "jti": "jti-1"})
+    no_jti_tok = hs256_token({"sub": "alice"})
+    revoked_tok = hs256_token({"sub": "alice", "jti": "jti-revoked"})
     await revocation_store.revoke("jti-revoked", subject="alice")
 
     assert (await guard.verify_token_async(valid_tok)).sub == "alice"
@@ -802,17 +802,17 @@ async def test_jwt_and_jwks_revocation_identity_and_authorization_resolvers() ->
             return "not-a-bool"
 
     with pytest.raises(ServiceUnavailableException) as unavail_exc:
-        await JWTAuthGuard(_JWT_SECRET, revocation=_UnavailableStore()).verify_token_async(valid_tok)
+        await JWTAuthGuard(JWT_SECRET, revocation=_UnavailableStore()).verify_token_async(valid_tok)
     assert unavail_exc.value.status_code == 503
     assert unavail_exc.value.headers == {"Retry-After": "15"}
 
     with pytest.raises(ServiceUnavailableException):
-        await JWTAuthGuard(_JWT_SECRET, revocation=_RaisingStore()).verify_token_async(valid_tok)
+        await JWTAuthGuard(JWT_SECRET, revocation=_RaisingStore()).verify_token_async(valid_tok)
 
     with pytest.raises(ServiceUnavailableException):
-        await JWTAuthGuard(_JWT_SECRET, revocation=_BadTypeStore()).verify_token_async(valid_tok)
+        await JWTAuthGuard(JWT_SECRET, revocation=_BadTypeStore()).verify_token_async(valid_tok)
 
-    rsa_priv, rsa_jwk = _rsa_pair("kid-rev")
+    rsa_priv, rsa_jwk = rsa_key_pair("kid-rev")
     jwks_body = encode_json_bytes({"keys": [rsa_jwk]})
     now_ts = int(time.time())
     verifier = JWKSVerifier(
@@ -869,7 +869,7 @@ async def test_jwt_and_jwks_revocation_identity_and_authorization_resolvers() ->
                     identity_resolver=resolve_identity,
                     authorization_resolver=resolve_authz,
                 ),
-                jwt_auth=JWTAuthGuard(_JWT_SECRET),
+                jwt_auth=JWTAuthGuard(JWT_SECRET),
             )
         ],
     )
@@ -1071,7 +1071,7 @@ async def test_security_plugin_before_session_plugin_resolves_cookies_for_csrf_e
                     csrf_exempt_header_credentials=True,
                     mechanisms=(session_auth,),
                 ),
-                jwt_auth=JWTAuthGuard(_JWT_SECRET),
+                jwt_auth=JWTAuthGuard(JWT_SECRET),
             ),
             StoresPlugin({"sessions": kv_store}),
             SessionPlugin(
@@ -1085,7 +1085,7 @@ async def test_security_plugin_before_session_plugin_resolves_cookies_for_csrf_e
         ],
     )
 
-    bearer_token = _hs256_token({"sub": "api-client"})
+    bearer_token = hs256_token({"sub": "api-client"})
     async with AsyncTestClient(app) as client:
         ok = await client.post("/mutate", headers={"authorization": f"Bearer {bearer_token}"})
         assert ok.status_code == 200

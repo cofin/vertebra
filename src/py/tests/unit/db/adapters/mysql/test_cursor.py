@@ -8,7 +8,7 @@ from typing import Any, Literal
 import msgspec
 import pytest
 
-from tests.unit.db._doubles import settle
+from tests._support import settle
 from vertebra.db import (
     ConnectionFailure,
     IntegrityError,

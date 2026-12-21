@@ -14,7 +14,8 @@ from sqlspec.core.parameters import ParameterStyle, TypedParameter
 from sqlspec.core.statement import SQL
 from sqlspec.exceptions import UniqueViolationError
 
-from tests.unit.db._doubles import settle
+from tests._support import settle
+from tests._support.sql import CountingAsyncCursor, CountingSyncCursor
 from tests.unit.db.adapters.postgres._doubles.ports import (
     CountingAsyncPool,
     CountingSyncPool,
@@ -871,21 +872,9 @@ async def test_postgres_native_cursor_cache_hit_crud_typed_param_and_dbapi(async
 
     counts = {"execute": 0, "fetchall": 0}
 
-    class _SyncCountingCursor:
+    class _SyncCountingCursor(CountingSyncCursor):
         def __init__(self, inner: Any) -> None:
-            self._inner = inner
-
-        @property
-        def description(self) -> Any:
-            return self._inner.description
-
-        @property
-        def rowcount(self) -> int:
-            return int(self._inner.rowcount)
-
-        @property
-        def lastrowid(self) -> Any:
-            return self._inner.lastrowid
+            super().__init__(inner, counts)
 
         def execute(
             self,
@@ -895,38 +884,17 @@ async def test_postgres_native_cursor_cache_hit_crud_typed_param_and_dbapi(async
             parameter_oids: Any = None,
             timeout: Any = None,
         ) -> None:
-            counts["execute"] += 1
+            self._bump("execute")
             if "DUPLICATE_TRIGGER" in sql:
                 err = NativeIntegrityError("duplicate key value violates unique constraint")
                 err.sqlstate = "23505"
                 raise err
+            assert self._inner is not None
             self._inner.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
 
-        def executemany(self, sql: str, param_sets: Any) -> None:
-            self._inner.executemany(sql, param_sets)
-
-        def fetchall(self) -> list[tuple[Any, ...]]:
-            counts["fetchall"] += 1
-            return list(self._inner.fetchall())
-
-        def close(self) -> None:
-            self._inner.close()
-
-    class _AsyncCountingCursor:
+    class _AsyncCountingCursor(CountingAsyncCursor):
         def __init__(self, inner: Any) -> None:
-            self._inner = inner
-
-        @property
-        def description(self) -> Any:
-            return self._inner.description
-
-        @property
-        def rowcount(self) -> int:
-            return int(self._inner.rowcount)
-
-        @property
-        def lastrowid(self) -> Any:
-            return self._inner.lastrowid
+            super().__init__(inner, counts)
 
         async def execute(
             self,
@@ -936,22 +904,12 @@ async def test_postgres_native_cursor_cache_hit_crud_typed_param_and_dbapi(async
             parameter_oids: Any = None,
             timeout: Any = None,
         ) -> None:
-            counts["execute"] += 1
+            self._bump("execute")
             if "DUPLICATE_TRIGGER" in sql:
                 err = NativeIntegrityError("duplicate key value violates unique constraint")
                 err.sqlstate = "23505"
                 raise err
             await self._inner.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
-
-        async def executemany(self, sql: str, param_sets: Any) -> None:
-            await self._inner.executemany(sql, param_sets)
-
-        async def fetchall(self) -> list[tuple[Any, ...]]:
-            counts["fetchall"] += 1
-            return list(await self._inner.fetchall())
-
-        async def close(self) -> None:
-            await self._inner.close()
 
     if asynchronous:
         native_async = AsyncPostgreSQLDriver(
@@ -972,7 +930,8 @@ async def test_postgres_native_cursor_cache_hit_crud_typed_param_and_dbapi(async
             assert await adapter_async.select("SELECT id, name FROM items WHERE id = ?", 7) == [
                 {"id": 7, "name": "alpha"}
             ]
-            assert counts == {"execute": 1, "fetchall": 1}
+            assert counts["execute"] == 1
+            assert counts["fetchall"] == 1
 
             upd = await adapter_async.execute("UPDATE items SET name = ? WHERE id = ?", ("beta", 7))
             assert upd.rows_affected == 1
@@ -1021,7 +980,8 @@ async def test_postgres_native_cursor_cache_hit_crud_typed_param_and_dbapi(async
         counts["execute"] = 0
         counts["fetchall"] = 0
         assert adapter_sync.select("SELECT id, name FROM items WHERE id = ?", 7) == [{"id": 7, "name": "alpha"}]
-        assert counts == {"execute": 1, "fetchall": 1}
+        assert counts["execute"] == 1
+        assert counts["fetchall"] == 1
 
         upd = adapter_sync.execute("UPDATE items SET name = ? WHERE id = ?", ("beta", 7))
         assert upd.rows_affected == 1

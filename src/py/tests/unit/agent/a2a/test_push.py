@@ -6,8 +6,8 @@ from typing import Any
 
 import pytest
 
+from tests._support.http import a2a_caller, a2a_message, sample_a2a_card
 from tests.unit._wire import StubRequester, WireResponse, WireServer
-from tests.unit.agent.a2a._doubles import _sample_card, caller, message
 from vertebra._vertebra import AsyncHttpClient, HttpResponse
 from vertebra.agent.a2a.config import A2AConfig
 from vertebra.agent.a2a.models import (
@@ -39,14 +39,16 @@ async def test_named_push_configs_keep_credentials_in_delivery_only() -> None:
         else (b"", "application/a2a+json")
     )
     service = A2AService(push_dispatcher=dispatcher)
-    who = caller("alice")
+    who = a2a_caller("alice")
     config = PushNotificationConfig(
         id="initial",
         url="http://127.0.0.1/hook",
         token="task-token",
         authentication=PushNotificationAuthenticationInfo(schemes=("Basic",), credentials="dXNlcjpwYXNz"),
     )
-    task = await service.send_message(message("notify"), who, options=A2ASendOptions(push_notification_config=config))
+    task = await service.send_message(
+        a2a_message("notify"), who, options=A2ASendOptions(push_notification_config=config)
+    )
     await dispatcher.drain()
     assert [body for *_, body in webhook.calls] == [b"working", b"completed"]
     assert all(url == "http://127.0.0.1/hook" for _, url, _, _ in webhook.calls)
@@ -64,7 +66,7 @@ async def test_named_push_configs_keep_credentials_in_delivery_only() -> None:
     service.delete_push_notification_config(task.task_id, "initial", who)
     assert [item.config.id for item in service.list_push_notification_configs(task.task_id, who).configs] == ["second"]
     with pytest.raises(JSONRPCException) as error:
-        service.get_push_notification_config(task.task_id, "second", caller("bob"))
+        service.get_push_notification_config(task.task_id, "second", a2a_caller("bob"))
     assert error.value.error.code == TASK_NOT_FOUND
 
 
@@ -101,7 +103,7 @@ async def test_send_message_returns_before_a_slow_webhook_completes() -> None:
     config = PushNotificationConfig(url="http://127.0.0.1/hook")
     async with asyncio.timeout(2):
         task = await service.send_message(
-            message("slow-hook"), caller("alice"), options=A2ASendOptions(push_notification_config=config)
+            a2a_message("slow-hook"), a2a_caller("alice"), options=A2ASendOptions(push_notification_config=config)
         )
     assert task.status.state == "completed"
     assert delivered == []
@@ -336,7 +338,7 @@ async def test_a2a_push_notification_crud_delivery_and_ssrf_guard(monkeypatch: p
             )
         ],
     )
-    card = _sample_card()
+    card = sample_a2a_card()
     service = A2AService(config=A2AConfig(agent_card=card, allow_insecure_webhooks=False))
     ctx = AgentContext(identity=CallerIdentity(tenant_id="tenant-a", user_id="alice"))
 

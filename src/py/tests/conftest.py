@@ -5,8 +5,8 @@ by ``vertebra.utils.concurrency.create_event_loop`` (honoring ``VERTEBRA_LOOP``)
 """
 
 import asyncio
+import contextlib
 import glob
-import importlib.util
 import inspect
 import os
 import uuid
@@ -16,42 +16,12 @@ from typing import Any, Final
 
 import pytest
 
+from tests.unit.shm_test_support import bind_shm_name_sink, reset_shm_name_sink, unlink_shm
 from vertebra.utils.concurrency import create_runner
 
 _SHM_ROOT: Final[Path] = Path("/dev/shm")
 _BROAD_SHM_PATTERNS: Final[tuple[str, ...]] = ("test-*", "vtb-*", "*vertebra*")
 _ASYNC_RUNNER_KEY: Final[pytest.StashKey[asyncio.Runner]] = pytest.StashKey()
-
-_CANDIDATE_DB_PLUGINS = (
-    "pytest_databases.docker.postgres",
-    "pytest_databases.embedded.postgres",
-    "pytest_databases.docker.pgbouncer",
-    "pytest_databases.docker.cockroachdb",
-    "pytest_databases.docker.mysql",
-    "pytest_databases.docker.mariadb",
-    "pytest_databases.docker.oracle",
-    "pytest_databases.docker.mssql",
-    "pytest_databases.docker.db2",
-    "pytest_databases.docker.mongodb",
-    "pytest_databases.docker.sybase",
-    "pytest_databases.docker.redis",
-    "pytest_databases.docker.valkey",
-    "pytest_databases.docker.rustfs",
-    "pytest_databases.docker.seaweedfs",
-    "pytest_databases.docker.garage",
-    "pytest_databases.docker.floci",
-    "pytest_databases.docker.azure_blob",
-    "pytest_databases.docker.maildotnull",
-    "pytest_databases.docker.mailpit",
-    "pytest_databases.docker.spanner",
-    "pytest_databases.docker.bigquery",
-)
-
-pytest_plugins = [
-    plugin
-    for plugin in _CANDIDATE_DB_PLUGINS
-    if importlib.util.find_spec("pytest_databases") is not None and importlib.util.find_spec(plugin) is not None
-]
 
 
 type _ScopeNode = pytest.Item | pytest.Collector
@@ -182,7 +152,7 @@ def _is_xdist_worker(environ: Mapping[str, str] | None = None) -> bool:
 def _post_test_patterns(issued: Sequence[str], *, is_worker: bool) -> tuple[str, ...]:
     """Return shared-memory glob patterns to sweep after a single test."""
     if is_worker:
-        return tuple(f"{glob.escape(name)}*" for name in issued)
+        return tuple(f"{glob.escape(stripped)}*" for name in issued if (stripped := name.lstrip("/")))
     return _BROAD_SHM_PATTERNS
 
 
@@ -232,11 +202,25 @@ def _isolate_offload_env() -> Any:
                 os.environ[key] = value
 
 
+def _teardown_shm(issued: Sequence[str], *, root: Path = _SHM_ROOT, is_worker: bool | None = None) -> int:
+    """Sweep issued shared-memory segments under ``root`` or unlink directly when ``root`` is absent."""
+    worker = _is_xdist_worker() if is_worker is None else is_worker
+    if root.is_dir():
+        return _sweep_shm(root, _post_test_patterns(issued, is_worker=worker))
+    unlinked = 0
+    for name in issued:
+        with contextlib.suppress(OSError):
+            unlink_shm(name)
+            unlinked += 1
+    return unlinked
+
+
 @pytest.fixture(autouse=True)
-def _cleanup_shm(_issued_shm_names: list[str]) -> Any:
+def _cleanup_shm(_issued_shm_names: list[str]) -> Generator[None, None, None]:
     """Clean up stale shared memory after each test."""
-    yield
-    _sweep_shm(
-        _SHM_ROOT,
-        _post_test_patterns(_issued_shm_names, is_worker=_is_xdist_worker()),
-    )
+    token = bind_shm_name_sink(_issued_shm_names)
+    try:
+        yield
+    finally:
+        reset_shm_name_sink(token)
+        _teardown_shm(_issued_shm_names)

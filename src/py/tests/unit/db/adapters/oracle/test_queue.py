@@ -4,12 +4,12 @@ from typing import Any, Literal, cast
 
 import pytest
 
-from tests.unit.db._doubles import settle
-from tests.unit.db.adapters.oracle._doubles import (
-    _FakeAsyncOracleDriver,
-    _FakeAsyncOracleNotifySource,
-    _FakeSyncOracleDriver,
-    _FakeSyncOracleNotifySource,
+from tests._support import settle
+from tests._support.sql_adapters.oracle import (
+    FakeAsyncOracleDriver,
+    FakeAsyncOracleNotifySource,
+    FakeSyncOracleDriver,
+    FakeSyncOracleNotifySource,
 )
 from vertebra.db.adapters.oracle import (
     AsyncOracleQueueStore,
@@ -36,8 +36,8 @@ from vertebra.framework.queues.backends.oracle import OracleQueueBackend
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_oracle_queue_store_lifecycle(mode: Literal["sync", "async"]) -> None:
     """Verify sync and async OracleQueueStore protocol conformance, :param binds, claims, fencing, and DLQ."""
-    driver_cls: Any = {"sync": _FakeSyncOracleDriver, "async": _FakeAsyncOracleDriver}[mode]
-    notify_cls: Any = {"sync": _FakeSyncOracleNotifySource, "async": _FakeAsyncOracleNotifySource}[mode]
+    driver_cls: Any = {"sync": FakeSyncOracleDriver, "async": FakeAsyncOracleDriver}[mode]
+    notify_cls: Any = {"sync": FakeSyncOracleNotifySource, "async": FakeAsyncOracleNotifySource}[mode]
     store_cls: Any = {"sync": SyncOracleQueueStore, "async": AsyncOracleQueueStore}[mode]
     protocol_cls: Any = {"sync": SyncQueueStore, "async": AsyncQueueStore}[mode]
 
@@ -123,7 +123,7 @@ async def test_oracle_queue_store_lifecycle(mode: Literal["sync", "async"]) -> N
 
 def test_bounded_maintenance_rechecks_eligibility_on_write() -> None:
     """A worker can change a candidate between the read-consistent subquery and the write."""
-    driver = _FakeSyncOracleDriver()
+    driver = FakeSyncOracleDriver()
     store = SyncOracleQueueStore(cast("Any", driver))
     store.promote_scheduled(now_ms=10, limit=1)
     store.expire_overdue(now_ms=20, limit=2)
@@ -147,7 +147,7 @@ def test_bounded_maintenance_rechecks_eligibility_on_write() -> None:
 
 def test_sync_oracle_queue_store_extended_capabilities() -> None:
     """Verify SyncOracleQueueStore extended reservation, heartbeat, expiration, and cross-queue listing."""
-    drv = _FakeSyncOracleDriver()
+    drv = FakeSyncOracleDriver()
     store = SyncOracleQueueStore(cast("Any", drv), table_name="custom_ora_jobs")
     assert isinstance(store, SyncQueueStore)
 
@@ -253,7 +253,7 @@ def test_sync_oracle_queue_store_extended_capabilities() -> None:
 
 async def test_async_oracle_queue_store_extended_capabilities_and_dlq_replay() -> None:
     """Verify AsyncOracleQueueStore extended capabilities, cross-queue listing, and DLQ pop narrowing."""
-    drv = _FakeAsyncOracleDriver()
+    drv = FakeAsyncOracleDriver()
     store = AsyncOracleQueueStore(cast("Any", drv))
     assert isinstance(store, AsyncQueueStore)
 
@@ -355,7 +355,7 @@ def test_oracle_queue_store_qualifies_companion_tables_and_indexes(
     expected_idx: str,
 ) -> None:
     """Verify Oracle queue stores place companion tables and index names under the job table schema."""
-    drv = _FakeSyncOracleDriver()
+    drv = FakeSyncOracleDriver()
     store = SyncOracleQueueStore(cast("Any", drv), table_name=table_name)
     assert store.table_name == table_name
     assert store.lease_table_name == expected_lease
@@ -371,7 +371,7 @@ def test_oracle_queue_store_qualifies_companion_tables_and_indexes(
 
 def test_oracle_queue_store_companion_table_overrides_and_three_part_name_rejection() -> None:
     """Verify explicit companion table names win over the derived schema and three-part names are rejected."""
-    drv = _FakeSyncOracleDriver()
+    drv = FakeSyncOracleDriver()
     store = SyncOracleQueueStore(
         cast("Any", drv),
         table_name="app_schema.custom_jobs",
@@ -387,7 +387,7 @@ def test_oracle_queue_store_companion_table_overrides_and_three_part_name_reject
 
 def test_sync_oracle_queue_store_fences_ack_nack_and_release_on_worker_id() -> None:
     """Verify SyncOracleQueueStore binds worker_id on ack, nack, and release, and release keeps the attempt."""
-    drv = _FakeSyncOracleDriver()
+    drv = FakeSyncOracleDriver()
     store = SyncOracleQueueStore(cast("Any", drv), table_name="billing.jobs")
     assert isinstance(store, SyncQueueReleaseCapable)
 
@@ -430,7 +430,7 @@ def test_sync_oracle_queue_store_fences_ack_nack_and_release_on_worker_id() -> N
 
 async def test_async_oracle_queue_store_release_fences_on_worker_id() -> None:
     """Verify AsyncOracleQueueStore.release binds worker_id and reports a fenced release as False."""
-    drv = _FakeAsyncOracleDriver()
+    drv = FakeAsyncOracleDriver()
     store = AsyncOracleQueueStore(cast("Any", drv), table_name="billing.jobs")
     assert isinstance(store, AsyncQueueReleaseCapable)
 
@@ -461,7 +461,7 @@ _EXTRA_COLUMN_ROW = {
 
 def test_sync_oracle_queue_store_writes_and_returns_extra_columns() -> None:
     """Verify declared application columns are bound on enqueue and returned in QueueEntry.metadata on every read."""
-    drv = _FakeSyncOracleDriver()
+    drv = FakeSyncOracleDriver()
     store = SyncOracleQueueStore(
         cast("Any", drv),
         table_name="billing.jobs",
@@ -544,14 +544,14 @@ def test_sync_oracle_queue_store_writes_and_returns_extra_columns() -> None:
 def test_oracle_queue_store_rejects_invalid_column_declarations(store_kwargs: dict[str, Any], match: str) -> None:
     """Verify extra column and cancel-request column declarations are validated at construction."""
     with pytest.raises(ValueError, match=match):
-        SyncOracleQueueStore(cast("Any", _FakeSyncOracleDriver()), **store_kwargs)
+        SyncOracleQueueStore(cast("Any", FakeSyncOracleDriver()), **store_kwargs)
     with pytest.raises(ValueError, match=match):
-        AsyncOracleQueueStore(cast("Any", _FakeAsyncOracleDriver()), **store_kwargs)
+        AsyncOracleQueueStore(cast("Any", FakeAsyncOracleDriver()), **store_kwargs)
 
 
 def test_sync_oracle_queue_store_cancel_request_flag_and_renew_claims() -> None:
     """Verify request_cancel flags a claimed job and renew_claims reports it with the lease renewal."""
-    drv = _FakeSyncOracleDriver()
+    drv = FakeSyncOracleDriver()
     store = SyncOracleQueueStore(cast("Any", drv), table_name="billing.jobs", cancel_request_column="cancel_requested")
     assert isinstance(store, SyncQueueCancelRequestCapable)
     assert store.cancel_request_column == "cancel_requested"
@@ -599,7 +599,7 @@ def test_sync_oracle_queue_store_cancel_request_flag_and_renew_claims() -> None:
 
 def test_sync_oracle_queue_store_renew_claims_without_cancel_request_column() -> None:
     """Verify explicit cancel_request_column=None disables request_cancel while renew_claims reports renewed/missed."""
-    drv = _FakeSyncOracleDriver()
+    drv = FakeSyncOracleDriver()
     store = SyncOracleQueueStore(cast("Any", drv), cancel_request_column=None)
     assert store.cancel_request_column is None
 
@@ -622,7 +622,7 @@ async def test_oracle_queue_store_enables_cancel_requested_by_default_and_clears
     mode: Literal["sync", "async"],
 ) -> None:
     """Verify default Oracle queue stores enable cancel_requested, clear it on lifecycle writes, and allow custom names."""
-    driver_cls: Any = {"sync": _FakeSyncOracleDriver, "async": _FakeAsyncOracleDriver}[mode]
+    driver_cls: Any = {"sync": FakeSyncOracleDriver, "async": FakeAsyncOracleDriver}[mode]
     store_cls: Any = {"sync": SyncOracleQueueStore, "async": AsyncOracleQueueStore}[mode]
     protocol_cls = SyncQueueCancelRequestCapable if mode == "sync" else AsyncQueueCancelRequestCapable
 
@@ -676,7 +676,7 @@ async def test_oracle_queue_store_enables_cancel_requested_by_default_and_clears
 
 async def test_async_oracle_queue_store_extra_columns_and_cancel_request() -> None:
     """Verify AsyncOracleQueueStore binds extra columns, flags cancel requests, and reports them on renewal."""
-    drv = _FakeAsyncOracleDriver()
+    drv = FakeAsyncOracleDriver()
     store = AsyncOracleQueueStore(
         cast("Any", drv),
         table_name="billing.jobs",
@@ -721,7 +721,7 @@ async def test_async_oracle_queue_store_extra_columns_and_cancel_request() -> No
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_oracle_queue_store_persists_and_decodes_metadata(mode: Literal["sync", "async"]) -> None:
     """Verify Oracle queue stores persist metadata CLOB, default NULL to {}, and overlay extra columns."""
-    driver_cls: Any = {"sync": _FakeSyncOracleDriver, "async": _FakeAsyncOracleDriver}[mode]
+    driver_cls: Any = {"sync": FakeSyncOracleDriver, "async": FakeAsyncOracleDriver}[mode]
     store_cls: Any = {"sync": SyncOracleQueueStore, "async": AsyncOracleQueueStore}[mode]
 
     drv = driver_cls()

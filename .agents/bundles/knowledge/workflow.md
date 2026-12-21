@@ -74,6 +74,15 @@ sources:
   - id: src-check-package-metadata
     resource: repo:tools/scripts/check_package_metadata.py::find_metadata_problems
     title: "Manifest field and maturin>=1.12,<2 checks across all 18 pyprojects"
+  - id: src-check-coverage-thresholds
+    resource: repo:tools/scripts/check_coverage_thresholds.py
+    title: "Polyglot Python JSON and Rust LCOV coverage threshold checker"
+  - id: src-vitest-config
+    resource: repo:src/ts/vertebra-client/vitest.config.ts
+    title: "TypeScript Vitest V8 coverage configuration"
+  - id: src-sqlspec-microbench
+    resource: repo:tools/benchmarks/sqlspec_micro.py
+    title: "Deterministic SQLSpec microbenchmark gate"
 ---
 
 # Project Workflow
@@ -131,30 +140,9 @@ make review-check
 make review-route
 
 # 3. Scoped Engine, Wheel & Documentation Gates
-# vertebra-sqlite Rust tests, stubtest, and Python suites (make sqlite-wheel-check for wheel isolation)
-make sqlite-test
-# vertebra-duckdb Rust tests, stubtest, and Python suites (make duckdb-wheel-check)
-make duckdb-test
-# vertebra-mysql Rust tests, stubtest, and Python suites (make mysql-wheel-check)
-make mysql-test
-# vertebra-mssql Rust tests, stubtest, and Python suites (make mssql-wheel-check)
-make mssql-test
-# vertebra-oracle Rust tests, stubtest, and Python Oracle suites (make oracle-wheel-check)
-make oracle-test
-# vertebra-postgres Rust tests and vertebra.db.adapters.postgres._native stubtest (make postgres-wheel-check)
-make postgres-test
-# vertebra-redis Rust tests, stubtest, and Python Redis/queue suites (make redis-wheel-check)
-make redis-test
-# vertebra-valkey Rust tests, stubtest, and Python Valkey/queue suites (make valkey-wheel-check)
-make valkey-test
-# vertebra-databricks Rust tests, stubtest, and Python unit tests (make databricks-wheel-check)
-make databricks-test
-# vertebra-db2 Rust tests, stubtest, and Python unit tests (make db2-wheel-check)
-make db2-test
-# vertebra-mongodb Rust tests, stubtest, and Python unit/conformance suites (make mongodb-wheel-check)
-make mongodb-test
-# vertebra-sybase Rust tests, stubtest, and Python unit/conformance suites (make sybase-wheel-check)
-make sybase-test
+# Unified metadata-driven %-test rule across all 15 engines (Rust crate tests + stubtest + engine & filtered shared Python suites)
+# Engines: sqlite, duckdb, mysql, mssql, oracle, postgres, redis, valkey, databricks, mongodb, db2, sybase, bigquery, spanner, datafusion
+make <engine>-test
 # Build slim vertebra-core wheel (includes framework-free sqlalchemy/sqlspec/alchemy/broker extensions, storage_common, and sqlalchemy.dialects)
 make core-wheel-check
 # Build relocatable vertebra-server wheel and smoke test vtb run (plus make <pkg>-wheel-check via verify_wheels.py for all 16 companion crates)
@@ -163,6 +151,8 @@ make server-wheel-check
 make db-conformance
 # Opt-in live cloud and GCP integration tests (-m "live_cloud or live_gcp")
 make live-cloud-test
+# Deterministic SQLSpec hot-path microbenchmark gate (no external DB containers)
+uv run --no-sync python -m tools.benchmarks.sqlspec_micro --check
 # Criterion postgres_native test mode (make postgres-bench for Criterion bench run)
 make postgres-bench-check
 # Per-entry mypy over tools/benchmarks/external/
@@ -179,14 +169,18 @@ make lint-all
 make lint
 # 17-extension fail-loud mypy.stubtest against already-built extensions (run make dev first after Rust or .pyi changes)
 make stubtest
-# Clean /dev/shm/{test-*,*vertebra*}, then cargo test --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server
+# Clean /dev/shm/{test-*,*vertebra*}, then run workspace Rust tests (auto-detects cargo nextest via RS_TEST_RUNNER=auto|nextest|cargo) + non-http3 check
 make rs-test
-# Run pytest src/py/tests against already-built native extensions (no rebuild or stubtest; run make dev after Rust changes)
+# Run pytest src/py/tests in 2 parallel -n auto --dist loadscope stages against already-built native extensions (run make dev after Rust changes)
 make py-test
 # rs-test + py-test + ts-test
 make test
-# pytest --cov -> coverage.xml + htmlcov/
+# Parallel pytest --cov (branch=true, parallel=true) -> coverage combine -> xml/json/html + check_coverage_thresholds.py (>=85% line, >=71% branch, >=90% sqlspec/driver & native.py)
 make coverage
+# Rust workspace coverage via cargo llvm-cov --lcov -> lcov.info + check_coverage_thresholds.py (per-crate >=70% line, RS_MIN_CRATE_LINE override)
+make rs-coverage
+# TypeScript Vitest V8 coverage gate (vitest.config.ts: lines >= 85, branches >= 80)
+make ts-coverage
 # dev + lint + rs-test + ts-test + coverage (single stubtest and single pytest run)
 make check
 # ts-build, release cargo build, maturin develop -r across vertebra-core, vertebra-server, and 16 companion extensions, uv build (make build-pgo for PGO)
@@ -208,10 +202,11 @@ Use native Python annotations. Quote individual forward references and types imp
 `make lint-all` composes `lint-ts`, `lint-py`, `stubtest`, and `lint-rs` ([`Makefile`](../../../Makefile)[^src-makefile]):
 
 - **Ruff (`pyproject.toml`)**[^src-pyproject-toml]: Enforces `E`, `F`, `I`, `UP`, `B`, `SIM`, `TID251`, `D418`, `S307`, `PLC0415`, `TC006`, `RET501`, `RET504`, `RET505`, `PIE790`, `PIE810`, `FURB110`, `RUF022`, `TRY203`, `TRY300`, `TRY301`, `PERF401`, `BLE001`, `S110`, `S112`, and the complexity ratchet (`C901 <= 56`, `PLR0912 <= 55`, `PLR0915 <= 157`, `PLR0911 <= 28`; `src/py/tests/**` exempts `TID251`, `S307`, `PLC0415`, and complexity rules).
-- **Mypy (`pyproject.toml`)**[^src-pyproject-toml]: Enforces `strict = true`, `warn_unreachable = true`, and error codes `redundant-expr`, `truthy-bool`, and `redundant-self` across `src/py/vertebra`, `src/py/tests/{unit,integration}`, `tools/{scripts,pgo,docs,benchmarks}`, and `docs/examples`.
+- **Mypy (`pyproject.toml`)**[^src-pyproject-toml]: Enforces `strict = true`, `warn_unreachable = true`, and error codes `redundant-expr`, `truthy-bool`, and `redundant-self` across `conftest.py`, `src/py/vertebra`, `src/py/tests/{_support,unit,integration}`, `tools/{scripts,pgo,docs,benchmarks}`, and `docs/examples`.
 - **Pyright (`pyproject.toml`)**[^src-pyproject-toml]: Invoked via `uv run --no-sync pyright --threads` over `src/py/vertebra` and `tools` with `reportUnnecessaryIsInstance`, `reportUnnecessaryComparison`, `reportUnnecessaryCast`, `reportUnnecessaryContains`, `reportUnusedClass`, and `reportUnusedFunction` set to `"error"`.
 - **Rust (`src/rs/Cargo.toml` `[workspace.lints]`)**[^src-cargo-toml]: Sets `unsafe_op_in_unsafe_fn = "deny"` under `[workspace.lints.rust]` and `too_many_arguments = "allow"`, `allow_attributes_without_reason = "warn"`, `redundant_clone = "warn"`, `dbg_macro = "warn"`, and `todo = "warn"` under `[workspace.lints.clippy]`, enforced as errors under `cargo clippy --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -- -D warnings`.
 - **TypeScript (`package.json`, `tsconfig.json`, `tsconfig.test.json`, `biome.json`)**[^src-package-json]: `bun run typecheck` runs `tsc --noEmit` and `tsc -p tsconfig.test.json` with `strict`, `noUncheckedIndexedAccess`, `noUnusedLocals`, `noUnusedParameters`, `noImplicitOverride`, `noFallthroughCasesInSwitch`, and `noImplicitReturns`; Biome enforces `noExplicitAny`, `noExcessiveCognitiveComplexity <= 25`, `noEmptyBlockStatements`, and `noConsole` (allowing `warn` and `error`, disabled under `src/hmr/**` and `src/vite/**`).
+- **Coverage & Microbenchmark Gates**: [`pyproject.toml`](../../../pyproject.toml)[^src-pyproject-toml] enables `branch = true`, `parallel = true`, and `fail_under = 80`; `make coverage` combines parallel `.coverage.*` shards and runs [`tools/scripts/check_coverage_thresholds.py`](../../../tools/scripts/check_coverage_thresholds.py)[^src-check-coverage-thresholds] enforcing `>= 85%` global line, `>= 71%` global branch, and `>= 90%` line on `extensions/sqlspec/driver` and `native.py`. `make rs-coverage` generates `lcov.info` via `cargo llvm-cov nextest --workspace` and checks per-crate line floors (`>= 70%` default, with explicit `--crate-min-line` ratchet floors for the 13 crates below 70%, excluding `vertebra-test-support`). `make ts-coverage` runs [`vitest.config.ts`](../../../src/ts/vertebra-client/vitest.config.ts)[^src-vitest-config] (`lines: 85`, `branches: 80`, `src/**/*.{ts,tsx}`). [`tools/benchmarks/sqlspec_micro.py`](../../../tools/benchmarks/sqlspec_micro.py)[^src-sqlspec-microbench] (`--check`) checks SQLSpec session, struct, JSON-bytes, and plugin overhead in CI.
 - **Stub Overload Docstrings**: `tools.docs.scan_public_docstrings --check-overloads` (run in `make docs`) stays scoped to `.pyi` stub files because Ruff `D418` enforces `@overload` docstring prohibition across `.py` modules and skips `.pyi` stubs.
 
 ## Polyglot Rebuild & Hygiene Rules
@@ -253,3 +248,6 @@ Provenance sources: [`Makefile`](../../../Makefile)[^src-makefile], [`src/rs/Car
 [^test-optional-driver-wheels]: `src/py/tests/unit/db/test_optional_driver_wheels.py` — Core, server, and companion wheel isolation and dependency-group boundary tests.
 [^src-build-ci-wheels]: `tools/scripts/build_ci_wheels.py::stage_wheel_binaries` — Recursive nested native extension staging for CI wheel installs.
 [^src-check-package-metadata]: `tools/scripts/check_package_metadata.py::find_metadata_problems` — Manifest field and `maturin>=1.12,<2` checks across all 18 manifests.
+[^src-check-coverage-thresholds]: `tools/scripts/check_coverage_thresholds.py` — Polyglot Python JSON and Rust LCOV coverage threshold checker.
+[^src-vitest-config]: `src/ts/vertebra-client/vitest.config.ts` — TypeScript Vitest V8 coverage configuration (`lines: 85`, `branches: 80`).
+[^src-sqlspec-microbench]: `tools/benchmarks/sqlspec_micro.py` — Deterministic SQLSpec microbenchmark gate.

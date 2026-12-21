@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from tests.unit.framework.security._security_doubles import _CSRF_SECRET, _status_route
+from tests._support.http import CSRF_SECRET, status_route
 from vertebra._vertebra import Request
 from vertebra.framework import get, post
 from vertebra.framework.app import Vertebra, _make_handler_id
@@ -35,8 +35,8 @@ _CSRF_EXCLUDES = ("/webhook", "/hooks/*")
 
 def _csrf_route(path: str = "/submit") -> tuple[CsrfMiddleware, Any]:
     """Return the CSRF middleware of a SecurityPlugin app and the compiled spec of its POST route at path."""
-    plugin = SecurityPlugin(SecurityConfig(csrf=CsrfConfig(secret=_CSRF_SECRET, exclude_paths=_CSRF_EXCLUDES)))
-    spec = _status_route(Vertebra(plugins=[plugin]), "POST", path)
+    plugin = SecurityPlugin(SecurityConfig(csrf=CsrfConfig(secret=CSRF_SECRET, exclude_paths=_CSRF_EXCLUDES)))
+    spec = status_route(Vertebra(plugins=[plugin]), "POST", path)
     assert plugin.csrf_middleware is not None
     return plugin.csrf_middleware, spec
 
@@ -158,7 +158,7 @@ def test_security_plugin_csrf_enforces_paths_sharing_a_prefix_with_exclusions(pa
 )
 def test_csrf_middleware_verify_request_refuses_tokens_it_did_not_issue(header_token: str, cookie_token: str) -> None:
     """CsrfMiddleware.verify_request returns False for equal header and cookie values that carry no valid signature."""
-    csrf = CsrfMiddleware(CsrfConfig(secret=_CSRF_SECRET))
+    csrf = CsrfMiddleware(CsrfConfig(secret=CSRF_SECRET))
     assert csrf.verify_request("POST", {"x-csrf-token": header_token}, {"vtb_csrf": cookie_token}) is False
 
 
@@ -184,7 +184,7 @@ def test_exclude_auth_policy_preserves_csrf_enforcement_on_state_changing_routes
     plugin = SecurityPlugin(
         SecurityConfig(
             require_default=True,
-            csrf=CsrfConfig(secret=_CSRF_SECRET, secure=False, allow_insecure=True),
+            csrf=CsrfConfig(secret=CSRF_SECRET, secure=False, allow_insecure=True),
         ),
         jwt_auth=JWTAuthGuard("jwt-secret-key-for-csrf-exclude-test"),
     )
@@ -235,7 +235,7 @@ def _cookieless_exempt_route() -> tuple[CsrfMiddleware, Any]:
     """Return the CSRF middleware and compiled spec of a public POST /auth/refresh route opting into cookieless exemption."""
     plugin = SecurityPlugin(
         SecurityConfig(
-            csrf=CsrfConfig(secret=_CSRF_SECRET),
+            csrf=CsrfConfig(secret=CSRF_SECRET),
             token_cookies=TokenCookieConfig(),
             session_cookie="vtb_session",
             binding_cookie="vtb_bind",
@@ -292,7 +292,7 @@ def test_cookieless_exempt_route_skips_csrf_only_without_security_cookies(
 
 def test_cookieless_exempt_opt_rejects_non_bool() -> None:
     """A non-bool csrf_exempt_cookieless route opt fails at registration and names the route."""
-    app = Vertebra(plugins=[SecurityPlugin(SecurityConfig(csrf=CsrfConfig(secret=_CSRF_SECRET)))])
+    app = Vertebra(plugins=[SecurityPlugin(SecurityConfig(csrf=CsrfConfig(secret=CSRF_SECRET)))])
     with pytest.raises(ImproperConfigurationError, match=r"POST /auth/refresh.*csrf_exempt_cookieless"):
 
         @app.post("/auth/refresh", auth=public(), opt={"csrf_required": True, "csrf_exempt_cookieless": "yes"})
@@ -302,10 +302,10 @@ def test_cookieless_exempt_opt_rejects_non_bool() -> None:
 
 def test_csrf_config_safe_methods_includes_query_and_allows_override() -> None:
     """``CsrfConfig.safe_methods`` includes ``QUERY`` by default while preserving caller overrides."""
-    default_cfg = CsrfConfig(secret=_CSRF_SECRET)
+    default_cfg = CsrfConfig(secret=CSRF_SECRET)
     assert "QUERY" in default_cfg.safe_methods
     assert {"GET", "HEAD", "OPTIONS", "TRACE", "QUERY"}.issubset(default_cfg.safe_methods)
-    custom_cfg = CsrfConfig(secret=_CSRF_SECRET, safe_methods=frozenset({"GET"}))
+    custom_cfg = CsrfConfig(secret=CSRF_SECRET, safe_methods=frozenset({"GET"}))
     assert custom_cfg.safe_methods == frozenset({"GET"})
 
 
@@ -318,7 +318,7 @@ def test_csrf_config_safe_methods_includes_query_and_allows_override() -> None:
 )
 def test_security_plugin_csrf_treats_query_as_safe_and_enforces_post(method: str, expected_status: int) -> None:
     """``CsrfMiddleware`` admits tokenless ``QUERY`` JSON requests while still rejecting tokenless ``POST``."""
-    plugin = SecurityPlugin(SecurityConfig(csrf=CsrfConfig(secret=_CSRF_SECRET)))
+    plugin = SecurityPlugin(SecurityConfig(csrf=CsrfConfig(secret=CSRF_SECRET)))
     app = Vertebra(plugins=[plugin])
 
     @app.query("/search", auth=exclude())
@@ -369,7 +369,7 @@ def test_security_plugin_csrf_treats_query_as_safe_and_enforces_post(method: str
 def test_csrf_config_rejects_invalid_ttl_seconds(bad_ttl: Any, exc_type: type[Exception]) -> None:
     """``CsrfConfig`` rejects non-positive, boolean, non-finite, and non-numeric ``ttl_seconds``."""
     with pytest.raises(exc_type):
-        CsrfConfig(secret=_CSRF_SECRET, ttl_seconds=bad_ttl)
+        CsrfConfig(secret=CSRF_SECRET, ttl_seconds=bad_ttl)
 
 
 @pytest.mark.parametrize(
@@ -383,25 +383,25 @@ def test_csrf_config_rejects_invalid_ttl_seconds(bad_ttl: Any, exc_type: type[Ex
 def test_csrf_config_rejects_non_bool_bind_session(bad_bind_session: Any) -> None:
     """``CsrfConfig`` requires a strict boolean for ``bind_session``."""
     with pytest.raises(ImproperConfigurationError, match=r"CsrfConfig\.bind_session"):
-        CsrfConfig(secret=_CSRF_SECRET, bind_session=bad_bind_session)
+        CsrfConfig(secret=CSRF_SECRET, bind_session=bad_bind_session)
 
 
 def test_csrf_config_repr_and_cookie_header_include_ttl_and_bind_session() -> None:
     """``CsrfConfig.__repr__`` includes ``ttl_seconds``/``bind_session`` and ``build_cookie_header`` emits ``Max-Age``."""
-    unbounded_cfg = CsrfConfig(secret=_CSRF_SECRET)
+    unbounded_cfg = CsrfConfig(secret=CSRF_SECRET)
     unbounded_mw = CsrfMiddleware(unbounded_cfg)
     unbounded_hdr = unbounded_mw.build_cookie_header(unbounded_mw.generate_token())
     assert "Max-Age=" not in unbounded_hdr
     assert "ttl_seconds=None" in repr(unbounded_cfg)
     assert "bind_session=False" in repr(unbounded_cfg)
 
-    ttl_cfg = CsrfConfig(secret=_CSRF_SECRET, ttl_seconds=60.0, bind_session=True)
+    ttl_cfg = CsrfConfig(secret=CSRF_SECRET, ttl_seconds=60.0, bind_session=True)
     ttl_mw = CsrfMiddleware(ttl_cfg)
     ttl_hdr = ttl_mw.build_cookie_header(ttl_mw.generate_token(binding="sess-1"))
     assert "Max-Age=60" in ttl_hdr
     assert "ttl_seconds=60.0" in repr(ttl_cfg)
     assert "bind_session=True" in repr(ttl_cfg)
-    assert _CSRF_SECRET not in repr(ttl_cfg)
+    assert CSRF_SECRET not in repr(ttl_cfg)
 
 
 @pytest.mark.parametrize(
@@ -419,7 +419,7 @@ def test_csrf_config_repr_and_cookie_header_include_ttl_and_bind_session() -> No
 def test_csrf_middleware_ttl_enforcement(verify_at: float, expected: bool) -> None:
     """``CsrfMiddleware`` enforces ``ttl_seconds`` bounds against the configured clock."""
     now = 1000.0
-    csrf = CsrfMiddleware(CsrfConfig(secret=_CSRF_SECRET, ttl_seconds=60.0), clock=lambda: now)
+    csrf = CsrfMiddleware(CsrfConfig(secret=CSRF_SECRET, ttl_seconds=60.0), clock=lambda: now)
     token = csrf.generate_token()
     now = verify_at
     assert csrf.verify_tokens(token, token) is expected
@@ -441,7 +441,7 @@ def test_csrf_middleware_subsecond_ttl_and_max_age_at_fractional_clock(
 ) -> None:
     """Subsecond ``ttl_seconds`` accepts newly issued tokens at fractional clocks and rounds ``Max-Age`` up to 1."""
     now = 1000.9
-    csrf = CsrfMiddleware(CsrfConfig(secret=_CSRF_SECRET, ttl_seconds=0.5), clock=lambda: now)
+    csrf = CsrfMiddleware(CsrfConfig(secret=CSRF_SECRET, ttl_seconds=0.5), clock=lambda: now)
     token = csrf.generate_token()
     assert "Max-Age=1" in csrf.build_cookie_header(token)
     now = verify_at
@@ -450,17 +450,17 @@ def test_csrf_middleware_subsecond_ttl_and_max_age_at_fractional_clock(
 
 def test_csrf_middleware_rejects_tampered_timestamp_and_legacy_tokens_when_ttl_enabled() -> None:
     """Altering the embedded timestamp invalidates the signature, and legacy two-part tokens require ``ttl_seconds=None``."""
-    csrf_ttl = CsrfMiddleware(CsrfConfig(secret=_CSRF_SECRET, ttl_seconds=60.0), clock=lambda: 1000.0)
+    csrf_ttl = CsrfMiddleware(CsrfConfig(secret=CSRF_SECRET, ttl_seconds=60.0), clock=lambda: 1000.0)
     token = csrf_ttl.generate_token()
     nonce, _ts, sig = token.split(".")
     tampered = f"{nonce}.1001.{sig}"
     assert csrf_ttl.verify_tokens(tampered, tampered) is False
 
-    legacy_sig = hmac.digest(_CSRF_SECRET.encode("utf-8"), b"legacy-nonce", "sha256").hex()
+    legacy_sig = hmac.digest(CSRF_SECRET.encode("utf-8"), b"legacy-nonce", "sha256").hex()
     legacy_token = f"legacy-nonce.{legacy_sig}"
     assert csrf_ttl.verify_tokens(legacy_token, legacy_token) is False
 
-    csrf_no_ttl = CsrfMiddleware(CsrfConfig(secret=_CSRF_SECRET), clock=lambda: 1000.0)
+    csrf_no_ttl = CsrfMiddleware(CsrfConfig(secret=CSRF_SECRET), clock=lambda: 1000.0)
     assert csrf_no_ttl.verify_tokens(legacy_token, legacy_token) is True
 
 
@@ -481,7 +481,7 @@ def test_csrf_middleware_bind_session_enforces_binding(
     expected: bool,
 ) -> None:
     """With ``bind_session=True``, tokens verify only when issued and verified for the same non-empty binding."""
-    csrf = CsrfMiddleware(CsrfConfig(secret=_CSRF_SECRET, bind_session=True), clock=lambda: 1000.0)
+    csrf = CsrfMiddleware(CsrfConfig(secret=CSRF_SECRET, bind_session=True), clock=lambda: 1000.0)
     token = csrf.generate_token(binding=issue_binding)
     assert csrf.verify_tokens(token, token, binding=verify_binding) is expected
     assert csrf.verify_request("POST", {"x-csrf-token": token}, {"vtb_csrf": token}, binding=verify_binding) is expected
@@ -526,7 +526,7 @@ def test_security_plugin_resolves_csrf_binding_sources(
     plugin = SecurityPlugin(
         SecurityConfig(
             session_cookie="vtb_session",
-            csrf=CsrfConfig(secret=_CSRF_SECRET, ttl_seconds=60.0, bind_session=True),
+            csrf=CsrfConfig(secret=CSRF_SECRET, ttl_seconds=60.0, bind_session=True),
         )
     )
     request = Request.from_parts("POST", "/submit", b"{}", headers=headers)

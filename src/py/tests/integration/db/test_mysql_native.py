@@ -4,7 +4,7 @@ import contextlib
 import os
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -28,7 +28,9 @@ def _shm_arrow_segments() -> set[str]:
     shm_dir = Path("/dev/shm")
     if not shm_dir.is_dir():
         return set()
-    return {entry.name for entry in shm_dir.iterdir() if "vtb" in entry.name.lower() or "arrow" in entry.name.lower()}
+    pid = os.getpid()
+    prefixes = (f"vtb-my-{pid:x}-", f"vtb-arrow-{pid}-")
+    return {entry.name for entry in shm_dir.iterdir() if entry.name.startswith(prefixes)}
 
 
 def _close_arrow_batches(batches: Sequence[Any]) -> None:
@@ -67,10 +69,11 @@ def mysql_family_config(request: pytest.FixtureRequest) -> tuple[str, MySQLConfi
 async def test_mysql_family_binary_prepared_types_lastrowid_and_duplicate_key(
     mysql_family_config: tuple[str, MySQLConfig],
     mode: str,
+    unique_table_name: Callable[..., str],
 ) -> None:
     """Verify binary ``COM_STMT_*`` prepared roundtrips, ``utf8mb4`` emoji, ``DECIMAL(65,30)``, ``lastrowid``, and ``1062``."""
     family, config = mysql_family_config
-    table = f"vtb_live_{family}_types_{mode}"
+    table = unique_table_name(f"{family[:2]}_typ_{mode[0]}", max_len=30)
     ddl = (
         f"CREATE TABLE {table} ("
         "id BIGINT AUTO_INCREMENT PRIMARY KEY, "
@@ -148,11 +151,12 @@ async def test_mysql_family_binary_prepared_types_lastrowid_and_duplicate_key(
 async def test_mysql_family_multi_result_call_arrow_shm_and_pipeline(
     mysql_family_config: tuple[str, MySQLConfig],
     mode: str,
+    unique_table_name: Callable[..., str],
 ) -> None:
     """Verify ``CALL`` multi-result sets via ``fetch_all_sets``, ``VTBARROW`` SHM handoff, and ``pipeline()``."""
     family, config = mysql_family_config
-    table = f"vtb_live_{family}_arrow_{mode}"
-    proc = f"vtb_live_{family}_proc_{mode}"
+    table = unique_table_name(f"{family[:2]}_arr_{mode[0]}", max_len=30)
+    proc = unique_table_name(f"{family[:2]}_prc_{mode[0]}", max_len=30)
     target_rows = max(ARROW_SHM_THRESHOLD_ROWS, 512) + 16
     before_shm = _shm_arrow_segments()
     source_table = pa.Table.from_pydict(

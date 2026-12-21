@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from tests.unit.server._server_doubles import AsgiWebSocketPeer
+from tests._support.http import AsgiWebSocketPeer
 from vertebra._vertebra import Request
 from vertebra.framework.app import Vertebra
 from vertebra.framework.di import Provider, TypeDependency

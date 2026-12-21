@@ -10,7 +10,7 @@ import re
 import subprocess
 import sys
 import threading
-from collections.abc import Awaitable, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any, cast
@@ -45,6 +45,11 @@ from starlette.responses import Response, StreamingResponse
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
+from tests.unit.extensions._asgi_extension_contract import (
+    AsgiExtensionContractSpec,
+    assert_asgi_extension_contract,
+    dispatch_asgi_http,
+)
 from vertebra._vertebra import AsgiProtocol, AsgiScope, Request
 from vertebra._vertebra import Response as NativeResponse
 from vertebra.agent.mcp.client import mcp_request_headers
@@ -376,34 +381,16 @@ async def test_fastapi_fastpath_lazy_request_inline_sync_and_send_raw_response(
         raise AssertionError("fallback_app must not be called")
 
     wrapped = fastpath.wrap_asgi(fallback_app)
-    proto = AsgiProtocol(b"")
-    raw_calls: list[int] = []
-
-    class _RawSender:
-        async def __call__(self, message: dict[str, Any]) -> None:
-            await proto.send(message)
-
-        async def send_raw_response(
-            self,
-            status: int,
-            headers: list[tuple[bytes, bytes]],
-            body: bytes,
-        ) -> None:
-            raw_calls.append(status)
-            await cast("Awaitable[None]", proto.send_raw_response(status, headers, body))
-
-    scope_inline = AsgiScope.from_parts(method="GET", path="/api/inline/12")
-    scope_inline["root_path"] = "/api"
-    await wrapped(scope_inline, proto.receive, _RawSender())
-    assert raw_calls == [200]
+    inline_result = await dispatch_asgi_http(
+        wrapped, method="GET", path="/api/inline/12", root_path="/api", use_raw_sender=True
+    )
+    assert [call[0] for call in inline_result.raw_calls] == [200]
     assert observed_tids["inline"] == caller_tid
-    assert decode_json(proto.take_response().body) == {"item_id": 12}
+    assert inline_result.json() == {"item_id": 12}
 
-    proto_th = AsgiProtocol(b"")
-    scope_th = AsgiScope.from_parts(method="GET", path="/threaded/15")
-    await wrapped(scope_th, proto_th.receive, proto_th.send)
+    threaded_result = await dispatch_asgi_http(wrapped, method="GET", path="/threaded/15")
     assert observed_tids["threaded"] != caller_tid
-    assert decode_json(proto_th.take_response().body) == {"item_id": 15}
+    assert threaded_result.json() == {"item_id": 15}
 
 
 async def test_multi_framework_stacked_app_mount_auto_attaches_fastpath() -> None:
@@ -2842,3 +2829,63 @@ async def test_fastapi_fastpath_auto_binds_anyio_from_thread_and_shields_sync_ge
     with pytest.raises(asyncio.CancelledError):
         await task
     assert exit_events == ["enter", "exit"]
+
+
+async def test_fastapi_asgi_extension_contract() -> None:
+    """Verify FastAPI satisfies the shared ASGI lifespan, DI session, error, JSON, and streaming contract."""
+    lifespan_events: list[str] = []
+    closed_sessions = 0
+
+    @contextlib.asynccontextmanager
+    async def _lifespan(_app: FastAPI) -> Any:
+        lifespan_events.append("startup")
+        try:
+            yield
+        finally:
+            lifespan_events.append("shutdown")
+
+    app = FastAPI(lifespan=_lifespan)
+
+    async def _get_session() -> Any:
+        nonlocal closed_sessions
+        try:
+            yield "session-token"
+        finally:
+            closed_sessions += 1
+
+    @app.get("/json")
+    async def _json_route() -> dict[str, str]:
+        return {"framework": "fastapi", "status": "ok"}
+
+    @app.get("/error")
+    async def _error_route() -> dict[str, str]:
+        raise HTTPException(status_code=403, detail="forbidden")
+
+    @app.get("/stream")
+    async def _stream_route() -> StreamingResponse:
+        async def _chunks() -> Any:
+            yield b"alpha-"
+            yield b"beta"
+
+        return StreamingResponse(_chunks(), media_type="text/plain")
+
+    @app.get("/session")
+    async def _session_route(token: str = Depends(_get_session)) -> dict[str, str]:
+        return {"token": token}
+
+    wrapped = DirectRouteDispatcher.from_app(app).wrap_asgi(app)
+    await assert_asgi_extension_contract(
+        AsgiExtensionContractSpec(
+            framework="fastapi",
+            app=wrapped,
+            json_path="/json",
+            expected_json={"framework": "fastapi", "status": "ok"},
+            error_path="/error",
+            expected_error_status=403,
+            stream_path="/stream",
+            expected_stream_chunks=(b"alpha-", b"beta"),
+            lifespan_events=lifespan_events,
+            session_path="/session",
+            session_close_counter=lambda: closed_sessions,
+        )
+    )

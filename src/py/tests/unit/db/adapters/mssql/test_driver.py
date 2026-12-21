@@ -13,8 +13,9 @@ import pyarrow as pa
 import pytest
 
 import vertebra.db.adapters.mssql._native as mssql_native
-from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker, settle
-from tests.unit.db.adapters.mssql._doubles import _LoopbackTdsServer
+from tests._support import settle
+from tests._support.broker import AsyncRecordingBroker, RecordingBroker
+from tests._support.sql_adapters.mssql import LoopbackTdsServer
 from vertebra._vertebra import (
     DatabaseError,
     IntegrityError,
@@ -123,7 +124,7 @@ async def test_mssql_dml_normalizes_rowcounts(mode: Literal["sync", "async"]) ->
 
 def test_sync_mssql_driver_loopback_execution_arrow_and_transactions() -> None:
     """Verify `SyncMSSQLDriver` end-to-end TDS execution, transactions, savepoints, VTBARROW, and BulkLoad."""
-    server = _LoopbackTdsServer()
+    server = LoopbackTdsServer()
     driver = SyncMSSQLDriver(server.dsn)
     try:
         assert driver.ping() is True
@@ -201,7 +202,7 @@ def test_sync_mssql_driver_maps_tds_error_numbers_to_database_error_hierarchy(
     expected_sqlstate: str,
 ) -> None:
     """Verify TDS `TokenError` numbers map to canonical `DatabaseError` subclasses and SQLSTATEs."""
-    server = _LoopbackTdsServer()
+    server = LoopbackTdsServer()
     driver = SyncMSSQLDriver(server.dsn)
     try:
         with pytest.raises(expected_exc) as exc_info:
@@ -215,7 +216,7 @@ def test_sync_mssql_driver_maps_tds_error_numbers_to_database_error_hierarchy(
 
 async def test_async_mssql_driver_loopback_execution_arrow_and_cancel() -> None:
     """Verify `AsyncMSSQLDriver` executes via the Tokio completion ring and attaches its own loop drainer."""
-    server = _LoopbackTdsServer()
+    server = LoopbackTdsServer()
     driver = AsyncMSSQLDriver(server.dsn)
     try:
         assert await driver.ping() is True
@@ -249,7 +250,7 @@ async def test_async_mssql_driver_loopback_execution_arrow_and_cancel() -> None:
 
 def test_mssql_clean_break_surface_and_zero_row_colmetadata() -> None:
     """Verify client secret redaction and 0-row COLMETADATA preservation."""
-    server = _LoopbackTdsServer()
+    server = LoopbackTdsServer()
     driver = SyncMSSQLDriver(server.dsn)
     try:
         assert "[REDACTED]" in repr(driver._client)
@@ -296,7 +297,7 @@ async def test_mssql_driver_azure_entra_token_wire_and_reconnect_refresh(mode: s
             return False
         return issued[0].encode("utf-16-le") in login_payload
 
-    server = _LoopbackTdsServer(reject_login_predicate=_reject_stale)
+    server = LoopbackTdsServer(reject_login_predicate=_reject_stale)
     cfg = MSSQLConfig.from_url(
         f"mssql://entra_user@127.0.0.1:{server.port}/master?encrypt=not_supported",
         token_provider=provider,
@@ -383,7 +384,7 @@ async def test_mssql_driver_checkout_lease_lifecycle(
 ) -> None:
     """Verify sync and async MSSQL drivers acquire one broker lease at connect and release at close or GC drop."""
     driver_cls: Any = {"sync": SyncMSSQLDriver, "async": AsyncMSSQLDriver}[mode]
-    server = _LoopbackTdsServer()
+    server = LoopbackTdsServer()
     try:
         if scenario == "no_broker":
             unused_broker = broker_cls()
@@ -673,7 +674,7 @@ def test_mssql_tds_framing_and_placeholder_rewriter() -> None:
 
 
 class _HeaderTrackingSocket:
-    """Socket proxy recording TDS 8-byte packet headers read by `_LoopbackTdsServer`."""
+    """Socket proxy recording TDS 8-byte packet headers read by `LoopbackTdsServer`."""
 
     def __init__(self, conn: socket.socket, headers: list[tuple[int, int]]) -> None:
         self._conn = conn
@@ -714,7 +715,7 @@ class _HeaderTrackingSocket:
         self._conn.__exit__(exc_type, exc_val, exc_tb)
 
 
-class _HeaderRecordingLoopbackTdsServer(_LoopbackTdsServer):
+class _HeaderRecordingLoopbackTdsServer(LoopbackTdsServer):
     """Loopback TDS server recording `(pkt_type, status)` headers for every incoming packet."""
 
     def __init__(self) -> None:

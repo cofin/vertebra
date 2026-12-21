@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 
-from tests.unit.db._doubles import settle
+from tests._support import settle
 from tests.unit.shm_test_support import unique_shm_name
 from vertebra import InitPlugin, Vertebra
 from vertebra._vertebra import (

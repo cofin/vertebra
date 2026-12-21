@@ -4,6 +4,7 @@ import math
 
 import pytest
 
+from tests.unit.shm_test_support import unique_shm_name
 from vertebra._vertebra import (
     SimilarityMatch,
     StaticTextEmbedder,
@@ -133,7 +134,7 @@ def test_batch_mrl_quantization_and_top_k_similarity() -> None:
 
 def test_shm_named_vector_batch_roundtrip() -> None:
     """Verify VectorBatchView can be created in a named ShmRegion and reopened zero-copy."""
-    shm_name = "/vtb-test-vec-slab-t02"
+    shm_name = unique_shm_name("vec")
     rows = [[float(r * 4 + c + 1) for c in range(16)] for r in range(4)]
     writer = VectorBatchView.create_shm(shm_name, rows, normalize=True)
     assert writer.shm_name == shm_name

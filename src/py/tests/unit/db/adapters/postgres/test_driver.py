@@ -17,7 +17,8 @@ from unittest.mock import AsyncMock, Mock
 import msgspec
 import pytest
 
-from tests.unit.db._doubles import AsyncRecordingBroker, settle
+from tests._support import settle
+from tests._support.broker import AsyncRecordingBroker
 from tests.unit.db.adapters.postgres._doubles.ports import (
     FakeAsyncPostgresClient,
     FakeAsyncPostgresCursor,

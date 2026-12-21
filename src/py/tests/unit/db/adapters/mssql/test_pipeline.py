@@ -5,6 +5,7 @@ from typing import Literal
 
 import pytest
 
+from tests._support.sql_adapters.mssql import LoopbackTdsServer
 from tests.unit.db._pipeline_contract import (
     PIPELINE_EXIT_SCENARIOS,
     PipelineExitScenario,
@@ -12,7 +13,6 @@ from tests.unit.db._pipeline_contract import (
     run_async_pipeline_exit,
     run_sync_pipeline_exit,
 )
-from tests.unit.db.adapters.mssql._doubles import _LoopbackTdsServer
 from vertebra._vertebra import (
     IntegrityError,
 )
@@ -32,7 +32,7 @@ from vertebra.db.adapters.mssql import (
 
 def test_sync_mssql_pipeline_commit_rollback_and_savepoint_nesting() -> None:
     """Verify `SyncMSSQLPipeline` delayed commit, rollback on error/unflushed queue, and nested savepoints."""
-    server = _LoopbackTdsServer()
+    server = LoopbackTdsServer()
     driver = SyncMSSQLDriver(server.dsn)
     try:
         assert isinstance(driver, SyncPipelineCapable)
@@ -86,7 +86,7 @@ def test_sync_mssql_pipeline_commit_rollback_and_savepoint_nesting() -> None:
 
 async def test_async_mssql_pipeline_commit_rollback_and_savepoint_nesting() -> None:
     """Verify `AsyncMSSQLPipeline` delayed commit, rollback on error/unflushed queue, and nested savepoints."""
-    server = _LoopbackTdsServer()
+    server = LoopbackTdsServer()
     driver = AsyncMSSQLDriver(server.dsn)
     try:
         assert isinstance(driver, AsyncPipelineCapable)
@@ -162,7 +162,7 @@ def test_mssql_driver_and_pipeline_resolution_identity(
     assert getattr(mod, symbol_name) is getattr(exp_mod, symbol_name)
 
 
-def _assert_mssql_pipeline_wire_contract(server: _LoopbackTdsServer, scenario: PipelineExitScenario) -> None:
+def _assert_mssql_pipeline_wire_contract(server: LoopbackTdsServer, scenario: PipelineExitScenario) -> None:
     """Verify TDS wire traffic and transaction requests for a pipeline exit scenario."""
     if scenario == "auto_flush":
         assert server.has_wire_text("auto")
@@ -201,7 +201,7 @@ async def test_mssql_pipeline_exit_contract(
         insert="INSERT INTO pipeline_exit (id, label) VALUES (?, ?)",
         select="",
     )
-    server = _LoopbackTdsServer()
+    server = LoopbackTdsServer()
     try:
         if mode == "sync":
             driver = SyncMSSQLDriver(server.dsn)

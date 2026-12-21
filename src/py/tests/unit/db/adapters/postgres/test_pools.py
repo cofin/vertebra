@@ -11,7 +11,8 @@ from typing import Any, Literal
 import msgspec
 import pytest
 
-from tests.unit.db._doubles import CountingAwaitable, settle
+from tests._support import settle
+from tests._support.sql import CountingAwaitable
 from tests.unit.db.adapters.postgres._doubles.data_peers import (
     _bind_frame_stmt_params_and_formats,
     _parse_frame_stmt_and_sql,

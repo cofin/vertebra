@@ -16,7 +16,7 @@ from typing import Any, cast
 import pytest
 
 import vertebra.db.cloud as dialer_pkg
-from tests.unit.db._doubles import FakeReader, FakeWriter
+from tests._support.sql import FakeReader, FakeWriter
 from vertebra._vertebra import (
     GoogleCloudAuthError,
 )

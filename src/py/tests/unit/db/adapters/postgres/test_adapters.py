@@ -9,7 +9,8 @@ from typing import Any, Literal
 import msgspec
 import pytest
 
-from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker, settle
+from tests._support import settle
+from tests._support.broker import AsyncRecordingBroker, RecordingBroker
 from tests.unit.db.adapters.postgres._doubles.ports import (
     CountingAsyncClient,
     CountingAsyncPool,

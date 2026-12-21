@@ -47,166 +47,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-class _DummyNoPoolTarget:
-    """Minimal wrapped target lacking ``create_pool`` for ``ProxyAsyncConfig`` lifespan testing."""
-
-    bind_key = "proxied"
-    extension_config: dict[str, Any] = {}
-    statement_config: Any = None
-    driver_type = object
-    connection_type = object
-
-
-class _NoTransactionSyncConfig(NoPoolSyncConfig[Any, Any]):
-    """Minimal non-transactional sync config for testing ``supports_transactions=False`` rules."""
-
-    supports_transactions = False
-    connection_type = object
-    driver_type = object
-
-    def create_connection(self) -> Any:
-        return object()
-
-    @contextmanager
-    def provide_connection(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
-        yield object()
-
-    @contextmanager
-    def provide_session(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
-        yield object()
-
-
-class _FailingSyncSession:
-    """Sync session double whose ``commit`` and ``rollback`` both raise to test fallback logging."""
-
-    def __init__(self, commit_exc: Exception, rollback_exc: Exception) -> None:
-        self._commit_exc = commit_exc
-        self._rollback_exc = rollback_exc
-        self.connection = object()
-        self.commit_called = False
-        self.rollback_called = False
-
-    def commit(self) -> None:
-        self.commit_called = True
-        raise self._commit_exc
-
-    def rollback(self) -> None:
-        self.rollback_called = True
-        raise self._rollback_exc
-
-
-class _FailingSyncConfig(SyncDatabaseConfig[Any, Any, Any]):
-    """Sync config yielding a failing session and recording context exit."""
-
-    supports_connection_pooling = False
-    supports_transactions = True
-    connection_type = object
-    driver_type = object
-
-    def __init__(self, session: _FailingSyncSession) -> None:
-        super().__init__(bind_key="failing_sync")
-        self.session = session
-        self.exited = False
-        self.exit_exc_type: type[BaseException] | None = None
-
-    def _create_pool(self) -> Any:
-        return None
-
-    def _close_pool(self) -> None:
-        return None
-
-    def create_connection(self) -> Any:
-        return self.session.connection
-
-    @contextmanager
-    def provide_connection(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
-        yield self.session.connection
-
-    def provide_session(self, *args: Any, **kwargs: Any) -> Any:
-        cfg = self
-
-        class _Ctx:
-            def __enter__(self) -> _FailingSyncSession:
-                return cfg.session
-
-            def __exit__(
-                self,
-                exc_type: type[BaseException] | None,
-                exc_val: BaseException | None,
-                exc_tb: Any,
-            ) -> None:
-                cfg.exited = True
-                cfg.exit_exc_type = exc_type
-
-        return _Ctx()
-
-
-class _FailingAsyncSession:
-    """Async session double whose ``commit`` and ``rollback`` both raise to test fallback logging."""
-
-    def __init__(self, commit_exc: Exception, rollback_exc: Exception) -> None:
-        self._commit_exc = commit_exc
-        self._rollback_exc = rollback_exc
-        self.connection = object()
-        self.commit_called = False
-        self.rollback_called = False
-
-    async def commit(self) -> None:
-        self.commit_called = True
-        raise self._commit_exc
-
-    async def rollback(self) -> None:
-        self.rollback_called = True
-        raise self._rollback_exc
-
-
-class _FailingAsyncConfig(AsyncDatabaseConfig[Any, Any, Any]):
-    """Async config yielding a failing async session and recording context exit."""
-
-    supports_connection_pooling = False
-    supports_transactions = True
-    connection_type = object
-    driver_type = object
-
-    def __init__(self, session: _FailingAsyncSession) -> None:
-        super().__init__(bind_key="failing_async")
-        self.session = session
-        self.exited = False
-        self.exit_exc_type: type[BaseException] | None = None
-
-    async def _create_pool(self) -> Any:
-        return None
-
-    async def _close_pool(self) -> None:
-        return None
-
-    async def create_connection(self) -> Any:
-        return self.session.connection
-
-    @asynccontextmanager
-    async def provide_connection(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
-        yield self.session.connection
-
-    def provide_session(self, *args: Any, **kwargs: Any) -> Any:
-        cfg = self
-
-        class _AsyncCtx:
-            async def __aenter__(self) -> _FailingAsyncSession:
-                return cfg.session
-
-            async def __aexit__(
-                self,
-                exc_type: type[BaseException] | None,
-                exc_val: BaseException | None,
-                exc_tb: Any,
-            ) -> None:
-                cfg.exited = True
-                cfg.exit_exc_type = exc_type
-
-        return _AsyncCtx()
-
-
-class _RecordingSession:
+class RecordingSession:
     """Session double appending ``<name>:commit`` and ``<name>:rollback`` events, optionally failing commit."""
 
     def __init__(self, name: str, events: list[str], commit_exc: Exception | None = None) -> None:
@@ -216,42 +57,17 @@ class _RecordingSession:
         self.connection = object()
 
     def commit(self) -> None:
+        """Record commit and optionally raise ``commit_exc``."""
         self.events.append(f"{self.name}:commit")
         if self.commit_exc is not None:
             raise self.commit_exc
 
     def rollback(self) -> None:
+        """Record rollback."""
         self.events.append(f"{self.name}:rollback")
 
 
-class _RecordingCtx:
-    """Sync and async context manager double appending ``<name>:exit:<exc type>`` on exit."""
-
-    def __init__(self, session: _RecordingSession) -> None:
-        self.session = session
-
-    def _record_exit(self, exc_type: type[BaseException] | None) -> None:
-        self.session.events.append(f"{self.session.name}:exit:{exc_type.__name__ if exc_type else None}")
-
-    def __enter__(self) -> _RecordingSession:
-        return self.session
-
-    def __exit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: Any) -> None:
-        self._record_exit(exc_type)
-
-    async def __aenter__(self) -> _RecordingSession:
-        return self.session
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
-    ) -> None:
-        self._record_exit(exc_type)
-
-
-class _RecordingConfigMixin:
+class RecordingConfigMixin:
     """Primary, replica, and routing session factories recording every finalization step."""
 
     supports_connection_pooling = False
@@ -274,18 +90,32 @@ class _RecordingConfigMixin:
         self.events: list[str] = []
         self.routing_commit_exc = routing_commit_exc
 
-    def provide_session(self, *args: Any, **kwargs: Any) -> _RecordingCtx:
-        return _RecordingCtx(_RecordingSession("primary", self.events))
+    def provide_session(self, *args: Any, **kwargs: Any) -> "_RecordingCtx":
+        """Return a recording context manager for the primary session."""
+        _ = (args, kwargs)
+        return _RecordingCtx(RecordingSession("primary", self.events))
 
-    def provide_replica_session(self, *args: Any, **kwargs: Any) -> _RecordingCtx:
-        return _RecordingCtx(_RecordingSession("replica", self.events))
+    def provide_replica_session(self, *args: Any, **kwargs: Any) -> "_RecordingCtx":
+        """Return a recording context manager for the replica session."""
+        _ = (args, kwargs)
+        return _RecordingCtx(RecordingSession("replica", self.events))
 
     def provide_routing_session(self, *args: Any, **kwargs: Any) -> Any:
-        return _RecordingCtx(_RecordingSession("routing", self.events, self.routing_commit_exc))
+        """Return a recording context manager for the routing session."""
+        _ = (args, kwargs)
+        return _RecordingCtx(RecordingSession("routing", self.events, self.routing_commit_exc))
 
 
-class _RecordingSyncConfig(_RecordingConfigMixin, SyncDatabaseConfig[Any, Any, Any]):
+class RecordingSyncConfig(RecordingConfigMixin, SyncDatabaseConfig[Any, Any, Any]):
     """Sync config double whose sessions record commit, rollback, and exit events."""
+
+    def create_connection(self) -> Any:
+        return object()
+
+    @contextmanager
+    def provide_connection(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
+        _ = (args, kwargs)
+        yield object()
 
     def _create_pool(self) -> Any:
         return None
@@ -293,16 +123,17 @@ class _RecordingSyncConfig(_RecordingConfigMixin, SyncDatabaseConfig[Any, Any, A
     def _close_pool(self) -> None:
         return None
 
-    def create_connection(self) -> Any:
+
+class RecordingAsyncConfig(RecordingConfigMixin, AsyncDatabaseConfig[Any, Any, Any]):
+    """Async config double whose sessions record commit, rollback, and exit events."""
+
+    async def create_connection(self) -> Any:
         return object()
 
-    @contextmanager
-    def provide_connection(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
+    @asynccontextmanager
+    async def provide_connection(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
+        _ = (args, kwargs)
         yield object()
-
-
-class _RecordingAsyncConfig(_RecordingConfigMixin, AsyncDatabaseConfig[Any, Any, Any]):
-    """Async config double whose sessions record commit, rollback, and exit events."""
 
     async def _create_pool(self) -> Any:
         return None
@@ -310,12 +141,318 @@ class _RecordingAsyncConfig(_RecordingConfigMixin, AsyncDatabaseConfig[Any, Any,
     async def _close_pool(self) -> None:
         return None
 
+
+class FailingSyncSession:
+    """Sync session double whose ``commit`` and ``rollback`` both raise to test fallback logging."""
+
+    def __init__(self, commit_exc: Exception, rollback_exc: Exception) -> None:
+        self._commit_exc = commit_exc
+        self._rollback_exc = rollback_exc
+        self.connection = object()
+        self.commit_called = False
+        self.rollback_called = False
+
+    def commit(self) -> None:
+        """Mark commit called and raise ``commit_exc``."""
+        self.commit_called = True
+        raise self._commit_exc
+
+    def rollback(self) -> None:
+        """Mark rollback called and raise ``rollback_exc``."""
+        self.rollback_called = True
+        raise self._rollback_exc
+
+
+class FailingSyncConfig(SyncDatabaseConfig[Any, Any, Any]):
+    """Sync config yielding a failing session and recording context exit."""
+
+    supports_connection_pooling = False
+    supports_transactions = True
+    connection_type = object
+    driver_type = object
+
+    def __init__(self, session: FailingSyncSession, *, bind_key: str = "failing_sync") -> None:
+        super().__init__(bind_key=bind_key)
+        self.session = session
+        self.exited = False
+        self.exit_exc_type: type[BaseException] | None = None
+
+    def create_connection(self) -> Any:
+        return self.session.connection
+
+    @contextmanager
+    def provide_connection(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
+        _ = (args, kwargs)
+        yield self.session.connection
+
+    def provide_session(self, *args: Any, **kwargs: Any) -> Any:
+        _ = (args, kwargs)
+        cfg = self
+
+        class _Ctx:
+            def __enter__(self) -> FailingSyncSession:
+                return cfg.session
+
+            def __exit__(
+                self,
+                exc_type: type[BaseException] | None,
+                exc_val: BaseException | None,
+                exc_tb: Any,
+            ) -> None:
+                _ = (exc_val, exc_tb)
+                cfg.exited = True
+                cfg.exit_exc_type = exc_type
+
+        return _Ctx()
+
+    def _create_pool(self) -> Any:
+        return None
+
+    def _close_pool(self) -> None:
+        return None
+
+
+class FailingAsyncSession:
+    """Async session double whose ``commit`` and ``rollback`` both raise to test fallback logging."""
+
+    def __init__(self, commit_exc: Exception, rollback_exc: Exception) -> None:
+        self._commit_exc = commit_exc
+        self._rollback_exc = rollback_exc
+        self.connection = object()
+        self.commit_called = False
+        self.rollback_called = False
+
+    async def commit(self) -> None:
+        """Mark commit called and raise ``commit_exc``."""
+        self.commit_called = True
+        raise self._commit_exc
+
+    async def rollback(self) -> None:
+        """Mark rollback called and raise ``rollback_exc``."""
+        self.rollback_called = True
+        raise self._rollback_exc
+
+
+class FailingAsyncConfig(AsyncDatabaseConfig[Any, Any, Any]):
+    """Async config yielding a failing async session and recording context exit."""
+
+    supports_connection_pooling = False
+    supports_transactions = True
+    connection_type = object
+    driver_type = object
+
+    def __init__(self, session: FailingAsyncSession, *, bind_key: str = "failing_async") -> None:
+        super().__init__(bind_key=bind_key)
+        self.session = session
+        self.exited = False
+        self.exit_exc_type: type[BaseException] | None = None
+
+    async def create_connection(self) -> Any:
+        return self.session.connection
+
+    @asynccontextmanager
+    async def provide_connection(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
+        _ = (args, kwargs)
+        yield self.session.connection
+
+    def provide_session(self, *args: Any, **kwargs: Any) -> Any:
+        _ = (args, kwargs)
+        cfg = self
+
+        class _AsyncCtx:
+            async def __aenter__(self) -> FailingAsyncSession:
+                return cfg.session
+
+            async def __aexit__(
+                self,
+                exc_type: type[BaseException] | None,
+                exc_val: BaseException | None,
+                exc_tb: Any,
+            ) -> None:
+                _ = (exc_val, exc_tb)
+                cfg.exited = True
+                cfg.exit_exc_type = exc_type
+
+        return _AsyncCtx()
+
+    async def _create_pool(self) -> Any:
+        return None
+
+    async def _close_pool(self) -> None:
+        return None
+
+
+class LifecycleSyncPoolConfig(SyncDatabaseConfig[Any, Any, Any]):
+    """Pooled sync config double recording create/close order with optional failure injection."""
+
+    supports_connection_pooling = True
+    supports_transactions = True
+    connection_type = object
+    driver_type = object
+
+    def __init__(
+        self,
+        bind_key: str,
+        events: list[str],
+        *,
+        fail_create: Exception | None = None,
+        fail_close: Exception | None = None,
+    ) -> None:
+        super().__init__(bind_key=bind_key)
+        self._events = events
+        self._fail_create = fail_create
+        self._fail_close = fail_close
+        self.pool_handle = object()
+
+    def create_connection(self) -> Any:
+        return object()
+
+    @contextmanager
+    def provide_connection(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
+        _ = (args, kwargs)
+        yield object()
+
+    @contextmanager
+    def provide_session(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
+        _ = (args, kwargs)
+        yield object()
+
+    def _create_pool(self) -> Any:
+        self._events.append(f"create:{self.bind_key}")
+        if self._fail_create is not None:
+            raise self._fail_create
+        return self.pool_handle
+
+    def _close_pool(self) -> None:
+        self._events.append(f"close:{self.bind_key}")
+        if self._fail_close is not None:
+            raise self._fail_close
+
+
+class LifecycleAsyncPoolConfig(AsyncDatabaseConfig[Any, Any, Any]):
+    """Pooled async config double recording create/close order with optional failure injection."""
+
+    supports_connection_pooling = True
+    supports_transactions = True
+    connection_type = object
+    driver_type = object
+
+    def __init__(
+        self,
+        bind_key: str,
+        events: list[str],
+        *,
+        fail_create: Exception | None = None,
+        fail_close: Exception | None = None,
+    ) -> None:
+        super().__init__(bind_key=bind_key)
+        self._events = events
+        self._fail_create = fail_create
+        self._fail_close = fail_close
+        self.pool_handle = object()
+
     async def create_connection(self) -> Any:
         return object()
 
     @asynccontextmanager
     async def provide_connection(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
+        _ = (args, kwargs)
         yield object()
+
+    @asynccontextmanager
+    async def provide_session(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
+        _ = (args, kwargs)
+        yield object()
+
+    async def _create_pool(self) -> Any:
+        self._events.append(f"create:{self.bind_key}")
+        if self._fail_create is not None:
+            raise self._fail_create
+        return self.pool_handle
+
+    async def _close_pool(self) -> None:
+        self._events.append(f"close:{self.bind_key}")
+        if self._fail_close is not None:
+            raise self._fail_close
+
+
+class NoTransactionSyncConfig(NoPoolSyncConfig[Any, Any]):
+    """Minimal non-transactional sync config for testing ``supports_transactions=False`` rules."""
+
+    supports_transactions = False
+    connection_type = object
+    driver_type = object
+
+    def create_connection(self) -> Any:
+        return object()
+
+    @contextmanager
+    def provide_connection(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
+        _ = (args, kwargs)
+        yield object()
+
+    @contextmanager
+    def provide_session(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
+        _ = (args, kwargs)
+        yield object()
+
+
+class NoPoolAsyncTestConfig(NoPoolAsyncConfig[Any, Any]):
+    """Minimal no-pool async config for verifying ``replica_pool_key`` fallback to ``None``."""
+
+    supports_transactions = False
+    connection_type = object
+    driver_type = object
+
+    async def create_connection(self) -> Any:
+        return object()
+
+    @asynccontextmanager
+    async def provide_connection(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
+        _ = (args, kwargs)
+        yield object()
+
+    @asynccontextmanager
+    async def provide_session(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
+        _ = (args, kwargs)
+        yield object()
+
+
+class _RecordingCtx:
+    """Sync and async context manager double appending ``<name>:exit:<exc type>`` on exit."""
+
+    def __init__(self, session: RecordingSession) -> None:
+        self.session = session
+
+    def __enter__(self) -> RecordingSession:
+        return self.session
+
+    def __exit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: Any) -> None:
+        self._record_exit(exc_type)
+
+    async def __aenter__(self) -> RecordingSession:
+        return self.session
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: Any,
+    ) -> None:
+        self._record_exit(exc_type)
+
+    def _record_exit(self, exc_type: type[BaseException] | None) -> None:
+        self.session.events.append(f"{self.session.name}:exit:{exc_type.__name__ if exc_type else None}")
+
+
+class _DummyNoPoolTarget:
+    """Minimal wrapped target lacking ``create_pool`` for ``ProxyAsyncConfig`` lifespan testing."""
+
+    bind_key = "proxied"
+    extension_config: dict[str, Any] = {}
+    statement_config: Any = None
+    driver_type = object
+    connection_type = object
 
 
 def test_plugin_protocols_and_construction_modes() -> None:
@@ -422,7 +559,7 @@ def test_plugin_protocols_and_construction_modes() -> None:
             "extra_rollback_statuses",
         ),
         (
-            _NoTransactionSyncConfig(
+            NoTransactionSyncConfig(
                 bind_key="notx",
                 extension_config={"vertebra": {"commit_mode": "autocommit"}},
             ),
@@ -589,7 +726,7 @@ async def test_replica_session_reads_without_commit_or_rollback(tmp_path: "Path"
             rows = await verify.select("SELECT name FROM items ORDER BY name")
             assert [row["name"] for row in rows] == ["seed", "written"]
 
-    recording_cfg = _RecordingAsyncConfig()
+    recording_cfg = RecordingAsyncConfig()
     recording_app = Vertebra(plugins=[SQLSpecPlugin(recording_cfg)])
 
     @recording_app.get("/both")
@@ -601,7 +738,7 @@ async def test_replica_session_reads_without_commit_or_rollback(tmp_path: "Path"
     assert recording_cfg.events == ["replica:exit:None", "primary:commit", "primary:exit:None"]
 
 
-@pytest.mark.parametrize("config_cls", [_RecordingSyncConfig, _RecordingAsyncConfig])
+@pytest.mark.parametrize("config_cls", [RecordingSyncConfig, RecordingAsyncConfig])
 @pytest.mark.parametrize(
     ("dependency_key", "expected_events"),
     [
@@ -611,7 +748,7 @@ async def test_replica_session_reads_without_commit_or_rollback(tmp_path: "Path"
 )
 @pytest.mark.parametrize("direct_submit", [False, True])
 async def test_secondary_only_request_finalizes_at_response(
-    config_cls: type[_RecordingSyncConfig | _RecordingAsyncConfig],
+    config_cls: type[RecordingSyncConfig | RecordingAsyncConfig],
     dependency_key: str,
     expected_events: list[str],
     direct_submit: bool,
@@ -764,9 +901,9 @@ def test_disable_di_config_keys_do_not_clash() -> None:
     assert "db_session" in Vertebra(plugins=[plugin]).dependency_registry.providers
 
 
-@pytest.mark.parametrize("config_cls", [_RecordingSyncConfig, _RecordingAsyncConfig])
+@pytest.mark.parametrize("config_cls", [RecordingSyncConfig, RecordingAsyncConfig])
 async def test_secondary_handle_failure_still_finalizes_primary(
-    config_cls: type[_RecordingSyncConfig | _RecordingAsyncConfig],
+    config_cls: type[RecordingSyncConfig | RecordingAsyncConfig],
 ) -> None:
     """Verify a failing routing commit still finalizes the primary session and re-raises the commit error."""
     commit_err = RuntimeError("routing commit failed")
@@ -799,9 +936,9 @@ _EXCEPTION_EVENTS = [
 ]
 
 
-@pytest.mark.parametrize("config_cls", [_RecordingSyncConfig, _RecordingAsyncConfig])
+@pytest.mark.parametrize("config_cls", [RecordingSyncConfig, RecordingAsyncConfig])
 async def test_handler_exception_rolls_back_routing_and_exits_replica_with_exception(
-    config_cls: type[_RecordingSyncConfig | _RecordingAsyncConfig],
+    config_cls: type[RecordingSyncConfig | RecordingAsyncConfig],
 ) -> None:
     """Verify a raising handler finalizes newest first: routing rolls back, the replica exits, the primary rolls back."""
     cfg = config_cls()
@@ -822,7 +959,7 @@ async def test_handler_exception_rolls_back_routing_and_exits_replica_with_excep
 
 async def test_proxy_async_config_delegates_replica_and_routing_sessions() -> None:
     """Verify an unbrokered ``ProxyAsyncConfig`` serves replica and routing sessions from the wrapped config."""
-    inner = _RecordingAsyncConfig()
+    inner = RecordingAsyncConfig()
     app = Vertebra(plugins=[SQLSpecPlugin(ProxyAsyncConfig(inner))])
 
     @app.get("/read")
@@ -834,9 +971,9 @@ async def test_proxy_async_config_delegates_replica_and_routing_sessions() -> No
         assert inner.events == ["routing:commit", "routing:exit:None", "replica:exit:None"]
 
 
-@pytest.mark.parametrize("config_cls", [_RecordingSyncConfig, _RecordingAsyncConfig])
+@pytest.mark.parametrize("config_cls", [RecordingSyncConfig, RecordingAsyncConfig])
 async def test_non_http_dicontext_replica_and_routing_lifecycle(
-    config_cls: type[_RecordingSyncConfig | _RecordingAsyncConfig],
+    config_cls: type[RecordingSyncConfig | RecordingAsyncConfig],
 ) -> None:
     """Verify non-HTTP scopes exit replica sessions without commit and commit routing sessions on clean exit."""
     cfg = config_cls()
@@ -1229,13 +1366,13 @@ async def test_commit_failure_logs_secondary_rollback_error_and_exits_context(
     """Verify commit failure attempts rollback, logs secondary rollback failure, re-raises commit error, and exits context."""
     sync_commit_err = RuntimeError("sync commit failed")
     sync_rollback_err = RuntimeError("sync rollback failed")
-    sync_session = _FailingSyncSession(sync_commit_err, sync_rollback_err)
-    sync_cfg = _FailingSyncConfig(sync_session)
+    sync_session = FailingSyncSession(sync_commit_err, sync_rollback_err)
+    sync_cfg = FailingSyncConfig(sync_session)
 
     async_commit_err = RuntimeError("async commit failed")
     async_rollback_err = RuntimeError("async rollback failed")
-    async_session = _FailingAsyncSession(async_commit_err, async_rollback_err)
-    async_cfg = _FailingAsyncConfig(async_session)
+    async_session = FailingAsyncSession(async_commit_err, async_rollback_err)
+    async_cfg = FailingAsyncConfig(async_session)
 
     plugin = SQLSpecPlugin([sync_cfg, async_cfg])
     app = Vertebra(plugins=[plugin])
@@ -1314,7 +1451,7 @@ def test_route_requires_session_teardown() -> None:
     assert not plugin.route_requires_session_teardown(None, ())
 
 
-@pytest.mark.parametrize("config_cls", [_RecordingSyncConfig, _RecordingAsyncConfig])
+@pytest.mark.parametrize("config_cls", [RecordingSyncConfig, RecordingAsyncConfig])
 @pytest.mark.parametrize("guarded", [False, True])
 @pytest.mark.parametrize(
     ("options", "response", "status", "action"),
@@ -1345,7 +1482,7 @@ def test_route_requires_session_teardown() -> None:
     ],
 )
 async def test_route_commit_and_rollback_by_status(
-    config_cls: type[_RecordingSyncConfig | _RecordingAsyncConfig],
+    config_cls: type[RecordingSyncConfig | RecordingAsyncConfig],
     guarded: bool,
     options: dict[str, Any],
     response: Any,
@@ -1356,7 +1493,7 @@ async def test_route_commit_and_rollback_by_status(
     cfg = config_cls(**options)
     app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
 
-    def guard(db_session: NamedDependency[_RecordingSession]) -> bool:
+    def guard(db_session: NamedDependency[RecordingSession]) -> bool:
         return db_session.name == "primary"
 
     @app.get("/guarded", guards=(guard,))
@@ -1375,7 +1512,7 @@ async def test_route_commit_and_rollback_by_status(
 
 async def test_handler_exception_rolls_back_even_when_handler_maps_to_200() -> None:
     """The application error handler runs after SQLSpec has rolled back."""
-    cfg = _RecordingAsyncConfig()
+    cfg = RecordingAsyncConfig()
 
     def recover(request: Request, exc: Exception) -> Response:
         cfg.events.append("recover")
@@ -1398,8 +1535,8 @@ async def test_multiple_commit_failures_preserve_each_exception() -> None:
     """Every failed transaction rolls back and exits even if another commit fails."""
     sync_error = ValueError("sync failure")
     async_error = RuntimeError("async failure")
-    sync = _RecordingSyncConfig(routing_commit_exc=sync_error)
-    other = _RecordingAsyncConfig(bind_key="analytics", routing_commit_exc=async_error)
+    sync = RecordingSyncConfig(routing_commit_exc=sync_error)
+    other = RecordingAsyncConfig(bind_key="analytics", routing_commit_exc=async_error)
     other.events = sync.events
     app = Vertebra(plugins=[SQLSpecPlugin([sync, other])])
     assert app.dependency_context is not None
@@ -1422,8 +1559,8 @@ async def test_multiple_commit_failures_preserve_each_exception() -> None:
 
 async def test_dynamic_session_and_mixed_bindings_share_lifo_cleanup() -> None:
     """Dynamically acquired sync and async sessions unwind in global checkout order."""
-    sync = _RecordingSyncConfig()
-    other = _RecordingAsyncConfig(bind_key="analytics")
+    sync = RecordingSyncConfig()
+    other = RecordingAsyncConfig(bind_key="analytics")
     other.events = sync.events
 
     async def load(ctx: DIContext) -> str:
@@ -1454,16 +1591,16 @@ async def test_dynamic_session_and_mixed_bindings_share_lifo_cleanup() -> None:
     ]
 
 
-@pytest.mark.parametrize("config_cls", [_RecordingSyncConfig, _RecordingAsyncConfig])
+@pytest.mark.parametrize("config_cls", [RecordingSyncConfig, RecordingAsyncConfig])
 async def test_checkout_losing_scope_close_exits_manager(
-    config_cls: type[_RecordingSyncConfig | _RecordingAsyncConfig],
+    config_cls: type[RecordingSyncConfig | RecordingAsyncConfig],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A request that closes during checkout leaves no unregistered session."""
     cfg = config_cls()
     factory = cfg.provide_session
 
-    def close_during_checkout() -> _RecordingCtx:
+    def close_during_checkout() -> Any:
         scope.close()
         return factory()
 
@@ -1478,7 +1615,7 @@ async def test_checkout_losing_scope_close_exits_manager(
 
 async def test_concurrent_requests_keep_handles_separate() -> None:
     """Overlapping requests with different outcomes each finalize their own session."""
-    cfg = _RecordingAsyncConfig()
+    cfg = RecordingAsyncConfig()
     app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
     ready = asyncio.Barrier(2)
 
@@ -1788,96 +1925,6 @@ def test_standalone_sqlspec_cli_config_flag_and_pyproject_discovery(
     assert "standalone_primary" in discovered_res.output
 
 
-class _LifecycleSyncPoolConfig(SyncDatabaseConfig[Any, Any, Any]):
-    """Pooled sync config double recording create/close order with optional failure injection."""
-
-    supports_connection_pooling = True
-    supports_transactions = True
-    connection_type = object
-    driver_type = object
-
-    def __init__(
-        self,
-        bind_key: str,
-        events: list[str],
-        *,
-        fail_create: Exception | None = None,
-        fail_close: Exception | None = None,
-    ) -> None:
-        super().__init__(bind_key=bind_key)
-        self._events = events
-        self._fail_create = fail_create
-        self._fail_close = fail_close
-        self.pool_handle = object()
-
-    def _create_pool(self) -> Any:
-        self._events.append(f"create:{self.bind_key}")
-        if self._fail_create is not None:
-            raise self._fail_create
-        return self.pool_handle
-
-    def _close_pool(self) -> None:
-        self._events.append(f"close:{self.bind_key}")
-        if self._fail_close is not None:
-            raise self._fail_close
-
-    def create_connection(self) -> Any:
-        return object()
-
-    @contextmanager
-    def provide_connection(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
-        yield object()
-
-    @contextmanager
-    def provide_session(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
-        yield object()
-
-
-class _LifecycleAsyncPoolConfig(AsyncDatabaseConfig[Any, Any, Any]):
-    """Pooled async config double recording create/close order with optional failure injection."""
-
-    supports_connection_pooling = True
-    supports_transactions = True
-    connection_type = object
-    driver_type = object
-
-    def __init__(
-        self,
-        bind_key: str,
-        events: list[str],
-        *,
-        fail_create: Exception | None = None,
-        fail_close: Exception | None = None,
-    ) -> None:
-        super().__init__(bind_key=bind_key)
-        self._events = events
-        self._fail_create = fail_create
-        self._fail_close = fail_close
-        self.pool_handle = object()
-
-    async def _create_pool(self) -> Any:
-        self._events.append(f"create:{self.bind_key}")
-        if self._fail_create is not None:
-            raise self._fail_create
-        return self.pool_handle
-
-    async def _close_pool(self) -> None:
-        self._events.append(f"close:{self.bind_key}")
-        if self._fail_close is not None:
-            raise self._fail_close
-
-    async def create_connection(self) -> Any:
-        return object()
-
-    @asynccontextmanager
-    async def provide_connection(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
-        yield object()
-
-    @asynccontextmanager
-    async def provide_session(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
-        yield object()
-
-
 async def test_startup_partial_failure_rolls_back_created_pools_and_clears_state(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -1885,9 +1932,9 @@ async def test_startup_partial_failure_rolls_back_created_pools_and_clears_state
     events: list[str] = []
     startup_err = RuntimeError("pool three unreachable")
     rollback_close_err = RuntimeError("pool two close failed")
-    cfg1 = _LifecycleSyncPoolConfig("one", events)
-    cfg2 = _LifecycleAsyncPoolConfig("two", events, fail_close=rollback_close_err)
-    cfg3 = _LifecycleSyncPoolConfig("three", events, fail_create=startup_err)
+    cfg1 = LifecycleSyncPoolConfig("one", events)
+    cfg2 = LifecycleAsyncPoolConfig("two", events, fail_close=rollback_close_err)
+    cfg3 = LifecycleSyncPoolConfig("three", events, fail_create=startup_err)
 
     plugin = SQLSpecPlugin([cfg1, cfg2, cfg3])
     app = Vertebra(plugins=[plugin])
@@ -1923,9 +1970,9 @@ async def test_shutdown_isolates_failing_pool_close_and_closes_remaining_pools(
 ) -> None:
     """A failing close_pool during _shutdown logs a warning and still closes all remaining pools."""
     events: list[str] = []
-    cfg1 = _LifecycleSyncPoolConfig("one", events)
-    cfg2 = _LifecycleAsyncPoolConfig("two", events, fail_close=RuntimeError("pool two stuck"))
-    cfg3 = _LifecycleSyncPoolConfig("three", events)
+    cfg1 = LifecycleSyncPoolConfig("one", events)
+    cfg2 = LifecycleAsyncPoolConfig("two", events, fail_close=RuntimeError("pool two stuck"))
+    cfg3 = LifecycleSyncPoolConfig("three", events)
 
     plugin = SQLSpecPlugin([cfg1, cfg2, cfg3])
     app = Vertebra(plugins=[plugin])
@@ -1955,25 +2002,6 @@ async def test_shutdown_isolates_failing_pool_close_and_closes_remaining_pools(
     assert shutdown_logs[0].exc_info is not None
 
 
-class _NoPoolAsyncTestConfig(NoPoolAsyncConfig[Any, Any]):
-    """Minimal no-pool async config for verifying ``replica_pool_key`` fallback to ``None``."""
-
-    supports_transactions = False
-    connection_type = object
-    driver_type = object
-
-    async def create_connection(self) -> Any:
-        return object()
-
-    @asynccontextmanager
-    async def provide_connection(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
-        yield object()
-
-    @asynccontextmanager
-    async def provide_session(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
-        yield object()
-
-
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_replica_pool_key_registration_lifecycle_and_fallback(
     is_async: bool,
@@ -1991,7 +2019,7 @@ async def test_replica_pool_key_registration_lifecycle_and_fallback(
             connection_config={"database": str(tmp_path / "analytics.db")},
             bind_key="analytics",
         )
-        no_pool_cfg: Any = _NoPoolAsyncTestConfig(
+        no_pool_cfg: Any = NoPoolAsyncTestConfig(
             bind_key="nopool",
             extension_config={"vertebra": {"replica_pool_key": "nopool_custom_replica"}},
         )
@@ -2004,7 +2032,7 @@ async def test_replica_pool_key_registration_lifecycle_and_fallback(
             connection_config={"database": str(tmp_path / "analytics.db")},
             bind_key="analytics",
         )
-        no_pool_cfg = _NoTransactionSyncConfig(
+        no_pool_cfg = NoTransactionSyncConfig(
             bind_key="nopool",
             extension_config={"vertebra": {"replica_pool_key": "nopool_custom_replica"}},
         )
@@ -2048,7 +2076,7 @@ async def test_replica_pool_key_cleared_on_startup_rollback(
         if is_async
         else SqliteConfig(connection_config={"database": db_path}, replicas=[{"database": rep_path}])
     )
-    failing_cfg = _LifecycleSyncPoolConfig("broken", events, fail_create=RuntimeError("boom"))
+    failing_cfg = LifecycleSyncPoolConfig("broken", events, fail_create=RuntimeError("boom"))
     app = Vertebra(plugins=[SQLSpecPlugin([first_cfg, failing_cfg])])
 
     with pytest.raises(RuntimeError, match="boom"):

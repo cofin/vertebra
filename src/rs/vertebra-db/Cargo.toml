@@ -51,6 +51,7 @@ pyo3-build-config = { workspace = true }
 arrow-ipc = { workspace = true }
 proptest = { workspace = true }
 tempfile = "3"
+tokio = { workspace = true }
 
 [features]
 default = []
@@ -100,26 +101,6 @@ transport = [
     "dep:tokio-rustls",
     "dep:webpki-root-certs",
 ]
-
-[[test]]
-name = "arrow_ffi_tests"
-required-features = ["arrow-ffi"]
-
-[[test]]
-name = "arrow_shm_stream_tests"
-required-features = ["arrow-shm"]
-
-[[test]]
-name = "broker_engine_capsule_tests"
-required-features = ["broker"]
-
-[[test]]
-name = "gcp_credentials_tests"
-required-features = ["gcp"]
-
-[[test]]
-name = "postgres_vector_tests"
-required-features = ["codecs-pg"]
 
 [lints]
 workspace = true

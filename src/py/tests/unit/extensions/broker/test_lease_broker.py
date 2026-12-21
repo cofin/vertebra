@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import warnings
 import weakref
 from multiprocessing.synchronize import Barrier, Event
@@ -17,24 +18,39 @@ from typing import Any, cast
 
 import pytest
 
+from tests._support import assert_conforms_protocol
+from tests._support.broker import (
+    AsyncRecordingBroker,
+    BlockingSyncLeaseSource,
+    CancelBrokerDouble,
+    EventLoopAsyncBroker,
+    FakeRedisStreamClient,
+    InMemoryAsyncNotificationSource,
+    NoQuarantineBroker,
+    RecordingBroker,
+    StatefulAsyncQueueStore,
+)
 from tests.unit.db.adapters.postgres._doubles.ports import FakeAsyncPostgresPool, FakePostgresCluster
 from tests.unit.shm_test_support import shm_exists, unique_shm_name
 from vertebra._vertebra import BrokerAttachClient, BrokerAttachServer, LeaseBroker, StatementCache
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, PostgreSQLConfig
 from vertebra.db.driver import InterfaceError
+from vertebra.db.driver.capabilities import AsyncNotificationSource, AsyncQueueStore
 from vertebra.extensions.alchemy import broker as alchemy_broker
 from vertebra.extensions.alchemy.broker import AsyncSessionBroker, SyncSessionBroker
 from vertebra.extensions.broker import (
+    AsyncBrokerLeaseSource,
     AsyncBrokerTransport,
     BrokerAttachError,
     BrokerConfig,
     BrokerHost,
     BrokerSegmentInUseError,
     LeaseQuarantinedError,
+    SyncBrokerLeaseSource,
     SyncBrokerTransport,
 )
 from vertebra.extensions.broker import transport as transport_mod
-from vertebra.extensions.broker.transport import AsyncBrokerLeaseSource, SyncBrokerLeaseSource
+from vertebra.framework.queues.backends.resp import AsyncRESPStreamClient
 from vertebra.utils.module_loader import import_optional
 
 
@@ -134,10 +150,10 @@ def test_native_lease_broker_sigkill_worker_reclamation() -> None:
     assert broker.stats().active_leases == 0
 
 
-def test_native_lease_broker_from_env_fd_inheritance() -> None:
+def test_native_lease_broker_from_env_fd_inheritance(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify from_env handles unset environment variables and from_fd attaches via shm_fd."""
-    os.environ.pop("VERTEBRA_BROKER_SHM_FD", None)
-    os.environ.pop("VERTEBRA_BROKER_SHM_SIZE", None)
+    monkeypatch.delenv("VERTEBRA_BROKER_SHM_FD", raising=False)
+    monkeypatch.delenv("VERTEBRA_BROKER_SHM_SIZE", raising=False)
     assert LeaseBroker.from_env() is None
 
     broker = LeaseBroker(pool_size=4, max_overflow=2)
@@ -562,23 +578,27 @@ async def test_async_driver_releases_async_broker_transport_lease_without_warnin
 
 def test_session_brokers_reject_non_conforming_transport_without_quarantine() -> None:
     """Verify SyncSessionBroker and AsyncSessionBroker reject transports missing quarantine()."""
-
-    class _NoQuarantineTransport:
-        def acquire(self, *, bind_key: str | None = "default", worker_id: int | None = None) -> object:
-            _ = (bind_key, worker_id)
-            return object()
-
-        def release(self, lease_id: str) -> bool:
-            _ = lease_id
-            return True
-
-    bad_transport: Any = _NoQuarantineTransport()
+    bad_transport: Any = NoQuarantineBroker()
+    assert not isinstance(bad_transport, SyncBrokerLeaseSource)
+    assert not isinstance(bad_transport, AsyncBrokerLeaseSource)
     with pytest.raises(TypeError, match="SyncBrokerLeaseSource.*AsyncBrokerLeaseSource"):
         SyncSessionBroker(transport=bad_transport)
     with pytest.raises(TypeError, match="SyncBrokerLeaseSource.*AsyncBrokerLeaseSource"):
         AsyncSessionBroker(transport=bad_transport)
     with pytest.raises(TypeError, match="SyncBrokerLeaseSource.*AsyncBrokerLeaseSource"):
         SyncSessionBroker(transport=cast("Any", object()))
+
+
+def test_support_broker_and_queue_doubles_conform_to_protocols() -> None:
+    """Verify shared broker and queue doubles conform to public Vertebra protocols."""
+    assert_conforms_protocol(RecordingBroker(), SyncBrokerLeaseSource)
+    assert_conforms_protocol(BlockingSyncLeaseSource(), SyncBrokerLeaseSource)
+    assert_conforms_protocol(AsyncRecordingBroker(), AsyncBrokerLeaseSource)
+    assert_conforms_protocol(CancelBrokerDouble(), AsyncBrokerLeaseSource)
+    assert_conforms_protocol(EventLoopAsyncBroker(), AsyncBrokerLeaseSource)
+    assert_conforms_protocol(FakeRedisStreamClient(), AsyncRESPStreamClient)
+    assert_conforms_protocol(InMemoryAsyncNotificationSource(), AsyncNotificationSource)
+    assert_conforms_protocol(StatefulAsyncQueueStore(), AsyncQueueStore)
 
 
 async def test_async_broker_release_bypasses_sync_pool_waiters(
@@ -772,20 +792,42 @@ def test_async_broker_weakref_evicts_closed_event_loop() -> None:
     async def _contend_once() -> None:
         held = await transport.acquire(worker_id=1)
         try:
-            with pytest.raises(TimeoutError):
+            with pytest.raises(TimeoutError) as exc_info:
                 await transport.acquire(worker_id=2, timeout_ms=15)
+            traceback.clear_frames(exc_info.tb)
+            exc_info.value.__traceback__ = None
+            del exc_info
         finally:
             assert await transport.release(held.lease_id) is True
 
-    loop = asyncio.new_event_loop()
-    loop_ref = weakref.ref(loop)
-    try:
-        loop.run_until_complete(_contend_once())
-        loop.run_until_complete(asyncio.sleep(0))
-    finally:
-        loop.close()
-    del loop
+    async def _drain_pending_tasks() -> None:
+        current = asyncio.current_task()
+        pending = [task for task in asyncio.all_tasks() if task is not current and not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    finalized = threading.Event()
+
+    def _run_and_close_loop() -> weakref.ref[asyncio.AbstractEventLoop]:
+        loop = asyncio.new_event_loop()
+        loop_ref = weakref.ref(loop, lambda _ref: finalized.set())
+        try:
+            loop.run_until_complete(_contend_once())
+            loop.run_until_complete(_drain_pending_tasks())
+            loop.run_until_complete(asyncio.sleep(0))
+            loop.run_until_complete(loop.shutdown_asyncgens())
+            loop.run_until_complete(loop.shutdown_default_executor())
+        finally:
+            loop.close()
+        return loop_ref
+
+    loop_ref = _run_and_close_loop()
     gc.collect()
+    if loop_ref() is not None:
+        finalized.wait(timeout=1.0)
+        gc.collect()
     assert loop_ref() is None
 
 

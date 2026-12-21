@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from tests.unit.db.adapters.mysql._doubles import _generate_mysql_tls_credentials
+from tests._support.sql_adapters.mysql import generate_mysql_tls_credentials
 from vertebra.db.adapters.mysql._native import MySQLWireTestServer
 
 if TYPE_CHECKING:
@@ -23,7 +23,7 @@ def mysql_server() -> "Iterator[MySQLWireTestServer]":
 def mysql_tls_credentials() -> dict[str, tuple[str, str]]:
     """Generate loopback TLS credentials once: a 127.0.0.1 leaf, an unrelated leaf, and a wrong-name leaf."""
     return {
-        "loopback": _generate_mysql_tls_credentials("IP:127.0.0.1"),
-        "foreign": _generate_mysql_tls_credentials("IP:127.0.0.1"),
-        "wrong_name": _generate_mysql_tls_credentials("DNS:other.mysql.example"),
+        "loopback": generate_mysql_tls_credentials("IP:127.0.0.1"),
+        "foreign": generate_mysql_tls_credentials("IP:127.0.0.1"),
+        "wrong_name": generate_mysql_tls_credentials("DNS:other.mysql.example"),
     }

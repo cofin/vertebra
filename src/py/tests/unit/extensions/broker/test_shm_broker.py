@@ -9,13 +9,12 @@ import tempfile
 import threading
 import time
 import types
-import uuid
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from tests.unit.shm_test_support import read_shm_bytes, shm_exists
+from tests.unit.shm_test_support import read_shm_bytes, shm_exists, unique_shm_name
 from vertebra._vertebra import (
     ArrowCursor,
     BrokerAttachClient,
@@ -81,7 +80,7 @@ def _child_publish_and_compile(shm_name: str, pool_size: int, max_overflow: int,
 
 def test_shm_broker_colocated_statement_cache_single_region_and_fd() -> None:
     """Verify SyncBrokerTransport co-locates statement cache in a single ShmRegion and shares across FD attachment."""
-    name = f"/vtb-colocated-{uuid.uuid4().hex[:8]}"
+    name = unique_shm_name("coloc")
     cfg = BrokerConfig(
         pool_size=4,
         max_overflow=2,
@@ -197,7 +196,7 @@ def test_shm_broker_active_leases_for_worker_and_reclaim() -> None:
 
 def test_shm_broker_cross_process_publish_and_drain_channel() -> None:
     """Verify publish and drain_channel communicate across processes via the shared-memory channel ring."""
-    name = f"/vtb-chan-{uuid.uuid4().hex[:8]}"
+    name = unique_shm_name("chan")
     cfg = BrokerConfig(
         pool_size=4,
         max_overflow=2,
@@ -694,7 +693,7 @@ def test_lease_broker_partition_lookup_stats_and_unpartitioned_reclaim() -> None
 
 def test_broker_plugin_multiprocess_sigkill_reclaim_metrics_parity() -> None:
     """Verify BrokerPlugin and Transport.metrics report exact SHM counters after child SIGKILL reclaim."""
-    shm_name = f"/vtb-mp-plugin-{uuid.uuid4().hex[:8]}"
+    shm_name = unique_shm_name("mpplug")
     zpages = ZPagesRegistry("broker-mp-plugin-test")
     recorder = DbPoolRecorder()
     plugin = BrokerPlugin(

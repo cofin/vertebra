@@ -162,6 +162,7 @@ valkey = [
 # Fine-grained test subgroups composed into `test`
 test-core = [
     "click",
+    "hypothesis",
     "pytest",
     "pytest-cov",
     "pytest-databases",
@@ -559,12 +560,17 @@ filterwarnings = [
 
 [tool.coverage.run]
 source = ["src/py/vertebra"]
+branch = true
+parallel = true
 omit = [
     "src/py/vertebra/server/_js/**",
     "src/py/tests/**",
 ]
 
 [tool.coverage.report]
+fail_under = 80
+show_missing = true
+skip_covered = true
 omit = [
     "src/py/vertebra/server/_js/**",
     "src/py/tests/**",
@@ -572,7 +578,7 @@ omit = [
 
 [tool.pyright]
 pythonVersion = "3.12"
-include = ["src/py/vertebra", "tools"]
+include = ["conftest.py", "src/py/vertebra", "tools"]
 exclude = ["**/__pycache__", "src/py/vertebra/server/_js/bundle"]
 extraPaths = ["src/py"]
 typeCheckingMode = "standard"
@@ -597,7 +603,9 @@ enable_error_code = ["redundant-expr", "truthy-bool", "redundant-self"]
 mypy_path = ["src/py"]
 exclude = ["^tools/benchmarks/external/"]
 files = [
+    "conftest.py",
     "src/py/vertebra",
+    "src/py/tests/_support",
     "src/py/tests/unit",
     "src/py/tests/integration",
     "tools/scripts",

@@ -6,8 +6,8 @@ from typing import Any, cast
 
 import pytest
 
-from tests.unit.storage._doubles import _MockTokenServer
-from tests.unit.storage._doubles import token_server as token_server
+from tests._support.storage import MockTokenServer
+from tests._support.storage import token_server as token_server
 from vertebra._vertebra import GoogleCloudAuthError
 from vertebra.db.adapters.duckdb import (
     AsyncDuckDBDriver,
@@ -26,7 +26,7 @@ _DUCKDB_SKIP_REASON = "vertebra.db.adapters.duckdb._native native extension is n
 
 
 def test_duckdb_multi_session_token_generation_secret_rotation(
-    token_server: _MockTokenServer,
+    token_server: MockTokenServer,
     tmp_path: Path,
 ) -> None:
     """Verify DuckDB sessions keep an applied secret while it is current and rotate it on the next query after the provider asks for a refresh."""
@@ -92,7 +92,7 @@ def test_duckdb_multi_session_token_generation_secret_rotation(
 
 
 async def test_async_duckdb_driver_token_generation_rotation(
-    token_server: _MockTokenServer,
+    token_server: MockTokenServer,
     tmp_path: Path,
 ) -> None:
     """Verify AsyncDuckDBDriver keeps a current secret across queries and rotates it on the next query or refresh_secrets for sync and async providers."""
@@ -164,7 +164,7 @@ async def test_async_duckdb_driver_token_generation_rotation(
 
 @pytest.mark.parametrize("use_async", [False, True])
 async def test_gcs_bearer_secret_provider_from_config_error_and_sync_driver_rejection(
-    token_server: _MockTokenServer,
+    token_server: MockTokenServer,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     use_async: bool,
@@ -228,7 +228,7 @@ async def test_gcs_bearer_secret_provider_from_config_error_and_sync_driver_reje
 @pytest.mark.parametrize("http_code", [401, 403])
 @pytest.mark.parametrize("failures_before_success", [1, 2])
 async def test_duckdb_driver_401_and_403_invalidates_gcs_bearer_secret_providers(
-    token_server: _MockTokenServer,
+    token_server: MockTokenServer,
     tmp_path: Path,
     http_code: int,
     failures_before_success: int,

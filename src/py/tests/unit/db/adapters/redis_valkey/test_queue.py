@@ -11,7 +11,7 @@ import pytest
 import vertebra.db.driver.resp_queue as resp_scripts_mod
 import vertebra.db.driver.resp_queue as resp_store_mod
 import vertebra.framework.queues.backends.resp as resp_queue_mod
-from tests.unit.db._doubles import settle
+from tests._support import settle
 from vertebra.db.adapters.valkey import (
     AsyncValkeyQueueStore,
     SyncValkeyQueueStore,

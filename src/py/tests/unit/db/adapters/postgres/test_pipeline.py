@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 
-from tests.unit.db._doubles import settle
+from tests._support import settle
 from tests.unit.db._pipeline_contract import (
     PipelineSql,
     run_async_pipeline_exit,

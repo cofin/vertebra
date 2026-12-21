@@ -6,6 +6,7 @@ import contextlib
 import os
 import platform
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -115,9 +116,13 @@ def db2_tls_config() -> tuple[str, bytes]:
 
 @pytest.mark.driver_engine("db2")
 @pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_db2_prepared_sql_and_savepoints(db2_config: DB2Config, mode: str) -> None:
+async def test_db2_prepared_sql_and_savepoints(
+    db2_config: DB2Config,
+    mode: str,
+    unique_table_name: Callable[..., str],
+) -> None:
     """Verify prepared ``SELECT``/``INSERT``/``VALUES`` with ``?`` and savepoint partial rollback."""
-    table = f"VTB_LIVE_DB2_SQL_{mode.upper()}"
+    table = unique_table_name(f"db2_sql_{mode[0]}", max_len=30, uppercase=True)
     ddl = f"CREATE TABLE {table} (ID BIGINT NOT NULL PRIMARY KEY, LABEL VARCHAR(128) NOT NULL)"
     if mode == "sync":
         with SyncDB2Driver(db2_config) as driver:
@@ -169,9 +174,13 @@ async def test_db2_prepared_sql_and_savepoints(db2_config: DB2Config, mode: str)
 
 @pytest.mark.driver_engine("db2")
 @pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_db2_zero_row_arrow_and_large_stream_above_32_mib(db2_config: DB2Config, mode: str) -> None:
+async def test_db2_zero_row_arrow_and_large_stream_above_32_mib(
+    db2_config: DB2Config,
+    mode: str,
+    unique_table_name: Callable[..., str],
+) -> None:
     """Verify zero-row Arrow schema preservation and streaming above 32 MiB via ``stream_arrow_batches``."""
-    table = f"VTB_LIVE_DB2_ARROW_{mode.upper()}"
+    table = unique_table_name(f"db2_arr_{mode[0]}", max_len=30, uppercase=True)
     ddl = f"CREATE TABLE {table} (ID BIGINT NOT NULL PRIMARY KEY, PAYLOAD VARCHAR(1024))"
     wide_cte = (
         "WITH gen(n, payload) AS ("
@@ -232,9 +241,13 @@ async def test_db2_zero_row_arrow_and_large_stream_above_32_mib(db2_config: DB2C
 
 @pytest.mark.driver_engine("db2")
 @pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_db2_progressive_blob_and_clob_streaming(db2_config: DB2Config, mode: str) -> None:
+async def test_db2_progressive_blob_and_clob_streaming(
+    db2_config: DB2Config,
+    mode: str,
+    unique_table_name: Callable[..., str],
+) -> None:
     """Verify multi-chunk progressive ``BLOB`` and ``CLOB`` reads reassemble exact payloads."""
-    table = f"VTB_LIVE_DB2_LOB_{mode.upper()}"
+    table = unique_table_name(f"db2_lob_{mode[0]}", max_len=30, uppercase=True)
     ddl = f"CREATE TABLE {table} (ID BIGINT NOT NULL PRIMARY KEY, BIN_DATA BLOB(1M), TXT_DATA CLOB(1M))"
     blob_payload = b"\x00\x01\xfe\xffvtb-db2-blob-" * 8_000
     clob_payload = "vertebra-db2-clob-" * 8_000

@@ -1,22 +1,21 @@
-"""Unit tests for Vertebra SQLSpec base drivers, adapter configs, and session contexts."""
+"""Unit tests for Vertebra SQLSpec base drivers, dispatch, projections, and Arrow helpers."""
 
-import asyncio
-import gc
-import importlib
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, ClassVar, Literal, TypedDict, assert_type, cast
+from typing import Any, Literal, TypedDict, cast
 
 import msgspec
+import pyarrow as pa
 import pydantic
 import pytest
 from sqlspec import SQLResult
-from sqlspec.core import SQL, ParameterStyle, ParameterStyleConfig, StatementConfig
+from sqlspec.core import SQL, ParameterStyle, ParameterStyleConfig, StatementConfig, StatementStack
 from sqlspec.driver import (
     AsyncDriverAdapterBase,
     ExecutionResult,
@@ -37,6 +36,7 @@ from sqlspec.exceptions import (
     OperationalError,
     OperationCancelledError,
     PermissionDeniedError,
+    QueryTimeoutError,
     SerializationConflictError,
     SQLParsingError,
     UniqueViolationError,
@@ -44,8 +44,8 @@ from sqlspec.exceptions import (
 from sqlspec.exceptions import ImproperConfigurationError as SQLSpecConfigurationError
 from sqlspec.observability import ObservabilityConfig, ObservabilityRuntime, StatementEvent
 
-from tests.unit.db._doubles import settle
-from tests.unit.extensions.sqlspec._doubles import (
+from tests._support import enter_context, settle
+from tests._support.sql import (
     EMBEDDED_NATIVE_DRIVERS,
     CountingDriver,
     RecordingAsyncCursor,
@@ -54,8 +54,6 @@ from tests.unit.extensions.sqlspec._doubles import (
     RecordingSyncNativeDriver,
     SampleAsyncAdapter,
     SampleSyncAdapter,
-    TrackingStream,
-    enter_context,
 )
 from vertebra._vertebra import (
     BigQueryError,
@@ -79,105 +77,31 @@ from vertebra._vertebra import IntegrityError as NativeIntegrityError
 from vertebra._vertebra import InterfaceError as NativeInterfaceError
 from vertebra._vertebra import NotFoundError as NativeNotFoundError
 from vertebra._vertebra import OperationalError as NativeOperationalError
-from vertebra.db import ARROW_SHM_THRESHOLD_ROWS, dbapi
-from vertebra.db.adapters.duckdb import (
-    AsyncDuckDBDriver,
-    DuckDBConfig,
-)
-from vertebra.db.adapters.mssql import AsyncMSSQLDriver, SyncMSSQLDriver
-from vertebra.db.adapters.mssql.config import MSSQLConfig
-from vertebra.db.adapters.mysql import AsyncMySQLDriver, SyncMySQLDriver
-from vertebra.db.adapters.mysql.config import MySQLConfig
-from vertebra.db.adapters.oracle import (
-    OracleConfig,
-)
-from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver
-from vertebra.db.adapters.postgres.config import PostgreSQLConfig
+from vertebra.db import dbapi
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SyncSQLiteDriver
 from vertebra.db.adapters.sqlite.config import SQLiteConfig
-from vertebra.db.registry import DatabaseRegistry
-from vertebra.extensions.sqlspec.adapters import DuckDBAsyncConfig, DuckDBSyncConfig
-from vertebra.extensions.sqlspec.adapters.bigquery._typing import (
-    BigQueryAsyncConnectionContext,
-    BigQueryAsyncSessionContext,
-    BigQuerySyncConnectionContext,
-    BigQuerySyncSessionContext,
-)
+from vertebra.extensions.sqlspec import storage
 from vertebra.extensions.sqlspec.adapters.bigquery.driver import BigQueryAsyncDriver, BigQuerySyncDriver
-from vertebra.extensions.sqlspec.adapters.duckdb._typing import (
-    DuckDBAsyncConnectionContext,
-    DuckDBAsyncSessionContext,
-    DuckDBSyncConnectionContext,
-    DuckDBSyncSessionContext,
-)
-from vertebra.extensions.sqlspec.adapters.mssql import (
-    MSSQLAsyncConfig,
-    MSSQLAsyncConnectionContext,
-    MSSQLAsyncSessionContext,
-    MSSQLSyncConfig,
-    MSSQLSyncConnectionContext,
-    MSSQLSyncSessionContext,
-)
 from vertebra.extensions.sqlspec.adapters.mssql.driver import MSSQLAsyncDriver, MSSQLSyncDriver
-from vertebra.extensions.sqlspec.adapters.mysql import (
-    MySQLAsyncConfig,
-    MySQLAsyncConnectionContext,
-    MySQLAsyncSessionContext,
-    MySQLSyncConfig,
-    MySQLSyncConnectionContext,
-    MySQLSyncSessionContext,
-)
 from vertebra.extensions.sqlspec.adapters.mysql.driver import MySQLAsyncDriver, MySQLSyncDriver
-from vertebra.extensions.sqlspec.adapters.oracle import (
-    OracleAsyncConfig,
-    OracleAsyncConnectionContext,
-    OracleAsyncSessionContext,
-    OracleSyncConfig,
-    OracleSyncConnectionContext,
-    OracleSyncSessionContext,
-)
 from vertebra.extensions.sqlspec.adapters.oracle.driver import OracleAsyncDriver, OracleSyncDriver
-from vertebra.extensions.sqlspec.adapters.postgres import (
-    PostgresAsyncConfig,
-    PostgresAsyncConnectionContext,
-    PostgresAsyncSessionContext,
-    PostgresSyncConfig,
-    PostgresSyncConnectionContext,
-    PostgresSyncSessionContext,
-)
 from vertebra.extensions.sqlspec.adapters.postgres.driver import PostgresAsyncDriver, PostgresSyncDriver
-from vertebra.extensions.sqlspec.adapters.spanner._typing import (
-    SpannerAsyncConnectionContext,
-    SpannerSyncConnectionContext,
-)
 from vertebra.extensions.sqlspec.adapters.spanner.driver import SpannerAsyncDriver, SpannerSyncDriver
 from vertebra.extensions.sqlspec.adapters.sqlite import (
     SQLiteAsyncConfig,
-    SQLiteAsyncConnectionContext,
-    SQLiteAsyncSessionContext,
     SQLiteSyncConfig,
-    SQLiteSyncConnectionContext,
-    SQLiteSyncSessionContext,
 )
 from vertebra.extensions.sqlspec.adapters.sqlite.driver import SQLiteSyncDriver
 from vertebra.extensions.sqlspec.driver import (
-    AsyncAdapterConfig,
     BaseAsyncDriver,
     BaseSyncDriver,
-    InitializedConnections,
     LazyStoreAttr,
-    SyncAdapterConfig,
-    _AdapterAsyncConnectionContext,
-    _AdapterLifecycleMixin,
-    _AdapterSyncConnectionContext,
+    _arrow_cursor_to_pyarrow,
+    _DriverAsyncRowSource,
+    _DriverSyncRowSource,
     native_statement_config,
 )
-from vertebra.typing import (
-    ImproperConfigurationError,
-    MissingDependencyError,
-    module_available,
-    reset_dependency_cache,
-)
+from vertebra.utils.module_loader import import_module
 
 
 def test_base_drivers_inherit_template_dispatch_and_with_cursor_cache_contract() -> None:
@@ -269,223 +193,6 @@ async def test_deferred_exception_handlers_map_native_and_gcp_errors(
     assert isinstance(async_handler.pending_exception, expected_type)
 
 
-async def test_shared_pool_refcounted_close_defers_until_final_release(tmp_path: Any) -> None:
-    """Shared-pool adapter close() holds native driver open until final refcount release."""
-    sync_native = RecordingSyncNativeDriver()
-    SyncAdapterConfig._retain_shared_native_driver(sync_native)
-    SyncAdapterConfig._retain_shared_native_driver(sync_native)
-    assert SyncAdapterConfig._shared_native_refcount(sync_native) == 2
-
-    adapter_one = SampleSyncAdapter(sync_native, shared_pool=True)
-    adapter_two = SampleSyncAdapter(sync_native, shared_pool=True)
-    adapter_one.close()
-    closed_after_first = sync_native.closed
-    assert closed_after_first is False
-    assert SyncAdapterConfig._shared_native_refcount(sync_native) == 1
-
-    adapter_two.close()
-    assert sync_native.closed is True
-    assert SyncAdapterConfig._shared_native_refcount(sync_native) == 0
-
-    cfg = SQLiteConfig(path=str(tmp_path / "shared_pool_test.db"))
-    a1, owner1 = AsyncAdapterConfig._acquire_shared_native_driver(
-        cfg,
-        RecordingAsyncNativeDriver,
-        share_pool=True,
-        broker=DatabaseRegistry.default_broker(),
-        is_async=True,
-    )
-    a2, owner2 = AsyncAdapterConfig._acquire_shared_native_driver(
-        cfg,
-        RecordingAsyncNativeDriver,
-        share_pool=True,
-        broker=DatabaseRegistry.default_broker(),
-        is_async=True,
-    )
-    try:
-        assert a1 is a2
-        assert owner1 is True
-        assert owner2 is True
-        assert AsyncAdapterConfig._shared_native_refcount(a1) == 2
-
-        await AsyncAdapterConfig._release_shared_native_driver_async(a1)
-        a1_closed_before = a1._closed
-        assert a1_closed_before is False
-        assert AsyncAdapterConfig._shared_native_refcount(a1) == 1
-
-        await AsyncAdapterConfig._release_shared_native_driver_async(a2)
-        assert a1._closed is True
-        assert AsyncAdapterConfig._shared_native_refcount(a1) == 0
-    finally:
-        with DatabaseRegistry.default()._lock:
-            DatabaseRegistry.default()._shared_async_drivers.clear()
-    assert SyncAdapterConfig._shared_native_refcount(sync_native) == 0
-
-
-class _TxRecordingSyncNative(RecordingSyncNativeDriver):
-    """Sync native driver recording transaction lifecycle calls for SyncAdapterConfig tests."""
-
-    def __init__(self, config: Any = None, *, broker: Any = None) -> None:
-        super().__init__()
-        self.config = config
-        self._broker = broker
-        self.rollbacks = 0
-        self.commits = 0
-
-    def commit(self) -> None:
-        self.commits += 1
-        super().commit()
-
-    def rollback(self) -> None:
-        self.rollbacks += 1
-        super().rollback()
-
-
-class _TxRecordingAsyncNative(RecordingAsyncNativeDriver):
-    """Async native driver recording transaction lifecycle calls for AsyncAdapterConfig tests."""
-
-    def __init__(self, config: Any = None, *, broker: Any = None) -> None:
-        super().__init__()
-        self.config = config
-        self._broker = broker
-        self.rollbacks = 0
-        self.commits = 0
-
-    async def commit(self) -> None:
-        self.commits += 1
-        await super().commit()
-
-    async def rollback(self) -> None:
-        self.rollbacks += 1
-        await super().rollback()
-
-
-class _CustomBuildSyncConfig(SyncAdapterConfig[dict[str, Any], Any, Any, SampleSyncAdapter]):
-    """SyncAdapterConfig subclass exercising build_connection_config hook."""
-
-    dialect: ClassVar[str] = "sqlite"
-    is_async: ClassVar[bool] = False
-    connection_type: ClassVar[type[Any]] = _TxRecordingSyncNative
-    _config_cls: ClassVar[type[Any]] = dict
-    _driver_cls: ClassVar[type[Any]] = _TxRecordingSyncNative
-    driver_type: ClassVar[type[Any]] = SampleSyncAdapter
-
-    def build_connection_config(
-        self,
-        config: dict[str, Any] | str | None,
-        connection_config: dict[str, Any] | None,
-        kwargs: dict[str, Any],
-    ) -> dict[str, Any]:
-        merged = dict(connection_config or {})
-        merged.update(kwargs)
-        if isinstance(config, str):
-            merged["resolved_dsn"] = config
-        elif isinstance(config, Mapping):
-            merged.update(config)
-        merged["built_via_hook"] = True
-        return merged
-
-
-class _CustomBuildAsyncConfig(AsyncAdapterConfig[dict[str, Any], Any, Any, SampleAsyncAdapter]):
-    """AsyncAdapterConfig subclass exercising build_connection_config and async provide_pool."""
-
-    dialect: ClassVar[str] = "sqlite"
-    is_async: ClassVar[bool] = True
-    connection_type: ClassVar[type[Any]] = _TxRecordingAsyncNative
-    _config_cls: ClassVar[type[Any]] = dict
-    _driver_cls: ClassVar[type[Any]] = _TxRecordingAsyncNative
-    driver_type: ClassVar[type[Any]] = SampleAsyncAdapter
-
-    def build_connection_config(
-        self,
-        config: dict[str, Any] | str | None,
-        connection_config: dict[str, Any] | None,
-        kwargs: dict[str, Any],
-    ) -> dict[str, Any]:
-        merged = dict(connection_config or {})
-        merged.update(kwargs)
-        if isinstance(config, str):
-            merged["resolved_dsn"] = config
-        elif isinstance(config, Mapping):
-            merged.update(config)
-        merged["built_via_hook"] = True
-        return merged
-
-
-async def test_adapter_config_build_hook_derive_pool_session_rollback_and_async_pool() -> None:
-    """Adapter configs invoke build_connection_config, derive dsn/url pools cleanly, roll back on error, and await provide_pool."""
-    sync_cfg = _CustomBuildSyncConfig("sqlite:///custom.db", share_pool=False, pool_tag="primary")
-    assert sync_cfg.driver_config["built_via_hook"] is True
-    assert sync_cfg.driver_config["resolved_dsn"] == "sqlite:///custom.db"
-    assert sync_cfg.driver_config["pool_tag"] == "primary"
-
-    async_cfg = _CustomBuildAsyncConfig("sqlite:///async_custom.db", share_pool=False, pool_tag="replica")
-    assert async_cfg.driver_config["built_via_hook"] is True
-    assert async_cfg.driver_config["resolved_dsn"] == "sqlite:///async_custom.db"
-    assert async_cfg.driver_config["pool_tag"] == "replica"
-
-    sync_pool = sync_cfg.provide_pool()
-    assert isinstance(sync_pool, _TxRecordingSyncNative)
-    async_pool = await async_cfg.provide_pool()
-    assert isinstance(async_pool, _TxRecordingAsyncNative)
-
-    with pytest.raises(RuntimeError, match="sync boom"), sync_cfg.provide_session() as sync_session:
-        sync_session.begin()
-        assert sync_session.connection.in_transaction is True
-        raise RuntimeError("sync boom")
-    assert sync_pool.in_transaction is False
-    assert sync_pool.rollbacks == 1
-
-    with pytest.raises(RuntimeError, match="async boom"):
-        async with async_cfg.provide_session() as async_session:
-            await async_session.begin()
-            assert async_session.connection.in_transaction is True
-            raise RuntimeError("async boom")
-    assert async_pool.in_transaction is False
-    assert async_pool.rollbacks == 1
-
-    pg_sync = PostgresSyncConfig(
-        url="postgresql://alice:secret@db.internal:5432/analytics",
-        share_pool=False,
-        max_size=12,
-    )
-    assert pg_sync.driver_config.max_size == 12
-    assert "analytics" in pg_sync.driver_config.dsn
-    pg_sync_derived = pg_sync.derive_pool(
-        url="postgresql://alice:secret@replica.internal:5432/analytics_ro",
-        max_size=24,
-    )
-    assert pg_sync_derived.driver_config.max_size == 24
-    assert "replica.internal" in pg_sync_derived.driver_config.dsn
-    assert pg_sync.driver_config.max_size == 12
-
-    pg_async = PostgresAsyncConfig(
-        dsn="postgresql://bob:pw@db.internal:5432/core",
-        share_pool=False,
-    )
-    pg_async_derived = pg_async.derive_pool(max_size=16, application_name="worker-2")
-    assert pg_async_derived.driver_config.max_size == 16
-    assert pg_async_derived.driver_config.application_name == "worker-2"
-
-    ora_sync = OracleSyncConfig(
-        url="oracle://scott:tiger@ora.internal:1521/FREEPDB1",
-        share_pool=False,
-    )
-    assert ora_sync.driver_config.host == "ora.internal"
-    ora_sync_derived = ora_sync.derive_pool(
-        url="oracle://scott:tiger@ora-ro.internal:1521/FREEPDB2",
-    )
-    assert ora_sync_derived.driver_config.host == "ora-ro.internal"
-    assert ora_sync_derived.driver_config.service_name == "FREEPDB2"
-
-    ora_async = OracleAsyncConfig(
-        dsn="oracle://scott:tiger@ora.internal:1521/FREEPDB1",
-        share_pool=False,
-    )
-    ora_async_derived = ora_async.derive_pool(module="batch-worker")
-    assert ora_async_derived.driver_config.module == "batch-worker"
-
-
 @pytest.mark.parametrize(
     ("adapter_name", "dialect", "parameter_style"),
     [
@@ -501,7 +208,7 @@ def test_isolated_adapter_native_statement_config_returns_fresh_instances(
     parameter_style: ParameterStyle,
 ) -> None:
     """Each adapter uses the shared builder and owns its mutable configuration."""
-    core = importlib.import_module(f"vertebra.extensions.sqlspec.adapters.{adapter_name}.core")
+    core = import_module(f"vertebra.extensions.sqlspec.adapters.{adapter_name}.core")
     assert core.native_statement_config is native_statement_config
     first = core.native_statement_config(dialect, parameter_style, enable_caching=False)
     second = core.native_statement_config(dialect, parameter_style, enable_caching=False)
@@ -539,7 +246,7 @@ def test_isolated_adapter_map_native_database_exception_specificity(
     expected_type: type[Exception],
 ) -> None:
     """Isolated postgres, oracle, and spanner map_native_database_exception map native errors in specificity order."""
-    core_mod = importlib.import_module(f"vertebra.extensions.sqlspec.adapters.{adapter_name}.core")
+    core_mod = import_module(f"vertebra.extensions.sqlspec.adapters.{adapter_name}.core")
     mapped = core_mod.map_native_database_exception(exc_factory())
     assert isinstance(mapped, expected_type)
     assert core_mod.map_native_database_exception(ValueError("unrelated")) is None
@@ -548,7 +255,7 @@ def test_isolated_adapter_map_native_database_exception_specificity(
 
 def test_spanner_core_isolated_helpers_handle_spanner_errors_and_dialects() -> None:
     """Spanner core helpers build fresh dialect StatementConfigs and map Spanner/GoogleCloud exceptions."""
-    spanner_core = importlib.import_module("vertebra.extensions.sqlspec.adapters.spanner.core")
+    spanner_core = import_module("vertebra.extensions.sqlspec.adapters.spanner.core")
 
     googlesql_cfg = spanner_core.default_statement_config("googlesql")
     spangres_cfg = spanner_core.default_statement_config("spangres")
@@ -589,200 +296,23 @@ def test_base_driver_lazy_store_attr_defers_import() -> None:
             sys.modules.pop(target_mod, None)
 
 
-class _ResettableSyncNative(_TxRecordingSyncNative):
-    """Sync native double tracking reset_session calls."""
-
-    def __init__(self, config: Any = None, *, broker: Any = None) -> None:
-        super().__init__(config, broker=broker)
-        self.reset_calls = 0
-
-    def reset_session(self) -> None:
-        self.reset_calls += 1
-
-
-class _ResettableAsyncNative(_TxRecordingAsyncNative):
-    """Async native double tracking async reset_session calls."""
-
-    def __init__(self, config: Any = None, *, broker: Any = None) -> None:
-        super().__init__(config, broker=broker)
-        self.reset_calls = 0
-
-    async def reset_session(self) -> None:
-        self.reset_calls += 1
-
-
-class _ResetSyncConfig(_CustomBuildSyncConfig):
-    connection_type: ClassVar[type[Any]] = _ResettableSyncNative
-    _driver_cls: ClassVar[type[Any]] = _ResettableSyncNative
-
-
-class _ResetAsyncConfig(_CustomBuildAsyncConfig):
-    connection_type: ClassVar[type[Any]] = _ResettableAsyncNative
-    _driver_cls: ClassVar[type[Any]] = _ResettableAsyncNative
-
-
-async def test_concurrent_provide_session_distinct_drivers_exit_cleanup_and_arg_forwarding() -> None:
-    """Simultaneous sessions yield distinct drivers, close streams, reset on release, mark closed, and forward args."""
-    sync_cfg = _ResetSyncConfig(
-        "sqlite:///concurrent.db",
-        share_pool=False,
-        driver_features={"reset_session_on_release": True},
-    )
-    stream_sync = TrackingStream()
-    with sync_cfg.provide_session() as d1, sync_cfg.provide_session() as d2:
-        assert d1 is not d2
-        d1._register_open_stream(stream_sync)
-        d1.begin()
-        assert d1.connection.in_transaction is True
-    sync_conn = sync_cfg.connection_instance
-    assert sync_conn is not None
-    assert stream_sync.closed_errors == [False]
-    assert d1.connection is not sync_conn
-    assert d2.connection is not sync_conn
-    assert sync_conn.in_transaction is False
-    assert sync_conn.rollbacks == 1
-    assert sync_conn.reset_calls == 2
-    sync_cfg.close()
-
-    async_cfg = _ResetAsyncConfig(
-        "sqlite:///concurrent_async.db",
-        share_pool=False,
-        driver_features={"reset_session_on_release": True},
-    )
-    stream_async = TrackingStream()
-    async with async_cfg.provide_session() as a1, async_cfg.provide_session() as a2:
-        assert a1 is not a2
-        a1._register_open_stream(stream_async)
-        await a1.begin()
-        assert a1.connection.in_transaction is True
-    async_conn = async_cfg.connection_instance
-    assert async_conn is not None
-    assert stream_async.closed_errors == [False]
-    assert a1.connection is not async_conn
-    assert a2.connection is not async_conn
-    assert async_conn.in_transaction is False
-    assert async_conn.rollbacks == 1
-    assert async_conn.reset_calls == 2
-    await async_cfg.close()
-
-    recorded: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
-
-    class _ArgSpySessionContext:
-        def __init__(self, config: Any, *args: Any, **kwargs: Any) -> None:
-            recorded.append(("session", args, {"config": config, **kwargs}))
-
-        def __enter__(self) -> str:
-            return "spy-driver"
-
-        def __exit__(self, *_: Any) -> None:
-            return None
-
-    class _ArgSpyConnectionContext:
-        def __init__(self, config: Any, *args: Any, **kwargs: Any) -> None:
-            recorded.append(("connection", args, {"config": config, **kwargs}))
-
-        def __enter__(self) -> str:
-            return "spy-conn"
-
-        def __exit__(self, *_: Any) -> None:
-            return None
-
-    class _ArgSpyConfig(_CustomBuildSyncConfig):
-        _session_context_class: ClassVar[type[Any]] = _ArgSpySessionContext
-        _connection_context_class: ClassVar[type[Any]] = _ArgSpyConnectionContext
-
-    spy_cfg = _ArgSpyConfig("sqlite:///spy.db", share_pool=False)
-    with spy_cfg.provide_session("read-only", timeout=15) as session_val:
-        assert str(session_val) == "spy-driver"
-    with spy_cfg.provide_connection("direct", isolation="SERIALIZABLE") as conn_val:
-        assert conn_val == "spy-conn"
-
-    assert recorded[0][0] == "session"
-    assert recorded[0][1] == ("read-only",)
-    assert recorded[0][2]["timeout"] == 15
-    assert recorded[1][0] == "connection"
-    assert recorded[1][1] == ("direct",)
-    assert recorded[1][2]["isolation"] == "SERIALIZABLE"
-
-
-async def test_select_to_storage_streams_chunks_sync_and_async(tmp_path: Path) -> None:
+async def test_select_to_storage_streams_chunks_sync_and_async(
+    mode: Literal["sync", "async"],
+    tmp_path: Path,
+) -> None:
     """BaseSyncDriver and BaseAsyncDriver stream query results to storage via _select_for_storage."""
     rows = [{"id": 1, "name": "alpha"}, {"id": 2, "name": "beta"}]
     cols = ["id", "name"]
-
-    sync_native = RecordingSyncNativeDriver(rows=rows, columns=cols)
-    sync_adapter = SampleSyncAdapter(sync_native)
-    sync_dest = tmp_path / "sync_export.parquet"
-    sync_job = sync_adapter.select_to_storage("SELECT id, name FROM items", sync_dest, format_hint="parquet")
-    assert sync_dest.exists()
-    assert sync_job.telemetry.get("rows_processed") == 2
-
-    async_native = RecordingAsyncNativeDriver(rows=rows, columns=cols)
-    async_adapter = SampleAsyncAdapter(async_native)
-    async_dest = tmp_path / "async_export.parquet"
-    async_job = await async_adapter.select_to_storage(
-        "SELECT id, name FROM items",
-        async_dest,
-        format_hint="parquet",
+    native: Any = (
+        RecordingSyncNativeDriver(rows=rows, columns=cols)
+        if mode == "sync"
+        else RecordingAsyncNativeDriver(rows=rows, columns=cols)
     )
-    assert async_dest.exists()
-    assert async_job.telemetry.get("rows_processed") == 2
-
-
-async def test_replicas_route_read_sessions_and_connections_sync_and_async() -> None:
-    """SyncAdapterConfig and AsyncAdapterConfig configure replicas and route read sessions cleanly."""
-    sync_cfg = _CustomBuildSyncConfig(
-        "sqlite:///primary.db",
-        share_pool=False,
-        replicas=["sqlite:///replica.db"],
-    )
-    assert sync_cfg.has_replicas is True
-    assert sync_cfg.is_replica is False
-    replica_sync = sync_cfg.replica_groups["default"].specs[0].config
-    assert replica_sync.is_replica is True
-    assert replica_sync.driver_config["resolved_dsn"] == "sqlite:///replica.db"
-
-    with sync_cfg.provide_replica_session() as replica_driver:
-        assert isinstance(replica_driver, SampleSyncAdapter)
-        assert replica_driver.connection.config["resolved_dsn"] == "sqlite:///replica.db"
-    with sync_cfg.provide_replica_connection() as replica_conn:
-        assert replica_conn.config["resolved_dsn"] == "sqlite:///replica.db"
-    routing_sync = sync_cfg.provide_routing_session()
-    routing_sync.select("SELECT 1")
-    routing_sync.execute("INSERT INTO items VALUES (1)")
-    assert replica_sync.connection_instance is not None
-    assert sync_cfg.connection_instance is not None
-    assert replica_sync.connection_instance.calls[-1][0] == "execute"
-    assert "SELECT 1" in replica_sync.connection_instance.calls[-1][1]
-    assert sync_cfg.connection_instance.calls[-1][0] == "execute"
-    assert "INSERT INTO items" in sync_cfg.connection_instance.calls[-1][1]
-    sync_cfg.close_pool()
-
-    async_cfg = _CustomBuildAsyncConfig(
-        "sqlite:///async_primary.db",
-        share_pool=False,
-        replicas=["sqlite:///async_replica.db"],
-    )
-    assert async_cfg.has_replicas is True
-    replica_async = async_cfg.replica_groups["default"].specs[0].config
-    assert replica_async.is_replica is True
-    assert replica_async.driver_config["resolved_dsn"] == "sqlite:///async_replica.db"
-
-    async with async_cfg.provide_replica_session() as async_replica_driver:
-        assert isinstance(async_replica_driver, SampleAsyncAdapter)
-        assert async_replica_driver.connection.config["resolved_dsn"] == "sqlite:///async_replica.db"
-    async with async_cfg.provide_replica_connection() as async_replica_conn:
-        assert async_replica_conn.config["resolved_dsn"] == "sqlite:///async_replica.db"
-    routing_async = async_cfg.provide_routing_session()
-    await routing_async.select("SELECT 1")
-    await routing_async.execute("INSERT INTO items VALUES (1)")
-    assert replica_async.connection_instance is not None
-    assert async_cfg.connection_instance is not None
-    assert replica_async.connection_instance.calls[-1][0] == "execute"
-    assert "SELECT 1" in replica_async.connection_instance.calls[-1][1]
-    assert async_cfg.connection_instance.calls[-1][0] == "execute"
-    assert "INSERT INTO items" in async_cfg.connection_instance.calls[-1][1]
-    await async_cfg.close_pool()
+    adapter: Any = SampleSyncAdapter(native) if mode == "sync" else SampleAsyncAdapter(native)
+    dest = tmp_path / f"{mode}_export.parquet"
+    job = await settle(mode, adapter.select_to_storage("SELECT id, name FROM items", dest, format_hint="parquet"))
+    assert dest.exists()
+    assert job.telemetry.get("rows_processed") == 2
 
 
 @pytest.mark.parametrize(
@@ -806,7 +336,6 @@ def test_normalize_last_inserted_id_matches_sqlspec_contract(
     assert BaseSyncDriver._normalize_last_inserted_id(raw_value) == expected
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("engine", ["sqlite", "duckdb"])
 async def test_native_with_cursor_yields_closed_on_exit_native_cursor(
     mode: Literal["sync", "async"],
@@ -826,7 +355,6 @@ async def test_native_with_cursor_yields_closed_on_exit_native_cursor(
         await settle(mode, native.close())
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_native_dispatch_reads_description_rowcount_and_lastrowid(mode: Literal["sync", "async"]) -> None:
     """Native sync and async dispatch populate rows_affected, RETURNING data, and zero-row column_names."""
     native_cls, cfg, adapter_cls = EMBEDDED_NATIVE_DRIVERS[(mode, "sqlite")]
@@ -849,7 +377,6 @@ async def test_native_dispatch_reads_description_rowcount_and_lastrowid(mode: Li
         await settle(mode, native.close())
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("engine", ["sqlite", "duckdb"])
 async def test_native_execute_many_reports_engine_rowcount(
     mode: Literal["sync", "async"],
@@ -879,7 +406,6 @@ async def test_native_execute_many_reports_engine_rowcount(
         await settle(mode, native.close())
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_native_cursor_errors_map_to_sqlspec_exceptions(mode: Literal["sync", "async"]) -> None:
     """Native sync and async cursor errors map to sqlspec.exceptions preserving the native exception as __cause__."""
     native_cls, cfg, adapter_cls = EMBEDDED_NATIVE_DRIVERS[(mode, "sqlite")]
@@ -899,7 +425,6 @@ async def test_native_cursor_errors_map_to_sqlspec_exceptions(mode: Literal["syn
         await settle(mode, native.close())
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_native_driver_reuses_one_exception_handler(mode: Literal["sync", "async"]) -> None:
     """Every BaseSyncDriver and BaseAsyncDriver reuses one exception handler clearing pending errors across calls."""
     native_cls, cfg, adapter_cls = EMBEDDED_NATIVE_DRIVERS[(mode, "sqlite")]
@@ -967,151 +492,6 @@ def test_sqlite_select_stream_yields_expected_chunks() -> None:
         native.close()
 
 
-@pytest.mark.parametrize(
-    ("config_cls", "base_url", "replica_url", "native_cls"),
-    [
-        pytest.param(
-            PostgresSyncConfig,
-            "postgresql://user@primary.internal:5432/app",
-            "postgresql://user@replica.internal:5432/app",
-            PostgreSQLConfig,
-            id="postgres-sync",
-        ),
-        pytest.param(
-            PostgresAsyncConfig,
-            "postgresql://user@primary.internal:5432/app",
-            "postgresql://user@replica.internal:5432/app",
-            PostgreSQLConfig,
-            id="postgres-async",
-        ),
-        pytest.param(
-            MySQLSyncConfig,
-            "mysql://root@primary.internal:3306/app",
-            "mysql://root@replica.internal:3306/app",
-            MySQLConfig,
-            id="mysql-sync",
-        ),
-        pytest.param(
-            MySQLAsyncConfig,
-            "mysql://root@primary.internal:3306/app",
-            "mysql://root@replica.internal:3306/app",
-            MySQLConfig,
-            id="mysql-async",
-        ),
-        pytest.param(
-            MSSQLSyncConfig,
-            "mssql://sa@primary.internal:1433/app",
-            "mssql://sa@replica.internal:1433/app",
-            MSSQLConfig,
-            id="mssql-sync",
-        ),
-        pytest.param(
-            MSSQLAsyncConfig,
-            "mssql://sa@primary.internal:1433/app",
-            "mssql://sa@replica.internal:1433/app",
-            MSSQLConfig,
-            id="mssql-async",
-        ),
-    ],
-)
-def test_sqlspec_adapter_configs_forward_and_preserve_connector_retry_features(
-    config_cls: type[Any],
-    base_url: str,
-    replica_url: str,
-    native_cls: type[Any],
-) -> None:
-    """Verify connector_retry_* driver_features forward to driver_config, validate eagerly, and survive derive_pool."""
-    cfg = config_cls(
-        base_url,
-        share_pool=False,
-        cloud_sql_instance="my-proj:us-central1:my-db",
-        driver_features={
-            "connector_retry_count": 5,
-            "connector_retry_delay": 0.25,
-            "connector_retry_max_delay": 3.0,
-        },
-    )
-    assert cfg.driver_config.connector_retry_count == 5
-    assert cfg.driver_config.connector_retry_delay == 0.25
-    assert cfg.driver_config.connector_retry_max_delay == 3.0
-    dialer_cfg = cfg.driver_config.to_cloud_dialer_config()
-    assert dialer_cfg is not None
-    assert dialer_cfg.connector_retry_count == 5
-    assert dialer_cfg.connector_retry_delay == 0.25
-    assert dialer_cfg.connector_retry_max_delay == 3.0
-
-    derived_same = cfg.derive_pool(url=replica_url)
-    assert derived_same.driver_config.connector_retry_count == 5
-    assert derived_same.driver_config.connector_retry_delay == 0.25
-    assert derived_same.driver_config.connector_retry_max_delay == 3.0
-
-    derived_override = cfg.derive_pool(
-        url=replica_url,
-        driver_features_overrides={"connector_retry_count": 1, "connector_retry_delay": 0.1},
-    )
-    assert derived_override.driver_config.connector_retry_count == 1
-    assert derived_override.driver_config.connector_retry_delay == 0.1
-    assert derived_override.driver_config.connector_retry_max_delay == 3.0
-
-    seed_native = native_cls(
-        dsn=base_url,
-        connector_retry_count=2,
-        connector_retry_delay=0.2,
-        connector_retry_max_delay=20.0,
-    )
-    wrapped = config_cls(
-        seed_native,
-        share_pool=False,
-        driver_features={"connector_retry_delay": 10.0},
-    )
-    assert wrapped.driver_config.connector_retry_count == 2
-    assert wrapped.driver_config.connector_retry_delay == 10.0
-    assert wrapped.driver_config.connector_retry_max_delay == 20.0
-
-    conn_seeded = config_cls(
-        connection_config={"dsn": base_url, "connector_retry_count": 2},
-        share_pool=False,
-    )
-    overridden = conn_seeded.derive_pool(
-        url=replica_url,
-        driver_features_overrides={"connector_retry_count": 7},
-    )
-    assert overridden.driver_config.connector_retry_count == 7
-
-
-@pytest.mark.parametrize(
-    ("config_cls", "base_url"),
-    [
-        (PostgresSyncConfig, "postgresql://user@localhost:5432/app"),
-        (PostgresAsyncConfig, "postgresql://user@localhost:5432/app"),
-        (MySQLSyncConfig, "mysql://root@localhost:3306/app"),
-        (MySQLAsyncConfig, "mysql://root@localhost:3306/app"),
-        (MSSQLSyncConfig, "mssql://sa@127.0.0.1:1433/app"),
-        (MSSQLAsyncConfig, "mssql://sa@127.0.0.1:1433/app"),
-    ],
-)
-@pytest.mark.parametrize(
-    ("bad_features", "match"),
-    [
-        ({"connector_retry_count": True}, "non-negative integer"),
-        ({"connector_retry_count": -1}, "non-negative integer"),
-        ({"connector_retry_delay": float("nan")}, "connector_retry_delay"),
-        ({"connector_retry_max_delay": float("inf")}, "connector_retry_max_delay"),
-        ({"connector_retry_delay": 2.0, "connector_retry_max_delay": 1.0}, "greater than or equal"),
-    ],
-)
-def test_sqlspec_adapter_configs_reject_invalid_connector_retry_features(
-    config_cls: type[Any],
-    base_url: str,
-    bad_features: dict[str, Any],
-    match: str,
-) -> None:
-    """Verify invalid connector_retry_* driver_features raise ImproperConfigurationError eagerly."""
-    with pytest.raises(ImproperConfigurationError, match=match):
-        config_cls(base_url, share_pool=False, driver_features=bad_features)
-
-
-@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     "driver_classes",
     [
@@ -1270,687 +650,23 @@ for probe, expected_install, expected_pkg in probes:
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
-async def test_adapter_config_create_connection_is_decoupled_from_provide_pool(tmp_path: Path) -> None:
-    """`create_connection()` returns a fresh standalone driver without mutating `connection_instance` or `_SHARED_POOL_REFS`."""
-    db_file = tmp_path / "decoupled.sqlite"
-    sync_cfg = SQLiteSyncConfig(database=str(db_file), share_pool=True)
-    sync_conn_a = sync_cfg.create_connection()
-    sync_conn_b = sync_cfg.create_connection()
-    try:
-        assert sync_conn_a is not sync_conn_b
-        assert sync_cfg.connection_instance is None
-        assert _AdapterLifecycleMixin._shared_native_refcount(sync_conn_a) == 0
-        assert _AdapterLifecycleMixin._shared_native_refcount(sync_conn_b) == 0
-    finally:
-        sync_conn_a.close()
-        sync_conn_b.close()
-
-    async_cfg = SQLiteAsyncConfig(database=str(db_file), share_pool=True)
-    async_conn_a = await async_cfg.create_connection()
-    async_conn_b = await async_cfg.create_connection()
-    try:
-        assert async_conn_a is not async_conn_b
-        assert async_cfg.connection_instance is None
-        assert _AdapterLifecycleMixin._shared_native_refcount(async_conn_a) == 0
-        assert _AdapterLifecycleMixin._shared_native_refcount(async_conn_b) == 0
-    finally:
-        await async_conn_a.close()
-        await async_conn_b.close()
-
-
-async def test_adapter_config_shared_pool_gc_finalizer_and_detach(tmp_path: Path) -> None:
-    """GC finalizers release unclosed `share_pool=True` references and detach cleanly on explicit `close_pool()`."""
-    sync_db = tmp_path / "gc_sync.sqlite"
-    sync_cfg_1: Any = SQLiteSyncConfig(database=str(sync_db), share_pool=True)
-    sync_cfg_2: Any = SQLiteSyncConfig(database=str(sync_db), share_pool=True)
-    shared_sync = sync_cfg_1.provide_pool()
-    assert sync_cfg_2.provide_pool() is shared_sync
-    assert _AdapterLifecycleMixin._shared_native_refcount(shared_sync) == 2
-
-    del sync_cfg_1
-    gc.collect()
-    assert _AdapterLifecycleMixin._shared_native_refcount(shared_sync) == 1
-
-    sync_cfg_2.close_pool()
-    assert _AdapterLifecycleMixin._shared_native_refcount(shared_sync) == 0
-    del sync_cfg_2
-    gc.collect()
-    assert _AdapterLifecycleMixin._shared_native_refcount(shared_sync) == 0
-
-    async_db = tmp_path / "gc_async.sqlite"
-    async_cfg_1: Any = SQLiteAsyncConfig(database=str(async_db), share_pool=True)
-    async_cfg_2: Any = SQLiteAsyncConfig(database=str(async_db), share_pool=True)
-    shared_async = await async_cfg_1.provide_pool()
-    assert await async_cfg_2.provide_pool() is shared_async
-    assert _AdapterLifecycleMixin._shared_native_refcount(shared_async) == 2
-
-    del async_cfg_1
-    gc.collect()
-    await asyncio.sleep(0)
-    assert _AdapterLifecycleMixin._shared_native_refcount(shared_async) == 1
-
-    await async_cfg_2.close_pool()
-    assert _AdapterLifecycleMixin._shared_native_refcount(shared_async) == 0
-    del async_cfg_2
-    gc.collect()
-    await asyncio.sleep(0)
-    assert _AdapterLifecycleMixin._shared_native_refcount(shared_async) == 0
-
-
-class _WeakReferenceableConn:
-    """Connection double that supports weak references."""
-
-
-class _SlottedConn:
-    """Connection double that cannot be weakly referenced."""
-
-    __slots__ = ()
-
-
-def test_initialized_connections_forgets_collected_connections_and_keeps_unreferenceable_ones() -> None:
-    """A collected connection leaves the tracker; one without weak-reference support stays until `clear()`."""
-    tracker = InitializedConnections()
-    live = _WeakReferenceableConn()
-    slotted = _SlottedConn()
-    collected = _WeakReferenceableConn()
-    tracker.add(live)
-    tracker.add(slotted)
-    tracker.add(collected)
-    assert [conn in tracker for conn in (live, slotted, collected)] == [True, True, True]
-
-    del collected
-    gc.collect()
-
-    assert len(tracker) == 2
-    assert _WeakReferenceableConn() not in tracker
-    assert [conn in tracker for conn in (live, slotted)] == [True, True]
-
-    tracker.clear()
-
-    assert len(tracker) == 0
-    assert live not in tracker
-
-
-def test_custom_adapter_config_connection_without_begin_returns_none() -> None:
-    """A custom `SyncAdapterConfig` whose `connection_type` omits `begin` leaves `begin()` as a no-op."""
-
-    class _NoTxConnection:
-        def __init__(self, config: Any = None, *, broker: Any = None) -> None:
-            self.config = config
-            self.broker = broker
-
-    class _CustomNoTxConfig(SyncAdapterConfig[dict[str, Any], _NoTxConnection, _NoTxConnection, SampleSyncAdapter]):
-        dialect: ClassVar[str] = "sqlite"
-        is_async: ClassVar[bool] = False
-        connection_type: ClassVar[type[Any]] = _NoTxConnection
-        _config_cls: ClassVar[type[Any]] = dict
-        _driver_cls: ClassVar[type[Any]] = _NoTxConnection
-        driver_type: ClassVar[type[Any]] = SampleSyncAdapter
-
-    cfg = _CustomNoTxConfig({}, share_pool=False)
-    with cfg.provide_session() as drv:
-        untyped_drv: Any = drv
-        assert untyped_drv.begin() is None
-        assert untyped_drv.commit() is None
-        assert untyped_drv.rollback() is None
-
-
-async def test_mysql_and_mssql_merged_cleanup_helpers_cover_rollback_fallback_reset_and_unopened() -> None:
-    """Merged MySQL and MSSQL rollback/reset helpers preserve native rollback, SQL fallback, reset, and unopened skip."""
-
-    class _RollbackOnlySyncConn(_TxRecordingSyncNative):
-        def __init__(self) -> None:
-            super().__init__()
-            self._client = object()
-
-    class _RollbackOnlyAsyncConn(_TxRecordingAsyncNative):
-        def __init__(self) -> None:
-            super().__init__()
-            self._client = object()
-
-    class _ExecuteOnlySyncConn:
-        def __init__(self, *, client: Any, closed: bool = False) -> None:
-            self._client = client
-            self.closed = closed
-            self.in_transaction = True
-            self.executed: list[str] = []
-
-        def execute(self, sql: str) -> None:
-            self.executed.append(sql)
-
-    class _ExecuteOnlyAsyncConn:
-        def __init__(self, *, client: Any, closed: bool = False) -> None:
-            self._client = client
-            self.closed = closed
-            self.in_transaction = True
-            self.executed: list[str] = []
-
-        async def execute(self, sql: str) -> None:
-            self.executed.append(sql)
-
-    mysql_sync_rb = _RollbackOnlySyncConn()
-    mysql_sync_rb.begin()
-    mysql_sync_cfg = MySQLSyncConfig(
-        url="mysql://user:pw@127.0.0.1:3306/appdb",
-        share_pool=False,
-        connection_instance=mysql_sync_rb,
-    )
-    with pytest.raises(RuntimeError, match="boom"), MySQLSyncConnectionContext(mysql_sync_cfg):
-        raise RuntimeError("boom")
-    assert mysql_sync_rb.rollbacks == 1
-
-    mssql_sync_rb = _RollbackOnlySyncConn()
-    mssql_sync_rb.begin()
-    mssql_sync_cfg = MSSQLSyncConfig(
-        url="mssql://sa:pw@127.0.0.1:1433/appdb",
-        share_pool=False,
-        connection_instance=mssql_sync_rb,
-    )
-    with pytest.raises(RuntimeError, match="boom"), MSSQLSyncConnectionContext(mssql_sync_cfg):
-        raise RuntimeError("boom")
-    assert mssql_sync_rb.rollbacks == 1
-
-    mysql_async_rb = _RollbackOnlyAsyncConn()
-    await mysql_async_rb.begin()
-    mysql_async_cfg = MySQLAsyncConfig(
-        url="mysql://user:pw@127.0.0.1:3306/appdb",
-        share_pool=False,
-        connection_instance=mysql_async_rb,
-    )
-    with pytest.raises(RuntimeError, match="boom"):
-        async with MySQLAsyncConnectionContext(mysql_async_cfg):
-            raise RuntimeError("boom")
-    assert mysql_async_rb.rollbacks == 1
-
-    mssql_async_rb = _RollbackOnlyAsyncConn()
-    await mssql_async_rb.begin()
-    mssql_async_cfg = MSSQLAsyncConfig(
-        url="mssql://sa:pw@127.0.0.1:1433/appdb",
-        share_pool=False,
-        connection_instance=mssql_async_rb,
-    )
-    with pytest.raises(RuntimeError, match="boom"):
-        async with MSSQLAsyncConnectionContext(mssql_async_cfg):
-            raise RuntimeError("boom")
-    assert mssql_async_rb.rollbacks == 1
-
-    mysql_exec_sync = _ExecuteOnlySyncConn(client=object())
-    mysql_exec_sync_cfg = MySQLSyncConfig(
-        url="mysql://user:pw@127.0.0.1:3306/appdb",
-        share_pool=False,
-        connection_instance=mysql_exec_sync,
-        reset_session_on_release=True,
-    )
-    with pytest.raises(ValueError, match="fail"), MySQLSyncConnectionContext(mysql_exec_sync_cfg):
-        raise ValueError("fail")
-    assert mysql_exec_sync.executed == ["ROLLBACK", "RESET CONNECTION"]
-
-    mssql_exec_sync = _ExecuteOnlySyncConn(client=object())
-    mssql_exec_sync_cfg = MSSQLSyncConfig(
-        url="mssql://sa:pw@127.0.0.1:1433/appdb",
-        share_pool=False,
-        connection_instance=mssql_exec_sync,
-        reset_session_on_release=True,
-    )
-    with pytest.raises(ValueError, match="fail"), MSSQLSyncConnectionContext(mssql_exec_sync_cfg):
-        raise ValueError("fail")
-    assert mssql_exec_sync.executed == ["ROLLBACK TRANSACTION", "EXEC sp_reset_connection"]
-
-    mysql_exec_async = _ExecuteOnlyAsyncConn(client=object())
-    mysql_exec_async_cfg = MySQLAsyncConfig(
-        url="mysql://user:pw@127.0.0.1:3306/appdb",
-        share_pool=False,
-        connection_instance=mysql_exec_async,
-        reset_session_on_release=True,
-    )
-    with pytest.raises(ValueError, match="fail"):
-        async with MySQLAsyncConnectionContext(mysql_exec_async_cfg):
-            raise ValueError("fail")
-    assert mysql_exec_async.executed == ["ROLLBACK", "RESET CONNECTION"]
-
-    mssql_exec_async = _ExecuteOnlyAsyncConn(client=object())
-    mssql_exec_async_cfg = MSSQLAsyncConfig(
-        url="mssql://sa:pw@127.0.0.1:1433/appdb",
-        share_pool=False,
-        connection_instance=mssql_exec_async,
-        reset_session_on_release=True,
-    )
-    with pytest.raises(ValueError, match="fail"):
-        async with MSSQLAsyncConnectionContext(mssql_exec_async_cfg):
-            raise ValueError("fail")
-    assert mssql_exec_async.executed == ["ROLLBACK TRANSACTION", "EXEC sp_reset_connection"]
-
-    mysql_unopened_sync = _ExecuteOnlySyncConn(client=None)
-    mysql_unopened_cfg = MySQLSyncConfig(
-        url="mysql://user:pw@127.0.0.1:3306/appdb",
-        share_pool=False,
-        connection_instance=mysql_unopened_sync,
-        reset_session_on_release=True,
-    )
-    with pytest.raises(ValueError, match="unopened"), MySQLSyncConnectionContext(mysql_unopened_cfg):
-        raise ValueError("unopened")
-    assert mysql_unopened_sync.executed == []
-
-    mssql_closed_sync = _ExecuteOnlySyncConn(client=object(), closed=True)
-    mssql_closed_cfg = MSSQLSyncConfig(
-        url="mssql://sa:pw@127.0.0.1:1433/appdb",
-        share_pool=False,
-        connection_instance=mssql_closed_sync,
-        reset_session_on_release=True,
-    )
-    with pytest.raises(ValueError, match="closed"), MSSQLSyncConnectionContext(mssql_closed_cfg):
-        raise ValueError("closed")
-    assert mssql_closed_sync.executed == []
-
-    mysql_unopened_async = _ExecuteOnlyAsyncConn(client=None)
-    mysql_unopened_async_cfg = MySQLAsyncConfig(
-        url="mysql://user:pw@127.0.0.1:3306/appdb",
-        share_pool=False,
-        connection_instance=mysql_unopened_async,
-        reset_session_on_release=True,
-    )
-    with pytest.raises(ValueError, match="unopened"):
-        async with MySQLAsyncConnectionContext(mysql_unopened_async_cfg):
-            raise ValueError("unopened")
-    assert mysql_unopened_async.executed == []
-
-    mssql_closed_async = _ExecuteOnlyAsyncConn(client=object(), closed=True)
-    mssql_closed_async_cfg = MSSQLAsyncConfig(
-        url="mssql://sa:pw@127.0.0.1:1433/appdb",
-        share_pool=False,
-        connection_instance=mssql_closed_async,
-        reset_session_on_release=True,
-    )
-    with pytest.raises(ValueError, match="closed"):
-        async with MSSQLAsyncConnectionContext(mssql_closed_async_cfg):
-            raise ValueError("closed")
-    assert mssql_closed_async.executed == []
-
-
-async def test_generic_connection_and_session_contexts_infer_concrete_types_without_boilerplate() -> None:
-    """Generic context bases infer concrete driver types while subclasses define no pass-through init or enter."""
-    context_subclasses: tuple[type[Any], ...] = (
-        BigQuerySyncConnectionContext,
-        BigQueryAsyncConnectionContext,
-        BigQuerySyncSessionContext,
-        BigQueryAsyncSessionContext,
-        DuckDBSyncConnectionContext,
-        DuckDBAsyncConnectionContext,
-        DuckDBSyncSessionContext,
-        DuckDBAsyncSessionContext,
-        MSSQLSyncConnectionContext,
-        MSSQLAsyncConnectionContext,
-        MSSQLSyncSessionContext,
-        MSSQLAsyncSessionContext,
-        MySQLSyncConnectionContext,
-        MySQLAsyncConnectionContext,
-        MySQLSyncSessionContext,
-        MySQLAsyncSessionContext,
-        OracleSyncConnectionContext,
-        OracleAsyncConnectionContext,
-        OracleSyncSessionContext,
-        OracleAsyncSessionContext,
-        PostgresSyncConnectionContext,
-        PostgresAsyncConnectionContext,
-        PostgresSyncSessionContext,
-        PostgresAsyncSessionContext,
-        SpannerSyncConnectionContext,
-        SpannerAsyncConnectionContext,
-        SQLiteSyncConnectionContext,
-        SQLiteAsyncConnectionContext,
-        SQLiteSyncSessionContext,
-        SQLiteAsyncSessionContext,
-    )
-    for cls in context_subclasses:
-        assert "__init__" not in cls.__dict__
-        assert "__enter__" not in cls.__dict__
-        assert "__aenter__" not in cls.__dict__
-
-    sync_mysql = SyncMySQLDriver(MySQLConfig(dsn="mysql://user:pw@127.0.0.1:3306/appdb"))
-    mysql_sync_cfg = MySQLSyncConfig(
-        url="mysql://user:pw@127.0.0.1:3306/appdb",
-        share_pool=False,
-        connection_instance=sync_mysql,
-    )
-    with MySQLSyncConnectionContext(mysql_sync_cfg) as entered_mysql_conn:
-        assert_type(entered_mysql_conn, SyncMySQLDriver)
-        assert entered_mysql_conn is sync_mysql
-    with MySQLSyncSessionContext(mysql_sync_cfg) as entered_mysql_session:
-        assert_type(entered_mysql_session, MySQLSyncDriver)
-        assert isinstance(entered_mysql_session, MySQLSyncDriver)
-
-    async_mysql = AsyncMySQLDriver(MySQLConfig(dsn="mysql://user:pw@127.0.0.1:3306/appdb"))
-    mysql_async_cfg = MySQLAsyncConfig(
-        url="mysql://user:pw@127.0.0.1:3306/appdb",
-        share_pool=False,
-        connection_instance=async_mysql,
-    )
-    async with MySQLAsyncConnectionContext(mysql_async_cfg) as entered_async_mysql_conn:
-        assert_type(entered_async_mysql_conn, AsyncMySQLDriver)
-        assert entered_async_mysql_conn is async_mysql
-    async with MySQLAsyncSessionContext(mysql_async_cfg) as entered_async_mysql_session:
-        assert_type(entered_async_mysql_session, MySQLAsyncDriver)
-        assert isinstance(entered_async_mysql_session, MySQLAsyncDriver)
-
-    sync_mssql = SyncMSSQLDriver(
-        MSSQLConfig(dsn="mssql://sa:pw@127.0.0.1:1433/appdb"),
-        client=cast("Any", RecordingSyncNativeDriver()),
-    )
-    mssql_sync_cfg = MSSQLSyncConfig(
-        url="mssql://sa:pw@127.0.0.1:1433/appdb",
-        share_pool=False,
-        connection_instance=sync_mssql,
-    )
-    with MSSQLSyncConnectionContext(mssql_sync_cfg) as entered_mssql_conn:
-        assert_type(entered_mssql_conn, SyncMSSQLDriver)
-        assert entered_mssql_conn is sync_mssql
-    with MSSQLSyncSessionContext(mssql_sync_cfg) as entered_mssql_session:
-        assert_type(entered_mssql_session, MSSQLSyncDriver)
-        assert isinstance(entered_mssql_session, MSSQLSyncDriver)
-
-    async_mssql = AsyncMSSQLDriver(
-        MSSQLConfig(dsn="mssql://sa:pw@127.0.0.1:1433/appdb"),
-        client=cast("Any", RecordingAsyncNativeDriver()),
-    )
-    mssql_async_cfg = MSSQLAsyncConfig(
-        url="mssql://sa:pw@127.0.0.1:1433/appdb",
-        share_pool=False,
-        connection_instance=async_mssql,
-    )
-    async with MSSQLAsyncConnectionContext(mssql_async_cfg) as entered_async_mssql_conn:
-        assert_type(entered_async_mssql_conn, AsyncMSSQLDriver)
-        assert entered_async_mssql_conn is async_mssql
-    async with MSSQLAsyncSessionContext(mssql_async_cfg) as entered_async_mssql_session:
-        assert_type(entered_async_mssql_session, MSSQLAsyncDriver)
-        assert isinstance(entered_async_mssql_session, MSSQLAsyncDriver)
-
-
-async def test_sqlite_and_adapter_contexts_surface_rollback_reset_and_release_failures() -> None:
-    """SQLite and base adapter contexts surface rollback, reset, and release failures with engine labels."""
-
-    class _SyncConnDouble:
-        def __init__(self, *, fail_rollback: bool = False, fail_reset: bool = False) -> None:
-            self.in_transaction = True
-            self._fail_rollback = fail_rollback
-            self._fail_reset = fail_reset
-            self.rollbacks = 0
-            self.resets = 0
-
-        def rollback(self) -> None:
-            self.rollbacks += 1
-            if self._fail_rollback:
-                raise RuntimeError("sync rollback failed")
-            self.in_transaction = False
-
-        def reset_session(self) -> None:
-            self.resets += 1
-            if self._fail_reset:
-                raise RuntimeError("sync reset failed")
-
-    class _AsyncConnDouble:
-        def __init__(self, *, fail_rollback: bool = False, fail_reset: bool = False) -> None:
-            self.in_transaction = True
-            self._fail_rollback = fail_rollback
-            self._fail_reset = fail_reset
-            self.rollbacks = 0
-            self.resets = 0
-
-        async def rollback(self) -> None:
-            self.rollbacks += 1
-            if self._fail_rollback:
-                raise RuntimeError("async rollback failed")
-            self.in_transaction = False
-
-        async def reset_session(self) -> None:
-            self.resets += 1
-            if self._fail_reset:
-                raise RuntimeError("async reset failed")
-
-    class _SyncPoolDouble:
-        def __init__(self, conn: _SyncConnDouble, *, fail_release: bool = False) -> None:
-            self._conn = conn
-            self._fail_release = fail_release
-            self.released = 0
-
-        def acquire(self) -> _SyncConnDouble:
-            return self._conn
-
-        def release(self, conn: _SyncConnDouble) -> None:
-            _ = conn
-            self.released += 1
-            if self._fail_release:
-                raise RuntimeError("sync pool release failed")
-
-    class _AsyncPoolDouble:
-        def __init__(self, conn: _AsyncConnDouble, *, fail_release: bool = False) -> None:
-            self._conn = conn
-            self._fail_release = fail_release
-            self.released = 0
-
-        async def acquire(self) -> _AsyncConnDouble:
-            return self._conn
-
-        async def release(self, conn: _AsyncConnDouble) -> None:
-            _ = conn
-            self.released += 1
-            if self._fail_release:
-                raise RuntimeError("async pool release failed")
-
-    class _MinimalSyncConfig:
-        def __init__(self, pool: Any, *, reset_on_release: bool = True) -> None:
-            self._pool = pool
-            self.connection_instance = None
-            self.share_pool = False
-            self.driver_features = {"reset_session_on_release": reset_on_release}
-
-        def _create_tenant_lease(self) -> None:
-            return None
-
-        def provide_pool(self) -> Any:
-            return self._pool
-
-    class _MinimalAsyncConfig:
-        def __init__(self, pool: Any, *, reset_on_release: bool = True) -> None:
-            self._pool = pool
-            self.connection_instance = None
-            self.share_pool = False
-            self.driver_features = {"reset_session_on_release": reset_on_release}
-
-        def _create_tenant_lease(self) -> None:
-            return None
-
-        async def provide_pool(self) -> Any:
-            return self._pool
-
-    def _sqlite_sync_cfg(conn: Any) -> SQLiteSyncConfig:
-        cfg = SQLiteSyncConfig(
-            connection_config={"database": ":memory:"},
-            share_pool=False,
-            driver_features={"reset_session_on_release": True},
-        )
-        cfg.connection_instance = conn
-        return cfg
-
-    def _sqlite_async_cfg(conn: Any) -> SQLiteAsyncConfig:
-        cfg = SQLiteAsyncConfig(
-            connection_config={"database": ":memory:"},
-            share_pool=False,
-            driver_features={"reset_session_on_release": True},
-        )
-        cfg.connection_instance = conn
-        return cfg
-
-    sqlite_clean_sync = _SyncConnDouble(fail_rollback=False)
-    with SQLiteSyncConnectionContext(_sqlite_sync_cfg(sqlite_clean_sync)) as conn:
-        assert cast("Any", conn) is sqlite_clean_sync
-    assert sqlite_clean_sync.rollbacks == 1
-    assert sqlite_clean_sync.resets == 1
-
-    sqlite_fail_sync = _SyncConnDouble(fail_rollback=True)
-    with (
-        pytest.raises(RuntimeError, match="sync rollback failed") as sync_rb_exc,
-        SQLiteSyncConnectionContext(_sqlite_sync_cfg(sqlite_fail_sync)),
-    ):
-        pass
-    assert any("SQLite connection rollback failed" in note for note in (sync_rb_exc.value.__notes__ or []))
-
-    sqlite_both_sync = _SyncConnDouble(fail_rollback=True)
-    with (
-        pytest.raises(ValueError, match="sqlite body boom") as sync_both_exc,
-        SQLiteSyncConnectionContext(_sqlite_sync_cfg(sqlite_both_sync)),
-    ):
-        raise ValueError("sqlite body boom")
-    assert any(
-        "SQLite connection rollback failed" in note and "sync rollback failed" in note
-        for note in (sync_both_exc.value.__notes__ or [])
-    )
-
-    sqlite_clean_async = _AsyncConnDouble(fail_rollback=False)
-    async with SQLiteAsyncConnectionContext(_sqlite_async_cfg(sqlite_clean_async)) as aconn:
-        assert cast("Any", aconn) is sqlite_clean_async
-    assert sqlite_clean_async.rollbacks == 1
-    assert sqlite_clean_async.resets == 1
-
-    sqlite_fail_async = _AsyncConnDouble(fail_rollback=True)
-    with pytest.raises(RuntimeError, match="async rollback failed") as async_rb_exc:
-        async with SQLiteAsyncConnectionContext(_sqlite_async_cfg(sqlite_fail_async)):
-            pass
-    assert any("SQLite async connection rollback failed" in note for note in (async_rb_exc.value.__notes__ or []))
-
-    sqlite_both_async = _AsyncConnDouble(fail_rollback=True)
-    with pytest.raises(ValueError, match="async sqlite body boom") as async_both_exc:
-        async with SQLiteAsyncConnectionContext(_sqlite_async_cfg(sqlite_both_async)):
-            raise ValueError("async sqlite body boom")
-    assert any(
-        "SQLite async connection rollback failed" in note and "async rollback failed" in note
-        for note in (async_both_exc.value.__notes__ or [])
-    )
-
-    sync_pool = _SyncPoolDouble(_SyncConnDouble(fail_reset=True), fail_release=True)
-    with (
-        pytest.raises(RuntimeError, match="sync reset failed") as sync_reset_exc,
-        _AdapterSyncConnectionContext(_MinimalSyncConfig(sync_pool)),
-    ):
-        pass
-    sync_reset_notes = sync_reset_exc.value.__notes__ or []
-    assert any("Adapter session reset failed" in note for note in sync_reset_notes)
-    assert any("Adapter pool connection release failed" in note for note in sync_reset_notes)
-    assert sync_pool.released == 1
-
-    async_pool = _AsyncPoolDouble(_AsyncConnDouble(fail_reset=True), fail_release=True)
-    with pytest.raises(RuntimeError, match="async reset failed") as async_reset_exc:
-        async with _AdapterAsyncConnectionContext(_MinimalAsyncConfig(async_pool)):
-            pass
-    async_reset_notes = async_reset_exc.value.__notes__ or []
-    assert any("Adapter async session reset failed" in note for note in async_reset_notes)
-    assert any("Adapter async pool connection release failed" in note for note in async_reset_notes)
-    assert async_pool.released == 1
-
-
-_DUCKDB_SKIP_REASON = "vertebra.db.adapters.duckdb._native native extension is not built"
-
-
-@pytest.mark.parametrize(
-    ("sync_cfg_cls", "async_cfg_cls", "async_drv_cls"),
-    [
-        (PostgresSyncConfig, PostgresAsyncConfig, AsyncPostgreSQLDriver),
-        (MySQLSyncConfig, MySQLAsyncConfig, AsyncMySQLDriver),
-        (SQLiteSyncConfig, SQLiteAsyncConfig, AsyncSQLiteDriver),
-        (MSSQLSyncConfig, MSSQLAsyncConfig, AsyncMSSQLDriver),
-        pytest.param(
-            DuckDBSyncConfig,
-            DuckDBAsyncConfig,
-            AsyncDuckDBDriver,
-            marks=pytest.mark.skipif(
-                not module_available("vertebra.db.adapters.duckdb._native"), reason=_DUCKDB_SKIP_REASON
-            ),
-        ),
-    ],
-)
-async def test_sqlspec_adapter_config_flags_and_async_driver_close(
-    sync_cfg_cls: type[Any],
-    async_cfg_cls: type[Any],
-    async_drv_cls: type[Any],
-) -> None:
-    """Verify Sync and Async SQLSpec adapter flags and async driver teardown."""
-    scfg = sync_cfg_cls()
-    assert scfg.is_async is False
-    assert scfg.arrow_threshold_rows == ARROW_SHM_THRESHOLD_ROWS
-    acfg = async_cfg_cls()
-    assert acfg.is_async is True
-    async_drv = async_drv_cls()
-    await async_drv.close()
-
-
-async def test_sqlspec_adapters_and_async_drivers() -> None:
-    """Verify DatabaseRegistry resolution and SQLite/DuckDB SQLSpec session round trips."""
-    reg = DatabaseRegistry()
-    assert isinstance(reg.parse_url("postgres://localhost/db"), PostgreSQLConfig)
-    assert isinstance(reg.parse_url("mysql://localhost/db"), MySQLConfig)
-    assert isinstance(reg.parse_url("sqlite:///:memory:"), SQLiteConfig)
-    assert isinstance(reg.parse_url("oracle://localhost:1521/FREEPDB1"), OracleConfig)
-    assert isinstance(reg.parse_url("mssql://localhost:1433/master"), MSSQLConfig)
-    assert isinstance(reg.parse_url("duckdb:///:memory:"), DuckDBConfig)
-
-    sqlite_sync = SQLiteSyncConfig(path=":memory:")
-    with sqlite_sync.provide_session() as session:
-        session.execute("CREATE TABLE t_sync (k INTEGER PRIMARY KEY, v TEXT)")
-        session.execute("INSERT INTO t_sync (k, v) VALUES (?, ?)", (1, "one"))
-        assert session.select_one("SELECT k, v FROM t_sync WHERE k = ?", (1,)) == {"k": 1, "v": "one"}
-        assert session.select_value("SELECT v FROM t_sync WHERE k = ?", (1,)) == "one"
-    sqlite_sync.close()
-
-    pytest.importorskip("vertebra.db.adapters.duckdb._native", reason=_DUCKDB_SKIP_REASON)
-    duck_async = DuckDBAsyncConfig(path=":memory:")
-    async with duck_async.provide_session() as asession:
-        await asession.execute("CREATE TABLE t_async (k INTEGER, v TEXT)")
-        await asession.execute("INSERT INTO t_async VALUES (42, 'answer')")
-        assert await asession.select_value("SELECT v FROM t_async WHERE k = 42") == "answer"
-        arrow_res = await asession.select_to_arrow("SELECT k, v FROM t_async", threshold_rows=1)
-        assert arrow_res.data.to_pylist() == [{"k": 42, "v": "answer"}]
-    await duck_async.close()
-
-
-@pytest.mark.parametrize("engine", ["oracle", "mssql"])
-async def test_enterprise_async_sqlspec_session_raises_missing_dependency(
-    engine: Literal["oracle", "mssql"],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Oracle and MSSQL async SQLSpec configs raise MissingDependencyError when the native module is absent."""
-    module_name, extra, async_config_cls = {
-        "oracle": ("vertebra.db.adapters.oracle._native", "oracle", OracleAsyncConfig),
-        "mssql": ("vertebra.db.adapters.mssql._native", "mssql", MSSQLAsyncConfig),
-    }[engine]
-    monkeypatch.setitem(sys.modules, module_name, None)
-    reset_dependency_cache(module_name)
-    try:
-        cfg: Any = async_config_cls()
-        assert cfg.is_async is True
-        with pytest.raises(MissingDependencyError, match=rf"vertebra-core\[{extra}\]"):
-            async with cfg.provide_session():
-                pass
-    finally:
-        reset_dependency_cache(module_name)
-
-
-async def test_sqlspec_bases_reuse_one_exception_handler() -> None:
+async def test_sqlspec_bases_reuse_one_exception_handler(mode: Literal["sync", "async"]) -> None:
     """Verify BaseSyncDriver and BaseAsyncDriver reuse a single exception handler instance across calls."""
     pytest.importorskip("sqlspec")
-    from vertebra.extensions.sqlspec.driver import BaseSyncDriver
-
-    sync_native = SyncSQLiteDriver(SQLiteConfig(path=":memory:"))
-    async_native = AsyncSQLiteDriver(SQLiteConfig(path=":memory:"))
+    native: SyncSQLiteDriver | AsyncSQLiteDriver
+    driver: BaseSyncDriver | BaseAsyncDriver
+    if mode == "sync":
+        native = SyncSQLiteDriver(SQLiteConfig(path=":memory:"))
+        driver = BaseSyncDriver(native)
+    else:
+        native = AsyncSQLiteDriver(SQLiteConfig(path=":memory:"))
+        driver = BaseAsyncDriver(native)
     try:
-        sync_driver = BaseSyncDriver(sync_native)
-        async_driver = BaseAsyncDriver(async_native)
-        assert sync_driver.handle_database_exceptions() is sync_driver.handle_database_exceptions()
-        assert async_driver.handle_database_exceptions() is async_driver.handle_database_exceptions()
+        assert driver.handle_database_exceptions() is driver.handle_database_exceptions()
     finally:
-        sync_native.close()
-        await async_native.close()
+        await settle(mode, native.close())
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("override_style", [None, ParameterStyle.NUMERIC])
 async def test_base_drivers_resolve_direct_statement_config_and_folded_helpers(
     mode: Literal["sync", "async"],
@@ -2164,7 +880,6 @@ async def test_native_projections(mode: Literal["sync", "async"], engine: str) -
         await settle(mode, driver.close())
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_projection_status_binds(mode: Literal["sync", "async"]) -> None:
     native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, "sqlite"]
     driver = adapter(native(config))
@@ -2181,7 +896,6 @@ async def test_projection_status_binds(mode: Literal["sync", "async"]) -> None:
         await settle(mode, driver.close())
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_projection_fallback(mode: Literal["sync", "async"]) -> None:
     native, adapter = (
         (RecordingSyncNativeDriver, SampleSyncAdapter)
@@ -2215,10 +929,6 @@ async def test_projection_fallback(mode: Literal["sync", "async"]) -> None:
 
 @pytest.mark.parametrize("driver_cls", [SampleSyncAdapter, SampleAsyncAdapter])
 def test_storage_pipeline_lifetime(driver_cls: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    from concurrent.futures import ThreadPoolExecutor
-
-    from vertebra.extensions.sqlspec import storage
-
     driver = driver_cls(None)
     monkeypatch.setattr(storage, "_OBJECT_STORE_REGISTRY", None)
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -2235,14 +945,13 @@ def test_storage_pipeline_lifetime(driver_cls: Any, monkeypatch: pytest.MonkeyPa
     assert driver._storage_pipeline() is not first
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_released_session_cannot_project(mode: Literal["sync", "async"]) -> None:
     factory = SQLiteSyncConfig if mode == "sync" else SQLiteAsyncConfig
     config = factory(path=":memory:", share_pool=False)
     try:
-        async with enter_context(mode, config.provide_session()) as session:
+        async with enter_context(mode, cast("Any", config.provide_session())) as session:
             await settle(mode, session.execute("CREATE TABLE docs(id INTEGER)"))
-        async with enter_context(mode, config.provide_session()) as current:
+        async with enter_context(mode, cast("Any", config.provide_session())) as current:
             for options in (
                 {"return_format": "json_bytes"},
                 {"return_format": "msgpack_bytes"},
@@ -2259,7 +968,6 @@ async def test_released_session_cannot_project(mode: Literal["sync", "async"]) -
         await settle(mode, config.close())
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_observed_projection_keeps_json_and_text_distinct(mode: Literal["sync", "async"]) -> None:
     native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, "sqlite"]
     events: list[StatementEvent] = []
@@ -2281,7 +989,6 @@ async def test_observed_projection_keeps_json_and_text_distinct(mode: Literal["s
         await settle(mode, driver.close())
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("observed", [False, True])
 async def test_sqlite_json_numeric_affinity(mode: Literal["sync", "async"], observed: bool) -> None:
     """SQLite may store valid JSON numbers as native integers or reals."""
@@ -2307,7 +1014,6 @@ async def test_sqlite_json_numeric_affinity(mode: Literal["sync", "async"], obse
         await settle(mode, driver.close())
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_observed_duckdb_wire_matches_native_encoding(mode: Literal["sync", "async"]) -> None:
     """Statement observers see row counts without changing any DuckDB cell representation."""
     native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, "duckdb"]
@@ -2414,7 +1120,6 @@ async def test_observed_wire_reports_write_count(mode: Literal["sync", "async"],
         await settle(mode, driver.close())
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_observed_wire_respects_lazy_transactions(mode: Literal["sync", "async"]) -> None:
     """A projected write runs inside SQLSpec’s transaction and can be rolled back."""
     native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, "sqlite"]
@@ -2436,7 +1141,6 @@ async def test_observed_wire_respects_lazy_transactions(mode: Literal["sync", "a
     assert [event.operation for event in events] == ["DDL", "INSERT", "SELECT"]
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_observed_wire_respects_custom_results(mode: Literal["sync", "async"]) -> None:
     """A subclass can replace the selected data on every call."""
     native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, "sqlite"]
@@ -2479,3 +1183,233 @@ async def test_nested_integer_limits_in_msgpack_projection(mode: Literal["sync",
                 await settle(mode, driver.execute(sql, key, return_format="msgpack_bytes"))
     finally:
         await settle(mode, driver.close())
+
+
+async def test_driver_savepoints_close_idempotent_collect_rows_and_execute_stack_validation(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Drivers delegate native savepoints, guard double close, handle None cursor descriptions, and validate stacks."""
+    calls: list[tuple[str, str]] = []
+
+    class _SavepointNative:
+        def __init__(self) -> None:
+            self.close_count = 0
+
+        def create_savepoint(self, name: str) -> Any:
+            calls.append(("create", name))
+            if mode == "async":
+
+                async def _fn() -> None:
+                    return None
+
+                return _fn()
+            return None
+
+        def release_savepoint(self, name: str) -> Any:
+            calls.append(("release", name))
+            if mode == "async":
+
+                async def _fn() -> None:
+                    return None
+
+                return _fn()
+            return None
+
+        def rollback_to_savepoint(self, name: str) -> Any:
+            calls.append(("rollback", name))
+            if mode == "async":
+
+                async def _fn() -> None:
+                    return None
+
+                return _fn()
+            return None
+
+        def close(self) -> Any:
+            self.close_count += 1
+            if mode == "async":
+
+                async def _fn() -> None:
+                    return None
+
+                return _fn()
+            return None
+
+    class _NullDescCursor:
+        description = None
+
+    native = _SavepointNative()
+    driver: Any = SampleSyncAdapter(native) if mode == "sync" else SampleAsyncAdapter(native)
+
+    await settle(mode, driver.create_savepoint("sp_one"))
+    await settle(mode, driver.rollback_to_savepoint("sp_one"))
+    await settle(mode, driver.release_savepoint("sp_one"))
+    assert calls == [("create", "sp_one"), ("rollback", "sp_one"), ("release", "sp_one")]
+
+    assert driver.collect_rows(_NullDescCursor(), []) == ([], [], 0)
+
+    with pytest.raises(TypeError, match="StatementStack"):
+        await settle(mode, driver.execute_stack(cast("Any", "not-a-stack")))
+    with pytest.raises(ValueError, match="empty StatementStack"):
+        await settle(mode, driver.execute_stack(StatementStack()))
+
+    await settle(mode, driver.close())
+    await settle(mode, driver.close())
+    assert native.close_count == 1
+
+
+async def test_driver_stream_arrow_batches_and_row_sources(mode: Literal["sync", "async"]) -> None:
+    """stream_arrow_batches falls back to select_to_arrow and row sources handle unstarted, list, and iterable batches."""
+    sample_table = pa.table({"x": [1, 2]})
+
+    class _ArrowRes:
+        def __init__(self, data: Any) -> None:
+            self.data = data
+
+    class _SyncFallbackDriver(SampleSyncAdapter):
+        def __init__(self, payload: Any) -> None:
+            super().__init__(object())
+            self._payload = payload
+
+        def select_to_arrow(self, *args: Any, **kwargs: Any) -> Any:
+            return _ArrowRes(self._payload)
+
+    class _AsyncFallbackDriver(SampleAsyncAdapter):
+        def __init__(self, payload: Any) -> None:
+            super().__init__(object())
+            self._payload = payload
+
+        async def select_to_arrow(self, *args: Any, **kwargs: Any) -> Any:
+            return _ArrowRes(self._payload)
+
+    if mode == "sync":
+        table_batches = list(_SyncFallbackDriver(sample_table).stream_arrow_batches("SELECT 1", batch_size=1))
+        assert len(table_batches) == 2
+        assert all(isinstance(batch, pa.RecordBatch) for batch in table_batches)
+        raw_batches = list(_SyncFallbackDriver([{"x": 1}]).stream_arrow_batches("SELECT 1", batch_size=1))
+        assert raw_batches == [[{"x": 1}]]
+    else:
+        table_batches = [
+            batch async for batch in _AsyncFallbackDriver(sample_table).stream_arrow_batches("SELECT 1", batch_size=1)
+        ]
+        assert len(table_batches) == 2
+        assert all(isinstance(batch, pa.RecordBatch) for batch in table_batches)
+        raw_batches = [
+            batch async for batch in _AsyncFallbackDriver([{"x": 1}]).stream_arrow_batches("SELECT 1", batch_size=1)
+        ]
+        assert raw_batches == [[{"x": 1}]]
+
+    class _ListAndTupleDriver:
+        def stream_arrow_batches(self, sql: str, params: Any, *, batch_size: int) -> Any:
+            if mode == "sync":
+
+                def _gen() -> Iterator[Any]:
+                    yield [{"id": 1}]
+                    yield ({"id": 2},)
+
+                return _gen()
+
+            async def _agen() -> AsyncIterator[Any]:
+                yield [{"id": 1}]
+                yield ({"id": 2},)
+
+            return _agen()
+
+    if mode == "sync":
+        sync_src = _DriverSyncRowSource(_ListAndTupleDriver(), "SELECT 1", None, 2)
+        assert sync_src.fetch_chunk() == []
+        sync_src.start()
+        assert sync_src.fetch_chunk() == [{"id": 1}]
+        assert sync_src.fetch_chunk() == [{"id": 2}]
+        assert sync_src.fetch_chunk() == []
+        sync_src.close()
+    else:
+        async_src = _DriverAsyncRowSource(_ListAndTupleDriver(), "SELECT 1", None, 2)
+        assert await async_src.fetch_chunk() == []
+        await async_src.start()
+        assert await async_src.fetch_chunk() == [{"id": 1}]
+        assert await async_src.fetch_chunk() == [{"id": 2}]
+        assert await async_src.fetch_chunk() == []
+        await async_src.close()
+
+
+def test_driver_exception_mapping_and_arrow_helpers() -> None:
+    """Native exception mapping, StatementConfig merge, and Arrow coercion helpers cover all fallback branches."""
+
+    class _CodedGcpError(GoogleCloudError):
+        code: Any
+
+        def __init__(self, message: str, code: str) -> None:
+            super().__init__(message)
+            self.code = code
+
+    assert BaseSyncDriver._map_native_database_exception(OperationalError("already mapped")) is None
+    assert isinstance(
+        BaseSyncDriver._map_native_database_exception(NativeIntegrityError("generic integrity error")),
+        IntegrityError,
+    )
+    assert isinstance(
+        BaseSyncDriver._map_native_database_exception(NativeOperationalError("connection refused")),
+        DatabaseConnectionError,
+    )
+    assert isinstance(
+        BaseSyncDriver._map_native_database_exception(_CodedGcpError("row conflict", "ALREADY_EXISTS")),
+        UniqueViolationError,
+    )
+    assert isinstance(
+        BaseSyncDriver._map_native_database_exception(_CodedGcpError("rpc slow", "DEADLINE_EXCEEDED")),
+        QueryTimeoutError,
+    )
+    assert isinstance(
+        BaseSyncDriver._map_native_database_exception(_CodedGcpError("iam reject", "PERMISSION_DENIED")),
+        PermissionDeniedError,
+    )
+    assert isinstance(
+        BaseSyncDriver._map_native_database_exception(_CodedGcpError("tx retry", "ABORTED")),
+        SerializationConflictError,
+    )
+    assert isinstance(
+        BaseSyncDriver._map_native_database_exception(_CodedGcpError("rpc stopped", "CANCELLED")),
+        OperationCancelledError,
+    )
+    assert BaseSyncDriver._map_native_database_exception(RuntimeError("unexpected")) is None
+
+    base_cfg = StatementConfig(dialect="sqlite")
+    override_cfg = StatementConfig(dialect="postgres")
+    assert BaseSyncDriver._merge_statement_config(base_cfg, override_cfg) is override_cfg
+    assert BaseSyncDriver._merge_statement_config(base_cfg) is base_cfg
+
+    table = pa.table({"id": [1, 2, 3]})
+    reader = pa.RecordBatchReader.from_batches(table.schema, table.to_batches())
+    coerced, count = BaseSyncDriver._coerce_arrow_payload(
+        reader, return_format="unknown_format", batch_size=None, arrow_schema=None
+    )
+    assert isinstance(coerced, pa.Table)
+    assert count == 3
+    assert BaseSyncDriver._table_row_count([1, 2]) == 2
+    assert BaseSyncDriver._table_row_count(object()) == 0
+
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, table.schema) as writer:
+        writer.write_table(table)
+    ipc_bytes: bytes = bytes(sink.getvalue().to_pybytes())
+
+    class _IpcCursor:
+        def to_arrow_ipc(self) -> bytes:
+            return ipc_bytes
+
+    ipc_table, ipc_rows = _arrow_cursor_to_pyarrow(_IpcCursor(), "table")
+    assert isinstance(ipc_table, pa.Table)
+    assert ipc_rows == 3
+
+    pylist_reader, pylist_rows = _arrow_cursor_to_pyarrow([{"id": 1}, {"id": 2}], "reader")
+    assert isinstance(pylist_reader, pa.RecordBatchReader)
+    assert pylist_rows == 2
+
+    batches_out, batches_rows = _arrow_cursor_to_pyarrow(table, "batches")
+    assert len(batches_out) == 1
+    assert batches_rows == 3
+
+    batch_out, batch_rows = _arrow_cursor_to_pyarrow(table, "batch")
+    assert isinstance(batch_out, pa.RecordBatch)
+    assert batch_rows == 3

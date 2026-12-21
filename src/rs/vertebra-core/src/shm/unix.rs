@@ -676,13 +676,21 @@ impl ShmRegion {
     /// (`< size + 8 MiB`) or `VERTEBRA_OVERFLOW_BACKEND=tmp` is set.
     /// The consumer is responsible for calling [`shm_unlink_named`] after opening the region.
     pub fn create_overflow_region(prefix: &str, size: usize) -> Result<(String, Self), ShmError> {
+        let backend = std::env::var("VERTEBRA_OVERFLOW_BACKEND").ok();
+        Self::create_overflow_region_with_backend(prefix, size, backend.as_deref())
+    }
+
+    fn create_overflow_region_with_backend(
+        prefix: &str,
+        size: usize,
+        backend: Option<&str>,
+    ) -> Result<(String, Self), ShmError> {
         use core::sync::atomic::AtomicU64;
         static OVERFLOW_SEQ: AtomicU64 = AtomicU64::new(0);
 
         let pid = std::process::id();
         let seq = OVERFLOW_SEQ.fetch_add(1, Ordering::Relaxed);
-        let prefer_tmp = std::env::var("VERTEBRA_OVERFLOW_BACKEND")
-            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("tmp"))
+        let prefer_tmp = backend.is_some_and(|v| v.trim().eq_ignore_ascii_case("tmp"))
             || !dev_shm_has_headroom(size.saturating_add(8 * 1024 * 1024));
 
         if !prefer_tmp {
@@ -1114,4 +1122,133 @@ pub fn shm_unlink_named(name: &str) -> Result<(), ShmError> {
         return Err(io::Error::last_os_error().into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn create_file_backed_rejects_invalid_paths() {
+        let too_long = format!("/tmp/vtb-{}", "a".repeat(260));
+        for invalid in [
+            "/tmp/other-1",
+            "/var/tmp/vtb-1",
+            "/tmp/vtb-",
+            "/tmp/vtb-nested/sub",
+            "vtb-relative",
+            too_long.as_str(),
+        ] {
+            assert!(
+                matches!(
+                    ShmRegion::create_file_backed(invalid, 4096),
+                    Err(ShmError::InvalidName)
+                ),
+                "expected InvalidName for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_file_backed_open_named_and_auto_unlink_on_drop() {
+        let unique = super::super::unique_test_shm_name("fb");
+        let path = format!("/tmp/vtb-{unique}");
+
+        {
+            let mut writer =
+                ShmRegion::create_file_backed(&path, 4096).expect("create_file_backed");
+            assert!(Path::new(&path).exists());
+            let sentinel = b"vertebra-file-backed-shm";
+            // SAFETY: `writer` is exclusively owned by this test and no concurrent writers exist.
+            unsafe {
+                writer.as_mut_slice()[..sentinel.len()].copy_from_slice(sentinel);
+            }
+
+            assert!(matches!(
+                ShmRegion::open_named(&path, 0),
+                Err(ShmError::InvalidSize)
+            ));
+
+            let reader = ShmRegion::open_named(&path, 4096).expect("open_named /tmp/vtb-*");
+            // SAFETY: `writer` is quiescent while `reader` inspects the mapped bytes.
+            let observed = unsafe { &reader.as_slice()[..sentinel.len()] };
+            assert_eq!(observed, sentinel);
+        }
+
+        assert!(
+            !Path::new(&path).exists(),
+            "file-backed SHM region must unlink {path} on drop"
+        );
+    }
+
+    #[test]
+    fn create_file_backed_unlink_now_removes_path_while_keeping_mapping() {
+        let unique = super::super::unique_test_shm_name("ul");
+        let path = format!("/tmp/vtb-{unique}");
+
+        let mut region = ShmRegion::create_file_backed(&path, 4096).expect("create_file_backed");
+        assert!(Path::new(&path).exists());
+        // SAFETY: `region` is exclusively owned by this test.
+        unsafe {
+            region.as_mut_slice()[0..4].copy_from_slice(b"live");
+        }
+
+        assert!(region.unlink_now(), "first unlink_now must succeed");
+        assert!(
+            !Path::new(&path).exists(),
+            "backing file must be unlinked immediately"
+        );
+        // SAFETY: `region` mapping remains valid until drop and has no concurrent writers.
+        let live = unsafe { &region.as_slice()[0..4] };
+        assert_eq!(live, b"live");
+        assert!(!region.unlink_now(), "second unlink_now must return false");
+
+        drop(region);
+        assert!(!Path::new(&path).exists());
+    }
+
+    #[test]
+    fn create_overflow_region_tmp_fallback_open_and_unlink() {
+        let (path, mut writer) =
+            ShmRegion::create_overflow_region_with_backend("ovf", 4096, Some("tmp"))
+                .expect("create_overflow_region");
+        assert!(
+            path.starts_with("/tmp/vtb-ovf-"),
+            "expected /tmp/vtb-ovf-* fallback path, got {path}"
+        );
+        assert!(Path::new(&path).exists());
+
+        let sentinel = b"overflow-tmp-fallback-payload";
+        // SAFETY: `writer` is exclusively owned before `reader` opens the file.
+        unsafe {
+            writer.as_mut_slice()[..sentinel.len()].copy_from_slice(sentinel);
+        }
+
+        let reader = ShmRegion::open_named(&path, 4096).expect("open_named overflow");
+        // SAFETY: `writer` is quiescent while `reader` inspects the mapped bytes.
+        let observed = unsafe { &reader.as_slice()[..sentinel.len()] };
+        assert_eq!(observed, sentinel);
+
+        shm_unlink_named(&path).expect("shm_unlink_named /tmp/vtb-*");
+        assert!(
+            !Path::new(&path).exists(),
+            "overflow file {path} must be removed by shm_unlink_named"
+        );
+        assert!(matches!(shm_unlink_named(&path), Err(ShmError::Sys(_))));
+
+        drop(reader);
+        drop(writer);
+        assert!(!Path::new(&path).exists());
+    }
+
+    #[test]
+    fn shm_unlink_named_rejects_invalid_names() {
+        for invalid in ["no-leading-slash", "/tmp/other-prefix", "/tmp/vtb-", "/a/b"] {
+            assert!(
+                matches!(shm_unlink_named(invalid), Err(ShmError::InvalidName)),
+                "expected InvalidName for {invalid:?}"
+            );
+        }
+    }
 }

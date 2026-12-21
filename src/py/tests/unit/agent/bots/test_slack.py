@@ -11,8 +11,8 @@ from urllib.parse import urlencode
 import msgspec
 import pytest
 
+from tests._support.http import DummyMockModel
 from tests.unit._wire import WireRequest, WireResponse, WireServer
-from tests.unit.agent._doubles import DummyMockModel
 from vertebra.agent.agents import Agent
 from vertebra.agent.bots.router import BotRouter, build_request_input_response
 from vertebra.agent.bots.slack import SlackBotAdapter, SlackBotConfig, build_slack_blocks

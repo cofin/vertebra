@@ -7,7 +7,7 @@ from typing import Any, Literal, cast
 
 import pytest
 
-from tests.unit.db.adapters.spanner._doubles import FakeSpannerClient
+from tests._support.sql_adapters.spanner import FakeSpannerClient
 from vertebra.db.adapters import spanner
 from vertebra.db.adapters.spanner import (
     SpannerConfig,

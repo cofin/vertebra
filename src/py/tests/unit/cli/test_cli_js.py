@@ -1,6 +1,5 @@
 """Tests for the js CLI command group."""
 
-import os
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
@@ -74,24 +73,28 @@ def test_parse_package_name(spec: str, expected: str) -> None:
     assert _parse_package_name(spec) == expected
 
 
-def test_js_add_creates_dependency(runner: CliRunner, tmp_path: Path) -> None:
+def test_js_add_creates_dependency(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify ``js add`` defaults to ``[tool.vertebra.js]`` when neither namespace exists."""
     pyproject = tmp_path / "pyproject.toml"
     pyproject.write_text("[project]\nname = 'test'\n", encoding="utf-8")
 
-    old_cwd = os.getcwd()
-    try:
-        os.chdir(str(tmp_path))
-        result = runner.invoke(cli, ["js", "add", "react@18"])
-        assert result.exit_code == 0, result.output or ""
-        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-        js_deps = data.get("tool", {}).get("vertebra", {}).get("js", {}).get("dependencies", [])
-        assert "react@18" in js_deps
-    finally:
-        os.chdir(old_cwd)
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(cli, ["js", "add", "react@18"])
+    assert result.exit_code == 0, result.output or ""
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    js_deps = data.get("tool", {}).get("vertebra", {}).get("js", {}).get("dependencies", [])
+    assert "react@18" in js_deps
 
 
-def test_js_remove_removes_dependency(runner: CliRunner, tmp_path: Path) -> None:
+def test_js_remove_removes_dependency(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify ``js remove`` removes the dependency from pyproject.toml."""
     pyproject = tmp_path / "pyproject.toml"
     pyproject.write_text(
@@ -99,34 +102,30 @@ def test_js_remove_removes_dependency(runner: CliRunner, tmp_path: Path) -> None
         encoding="utf-8",
     )
 
-    old_cwd = os.getcwd()
-    try:
-        os.chdir(str(tmp_path))
-        result = runner.invoke(cli, ["js", "remove", "react"])
-        assert result.exit_code == 0, result.output or ""
-        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-        js_deps = data.get("tool", {}).get("vtb", {}).get("js", {}).get("dependencies", [])
-        assert "react@18" not in js_deps
-    finally:
-        os.chdir(old_cwd)
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(cli, ["js", "remove", "react"])
+    assert result.exit_code == 0, result.output or ""
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    js_deps = data.get("tool", {}).get("vtb", {}).get("js", {}).get("dependencies", [])
+    assert "react@18" not in js_deps
 
 
-def test_js_install_syncs_wheel_client_without_npm_deps(runner: CliRunner, tmp_path: Path) -> None:
+def test_js_install_syncs_wheel_client_without_npm_deps(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify ``vtb js install`` writes .vertebra/import_map.json and .vertebra/client without NPM."""
     pyproject = tmp_path / "pyproject.toml"
     pyproject.write_text('[project]\nname = "zero-npm-app"\n', encoding="utf-8")
 
-    old_cwd = os.getcwd()
-    try:
-        os.chdir(str(tmp_path))
-        result = runner.invoke(cli, ["js", "install"])
-        assert result.exit_code == 0, result.output or ""
-        assert (tmp_path / ".vertebra" / "import_map.json").is_file()
-        assert (tmp_path / ".vertebra" / "client" / "index.js").is_file()
-        assert (tmp_path / ".vertebra" / "client" / "index.d.ts").is_file()
-        assert (tmp_path / ".vertebra" / "client" / "package.json").is_file()
-    finally:
-        os.chdir(old_cwd)
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(cli, ["js", "install"])
+    assert result.exit_code == 0, result.output or ""
+    assert (tmp_path / ".vertebra" / "import_map.json").is_file()
+    assert (tmp_path / ".vertebra" / "client" / "index.js").is_file()
+    assert (tmp_path / ".vertebra" / "client" / "index.d.ts").is_file()
+    assert (tmp_path / ".vertebra" / "client" / "package.json").is_file()
 
 
 def test_js_generate_types_respects_pyproject_targets_and_cli_override(

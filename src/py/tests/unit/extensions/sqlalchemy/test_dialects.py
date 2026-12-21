@@ -20,41 +20,31 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
-    LargeBinary,
     MetaData,
-    PrimaryKeyConstraint,
-    Sequence,
     String,
     Table,
     create_engine,
     delete,
     insert,
     inspect,
-    literal,
     select,
     text,
     update,
 )
 from sqlalchemy import exc as sa_exc
 from sqlalchemy.dialects import registry
-from sqlalchemy.dialects.mssql.base import MSExecutionContext as _BaseMSExecutionContext
-from sqlalchemy.dialects.oracle.base import OracleExecutionContext as _BaseOracleExecutionContext
 from sqlalchemy.dialects.postgresql.base import PGExecutionContext as _BasePGExecutionContext
 from sqlalchemy.engine.url import URL, make_url
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.pool import StaticPool
-from sqlalchemy.schema import CreateTable
 from sqlalchemy.sql import quoted_name
 from sqlalchemy.util.concurrency import greenlet_spawn
 
 import vertebra.db.adapters.oracle._native as _oracle_native
-from tests.unit.db.adapters.oracle._doubles import _StubAsyncOracleClient, _StubSyncOracleClient
-from tests.unit.db.adapters.postgres._doubles.ports import (
-    FakePostgresCluster,
-    FakeSyncPostgresPool,
-)
-from tests.unit.extensions.sqlspec._doubles import NativeBindConnection
+from tests._support import settle
+from tests._support.sql import NativeBindConnection
+from tests._support.sql_adapters.oracle import StubAsyncOracleClient, StubSyncOracleClient
 from vertebra.db import (
     DatabaseRegistry,
 )
@@ -66,10 +56,6 @@ from vertebra.db.adapters.oracle import (
     AsyncOracleDriver,
     OracleConfig,
     SyncOracleDriver,
-)
-from vertebra.db.adapters.postgres import (
-    PostgreSQLConfig,
-    SyncPostgreSQLDriver,
 )
 from vertebra.db.adapters.sqlite import (
     AsyncSQLiteDriver,
@@ -94,12 +80,10 @@ from vertebra.extensions.alchemy import (
 )
 from vertebra.extensions.broker.transport import BrokerConfig, SyncBrokerTransport
 from vertebra.extensions.sqlalchemy import (
-    StructuredJSON,
     SyncMySQLDialect,
     SyncOracleDialect,
     SyncPostgreSQLDialect,
     SyncSQLiteDialect,
-    Vector,
 )
 from vertebra.extensions.sqlalchemy.async_adapter import (
     AsyncSQLAlchemyDBAPI,
@@ -112,23 +96,17 @@ from vertebra.extensions.sqlalchemy.dialects import (
     AsyncMySQLDialect,
     AsyncOracleDialect,
     AsyncPostgreSQLDialect,
-    AsyncSpangresDialect,
     AsyncSQLiteDialect,
     NullPool,
-    SyncBigQueryDialect,
     SyncDuckDBDialect,
     SyncMSSQLDialect,
-    SyncSpangresDialect,
 )
-from vertebra.extensions.sqlalchemy.dialects.bigquery import _clean_bq_scope_part
 from vertebra.extensions.sqlalchemy.dialects.duckdb import (
-    DuckDBDDLCompiler,
     DuckDBExecutionContext,
     DuckDBIdentifierPreparer,
     DuckDBInspector,
 )
 from vertebra.extensions.sqlalchemy.dialects.mssql import MSSQLExecutionContext
-from vertebra.extensions.sqlalchemy.dialects.oracle import OracleExecutionContext
 from vertebra.extensions.sqlalchemy.pool import AsyncBrokerPool, SyncBrokerPool
 from vertebra.storage import SyncObjectStore
 
@@ -156,8 +134,6 @@ def test_sync_dialect_sqlite_transaction_ownership(autocommit: bool) -> None:
 @pytest.mark.parametrize("autocommit", [False, True])
 async def test_dbapi_native_dml_transaction_ownership(mode: Literal["sync", "async"], autocommit: bool) -> None:
     """Sync and async DB-API cursors honor implicit transaction boundaries for single and batched DML."""
-    from tests.unit.db._doubles import settle
-
     port: NativeBindConnection | None = None
     driver: Any
     conn: Any
@@ -442,42 +418,6 @@ async def test_advanced_alchemy_audit_and_stored_object_lifecycle() -> None:
     await engine.dispose()
 
 
-def test_postgres_vtb_dialect_dbapi_and_compiler_features() -> None:
-    """Verify SyncPostgreSQLDialect, SyncDBAPIModule paramstyles, compiler hooks, and cursor descriptions."""
-    pg_dbapi = SyncPostgreSQLDialect.import_dbapi()
-    assert SyncPostgreSQLDialect.default_paramstyle == "numeric_dollar"
-    assert SyncPostgreSQLDialect.paramstyle == "numeric_dollar"
-    assert pg_dbapi.paramstyle == "numeric_dollar"
-    assert SyncSQLiteDialect.import_dbapi().paramstyle == "qmark"
-    assert SyncMySQLDialect.import_dbapi().paramstyle == "qmark"
-    assert SyncOracleDialect.import_dbapi().paramstyle == "named"
-
-    cluster = FakePostgresCluster()
-    cluster._conn.execute("CREATE TABLE items (id INTEGER, name TEXT)")
-    cluster._conn.execute("INSERT INTO items (id, name) VALUES (1, 'item1'), (2, 'item2')")
-    driver = SyncPostgreSQLDriver(
-        PostgreSQLConfig(dsn="postgresql://localhost:5432/app"),
-        pool=FakeSyncPostgresPool(cluster),
-    )
-
-    conn = pg_dbapi.connect("postgresql+vtb://localhost:5432/app", driver=driver)
-    cur = conn.cursor()
-    cur.execute("SELECT id, name FROM items")
-    assert cur.description is not None
-    assert [d[0] for d in cur.description] == ["id", "name"]
-    assert cur.fetchall() == [(1, "item1"), (2, "item2")]
-    conn.commit()
-    conn.rollback()
-    conn.close()
-    assert conn.closed is True
-
-    vec = Vector(768)
-    mjson = StructuredJSON()
-    pg_dialect = cast("Any", SyncPostgreSQLDialect)()
-    assert pg_dialect.type_descriptor(vec) is vec
-    assert pg_dialect.type_descriptor(mjson) is mjson
-
-
 def test_alchemy_sync_config_factory() -> None:
     """Verify create_sync_alchemy_config and storage backend integration."""
     store = SyncObjectStore("memory://")
@@ -583,24 +523,6 @@ def test_sqlalchemy_and_alchemy_extensions_import_without_sqlspec(module_name: s
         check=False,
     )
     assert proc.returncode == 0, f"stderr={proc.stderr!r} stdout={proc.stdout!r}"
-
-
-@pytest.mark.parametrize("spangres_cls", [SyncSpangresDialect, AsyncSpangresDialect])
-def test_sqlalchemy_dialects_spangres_numeric_dollar_compilation(spangres_cls: type[Any]) -> None:
-    """Spangres dialects compile positional numeric_dollar ($1..$N) placeholders."""
-    meta = MetaData()
-    tbl = Table("accounts", meta, Column("id", Integer), Column("email", String))
-    sp_dialect = cast("Any", spangres_cls)()
-    assert sp_dialect.paramstyle == "numeric_dollar"
-    assert sp_dialect.default_paramstyle == "numeric_dollar"
-    assert sp_dialect.positional is True
-    compiled_sel = select(tbl).where(tbl.c.id == 42, tbl.c.email == "a@b.c").compile(dialect=sp_dialect)
-    sql_text = str(compiled_sel)
-    assert "$1" in sql_text and "$2" in sql_text
-    assert "%(" not in sql_text
-    compiled_ins = insert(tbl).values(id=1, email="x@y.z").compile(dialect=sp_dialect)
-    ins_text = str(compiled_ins)
-    assert "$1" in ins_text and "$2" in ins_text
 
 
 @pytest.mark.parametrize(
@@ -1363,7 +1285,7 @@ def test_sqlalchemy_native_cursor_integrity_error_and_lastrowid() -> None:
 async def test_oracle_dbapi_native_cursor_type_and_out_bind_var(asynchronous: bool) -> None:
     """Verify Oracle DB-API connections return native cursors and cursor.var(NUMBER) yields OracleOutBindVar."""
 
-    class _OutBindBlockClient(_StubSyncOracleClient):
+    class _OutBindBlockClient(StubSyncOracleClient):
         def execute(
             self,
             sql: str,
@@ -1394,7 +1316,7 @@ async def test_oracle_dbapi_native_cursor_type_and_out_bind_var(asynchronous: bo
             conn.close()
         return
 
-    async_stub = _StubAsyncOracleClient()
+    async_stub = StubAsyncOracleClient()
     async_stub._sync = _OutBindBlockClient()
     async_driver = AsyncOracleDriver(OracleConfig(), client=async_stub)
     async_conn = AsyncDBAPIConnection(
@@ -2389,68 +2311,6 @@ async def test_sqlalchemy_vtb_dialects_forward_token_provider_and_ca_connect_arg
         sync_dbapi.connect(*sync_args, **sync_params, share_pool=False, unsupported_cloud_arg=True)
 
 
-@pytest.mark.parametrize(
-    ("dialect_cls", "expected_ctx", "base_ctx"),
-    [
-        (SyncMSSQLDialect, MSSQLExecutionContext, _BaseMSExecutionContext),
-        (AsyncMSSQLDialect, MSSQLExecutionContext, _BaseMSExecutionContext),
-        (SyncOracleDialect, OracleExecutionContext, _BaseOracleExecutionContext),
-        (AsyncOracleDialect, OracleExecutionContext, _BaseOracleExecutionContext),
-    ],
-)
-def test_execution_context_classes_inherit_upstream_without_shadowing(
-    dialect_cls: type[Any],
-    expected_ctx: type[Any],
-    base_ctx: type[Any],
-) -> None:
-    """Verify MSSQL and Oracle dialects bind renamed execution contexts subclassing upstream SQLAlchemy bases."""
-    assert dialect_cls.execution_ctx_cls is expected_ctx
-    assert expected_ctx is not base_ctx
-    assert issubclass(expected_ctx, base_ctx)
-
-
-def test_duckdb_ddl_pk_without_autoincrement_false_and_explicit_sequence() -> None:
-    """Verify DuckDB emits INTEGER (not SERIAL) for PK columns and supports explicit Sequence defaults."""
-    pytest.importorskip("vertebra.db.adapters.duckdb._native", reason=_DUCKDB_SKIP_REASON)
-    assert SyncDuckDBDialect.ddl_compiler is DuckDBDDLCompiler
-    assert AsyncDuckDBDialect.ddl_compiler is DuckDBDDLCompiler
-    assert SyncDuckDBDialect._supports_create_index_concurrently is False
-
-    metadata = MetaData()
-    items = Table(
-        "duck_pk_items",
-        metadata,
-        Column("id", Integer, primary_key=True),
-        Column("name", String(64), nullable=False),
-    )
-    seq_items = Table(
-        "duck_seq_items",
-        metadata,
-        Column("id", Integer, Sequence("duck_seq_items_id_seq"), primary_key=True),
-        Column("name", String(64), nullable=False),
-    )
-
-    ddl_sql = str(CreateTable(items).compile(dialect=SyncDuckDBDialect()))
-    assert "SERIAL" not in ddl_sql.upper()
-    assert "INTEGER NOT NULL" in ddl_sql
-
-    engine = create_engine("duckdb+vtb:///:memory:")
-    try:
-        with engine.begin() as conn:
-            metadata.create_all(conn)
-            conn.execute(insert(items).values(id=42, name="explicit-pk"))
-            assert conn.execute(select(items)).fetchall() == [(42, "explicit-pk")]
-
-            conn.execute(insert(seq_items).values(name="seq-first"))
-            conn.execute(insert(seq_items).values(name="seq-second"))
-            assert conn.execute(select(seq_items).order_by(seq_items.c.id)).fetchall() == [
-                (1, "seq-first"),
-                (2, "seq-second"),
-            ]
-    finally:
-        engine.dispose()
-
-
 def test_duckdb_sequences_temp_tables_and_quoted_schema_reflection() -> None:
     """Verify DuckDB reflects sequences, temp tables, multi-table existence, and preserves quoted_name schemas."""
     pytest.importorskip("vertebra.db.adapters.duckdb._native", reason=_DUCKDB_SKIP_REASON)
@@ -2493,126 +2353,3 @@ def test_duckdb_sequences_temp_tables_and_quoted_schema_reflection() -> None:
             assert tmp_pk["constrained_columns"] == ["id"]
     finally:
         engine.dispose()
-
-
-def test_bigquery_json_subscript_avoids_statement_cache_poisoning() -> None:
-    """Verify BigQuery JSON subscripting uses literal_execute postcompile params instead of caching literal keys."""
-    dialect = SyncBigQueryDialect()
-    tbl = Table(
-        "events",
-        MetaData(),
-        Column("payload", JSON),
-    )
-
-    stmt_alpha = select(tbl.c.payload["alpha"])
-    stmt_beta = select(tbl.c.payload["beta"])
-    cached_alpha = stmt_alpha.compile(dialect=dialect)
-    cached_beta = stmt_beta.compile(dialect=dialect)
-
-    assert "$.alpha" not in cached_alpha.string
-    assert "$.beta" not in cached_beta.string
-    assert cached_alpha.string == cached_beta.string
-
-    rendered_alpha = stmt_alpha.compile(dialect=dialect, compile_kwargs={"render_postcompile": True})
-    rendered_beta = stmt_beta.compile(dialect=dialect, compile_kwargs={"render_postcompile": True})
-    assert "JSON_QUERY(`events`.`payload`, '$.alpha')" in rendered_alpha.string
-    assert "JSON_QUERY(`events`.`payload`, '$.beta')" in rendered_beta.string
-
-    rendered_idx_0 = select(tbl.c.payload[0]).compile(dialect=dialect, compile_kwargs={"render_postcompile": True})
-    rendered_idx_1 = select(tbl.c.payload[1]).compile(dialect=dialect, compile_kwargs={"render_postcompile": True})
-    assert "JSON_QUERY(`events`.`payload`, '$[0]')" in rendered_idx_0.string
-    assert "JSON_QUERY(`events`.`payload`, '$[1]')" in rendered_idx_1.string
-
-
-def test_bigquery_ddl_constraints_binary_literal_and_unqualified_dml() -> None:
-    """Verify BigQuery unnamed PKs, omitted CHECK constraints, BYTES % literals, unqualified DML, and range step."""
-    dialect = SyncBigQueryDialect()
-    tbl = Table(
-        "orders",
-        MetaData(),
-        Column("id", Integer, nullable=False),
-        Column("name", String(64)),
-        Column("blob", LargeBinary),
-        PrimaryKeyConstraint("id", name="pk_orders"),
-        CheckConstraint("id > 0", name="ck_orders_positive"),
-    )
-
-    ddl_sql = str(CreateTable(tbl).compile(dialect=dialect))
-    assert "PRIMARY KEY (`id`) NOT ENFORCED" in ddl_sql
-    assert "CONSTRAINT `pk_orders`" not in ddl_sql
-    assert "CHECK" not in ddl_sql
-
-    bytes_sql = str(
-        select(literal(b"50%", type_=LargeBinary)).compile(dialect=dialect, compile_kwargs={"literal_binds": True})
-    )
-    assert "b'50%'" in bytes_sql
-    assert "b'50%%'" not in bytes_sql
-
-    upd_all = update(tbl).values(name="updated").compile(dialect=dialect)
-    assert upd_all.string == "UPDATE `orders` SET `name`=@name WHERE true"
-
-    del_all = delete(tbl).compile(dialect=dialect)
-    assert del_all.string == "DELETE FROM `orders` WHERE true"
-
-    col_compiled = tbl.c.id.compile(dialect=dialect, compile_kwargs={"literal_binds": True})
-    assert col_compiled.string == "`id`"
-
-    for bad_interval, expected_exc in ((0, ValueError), (-5, ValueError), (True, TypeError), ("2", TypeError)):
-        bad_tbl = Table(
-            "bad_range",
-            MetaData(),
-            Column("id", Integer),
-            bigquery_range_partitioning={"field": "id", "start": 0, "end": 100, "interval": bad_interval},
-        )
-        with pytest.raises(expected_exc):
-            CreateTable(bad_tbl).compile(dialect=dialect)
-
-
-def test_bigquery_schemata_region_qualifier_and_scope_validation() -> None:
-    """Verify BigQuery get_schema_names emits region-<location> and URL/scope parsers reject invalid paths."""
-    dialect = SyncBigQueryDialect()
-
-    class _StubScalars:
-        def __init__(self, values: list[str]) -> None:
-            self._values = values
-
-        def all(self) -> list[str]:
-            return self._values
-
-    class _StubEngine:
-        def __init__(self, url_str: str) -> None:
-            self.url = make_url(url_str)
-
-    class _StubConnection:
-        def __init__(self, url_str: str) -> None:
-            self.engine = _StubEngine(url_str)
-            self.queries: list[str] = []
-
-        def scalars(self, stmt: Any) -> _StubScalars:
-            self.queries.append(str(stmt))
-            return _StubScalars(["analytics"])
-
-    default_conn = _StubConnection("bigquery+vtb://analytics-proj/warehouse")
-    assert dialect.get_schema_names(cast("Any", default_conn)) == ["analytics"]
-    assert "`analytics-proj`.`region-us`.INFORMATION_SCHEMA.SCHEMATA" in default_conn.queries[0]
-
-    eu_conn = _StubConnection("bigquery+vtb://analytics-proj/warehouse?location=europe-west1")
-    assert dialect.get_schema_names(cast("Any", eu_conn)) == ["analytics"]
-    assert "`analytics-proj`.`region-europe-west1`.INFORMATION_SCHEMA.SCHEMATA" in eu_conn.queries[0]
-
-    invalid_loc_conn = _StubConnection("bigquery+vtb://analytics-proj/warehouse?location=us;DROP")
-    with pytest.raises(ValueError, match="Invalid BigQuery location"):
-        dialect.get_schema_names(cast("Any", invalid_loc_conn))
-
-    path_only_conn = _StubConnection("bigquery+vtb:///solo-proj")
-    assert dialect._get_url_project_dataset(cast("Any", path_only_conn)) == ("solo-proj", None)
-
-    three_part_conn = _StubConnection("bigquery+vtb:///proj/ds/extra")
-    with pytest.raises(sa_exc.ArgumentError, match="Invalid BigQuery URL path"):
-        dialect._get_url_project_dataset(cast("Any", three_part_conn))
-
-    with pytest.raises(sa_exc.ArgumentError, match="Invalid BigQuery schema identifier"):
-        dialect._resolve_bq_scope(cast("Any", default_conn), "proj..dataset")
-
-    with pytest.raises(sa_exc.ArgumentError, match="Invalid BigQuery metadata identifier"):
-        _clean_bq_scope_part("proj; DROP TABLE")

@@ -7,8 +7,8 @@ import msgspec
 import pytest
 
 import vertebra.db.adapters.mssql._native as mssql_native
-from tests.unit.db._doubles import settle
-from tests.unit.db.adapters.mssql._doubles import _LoopbackTdsServer
+from tests._support import settle
+from tests._support.sql_adapters.mssql import LoopbackTdsServer
 from vertebra._vertebra import (
     InterfaceError,
     OperationalError,
@@ -796,7 +796,7 @@ async def test_mssql_driver_reset_session_clears_transaction_and_requires_open(
     mode: Literal["sync", "async"],
 ) -> None:
     """Verify `SyncMSSQLDriver.reset_session()` and `AsyncMSSQLDriver.reset_session()` reset state and fail when closed."""
-    server = _LoopbackTdsServer()
+    server = LoopbackTdsServer()
     driver: Any = SyncMSSQLDriver(server.dsn) if mode == "sync" else AsyncMSSQLDriver(server.dsn)
 
     def _tx_active() -> bool:
@@ -820,7 +820,7 @@ async def test_mssql_driver_reset_session_clears_transaction_and_requires_open(
 
 async def test_async_mssql_token_cursor_nextset_advances_result_sets() -> None:
     """Verify `_AsyncMSSQLTokenCursor.nextset()` delegates to `AsyncMSSQLCursor.nextset()`."""
-    server = _LoopbackTdsServer()
+    server = LoopbackTdsServer()
     seen_scopes: list[str] = []
 
     def _fetch(scope: str) -> tuple[str, float]:

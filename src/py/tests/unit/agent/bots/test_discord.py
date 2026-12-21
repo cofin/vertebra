@@ -12,8 +12,8 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
+from tests._support.http import DummyMockModel
 from tests.unit._wire import WireRequest, WireResponse, WireServer
-from tests.unit.agent._doubles import DummyMockModel
 from vertebra.agent.agents import Agent
 from vertebra.agent.bots.discord import (
     DiscordBotAdapter,

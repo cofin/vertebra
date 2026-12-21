@@ -9,7 +9,7 @@ import importlib.util
 import time
 import uuid
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import Annotated, Any, Literal
 
 import attrs
 import msgspec
@@ -48,6 +48,8 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, defer, load_only, mapped_col
 import vertebra.extensions.alchemy.cache as alchemy_cache_mod
 import vertebra.extensions.django.cache as django_cache_mod
 import vertebra.utils.serializers._zero_copy as zero_copy_mod
+from tests._support.resp_server import Resp3FakeServer
+from tests._support.resp_server import resp3_server as resp3_server
 from vertebra._vertebra import hydrate_rows_vectorcall
 from vertebra.cache import AsyncCacheStore, CacheStats, SyncCacheStore
 from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig, SyncRedisDriver
@@ -62,9 +64,6 @@ from vertebra.extensions.alchemy import (
     msgspec_model_serializer,
 )
 from vertebra.utils.serializers import encode_msgpack_bytes
-
-if TYPE_CHECKING:
-    from tests.unit.conftest import Resp3FakeServer
 
 
 class _CacheBase(DeclarativeBase):

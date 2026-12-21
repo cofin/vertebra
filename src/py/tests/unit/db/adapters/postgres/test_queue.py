@@ -5,7 +5,7 @@ from typing import Any, Literal, cast
 
 import pytest
 
-from tests.unit.db._doubles import settle
+from tests._support import settle
 from vertebra.db.adapters.postgres import (
     AsyncPostgresQueueStore,
     SyncPostgresQueueStore,

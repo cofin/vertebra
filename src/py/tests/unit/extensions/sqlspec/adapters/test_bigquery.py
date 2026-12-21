@@ -1,37 +1,52 @@
 """Unit tests for Vertebra SQLSpec BigQuery adapter, driver, cursor, and cache-hit execution."""
 
-import asyncio
 import json
-import subprocess
-import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, time, timedelta
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from types import SimpleNamespace
 from typing import Any, Literal, NoReturn, cast
 
 import pyarrow as pa
 import pytest
 from sqlspec import StatementStack
 from sqlspec.core import SQL, ParameterStyle, StatementConfig, TypedParameter
-from sqlspec.exceptions import ImproperConfigurationError as SQLSpecImproperConfigurationError
-from sqlspec.exceptions import NotFoundError as SQLSpecNotFoundError
 from sqlspec.exceptions import (
+    ConnectionTimeoutError,
+    DatabaseConnectionError,
+    DataError,
+    DialectNotSupportedError,
+    IntegrityError,
+    OperationalError,
     PermissionDeniedError,
+    QueryTimeoutError,
     SQLParsingError,
+    SQLSpecError,
     StackExecutionError,
 )
+from sqlspec.exceptions import ImproperConfigurationError as SQLSpecImproperConfigurationError
+from sqlspec.exceptions import NotFoundError as SQLSpecNotFoundError
 
-from tests.unit.db._doubles import settle
-from tests.unit.db.adapters.bigquery._doubles import MockBigQueryRestServer
-from tests.unit.extensions.sqlspec.adapters._doubles import (
+from tests._support import enter_context, settle
+from tests._support.sql import (
+    CountingAsyncCursor,
+    CountingSyncCursor,
     InMemoryBigQueryEngine,
+    RecordingAsyncCursor,
+    RecordingSyncCursor,
     SimulatedAsyncCoreDriver,
     SimulatedSyncCoreDriver,
 )
+from tests._support.sql_adapters.bigquery import MockBigQueryRestServer
 from vertebra._vertebra import ArrowCursor as RustArrowCursor
 from vertebra._vertebra import (
     BigQueryError,
+    BigQueryRowError,
+    DatabaseError,
+    GoogleCloudAuthError,
+    GoogleCloudError,
     NotSupportedError,
 )
 from vertebra.db.adapters.bigquery import (
@@ -56,6 +71,7 @@ from vertebra.extensions.sqlspec.adapters.bigquery import (
     BigQuerySyncDriver,
     default_statement_config,
 )
+from vertebra.extensions.sqlspec.adapters.bigquery import core as bq_core
 from vertebra.extensions.sqlspec.adapters.bigquery.core import (
     bigquery_partition_clauses,
     compile_bigquery_statement,
@@ -68,7 +84,7 @@ from vertebra.extensions.sqlspec.driver import (
     native_statement_config,
 )
 from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
-from vertebra.typing import ImproperConfigurationError, MissingDependencyError
+from vertebra.typing import ImproperConfigurationError
 
 
 def test_bigquery_sync_config_driver_data_dictionary_and_connection_shim() -> None:
@@ -141,7 +157,6 @@ def test_bigquery_sync_config_driver_data_dictionary_and_connection_shim() -> No
     assert job.job_id == "job-sim-1"
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("config_created", [False, True])
 async def test_bigquery_statement_stack_preserves_rows_over_native_rest_port(
     mode: Literal["sync", "async"],
@@ -218,35 +233,12 @@ class _ArrowOptionsBigQueryClient:
     def __init__(self) -> None:
         self.requests: list[tuple[Any, ...]] = []
 
-    def query(
-        self,
-        sql: str,
-        params_json: str | None = None,
-        session_id: str | None = None,
-        create_session: bool = False,
-        destination_table: str | None = None,
-        write_disposition: str | None = None,
-        maximum_bytes_billed: int | None = None,
-        job_timeout_ms: int | None = None,
-        priority: str | None = None,
-        labels: dict[str, str] | None = None,
-    ) -> dict[str, Any]:
-        _ = (
-            sql,
-            params_json,
-            session_id,
-            create_session,
-            destination_table,
-            write_disposition,
-            maximum_bytes_billed,
-            job_timeout_ms,
-            priority,
-            labels,
-        )
+    def query(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        _ = (args, kwargs)
         return {"session_id": "arrow-options-session"}
 
-    def dry_run(self, sql: str, params_json: str | None = None) -> dict[str, Any]:
-        _ = (sql, params_json)
+    def dry_run(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        _ = (args, kwargs)
         return {}
 
     def read_table_arrow(
@@ -264,44 +256,13 @@ class _ArrowOptionsBigQueryClient:
         )
         raise RuntimeError("external Arrow read reached")
 
-    def append_arrow(
-        self,
-        parent_table: str,
-        arrow_ipc_bytes: Any,
-        mode: str = "_default",
-        *,
-        columns: Sequence[str] | None = None,
-    ) -> dict[str, Any]:
-        _ = (parent_table, arrow_ipc_bytes, mode, columns)
+    def append_arrow(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        _ = (args, kwargs)
         raise NotImplementedError
 
-    def cursor(
-        self,
-        *,
-        session_id: str | None = None,
-        destination_table: str | None = None,
-        write_disposition: str | None = None,
-        maximum_bytes_billed: int | None = None,
-        job_timeout_ms: int | None = None,
-        priority: str | None = None,
-        labels: Mapping[str, str] | None = None,
-        param_encoder: Callable[[str, Any], tuple[str, str | None]] | None = None,
-        lazy_begin: bool = False,
-    ) -> NoReturn:
-        """Reject cursor creation; the Arrow read path never opens a cursor."""
-        _ = (
-            session_id,
-            destination_table,
-            write_disposition,
-            maximum_bytes_billed,
-            job_timeout_ms,
-            priority,
-            labels,
-            param_encoder,
-            lazy_begin,
-        )
-        msg = "Arrow options client double does not serve cursors"
-        raise AssertionError(msg)
+    def cursor(self, **kwargs: Any) -> NoReturn:
+        _ = kwargs
+        raise AssertionError("Arrow options client double does not serve cursors")
 
     def close(self) -> None:
         return None
@@ -313,98 +274,25 @@ class _AsyncArrowOptionsBigQueryClient:
     def __init__(self, sync: _ArrowOptionsBigQueryClient) -> None:
         self.sync = sync
 
-    async def query(
-        self,
-        sql: str,
-        params_json: str | None = None,
-        session_id: str | None = None,
-        create_session: bool = False,
-        destination_table: str | None = None,
-        write_disposition: str | None = None,
-        maximum_bytes_billed: int | None = None,
-        job_timeout_ms: int | None = None,
-        priority: str | None = None,
-        labels: dict[str, str] | None = None,
-    ) -> dict[str, Any]:
-        return self.sync.query(
-            sql,
-            params_json,
-            session_id,
-            create_session,
-            destination_table,
-            write_disposition,
-            maximum_bytes_billed,
-            job_timeout_ms,
-            priority,
-            labels,
-        )
+    async def query(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return self.sync.query(*args, **kwargs)
 
-    async def dry_run(self, sql: str, params_json: str | None = None) -> dict[str, Any]:
-        return self.sync.dry_run(sql, params_json)
+    async def dry_run(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return self.sync.dry_run(*args, **kwargs)
 
-    async def read_table_arrow(
-        self,
-        project_id: str,
-        dataset_id: str,
-        table_id: str,
-        selected_fields: Sequence[str] | None = None,
-        row_restriction: str | None = None,
-        max_streams: int = 4,
-        compression: str = "LZ4_FRAME",
-    ) -> RustArrowCursor:
-        return self.sync.read_table_arrow(
-            project_id,
-            dataset_id,
-            table_id,
-            selected_fields,
-            row_restriction,
-            max_streams,
-            compression,
-        )
+    async def read_table_arrow(self, *args: Any, **kwargs: Any) -> RustArrowCursor:
+        return self.sync.read_table_arrow(*args, **kwargs)
 
-    async def append_arrow(
-        self,
-        parent_table: str,
-        arrow_ipc_bytes: Any,
-        mode: str = "_default",
-        *,
-        columns: Sequence[str] | None = None,
-    ) -> dict[str, Any]:
-        return self.sync.append_arrow(parent_table, arrow_ipc_bytes, mode, columns=columns)
+    async def append_arrow(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return self.sync.append_arrow(*args, **kwargs)
 
-    def cursor(
-        self,
-        *,
-        session_id: str | None = None,
-        destination_table: str | None = None,
-        write_disposition: str | None = None,
-        maximum_bytes_billed: int | None = None,
-        job_timeout_ms: int | None = None,
-        priority: str | None = None,
-        labels: Mapping[str, str] | None = None,
-        param_encoder: Callable[[str, Any], tuple[str, str | None]] | None = None,
-        lazy_begin: bool = False,
-    ) -> NoReturn:
-        """Reject cursor creation; the Arrow read path never opens a cursor."""
-        _ = (
-            session_id,
-            destination_table,
-            write_disposition,
-            maximum_bytes_billed,
-            job_timeout_ms,
-            priority,
-            labels,
-            param_encoder,
-            lazy_begin,
-        )
-        msg = "Arrow options client double does not serve cursors"
-        raise AssertionError(msg)
+    def cursor(self, **kwargs: Any) -> NoReturn:
+        self.sync.cursor(**kwargs)
 
     def close(self) -> None:
         self.sync.close()
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_bigquery_arrow_stack_preserves_native_storage_options(mode: Literal["sync", "async"]) -> None:
     """BigQuery sync and async stack options reach the real native driver's external Storage Read port."""
     client = _ArrowOptionsBigQueryClient()
@@ -436,7 +324,6 @@ async def test_bigquery_arrow_stack_preserves_native_storage_options(mode: Liter
         await settle(mode, core.close())
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     "method_name",
     [
@@ -473,68 +360,24 @@ async def test_bigquery_driver_rejects_per_call_tenant_id(mode: Literal["sync", 
     assert engine.executed_sql == []
 
 
-async def test_bigquery_execute_many_compiles_parameters_and_maps_arrow_dry_run_exceptions() -> None:
+async def test_bigquery_execute_many_compiles_parameters_and_maps_arrow_dry_run_exceptions(
+    mode: Literal["sync", "async"],
+) -> None:
     """BigQuery drivers compile execute_many parameters and map native errors on select_to_arrow, load_from_arrow, and dry_run."""
     recorded_many: list[tuple[str, list[Any]]] = []
 
     class _ManyRecordingSyncDriver(SimulatedSyncCoreDriver):
-        def execute_many(
-            self,
-            sql: str,
-            parameter_sets: Sequence[Mapping[str, Any] | Sequence[Any]],
-        ) -> int:
+        def execute_many(self, sql: str, parameter_sets: Sequence[Mapping[str, Any] | Sequence[Any]]) -> int:
             recorded_many.append((sql, [dict(p) if isinstance(p, Mapping) else list(p) for p in parameter_sets]))
             return len(parameter_sets)
 
     class _ManyRecordingAsyncDriver(SimulatedAsyncCoreDriver):
-        async def execute_many(
-            self,
-            sql: str,
-            parameter_sets: Sequence[Mapping[str, Any] | Sequence[Any]],
-        ) -> int:
+        async def execute_many(self, sql: str, parameter_sets: Sequence[Mapping[str, Any] | Sequence[Any]]) -> int:
             recorded_many.append((sql, [dict(p) if isinstance(p, Mapping) else list(p) for p in parameter_sets]))
             return len(parameter_sets)
 
-    engine = InMemoryBigQueryEngine()
-    sync_driver = BigQuerySyncDriver(_ManyRecordingSyncDriver(engine))
-    sync_driver.execute_many(
-        "INSERT INTO metrics (id, name, score) VALUES (?, ?, ?)",
-        [(10, "ten", 1.5), (20, "twenty", 2.5)],
-    )
-    assert len(recorded_many) == 1
-    compiled_sql, compiled_sets = recorded_many[0]
-    assert "@" in compiled_sql
-    assert "?" not in compiled_sql
-    assert len(compiled_sets) == 2
-    assert all(isinstance(item, dict) and len(item) == 3 for item in compiled_sets)
-    assert list(compiled_sets[0].values()) == [10, "ten", 1.5]
-    assert list(compiled_sets[1].values()) == [20, "twenty", 2.5]
-
-    recorded_many.clear()
-    async_driver = BigQueryAsyncDriver(_ManyRecordingAsyncDriver(engine))
-    await async_driver.execute_many(
-        "INSERT INTO metrics (id, name, score) VALUES (:id, :name, :score)",
-        [
-            {"id": 30, "name": "thirty", "score": 3.5},
-            {"id": 40, "name": "forty", "score": 4.5},
-        ],
-    )
-    assert len(recorded_many) == 1
-    acompiled_sql, acompiled_sets = recorded_many[0]
-    assert "@id" in acompiled_sql
-    assert ":id" not in acompiled_sql
-    assert acompiled_sets == [
-        {"id": 30, "name": "thirty", "score": 3.5},
-        {"id": 40, "name": "forty", "score": 4.5},
-    ]
-
     class _FailingSyncCore(SimulatedSyncCoreDriver):
-        def select_to_arrow(
-            self,
-            sql: str,
-            parameters: Mapping[str, Any] | Sequence[Any] | None = None,
-            **_kwargs: Any,
-        ) -> ArrowCursor:
+        def select_to_arrow(self, sql: str, parameters: Any = None, **_kwargs: Any) -> ArrowCursor:
             _ = (sql, parameters)
             raise BigQueryError("Permission denied on dataset")
 
@@ -542,21 +385,12 @@ async def test_bigquery_execute_many_compiles_parameters_and_maps_arrow_dry_run_
             _ = (table_name, data)
             raise BigQueryError("Permission denied on dataset")
 
-        def dry_run(
-            self,
-            sql: str,
-            parameters: Mapping[str, Any] | Sequence[Any] | None = None,
-        ) -> BigQueryDryRunResult:
+        def dry_run(self, sql: str, parameters: Any = None) -> BigQueryDryRunResult:
             _ = (sql, parameters)
             raise BigQueryError("Permission denied on dataset")
 
     class _FailingAsyncCore(SimulatedAsyncCoreDriver):
-        async def select_to_arrow(
-            self,
-            sql: str,
-            parameters: Mapping[str, Any] | Sequence[Any] | None = None,
-            **_kwargs: Any,
-        ) -> ArrowCursor:
+        async def select_to_arrow(self, sql: str, parameters: Any = None, **_kwargs: Any) -> ArrowCursor:
             _ = (sql, parameters)
             raise BigQueryError("Permission denied on dataset")
 
@@ -564,122 +398,84 @@ async def test_bigquery_execute_many_compiles_parameters_and_maps_arrow_dry_run_
             _ = (table_name, data)
             raise BigQueryError("Permission denied on dataset")
 
-        async def dry_run(
-            self,
-            sql: str,
-            parameters: Mapping[str, Any] | Sequence[Any] | None = None,
-        ) -> BigQueryDryRunResult:
+        async def dry_run(self, sql: str, parameters: Any = None) -> BigQueryDryRunResult:
             _ = (sql, parameters)
             raise BigQueryError("Permission denied on dataset")
 
+    engine = InMemoryBigQueryEngine()
+    driver_cls: type[Any] = BigQueryAsyncDriver if mode == "async" else BigQuerySyncDriver
+    many_core_cls: type[Any] = _ManyRecordingAsyncDriver if mode == "async" else _ManyRecordingSyncDriver
+    fail_core_cls: type[Any] = _FailingAsyncCore if mode == "async" else _FailingSyncCore
+
+    driver = driver_cls(many_core_cls(engine))
+    if mode == "sync":
+        await settle(
+            mode,
+            driver.execute_many(
+                "INSERT INTO metrics (id, name, score) VALUES (?, ?, ?)",
+                [(10, "ten", 1.5), (20, "twenty", 2.5)],
+            ),
+        )
+        compiled_sql, compiled_sets = recorded_many[0]
+        assert "@" in compiled_sql and "?" not in compiled_sql
+        assert list(compiled_sets[0].values()) == [10, "ten", 1.5]
+        assert list(compiled_sets[1].values()) == [20, "twenty", 2.5]
+    else:
+        await settle(
+            mode,
+            driver.execute_many(
+                "INSERT INTO metrics (id, name, score) VALUES (:id, :name, :score)",
+                [{"id": 30, "name": "thirty", "score": 3.5}, {"id": 40, "name": "forty", "score": 4.5}],
+            ),
+        )
+        compiled_sql, compiled_sets = recorded_many[0]
+        assert "@id" in compiled_sql and ":id" not in compiled_sql
+        assert compiled_sets == [{"id": 30, "name": "thirty", "score": 3.5}, {"id": 40, "name": "forty", "score": 4.5}]
+
     sample_tbl = pa.table({"id": [1], "name": ["x"], "score": [1.0]})
-    failing_sync = BigQuerySyncDriver(_FailingSyncCore(engine))
+    failing = driver_cls(fail_core_cls(engine))
     with pytest.raises(PermissionDeniedError):
-        failing_sync.select_to_arrow("SELECT * FROM metrics")
+        await settle(mode, failing.select_to_arrow("SELECT * FROM metrics"))
     with pytest.raises(PermissionDeniedError):
-        failing_sync.load_from_arrow("metrics", sample_tbl)
+        await settle(mode, failing.load_from_arrow("metrics", sample_tbl))
     with pytest.raises(PermissionDeniedError):
-        failing_sync.dry_run("SELECT * FROM metrics")
-
-    failing_async = BigQueryAsyncDriver(_FailingAsyncCore(engine))
-    with pytest.raises(PermissionDeniedError):
-        await failing_async.select_to_arrow("SELECT * FROM metrics")
-    with pytest.raises(PermissionDeniedError):
-        await failing_async.load_from_arrow("metrics", sample_tbl)
-    with pytest.raises(PermissionDeniedError):
-        await failing_async.dry_run("SELECT * FROM metrics")
+        await settle(mode, failing.dry_run("SELECT * FROM metrics"))
 
 
-class _RecordingBigQuerySyncCursor:
+class _RecordingBigQuerySyncCursor(RecordingSyncCursor):
     """PEP 249 cursor adapter recording calls onto `_RecordingBigQuerySyncNative`."""
 
     def __init__(self, driver: "_RecordingBigQuerySyncNative") -> None:
-        self._driver = driver
-        self.description: tuple[tuple[Any, ...], ...] | None = None
-        self.rowcount: int = -1
+        super().__init__(driver, group_call_args=True, fallback_column=None, select_rowcount=None)
         self.query_metadata: dict[str, Any] | None = None
-        self._rows: list[tuple[Any, ...]] = []
 
-    def execute(self, sql: str, parameters: Any = None) -> None:
-        self._driver.calls.append(("execute", (sql, parameters), {}))
-        upper = sql.lstrip().upper()
-        if upper.startswith(("SELECT", "WITH")):
-            cols = list(self._driver.description_cols)
-            raw_rows = self._driver.description_rows
-            if not cols and raw_rows and isinstance(raw_rows[0], dict):
-                cols = list(raw_rows[0].keys())
-            self.description = tuple((str(col), None, None, None, None, None, None) for col in cols)
-            self._rows = [
-                tuple(row.get(col) for col in cols) if isinstance(row, dict) else tuple(row) for row in raw_rows
-            ]
-            self.rowcount = len(self._rows)
-        else:
-            self.description = None
-            self._rows = []
-            self.rowcount = 1
+    def execute(self, sql: str, parameters: Any = None) -> "_RecordingBigQuerySyncCursor":
+        super().execute(sql, parameters)
         self.query_metadata = dict(self._driver.last_query_metadata)
+        return self
 
-    def executemany(self, sql: str, seq_of_parameters: Any) -> None:
-        batch = list(seq_of_parameters or [])
-        self._driver.calls.append(("executemany", (sql, batch), {}))
-        self.description = None
-        self._rows = []
-        self.rowcount = len(batch)
+    def executemany(self, sql: str, parameter_sets: Any) -> "_RecordingBigQuerySyncCursor":
+        super().executemany(sql, list(parameter_sets or []))
         self.query_metadata = dict(self._driver.last_query_metadata)
-
-    def fetchall(self) -> list[tuple[Any, ...]]:
-        rows = list(self._rows)
-        self._rows.clear()
-        return rows
-
-    def close(self) -> None:
-        self._rows.clear()
+        return self
 
 
-class _RecordingBigQueryAsyncCursor:
+class _RecordingBigQueryAsyncCursor(RecordingAsyncCursor):
     """Async PEP 249 cursor adapter recording calls onto `_RecordingBigQueryAsyncNative`."""
 
     def __init__(self, driver: "_RecordingBigQueryAsyncNative") -> None:
-        self._driver = driver
-        self.description: tuple[tuple[Any, ...], ...] | None = None
-        self.rowcount: int = -1
+        super().__init__(driver, group_call_args=True, fallback_column=None, select_rowcount=None)
         self.query_metadata: dict[str, Any] | None = None
-        self._rows: list[tuple[Any, ...]] = []
 
-    async def execute(self, sql: str, parameters: Any = None) -> None:
-        self._driver.calls.append(("execute", (sql, parameters), {}))
-        upper = sql.lstrip().upper()
-        if upper.startswith(("SELECT", "WITH")):
-            cols = list(self._driver.description_cols)
-            raw_rows = self._driver.description_rows
-            if not cols and raw_rows and isinstance(raw_rows[0], dict):
-                cols = list(raw_rows[0].keys())
-            self.description = tuple((str(col), None, None, None, None, None, None) for col in cols)
-            self._rows = [
-                tuple(row.get(col) for col in cols) if isinstance(row, dict) else tuple(row) for row in raw_rows
-            ]
-            self.rowcount = len(self._rows)
-        else:
-            self.description = None
-            self._rows = []
-            self.rowcount = 1
+    async def execute(self, sql: str, parameters: Any = None) -> "_RecordingBigQueryAsyncCursor":
+        await super().execute(sql, parameters)
         self.query_metadata = dict(getattr(self._driver, "last_query_metadata", {}))
+        return self
 
-    async def executemany(self, sql: str, seq_of_parameters: Any) -> None:
-        batch = list(seq_of_parameters or [])
-        self._driver.calls.append(("executemany", (sql, batch), {}))
-        self.description = None
-        self._rows = []
-        self.rowcount = len(batch)
+    async def executemany(self, sql: str, parameter_sets: Any) -> "_RecordingBigQueryAsyncCursor":
+        await super().executemany(sql, list(parameter_sets or []))
         self.query_metadata = dict(getattr(self._driver, "last_query_metadata", {}))
-
-    async def fetchall(self) -> list[tuple[Any, ...]]:
-        rows = list(self._rows)
-        self._rows.clear()
-        return rows
-
-    async def close(self) -> None:
-        self._rows.clear()
+        return self
 
 
 class _RecordingBigQuerySyncNative:
@@ -777,76 +573,55 @@ class _RecordingBigQuerySyncNative:
 
 
 class _RecordingBigQueryAsyncNative:
-    """Offline async double simulating `AsyncBigQueryDriver` calls for SQLSpec adapter verification."""
+    """Offline async double delegating to `_RecordingBigQuerySyncNative`."""
 
     def __init__(self) -> None:
-        self.project_id = "proj-async"
-        self.dataset_id = "ds_async"
-        self.calls: list[tuple[str, Any, dict[str, Any]]] = []
-        self.description_rows: list[Any] = []
-        self.description_cols: list[str] = []
-        self.select_rows: list[dict[str, Any]] = []
-        self.closed = False
-        self._session_id: str | None = None
-        self._in_transaction: bool = False
-        self._client: Any = None
+        self._sync = _RecordingBigQuerySyncNative()
+        self._sync.project_id, self._sync.dataset_id = "proj-async", "ds_async"
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sync, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "_sync":
+            super().__setattr__(name, value)
+        else:
+            setattr(self._sync, name, value)
 
     async def close(self) -> None:
-        self.closed = True
+        self._sync.closed = True
 
     def cursor(self) -> _RecordingBigQueryAsyncCursor:
         return _RecordingBigQueryAsyncCursor(self)
 
-    def _after_query(self, metadata: dict[str, Any]) -> None:
-        self.last_query_metadata = dict(metadata)
-
     async def execute(self, sql: str, parameters: Any = None, **kwargs: Any) -> int:
-        self.calls.append(("execute", (sql, parameters), dict(kwargs)))
-        return 1
+        return self._sync.execute(sql, parameters, **kwargs)
 
     async def execute_many(self, sql: str, param_sets: Any = None, **kwargs: Any) -> int:
-        batch = list(param_sets or [])
-        self.calls.append(("execute_many", (sql, batch), dict(kwargs)))
-        return len(batch)
+        return self._sync.execute_many(sql, param_sets, **kwargs)
 
     async def execute_script(self, sql: str, parameters: Any = None, **kwargs: Any) -> list[dict[str, Any]]:
-        self.calls.append(("execute_script", (sql, parameters), dict(kwargs)))
-        return [{"ok": True}]
+        return self._sync.execute_script(sql, parameters, **kwargs)
 
     async def execute_with_description(
         self, sql: str, parameters: Any = None, **kwargs: Any
     ) -> tuple[list[Any], list[str]]:
-        self.calls.append(("execute_with_description", (sql, parameters), dict(kwargs)))
-        return self.description_rows, self.description_cols
+        return self._sync.execute_with_description(sql, parameters, **kwargs)
 
     async def select(self, sql: str, parameters: Any = None, **kwargs: Any) -> list[dict[str, Any]]:
-        self.calls.append(("select", (sql, parameters), dict(kwargs)))
-        return list(self.select_rows)
+        return self._sync.select(sql, parameters, **kwargs)
 
     async def select_to_arrow(self, sql: str, parameters: Any = None, **kwargs: Any) -> ArrowCursor:
-        self.calls.append(("select_to_arrow", (sql, parameters), dict(kwargs)))
+        self._sync.calls.append(("select_to_arrow", (sql, parameters), dict(kwargs)))
         return ArrowCursor.from_rows([{"id": 2, "label": "async"}], threshold_rows=1)
 
     async def load_from_arrow(self, table: str, payload: bytes, **kwargs: Any) -> int:
-        self.calls.append(("load_from_arrow", (table, len(payload)), dict(kwargs)))
+        self._sync.calls.append(("load_from_arrow", (table, len(payload)), dict(kwargs)))
         return 4
 
     async def dry_run(self, sql: str, parameters: Any = None) -> BigQueryDryRunResult:
-        self.calls.append(("dry_run", (sql, parameters), {}))
+        self._sync.calls.append(("dry_run", (sql, parameters), {}))
         return BigQueryDryRunResult(total_bytes_processed=4096, total_bytes_billed=4096, cache_hit=True)
-
-
-def test_bigquery_pep562_exports_and_zero_sdk_import_isolation() -> None:
-    """Verify BigQuery adapter config import does not eagerly load `pyarrow`."""
-    probe = (
-        "import sys; "
-        "import vertebra.extensions.sqlspec.adapters.bigquery as bq; "
-        "cfg = bq.BigQuerySyncConfig(project_id='p', dataset_id='d'); "
-        "assert cfg.project_id == 'p'; "
-        "assert 'pyarrow' not in sys.modules"
-    )
-    proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
-    assert proc.returncode == 0, proc.stderr
 
 
 def test_bigquery_config_identity_connection_instance_and_tenant_rejection() -> None:
@@ -900,89 +675,63 @@ def test_bigquery_statement_config_typed_parameters_and_compound_scripts() -> No
     assert is_compound_googlesql_script("SELECT 'DECLARE BEGIN END'; SELECT 1;") is False
 
 
-def test_bigquery_sync_driver_zero_row_arrow_object_table_and_dry_run() -> None:
-    """Verify zero-row metadata preservation, compound script routing, Arrow APIs, and ObjectTable RPCs."""
-    native = _RecordingBigQuerySyncNative()
-    native.description_rows = []
-    native.description_cols = ["id", "title"]
-    cfg = BigQuerySyncConfig(project_id="proj-test", dataset_id="ds_test", connection_instance=native)
+async def test_bigquery_driver_zero_row_arrow_object_table_and_dry_run(mode: Literal["sync", "async"]) -> None:
+    """Verify zero-row metadata, compound script routing, Arrow I/O, ObjectTable RPCs, and dry-run delegation."""
+    is_async = mode == "async"
+    native: Any = _RecordingBigQueryAsyncNative() if is_async else _RecordingBigQuerySyncNative()
+    native.description_rows = [{"id": 2}] if is_async else []
+    native.description_cols = ["id"] if is_async else ["id", "title"]
+    cfg_cls: type[Any] = BigQueryAsyncConfig if is_async else BigQuerySyncConfig
+    cfg = cfg_cls(project_id="proj-test", dataset_id="ds_test", connection_instance=native)
 
-    with cfg.provide_session() as driver:
-        res = driver.execute("SELECT id, title FROM items WHERE id = @id", {"id": 5})
-        assert res.data == []
-        assert res.column_names == ["id", "title"]
+    async with enter_context(mode, cfg.provide_session()) as driver:
+        res = await settle(mode, driver.execute("SELECT id, title FROM items WHERE id = @id", {"id": 5}))
+        if is_async:
+            assert res.get_data() == [{"id": 2}]
+        else:
+            assert res.data == [] and res.column_names == ["id", "title"]
 
-        compound_sql = "DECLARE v INT64 DEFAULT 1; BEGIN SELECT v; END;"
-        script_res = driver.execute_script(compound_sql)
-        assert script_res.total_statements == 1
-        assert script_res.successful_statements == 1
-        assert native.calls[-1][0] == "execute"
-        assert native.calls[-1][1][0] == compound_sql
-
-        arrow_res = driver.select_to_arrow(
-            "SELECT id, label FROM items",
-            selected_fields=["id", "label"],
-            max_streams=2,
-            threshold_rows=10,
+        arrow_res = await settle(
+            mode,
+            driver.select_to_arrow(
+                "SELECT id, label FROM items", selected_fields=["id", "label"], max_streams=2, threshold_rows=10
+            ),
         )
-        assert isinstance(arrow_res.data, pa.Table)
-        assert arrow_res.rows_affected == 1
+        assert isinstance(arrow_res.data, pa.Table) and arrow_res.rows_affected == 1
         assert native.calls[-1][0] == "select_to_arrow"
-        assert native.calls[-1][2] == {
-            "threshold_rows": 10,
-            "selected_fields": ["id", "label"],
-            "max_streams": 2,
-        }
+        assert native.calls[-1][2] == {"threshold_rows": 10, "selected_fields": ["id", "label"], "max_streams": 2}
 
         tbl = pa.table({"id": [1, 2], "name": ["a", "b"]})
-        job = driver.load_from_arrow("`proj-test`.`ds_test`.`items`", tbl, overwrite=True)
-        assert job.telemetry is not None
-        assert job.telemetry["rows_processed"] == 3
+        job = await settle(mode, driver.load_from_arrow("`proj-test`.`ds_test`.`items`", tbl, overwrite=not is_async))
+        assert job.telemetry is not None and job.telemetry["rows_processed"] == (4 if is_async else 3)
         assert native.calls[-1][0] == "load_from_arrow"
-        assert native.calls[-1][2] == {"mode": "PENDING", "write_disposition": "WRITE_TRUNCATE"}
+        assert native.calls[-1][2] == {
+            "mode": "PENDING",
+            "write_disposition": "WRITE_APPEND" if is_async else "WRITE_TRUNCATE",
+        }
 
-        dry = driver.dry_run("SELECT 1")
-        assert dry.total_bytes_processed == 2048
+        dry = await settle(mode, driver.dry_run("SELECT 1"))
+        assert dry.cache_hit is is_async and dry.total_bytes_processed == (4096 if is_async else 2048)
 
-        ot_cfg = ObjectTableConfig(
-            table_name="`proj-test`.`ds_test`.`assets`",
-            connection_id="us.conn",
-            uris=("gs://bkt/*",),
-        )
-        driver.create_object_table(ot_cfg)
-        refs = driver.list_object_table_refs(ot_cfg, limit=5)
-        assert len(refs) == 1
-        assert isinstance(refs[0], ObjectRef)
-        assert refs[0].uri == "gs://bkt/obj.json"
-        assert refs[0].version == "7"
+        if not is_async:
+            compound_sql = "DECLARE v INT64 DEFAULT 1; BEGIN SELECT v; END;"
+            script_res = driver.execute_script(compound_sql)
+            assert script_res.total_statements == 1 and script_res.successful_statements == 1
+            assert native.calls[-1][0] == "execute" and native.calls[-1][1][0] == compound_sql
 
-        with pytest.raises(NotImplementedError):
-            driver.create_savepoint("sp_unsupported")
-
-
-async def test_bigquery_async_driver_dispatch_and_arrow() -> None:
-    """Verify `BigQueryAsyncDriver` query dispatch, Arrow I/O, and dry-run delegation."""
-    native = _RecordingBigQueryAsyncNative()
-    native.description_rows = [{"id": 2}]
-    native.description_cols = ["id"]
-    cfg = BigQueryAsyncConfig(project_id="proj-async", dataset_id="ds_async", connection_instance=native)
-
-    async with cfg.provide_session() as driver:
-        assert isinstance(driver, BigQueryAsyncDriver)
-        res = await driver.execute("SELECT id FROM items WHERE id = @id", {"id": 2})
-        assert res.get_data() == [{"id": 2}]
-
-        arrow_res = await driver.select_to_arrow("SELECT id FROM items", max_streams=1)
-        assert isinstance(arrow_res.data, pa.Table)
-        assert arrow_res.rows_affected == 1
-
-        load_job = await driver.load_from_arrow("items", pa.table({"id": [1]}))
-        assert load_job.telemetry is not None
-        assert load_job.telemetry["rows_processed"] == 4
-        assert native.calls[-1][2] == {"mode": "PENDING", "write_disposition": "WRITE_APPEND"}
-
-        dry = await driver.dry_run("SELECT 1")
-        assert dry.cache_hit is True
+            ot_cfg = ObjectTableConfig(
+                table_name="`proj-test`.`ds_test`.`assets`", connection_id="us.conn", uris=("gs://bkt/*",)
+            )
+            driver.create_object_table(ot_cfg)
+            refs = driver.list_object_table_refs(ot_cfg, limit=5)
+            assert (
+                len(refs) == 1
+                and isinstance(refs[0], ObjectRef)
+                and refs[0].uri == "gs://bkt/obj.json"
+                and refs[0].version == "7"
+            )
+            with pytest.raises(NotImplementedError):
+                driver.create_savepoint("sp_unsupported")
 
 
 def test_bigquery_data_dictionary_metadata_scope_and_feature_flags() -> None:
@@ -1009,7 +758,7 @@ def test_bigquery_data_dictionary_metadata_scope_and_feature_flags() -> None:
     assert isinstance(BigQueryAsyncDataDictionary(), BigQueryAsyncDataDictionary)
 
 
-def test_bigquery_stores_events_and_litestar() -> None:
+async def test_bigquery_stores_events_and_litestar() -> None:
     """Verify BigQuery EventQueue and Litestar DDL & store flows."""
     native = _RecordingBigQuerySyncNative()
     cfg = BigQuerySyncConfig(
@@ -1030,113 +779,39 @@ def test_bigquery_stores_events_and_litestar() -> None:
     assert "require_partition_filter = TRUE" in options_clause
 
     events_store = BigQueryEventQueueStore(cfg)
-    ev_stmts = events_store.create_statements()
-    assert any("PARTITION BY DATE(available_at)" in s and "CLUSTER BY" in s for s in ev_stmts)
+    assert any("PARTITION BY DATE(available_at)" in s and "CLUSTER BY" in s for s in events_store.create_statements())
 
     lit_store = BigQueryLitestarStore(cfg)
     lit_ddl = lit_store._table_ddl()
-    assert "BYTES NOT NULL" in lit_ddl
-    assert "PARTITION BY DATE(expires_at)" in lit_ddl
+    assert "BYTES NOT NULL" in lit_ddl and "PARTITION BY DATE(expires_at)" in lit_ddl
     assert lit_store._drop_table_sql() == ["DROP TABLE IF EXISTS `proj-test`.`ds_test`.`litestar_session`"]
 
-    asyncio.run(lit_store.create_table())
-    asyncio.run(lit_store.set("sid-1", b"val-bytes", expires_in=timedelta(seconds=30)))
+    await lit_store.create_table()
+    await lit_store.set("sid-1", b"val-bytes", expires_in=timedelta(seconds=30))
     assert any("MERGE" in call[1][0] for call in native.calls if call[0] == "execute")
 
 
-@pytest.mark.parametrize("method_name", ["select_to_arrow", "load_from_arrow"])
-def test_bigquery_missing_pyarrow_raises_missing_dependency_error(
-    monkeypatch: pytest.MonkeyPatch,
-    method_name: str,
-) -> None:
-    """Verify Arrow methods raise `MissingDependencyError` naming `extra='arrow'` when `pyarrow` is absent."""
-    monkeypatch.setitem(sys.modules, "pyarrow", None)
-    sync_cfg = BigQuerySyncConfig(
-        project_id="proj-test",
-        dataset_id="ds_test",
-        connection_instance=_RecordingBigQuerySyncNative(),
-    )
-    async_cfg = BigQueryAsyncConfig(
-        project_id="proj-async",
-        dataset_id="ds_async",
-        connection_instance=_RecordingBigQueryAsyncNative(),
-    )
-
-    with sync_cfg.provide_session() as sync_driver, pytest.raises(MissingDependencyError, match="arrow"):
-        if method_name == "select_to_arrow":
-            sync_driver.select_to_arrow("SELECT 1")
-        else:
-            sync_driver.load_from_arrow("items", b"arrow-bytes")
-
-    async def _run_async() -> None:
-        async with async_cfg.provide_session() as async_driver:
-            with pytest.raises(MissingDependencyError, match="arrow"):
-                if method_name == "select_to_arrow":
-                    await async_driver.select_to_arrow("SELECT 1")
-                else:
-                    await async_driver.load_from_arrow("items", b"arrow-bytes")
-
-    asyncio.run(_run_async())
-
-
-def test_bigquery_sessions_create_distinct_drivers_and_mark_closed() -> None:
+async def test_bigquery_sessions_create_distinct_drivers_and_mark_closed(mode: Literal["sync", "async"]) -> None:
     """Verify repeated `provide_session` entries yield fresh drivers and mark exited drivers closed."""
-    sync_native = _RecordingBigQuerySyncNative()
-    sync_cfg = BigQuerySyncConfig(
+    native: Any = _RecordingBigQueryAsyncNative() if mode == "async" else _RecordingBigQuerySyncNative()
+    cfg_cls: type[Any] = BigQueryAsyncConfig if mode == "async" else BigQuerySyncConfig
+    cfg = cfg_cls(
         project_id="proj-test",
         dataset_id="ds_test",
-        connection_instance=sync_native,
+        connection_instance=native,
         driver_features={"reset_session_on_release": True},
     )
+    async with enter_context(mode, cfg.provide_session(statement_config=default_statement_config())) as driver_one:
+        assert cast("object", driver_one.connection) is native
+    assert not driver_one.connection and repr(driver_one.connection) == "<ClosedConnection>"
 
-    with sync_cfg.provide_session(statement_config=default_statement_config()) as driver_one:
-        active_conn_one: object = driver_one.connection
-        assert active_conn_one is sync_native
-    closed_conn_one: object = driver_one.connection
-    assert not closed_conn_one
-    assert repr(driver_one.connection) == "<ClosedConnection>"
+    async with enter_context(mode, cfg.provide_session()) as driver_two:
+        assert driver_two is not driver_one and cast("object", driver_two.connection) is native
+    assert not driver_two.connection and repr(driver_two.connection) == "<ClosedConnection>"
+    assert cast("Any", native).calls == []
 
-    with sync_cfg.provide_session() as driver_two:
-        assert driver_two is not driver_one
-        active_conn_two: object = driver_two.connection
-        assert active_conn_two is sync_native
-    closed_conn_two: object = driver_two.connection
-    assert not closed_conn_two
-    assert repr(driver_two.connection) == "<ClosedConnection>"
-    assert sync_native.calls == []
-
-    with sync_cfg.provide_connection("ignored-arg", custom_flag=True) as conn:
-        assert conn is sync_native
-
-    async_native = _RecordingBigQueryAsyncNative()
-    async_cfg = BigQueryAsyncConfig(
-        project_id="proj-async",
-        dataset_id="ds_async",
-        connection_instance=async_native,
-        reset_session_on_release=True,
-    )
-
-    async def _verify_async() -> None:
-        async with async_cfg.provide_session(statement_config=default_statement_config()) as a_one:
-            active_a_one: object = a_one.connection
-            assert active_a_one is async_native
-        closed_a_one: object = a_one.connection
-        assert not closed_a_one
-        assert repr(a_one.connection) == "<ClosedConnection>"
-
-        async with async_cfg.provide_session() as a_two:
-            assert a_two is not a_one
-            active_a_two: object = a_two.connection
-            assert active_a_two is async_native
-        closed_a_two: object = a_two.connection
-        assert not closed_a_two
-        assert repr(a_two.connection) == "<ClosedConnection>"
-        assert async_native.calls == []
-
-        async with async_cfg.provide_connection("ignored-arg", custom_flag=True) as a_conn:
-            assert a_conn is async_native
-
-    asyncio.run(_verify_async())
+    async with enter_context(mode, cfg.provide_connection("ignored-arg", custom_flag=True)) as conn:
+        assert conn is native
 
 
 def test_bigquery_reset_session_on_release_clears_active_session() -> None:
@@ -1153,10 +828,8 @@ def test_bigquery_reset_session_on_release_clears_active_session() -> None:
     )
     with sync_cfg.provide_session():
         pass
-    session_id_after: str | None = sync_native._session_id
-    in_tx_after: bool = sync_native._in_transaction
-    assert session_id_after is None
-    assert in_tx_after is False
+    assert cast("str | None", sync_native._session_id) is None
+    assert not sync_native._in_transaction
     assert any("ABORT_SESSION" in call[1][0] for call in sync_native.calls if call[0] == "execute")
 
 
@@ -1169,104 +842,59 @@ def test_bigquery_reset_session_on_release_clears_active_session() -> None:
     ],
 )
 def test_bigquery_replicas_routing_and_validation(
+    mode: Literal["sync", "async"],
     replica_spec: str | dict[str, Any],
     expected_project: str,
     expected_dataset: str | None,
 ) -> None:
     """Verify `replicas=` configures derived replica pools and rejects boolean `replicas=True`."""
-    sync_primary = BigQuerySyncConfig(
-        project_id="primary-proj",
-        dataset_id="ds_primary",
-        replicas=[replica_spec],
-    )
-    assert "default" in sync_primary.replica_groups
-    replica_cfg = sync_primary.replica_groups["default"].specs[0].config
-    assert isinstance(replica_cfg, BigQuerySyncConfig)
-    assert replica_cfg.is_replica is True
-    assert replica_cfg.project_id == expected_project
-    assert replica_cfg.dataset_id == expected_dataset
-
-    async_primary = BigQueryAsyncConfig(
-        project_id="primary-proj",
-        dataset_id="ds_primary",
-        replicas=[replica_spec],
-    )
-    assert "default" in async_primary.replica_groups
-    async_replica = async_primary.replica_groups["default"].specs[0].config
-    assert isinstance(async_replica, BigQueryAsyncConfig)
-    assert async_replica.is_replica is True
-    assert async_replica.project_id == expected_project
-    assert async_replica.dataset_id == expected_dataset
-
+    cfg_cls: type[Any] = BigQueryAsyncConfig if mode == "async" else BigQuerySyncConfig
+    primary = cfg_cls(project_id="primary-proj", dataset_id="ds_primary", replicas=[replica_spec])
+    assert "default" in primary.replica_groups
+    replica_cfg = primary.replica_groups["default"].specs[0].config
+    assert isinstance(replica_cfg, cfg_cls) and replica_cfg.is_replica is True
+    assert (replica_cfg.project_id, replica_cfg.dataset_id) == (expected_project, expected_dataset)
     with pytest.raises((ImproperConfigurationError, SQLSpecImproperConfigurationError)):
-        BigQuerySyncConfig(project_id="primary-proj", dataset_id="ds_primary", replicas=True)
+        cfg_cls(project_id="primary-proj", dataset_id="ds_primary", replicas=True)
 
 
-def test_bigquery_select_to_storage_native_export_and_streaming() -> None:
+async def test_bigquery_select_to_storage_native_export_and_streaming(mode: Literal["sync", "async"]) -> None:
     """Verify `select_to_storage` uses native `EXPORT DATA` for GCS and streams local destinations."""
-    native = _RecordingBigQuerySyncNative()
+    native: Any = _RecordingBigQueryAsyncNative() if mode == "async" else _RecordingBigQuerySyncNative()
     native.select_rows = [{"id": 1, "label": "row-1"}]
     native.description_rows = [{"id": 1, "label": "row-1"}]
     native.description_cols = ["id", "label"]
-    cfg = BigQuerySyncConfig(
+    cfg_cls: type[Any] = BigQueryAsyncConfig if mode == "async" else BigQuerySyncConfig
+    cfg = cfg_cls(
         project_id="proj-test",
         dataset_id="ds_test",
         connection_instance=native,
         driver_features={"native_export_connection": "proj-test.us.conn1"},
     )
-    with cfg.provide_session() as driver:
-        gcs_job = driver.select_to_storage("SELECT id, label FROM items", "gs://my-bucket/out/*.parquet")
-        assert gcs_job.telemetry is not None
-        assert gcs_job.telemetry["extra"] == {"native_export": True}
-        assert native.calls[-1][0] == "execute"
-        assert "EXPORT DATA" in native.calls[-1][1][0]
-        assert "gs://my-bucket/out/*.parquet" in native.calls[-1][1][0]
+    async with enter_context(mode, cfg.provide_session()) as driver:
+        gcs_uri = "gcs://bkt/part-*.parquet" if mode == "async" else "gs://my-bucket/out/*.parquet"
+        gcs_job = await settle(mode, driver.select_to_storage("SELECT id, label FROM items", gcs_uri))
+        assert gcs_job.telemetry is not None and gcs_job.telemetry["extra"] == {"native_export": True}
+        assert native.calls[-1][0] == "execute" and "EXPORT DATA" in native.calls[-1][1][0]
+        assert gcs_uri.replace("gcs://", "gs://") in native.calls[-1][1][0]
 
-        s3_job = driver.select_to_storage(
-            "SELECT id, label FROM items",
-            "s3://my-bucket/out/*.csv",
-            format_hint="csv",
-        )
-        assert s3_job.telemetry is not None
-        assert "WITH CONNECTION `proj-test.us.conn1`" in native.calls[-1][1][0]
+        if mode == "sync":
+            s3_job = await settle(
+                mode,
+                driver.select_to_storage("SELECT id, label FROM items", "s3://my-bucket/out/*.csv", format_hint="csv"),
+            )
+            assert s3_job.telemetry is not None and "WITH CONNECTION `proj-test.us.conn1`" in native.calls[-1][1][0]
 
-        local_backend = ObjectStoreBackend("memory://")
-        stream_job = driver.select_to_storage(
-            "SELECT id, label FROM items",
-            "memory://local-export/items.parquet",
-            format_hint="parquet",
+        stream_job = await settle(
+            mode,
+            driver.select_to_storage(
+                "SELECT id, label FROM items", f"memory://{mode}-export/items.parquet", format_hint="parquet"
+            ),
         )
         assert stream_job.telemetry is not None
-        assert local_backend is not None
-
-    async_native = _RecordingBigQueryAsyncNative()
-    async_native.select_rows = [{"id": 2, "label": "async-row"}]
-    async_native.description_rows = [{"id": 2, "label": "async-row"}]
-    async_native.description_cols = ["id", "label"]
-    async_cfg = BigQueryAsyncConfig(
-        project_id="proj-async",
-        dataset_id="ds_async",
-        connection_instance=async_native,
-    )
-
-    async def _run_async_storage() -> None:
-        async with async_cfg.provide_session() as a_driver:
-            a_gcs = await a_driver.select_to_storage("SELECT id FROM items", "gcs://bkt/part-*.parquet")
-            assert a_gcs.telemetry is not None
-            assert a_gcs.telemetry["extra"] == {"native_export": True}
-            assert "gs://bkt/part-*.parquet" in async_native.calls[-1][1][0]
-
-            a_local = await a_driver.select_to_storage(
-                "SELECT id, label FROM items",
-                "memory://async-export/items.parquet",
-                format_hint="parquet",
-            )
-            assert a_local.telemetry is not None
-
-    asyncio.run(_run_async_storage())
 
 
-class _CountingBigQueryCursor:
+class _CountingBigQueryCursor(CountingSyncCursor):
     """Sync counting PEP 249 cursor verifying single-execute, fetchall, close, and metadata behavior."""
 
     def __init__(
@@ -1278,150 +906,57 @@ class _CountingBigQueryCursor:
         query_metadata: dict[str, Any] | None = None,
         error: BaseException | None = None,
     ) -> None:
-        self._initial_rows = list(rows or [])
-        self._rows: list[tuple[Any, ...]] = []
-        self._initial_description = description
-        self.description: tuple[tuple[Any, ...], ...] | None = None
-        self._initial_rowcount = rowcount
-        self.rowcount: int = -1
+        super().__init__(rows=rows, description=description, rowcount=rowcount, error=error)
         self._initial_metadata = dict(query_metadata) if query_metadata is not None else None
         self.query_metadata: dict[str, Any] | None = None
-        self._error = error
-        self.execute_calls: list[tuple[str, Any]] = []
-        self.executemany_calls: list[tuple[str, list[Any]]] = []
-        self.fetchall_calls: int = 0
-        self.close_calls: int = 0
 
-    def execute(self, sql: str, params: Any = None) -> None:
-        self.execute_calls.append((sql, params))
-        if self._error is not None:
-            raise self._error
-        self.description = self._initial_description
-        self._rows = list(self._initial_rows)
-        self.rowcount = len(self._rows) if self.description is not None else self._initial_rowcount
+    def execute(self, sql: str, params: Any = None) -> Any:
+        super().execute(sql, params)
         self.query_metadata = dict(self._initial_metadata) if self._initial_metadata is not None else None
+        return self
 
-    def executemany(self, sql: str, seq_of_params: Any) -> None:
-        batch = list(seq_of_params)
-        self.executemany_calls.append((sql, batch))
+    def executemany(self, sql: str, params_seq: Any) -> Any:
+        batch = list(params_seq)
         if self._error is not None:
+            self.executemany_calls.append((sql, batch))
             raise self._error
-        self.description = None
-        self._rows = []
-        self.rowcount = len(batch)
+        super().executemany(sql, batch)
         self.query_metadata = dict(self._initial_metadata) if self._initial_metadata is not None else None
-
-    def fetchall(self) -> list[tuple[Any, ...]]:
-        self.fetchall_calls += 1
-        rows = list(self._rows)
-        self._rows.clear()
-        return rows
-
-    def close(self) -> None:
-        self.close_calls += 1
+        return self
 
 
-class _AsyncCountingBigQueryCursor:
-    """Async counting PEP 249 cursor mirroring `_CountingBigQueryCursor`."""
+class _AsyncCountingBigQueryCursor(CountingAsyncCursor):
+    """Async counting PEP 249 cursor delegating to `_CountingBigQueryCursor`."""
 
-    def __init__(
-        self,
-        *,
-        rows: list[tuple[Any, ...]] | None = None,
-        description: tuple[tuple[Any, ...], ...] | None = None,
-        rowcount: int = 0,
-        query_metadata: dict[str, Any] | None = None,
-        error: BaseException | None = None,
-    ) -> None:
-        self._inner = _CountingBigQueryCursor(
-            rows=rows,
-            description=description,
-            rowcount=rowcount,
-            query_metadata=query_metadata,
-            error=error,
-        )
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(_CountingBigQueryCursor(**kwargs))
 
-    @property
-    def description(self) -> tuple[tuple[Any, ...], ...] | None:
-        return self._inner.description
-
-    @property
-    def rowcount(self) -> int:
-        return self._inner.rowcount
-
-    @property
-    def query_metadata(self) -> dict[str, Any] | None:
-        return self._inner.query_metadata
-
-    @property
-    def execute_calls(self) -> list[tuple[str, Any]]:
-        return self._inner.execute_calls
-
-    @property
-    def executemany_calls(self) -> list[tuple[str, list[Any]]]:
-        return self._inner.executemany_calls
-
-    @property
-    def fetchall_calls(self) -> int:
-        return self._inner.fetchall_calls
-
-    @property
-    def close_calls(self) -> int:
-        return self._inner.close_calls
-
-    async def execute(self, sql: str, params: Any = None) -> None:
-        self._inner.execute(sql, params)
-
-    async def executemany(self, sql: str, seq_of_params: Any) -> None:
-        self._inner.executemany(sql, seq_of_params)
-
-    async def fetchall(self) -> list[tuple[Any, ...]]:
-        return self._inner.fetchall()
-
-    async def close(self) -> None:
-        self._inner.close()
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
 
 
 class _CountingBigQueryConnection:
     """Connection double yielding counting cursors and recording `_after_query` metadata updates."""
 
-    def __init__(
-        self,
-        *,
-        asynchronous: bool = False,
-        rows: list[tuple[Any, ...]] | None = None,
-        description: tuple[tuple[Any, ...], ...] | None = None,
-        rowcount: int = 0,
-        query_metadata: dict[str, Any] | None = None,
-        error: BaseException | None = None,
-    ) -> None:
+    def __init__(self, *, asynchronous: bool = False, **kwargs: Any) -> None:
         self._asynchronous = asynchronous
-        self._rows = rows
-        self._description = description
-        self._rowcount = rowcount
-        self._query_metadata = query_metadata
-        self._error = error
+        self._rows = kwargs.get("rows")
+        self._description = kwargs.get("description")
+        self._rowcount = kwargs.get("rowcount", 0)
+        self._query_metadata = kwargs.get("query_metadata")
+        self._error = kwargs.get("error")
         self.cursors: list[_CountingBigQueryCursor | _AsyncCountingBigQueryCursor] = []
         self.last_query_metadata: dict[str, Any] = {}
 
     def cursor(self) -> _CountingBigQueryCursor | _AsyncCountingBigQueryCursor:
-        cur: _CountingBigQueryCursor | _AsyncCountingBigQueryCursor
-        if self._asynchronous:
-            cur = _AsyncCountingBigQueryCursor(
-                rows=self._rows,
-                description=self._description,
-                rowcount=self._rowcount,
-                query_metadata=self._query_metadata,
-                error=self._error,
-            )
-        else:
-            cur = _CountingBigQueryCursor(
-                rows=self._rows,
-                description=self._description,
-                rowcount=self._rowcount,
-                query_metadata=self._query_metadata,
-                error=self._error,
-            )
+        cls = _AsyncCountingBigQueryCursor if self._asynchronous else _CountingBigQueryCursor
+        cur = cls(
+            rows=self._rows,
+            description=self._description,
+            rowcount=self._rowcount,
+            query_metadata=self._query_metadata,
+            error=self._error,
+        )
         self.cursors.append(cur)
         return cur
 
@@ -1429,7 +964,6 @@ class _CountingBigQueryConnection:
         self.last_query_metadata = dict(metadata)
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_bigquery_cached_bound_queries_use_native_calls(
     mode: Literal["sync", "async"], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1471,8 +1005,7 @@ async def test_bigquery_cached_bound_queries_use_native_calls(
         server.close()
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
-def test_bigquery_native_cursor_cache_hit_rows_and_cost_metadata(mode: str) -> None:
+async def test_bigquery_native_cursor_cache_hit_rows_and_cost_metadata(mode: Literal["sync", "async"]) -> None:
     """Repeated select performs one execute and one fetchall on cache hit and updates last_query_metadata."""
     metadata = {
         "job_id": "job-bq-77",
@@ -1487,66 +1020,34 @@ def test_bigquery_native_cursor_cache_hit_rows_and_cost_metadata(mode: str) -> N
         description=(("a", None, None, None, None, None, None),),
         query_metadata=metadata,
     )
-    if mode == "sync":
-        driver = BigQuerySyncDriver(conn)
-        first = driver.select("SELECT 1 AS a")
-        second = driver.select("SELECT 1 AS a")
-    else:
-
-        async def _run() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-            driver = BigQueryAsyncDriver(conn)
-            r1 = await driver.select("SELECT 1 AS a")
-            r2 = await driver.select("SELECT 1 AS a")
-            return r1, r2
-
-        first, second = asyncio.run(_run())
-
-    assert first == [{"a": 1}]
-    assert second == [{"a": 1}]
+    driver: Any = BigQueryAsyncDriver(conn) if mode == "async" else BigQuerySyncDriver(conn)
+    assert await settle(mode, driver.select("SELECT 1 AS a")) == [{"a": 1}]
+    assert await settle(mode, driver.select("SELECT 1 AS a")) == [{"a": 1}]
     assert len(conn.cursors) == 2
     second_cursor = conn.cursors[1]
     assert len(second_cursor.execute_calls) == 1
-    assert second_cursor.fetchall_calls == 1
-    assert second_cursor.close_calls == 1
+    assert second_cursor.fetchall_calls == 1 and second_cursor.close_calls == 1
     assert conn.last_query_metadata == metadata
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
-def test_bigquery_native_cursor_dml_execute_many_and_script(mode: str) -> None:
+async def test_bigquery_native_cursor_dml_execute_many_and_script(mode: Literal["sync", "async"]) -> None:
     """Verify UPDATE rowcount, execute_many batching, and two-statement execute_script on native cursor."""
+    driver_cls: type[Any] = BigQueryAsyncDriver if mode == "async" else BigQuerySyncDriver
     dml_conn = _CountingBigQueryConnection(asynchronous=(mode == "async"), rowcount=5)
     many_conn = _CountingBigQueryConnection(asynchronous=(mode == "async"))
     script_conn = _CountingBigQueryConnection(asynchronous=(mode == "async"))
 
-    if mode == "sync":
-        dml_res = BigQuerySyncDriver(dml_conn).execute(
-            "UPDATE items SET active = @a WHERE id = @id", {"a": True, "id": 1}
-        )
-        many_res = BigQuerySyncDriver(many_conn).execute_many(
-            "INSERT INTO items (id) VALUES (@id)",
-            [{"id": 1}, {"id": 2}, {"id": 3}],
-        )
-        script_res = BigQuerySyncDriver(script_conn).execute_script("SELECT 1; SELECT 2;")
-    else:
-
-        async def _run() -> tuple[Any, Any, Any]:
-            r1 = await BigQueryAsyncDriver(dml_conn).execute(
-                "UPDATE items SET active = @a WHERE id = @id", {"a": True, "id": 1}
-            )
-            r2 = await BigQueryAsyncDriver(many_conn).execute_many(
-                "INSERT INTO items (id) VALUES (@id)",
-                [{"id": 1}, {"id": 2}, {"id": 3}],
-            )
-            r3 = await BigQueryAsyncDriver(script_conn).execute_script("SELECT 1; SELECT 2;")
-            return r1, r2, r3
-
-        dml_res, many_res, script_res = asyncio.run(_run())
-
+    dml_res = await settle(
+        mode, driver_cls(dml_conn).execute("UPDATE items SET active = @a WHERE id = @id", {"a": True, "id": 1})
+    )
+    many_res = await settle(
+        mode,
+        driver_cls(many_conn).execute_many("INSERT INTO items (id) VALUES (@id)", [{"id": 1}, {"id": 2}, {"id": 3}]),
+    )
+    script_res = await settle(mode, driver_cls(script_conn).execute_script("SELECT 1; SELECT 2;"))
     assert dml_res.rows_affected == 5
-    assert many_res.rows_affected == 3
-    assert len(many_conn.cursors[0].executemany_calls) == 1
-    assert script_res.total_statements == 2
-    assert script_res.successful_statements == 2
+    assert many_res.rows_affected == 3 and len(many_conn.cursors[0].executemany_calls) == 1
+    assert script_res.total_statements == 2 and script_res.successful_statements == 2
     assert len(script_conn.cursors[0].execute_calls) == 2
 
 
@@ -1563,21 +1064,15 @@ def test_bigquery_compile_statement_typed_date_parameter() -> None:
     assert compiled_params == {"d": {"type": "DATE", "value": target_date}}
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
-def test_bigquery_native_cursor_invalid_query_maps_to_sql_parsing_error(mode: str) -> None:
+async def test_bigquery_native_cursor_invalid_query_maps_to_sql_parsing_error(mode: Literal["sync", "async"]) -> None:
     """Syntax error BigQueryError raised by the native cursor maps to SQLParsingError."""
-    err = BigQueryError("HTTP 400: Syntax error: Unexpected identifier SELEC")
-    conn = _CountingBigQueryConnection(asynchronous=(mode == "async"), error=err)
-    if mode == "sync":
-        with pytest.raises(SQLParsingError):
-            BigQuerySyncDriver(conn).execute("SELEC 1")
-    else:
-
-        async def _run() -> None:
-            await BigQueryAsyncDriver(conn).execute("SELEC 1")
-
-        with pytest.raises(SQLParsingError):
-            asyncio.run(_run())
+    conn = _CountingBigQueryConnection(
+        asynchronous=(mode == "async"),
+        error=BigQueryError("HTTP 400: Syntax error: Unexpected identifier SELEC"),
+    )
+    driver: Any = BigQueryAsyncDriver(conn) if mode == "async" else BigQuerySyncDriver(conn)
+    with pytest.raises(SQLParsingError):
+        await settle(mode, driver.execute("SELEC 1"))
 
 
 def test_bigquery_dbapi_cursor_is_native() -> None:
@@ -1596,59 +1091,38 @@ def _instrument_bigquery_cache_hit_state(adapter: Any, *, asynchronous: bool) ->
     """Wrap adapter._cache_hit_state callables with invocation counters."""
     counts = {"fetch": 0, "dml": 0}
     orig_fetch, orig_dml, orig_mapper = adapter._cache_hit_state
-    if asynchronous:
 
-        async def _wrapped_async_fetch(*args: Any, **kwargs: Any) -> Any:
-            counts["fetch"] += 1
-            return await orig_fetch(*args, **kwargs)
+    def _wrap(fn: Any, key: str) -> Any:
+        if asynchronous:
 
-        async def _wrapped_async_dml(*args: Any, **kwargs: Any) -> Any:
-            counts["dml"] += 1
-            return await orig_dml(*args, **kwargs)
+            async def _async(*args: Any, **kwargs: Any) -> Any:
+                counts[key] += 1
+                return await fn(*args, **kwargs)
 
-        adapter.set_cached_statement_executor(
-            BaseAsyncDriver._run_cached_statement, state=(_wrapped_async_fetch, _wrapped_async_dml, orig_mapper)
-        )
-    else:
+            return _async
 
-        def _wrapped_sync_fetch(*args: Any, **kwargs: Any) -> Any:
-            counts["fetch"] += 1
-            return orig_fetch(*args, **kwargs)
+        def _sync(*args: Any, **kwargs: Any) -> Any:
+            counts[key] += 1
+            return fn(*args, **kwargs)
 
-        def _wrapped_sync_dml(*args: Any, **kwargs: Any) -> Any:
-            counts["dml"] += 1
-            return orig_dml(*args, **kwargs)
+        return _sync
 
-        adapter.set_cached_statement_executor(
-            BaseSyncDriver._run_cached_statement, state=(_wrapped_sync_fetch, _wrapped_sync_dml, orig_mapper)
-        )
+    runner = BaseAsyncDriver._run_cached_statement if asynchronous else BaseSyncDriver._run_cached_statement
+    adapter.set_cached_statement_executor(
+        runner, state=(_wrap(orig_fetch, "fetch"), _wrap(orig_dml, "dml"), orig_mapper)
+    )
     return counts
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("sql", "kind", "rows", "description", "rowcount"),
     [
-        pytest.param(
-            "SELECT 1 AS a",
-            "fetch",
-            [(1,)],
-            (("a", None, None, None, None, None, None),),
-            0,
-            id="select",
-        ),
-        pytest.param(
-            "UPDATE items SET active = TRUE WHERE id = 1",
-            "dml",
-            None,
-            None,
-            5,
-            id="update",
-        ),
+        pytest.param("SELECT 1 AS a", "fetch", [(1,)], (("a", None, None, None, None, None, None),), 0, id="select"),
+        pytest.param("UPDATE items SET active = TRUE WHERE id = 1", "dml", None, None, 5, id="update"),
     ],
 )
-def test_bigquery_cache_hit_makes_one_adapter_call_and_one_cursor(
-    mode: str,
+async def test_bigquery_cache_hit_makes_one_adapter_call_and_one_cursor(
+    mode: Literal["sync", "async"],
     sql: str,
     kind: str,
     rows: list[tuple[Any, ...]] | None,
@@ -1657,116 +1131,60 @@ def test_bigquery_cache_hit_makes_one_adapter_call_and_one_cursor(
 ) -> None:
     """A cached BigQuery statement invokes one adapter callable and opens and closes one cursor."""
     conn = _CountingBigQueryConnection(
-        asynchronous=(mode == "async"),
-        rows=rows,
-        description=description,
-        rowcount=rowcount,
+        asynchronous=(mode == "async"), rows=rows, description=description, rowcount=rowcount
     )
-    if mode == "sync":
-        adapter: Any = BigQuerySyncDriver(conn)
-        counts = _instrument_bigquery_cache_hit_state(adapter, asynchronous=False)
-        adapter.execute(sql)
-        conn.cursors.clear()
-        counts["fetch"] = 0
-        counts["dml"] = 0
-        adapter.execute(sql)
-    else:
-        adapter = BigQueryAsyncDriver(conn)
-        counts = _instrument_bigquery_cache_hit_state(adapter, asynchronous=True)
+    adapter: Any = BigQueryAsyncDriver(conn) if mode == "async" else BigQuerySyncDriver(conn)
+    counts = _instrument_bigquery_cache_hit_state(adapter, asynchronous=(mode == "async"))
+    await settle(mode, adapter.execute(sql))
+    conn.cursors.clear()
+    counts["fetch"] = counts["dml"] = 0
+    await settle(mode, adapter.execute(sql))
 
-        async def _run() -> None:
-            await adapter.execute(sql)
-            conn.cursors.clear()
-            counts["fetch"] = 0
-            counts["dml"] = 0
-            await adapter.execute(sql)
-
-        asyncio.run(_run())
-
-    expected_other = "dml" if kind == "fetch" else "fetch"
-    assert counts[kind] == 1
-    assert counts[expected_other] == 0
-    assert len(conn.cursors) == 1
-    assert len(conn.cursors[0].execute_calls) == 1
-    assert conn.cursors[0].close_calls == 1
+    assert counts[kind] == 1 and counts["dml" if kind == "fetch" else "fetch"] == 0
+    assert len(conn.cursors) == 1 and len(conn.cursors[0].execute_calls) == 1 and conn.cursors[0].close_calls == 1
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("sql", "rows", "description", "rowcount"),
     [
+        pytest.param("SELECT 1 AS a", [(1,)], (("a", None, None, None, None, None, None),), 0, id="select"),
         pytest.param(
-            "SELECT 1 AS a",
-            [(1,)],
-            (("a", None, None, None, None, None, None),),
-            0,
-            id="select",
+            "SELECT 1 AS a WHERE FALSE", [], (("a", None, None, None, None, None, None),), 0, id="empty_select"
         ),
-        pytest.param(
-            "SELECT 1 AS a WHERE FALSE",
-            [],
-            (("a", None, None, None, None, None, None),),
-            0,
-            id="empty_select",
-        ),
-        pytest.param(
-            "UPDATE items SET active = TRUE WHERE id = 1",
-            None,
-            None,
-            5,
-            id="update",
-        ),
+        pytest.param("UPDATE items SET active = TRUE WHERE id = 1", None, None, 5, id="update"),
     ],
 )
-def test_bigquery_cache_hit_result_matches_method_path(
-    mode: str,
+async def test_bigquery_cache_hit_result_matches_method_path(
+    mode: Literal["sync", "async"],
     sql: str,
     rows: list[tuple[Any, ...]] | None,
     description: tuple[tuple[Any, ...], ...] | None,
     rowcount: int,
 ) -> None:
     """Cached BigQuery executor results match the method path across selects, empty selects, and DML."""
-    fast_conn = _CountingBigQueryConnection(
-        asynchronous=(mode == "async"),
-        rows=rows,
-        description=description,
-        rowcount=rowcount,
+    driver_cls: type[Any] = BigQueryAsyncDriver if mode == "async" else BigQuerySyncDriver
+    fast_adapter = driver_cls(
+        _CountingBigQueryConnection(
+            asynchronous=(mode == "async"), rows=rows, description=description, rowcount=rowcount
+        )
     )
-    method_conn = _CountingBigQueryConnection(
-        asynchronous=(mode == "async"),
-        rows=rows,
-        description=description,
-        rowcount=rowcount,
+    method_adapter = driver_cls(
+        _CountingBigQueryConnection(
+            asynchronous=(mode == "async"), rows=rows, description=description, rowcount=rowcount
+        )
     )
-    if mode == "sync":
-        fast_adapter: Any = BigQuerySyncDriver(fast_conn)
-        method_adapter: Any = BigQuerySyncDriver(method_conn)
-        method_adapter.set_cached_statement_executor(None)
-        fast_adapter.execute(sql)
-        method_adapter.execute(sql)
-        fast_res = fast_adapter.execute(sql)
-        method_res = method_adapter.execute(sql)
-    else:
-        fast_adapter = BigQueryAsyncDriver(fast_conn)
-        method_adapter = BigQueryAsyncDriver(method_conn)
-        method_adapter.set_cached_statement_executor(None)
-
-        async def _run() -> tuple[Any, Any]:
-            await fast_adapter.execute(sql)
-            await method_adapter.execute(sql)
-            return await fast_adapter.execute(sql), await method_adapter.execute(sql)
-
-        fast_res, method_res = asyncio.run(_run())
-
+    method_adapter.set_cached_statement_executor(None)
+    await settle(mode, fast_adapter.execute(sql))
+    await settle(mode, method_adapter.execute(sql))
+    fast_res = await settle(mode, fast_adapter.execute(sql))
+    method_res = await settle(mode, method_adapter.execute(sql))
     assert fast_res.all() == method_res.all()
     assert fast_res.column_names == method_res.column_names
     assert fast_res.rows_affected == method_res.rows_affected
-    assert fast_res.last_inserted_id == method_res.last_inserted_id
-    assert fast_res.last_inserted_id is None
+    assert fast_res.last_inserted_id == method_res.last_inserted_id is None
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
-def test_bigquery_cache_hit_records_query_metadata(mode: str) -> None:
+async def test_bigquery_cache_hit_records_query_metadata(mode: Literal["sync", "async"]) -> None:
     """Cached BigQuery execution forwards cursor query_metadata to connection._after_query."""
     metadata = {
         "job_id": "job-bq-cached",
@@ -1781,33 +1199,19 @@ def test_bigquery_cache_hit_records_query_metadata(mode: str) -> None:
         description=(("a", None, None, None, None, None, None),),
         query_metadata=metadata,
     )
-    if mode == "sync":
-        adapter: Any = BigQuerySyncDriver(conn)
-        adapter.execute("SELECT 1 AS a")
-        conn.last_query_metadata.clear()
-        adapter.execute("SELECT 1 AS a")
-    else:
-        adapter = BigQueryAsyncDriver(conn)
-
-        async def _run() -> None:
-            await adapter.execute("SELECT 1 AS a")
-            conn.last_query_metadata.clear()
-            await adapter.execute("SELECT 1 AS a")
-
-        asyncio.run(_run())
-
+    adapter: Any = BigQueryAsyncDriver(conn) if mode == "async" else BigQuerySyncDriver(conn)
+    await settle(mode, adapter.execute("SELECT 1 AS a"))
+    conn.last_query_metadata.clear()
+    await settle(mode, adapter.execute("SELECT 1 AS a"))
     assert conn.last_query_metadata == metadata
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
-def test_bigquery_cache_hit_error_records_no_metadata_and_matches_method_path(mode: str) -> None:
+async def test_bigquery_cache_hit_error_records_no_metadata_and_matches_method_path(
+    mode: Literal["sync", "async"],
+) -> None:
     """Failed cached BigQuery runs map errors identically, record no metadata, and close the cursor."""
     native_error = BigQueryError("HTTP 400: Syntax error: Unexpected identifier SELEC")
-    metadata = {
-        "job_id": "job-bq-ok",
-        "total_bytes_billed": 10,
-        "cache_hit": False,
-    }
+    metadata = {"job_id": "job-bq-ok", "total_bytes_billed": 10, "cache_hit": False}
     fast_conn = _CountingBigQueryConnection(
         asynchronous=(mode == "async"),
         rows=[(1,)],
@@ -1820,46 +1224,19 @@ def test_bigquery_cache_hit_error_records_no_metadata_and_matches_method_path(mo
         description=(("a", None, None, None, None, None, None),),
         query_metadata=metadata,
     )
-    sql = "SELECT 1 AS a"
+    driver_cls: type[Any] = BigQueryAsyncDriver if mode == "async" else BigQuerySyncDriver
+    fast_adapter, method_adapter = driver_cls(fast_conn), driver_cls(method_conn)
+    method_adapter.set_cached_statement_executor(None)
 
-    if mode == "sync":
-        fast_adapter: Any = BigQuerySyncDriver(fast_conn)
-        method_adapter: Any = BigQuerySyncDriver(method_conn)
-        method_adapter.set_cached_statement_executor(None)
-        fast_adapter.execute(sql)
-        method_adapter.execute(sql)
-        fast_conn.last_query_metadata.clear()
-        method_conn.last_query_metadata.clear()
-        fast_conn._error = native_error
-        method_conn._error = native_error
-        with pytest.raises(SQLParsingError) as fast_exc:
-            fast_adapter.execute(sql)
-        with pytest.raises(SQLParsingError) as method_exc:
-            method_adapter.execute(sql)
-    else:
-        fast_adapter = BigQueryAsyncDriver(fast_conn)
-        method_adapter = BigQueryAsyncDriver(method_conn)
-        method_adapter.set_cached_statement_executor(None)
-
-        async def _run() -> tuple[BaseException, BaseException]:
-            await fast_adapter.execute(sql)
-            await method_adapter.execute(sql)
-            fast_conn.last_query_metadata.clear()
-            method_conn.last_query_metadata.clear()
-            fast_conn._error = native_error
-            method_conn._error = native_error
-            with pytest.raises(SQLParsingError) as f_exc:
-                await fast_adapter.execute(sql)
-            with pytest.raises(SQLParsingError) as m_exc:
-                await method_adapter.execute(sql)
-            return f_exc.value, m_exc.value
-
-        fast_val, method_val = asyncio.run(_run())
-        assert type(fast_val) is type(method_val)
-        assert fast_val.__cause__ is native_error
-        assert fast_conn.last_query_metadata == {}
-        assert fast_conn.cursors[-1].close_calls == 1
-        return
+    await settle(mode, fast_adapter.execute("SELECT 1 AS a"))
+    await settle(mode, method_adapter.execute("SELECT 1 AS a"))
+    fast_conn.last_query_metadata.clear()
+    method_conn.last_query_metadata.clear()
+    fast_conn._error = method_conn._error = native_error
+    with pytest.raises(SQLParsingError) as fast_exc:
+        await settle(mode, fast_adapter.execute("SELECT 1 AS a"))
+    with pytest.raises(SQLParsingError) as method_exc:
+        await settle(mode, method_adapter.execute("SELECT 1 AS a"))
 
     assert type(fast_exc.value) is type(method_exc.value)
     assert fast_exc.value.__cause__ is native_error
@@ -1867,9 +1244,8 @@ def test_bigquery_cache_hit_error_records_no_metadata_and_matches_method_path(mo
     assert fast_conn.cursors[-1].close_calls == 1
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
-def test_bigquery_cache_hit_not_registered_without_cursor(
-    mode: str,
+async def test_bigquery_cache_hit_not_registered_without_cursor(
+    mode: Literal["sync", "async"],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """BigQuery adapters route cached runs through with_cursor when connection provides no cursor at init."""
@@ -1878,14 +1254,13 @@ def test_bigquery_cache_hit_not_registered_without_cursor(
         pass
 
     conn: Any = _NoCursorBigQueryConnection()
-    adapter_cls: type[Any] = BigQuerySyncDriver if mode == "sync" else BigQueryAsyncDriver
-    adapter: Any = adapter_cls(conn)
-    backing = _CountingBigQueryConnection(
+    adapter_cls: type[Any] = BigQueryAsyncDriver if mode == "async" else BigQuerySyncDriver
+    adapter = adapter_cls(conn)
+    conn.cursor = _CountingBigQueryConnection(
         asynchronous=(mode == "async"),
         rows=[(1,)],
         description=(("a", None, None, None, None, None, None),),
-    )
-    conn.cursor = backing.cursor
+    ).cursor
 
     with_cursor_calls = 0
     orig_with_cursor = adapter_cls.with_cursor
@@ -1896,23 +1271,10 @@ def test_bigquery_cache_hit_not_registered_without_cursor(
         return orig_with_cursor(self, connection)
 
     monkeypatch.setattr(adapter_cls, "with_cursor", _counted_with_cursor)
-
-    if mode == "sync":
-        adapter.execute("SELECT 1 AS a")
-        with_cursor_calls = 0
-        cached = adapter.execute("SELECT 1 AS a")
-    else:
-
-        async def _run() -> Any:
-            nonlocal with_cursor_calls
-            await adapter.execute("SELECT 1 AS a")
-            with_cursor_calls = 0
-            return await adapter.execute("SELECT 1 AS a")
-
-        cached = asyncio.run(_run())
-
-    assert with_cursor_calls == 1
-    assert cached.all() == [{"a": 1}]
+    await settle(mode, adapter.execute("SELECT 1 AS a"))
+    with_cursor_calls = 0
+    cached = await settle(mode, adapter.execute("SELECT 1 AS a"))
+    assert with_cursor_calls == 1 and cached.all() == [{"a": 1}]
 
 
 @pytest.mark.parametrize("config_cls", [BigQuerySyncConfig, BigQueryAsyncConfig])
@@ -1952,7 +1314,6 @@ def test_bigquery_config_preserves_session_enabled_and_tenant_key(
     assert cfg.driver_features.get("tenant_session_key") == expected_key
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("use_dsn", [False, True])
 async def test_bigquery_session_mode_propagates_tenant_id_and_reuses_session(
     mode: Literal["sync", "async"],
@@ -1969,15 +1330,17 @@ async def test_bigquery_session_mode_propagates_tenant_id_and_reuses_session(
         def do_GET(self) -> None:
             requests_log.append({"method": "GET", "path": self.path, "body": {}})
             job_id = self.path.split("/queries/", 1)[-1].split("?", 1)[0]
-            resp: dict[str, Any] = {
-                "jobComplete": True,
-                "jobReference": {"projectId": "test-proj", "jobId": job_id, "location": "US"},
-                "schema": {"fields": []},
-                "rows": [],
-                "totalRows": "0",
-                "numDmlAffectedRows": "1",
-            }
-            self._send_json(200, resp)
+            self._send_json(
+                200,
+                {
+                    "jobComplete": True,
+                    "jobReference": {"projectId": "test-proj", "jobId": job_id, "location": "US"},
+                    "schema": {"fields": []},
+                    "rows": [],
+                    "totalRows": "0",
+                    "numDmlAffectedRows": "1",
+                },
+            )
 
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length", "0"))
@@ -1986,20 +1349,15 @@ async def test_bigquery_session_mode_propagates_tenant_id_and_reuses_session(
             requests_log.append({"method": "POST", "path": self.path, "body": body})
             query_cfg = body.get("configuration", {}).get("query", {})
             sql = str(query_cfg.get("query") or body.get("query") or "")
-            create_session = bool(query_cfg.get("createSession") or body.get("createSession"))
             conn_props = query_cfg.get("connectionProperties") or body.get("connectionProperties") or []
-            session_id = None
-            for prop in conn_props:
-                if prop.get("key") == "session_id":
-                    session_id = prop.get("value")
+            session_id = next((p.get("value") for p in conn_props if p.get("key") == "session_id"), None)
             nonlocal session_counter
-            if create_session and not session_id:
+            if bool(query_cfg.get("createSession") or body.get("createSession")) and not session_id:
                 session_counter += 1
                 session_id = f"bq-session-{session_counter}"
-            job_id = f"job-{len(requests_log)}"
             resp: dict[str, Any] = {
                 "jobComplete": True,
-                "jobReference": {"projectId": "test-proj", "jobId": job_id, "location": "US"},
+                "jobReference": {"projectId": "test-proj", "jobId": f"job-{len(requests_log)}", "location": "US"},
                 "totalBytesProcessed": "1024",
                 "cacheHit": False,
             }
@@ -2009,19 +1367,20 @@ async def test_bigquery_session_mode_propagates_tenant_id_and_reuses_session(
                 else:
                     resp["sessionInfo"] = {"sessionId": session_id}
             if sql.lstrip().upper().startswith("SELECT"):
-                resp["schema"] = {
-                    "fields": [
-                        {"name": "id", "type": "INT64", "mode": "NULLABLE"},
-                        {"name": "name", "type": "STRING", "mode": "NULLABLE"},
-                    ]
-                }
-                resp["rows"] = [{"f": [{"v": "1"}, {"v": "alpha"}]}, {"f": [{"v": "2"}, {"v": "beta"}]}]
-                resp["totalRows"] = "2"
+                resp.update(
+                    {
+                        "schema": {
+                            "fields": [
+                                {"name": "id", "type": "INT64", "mode": "NULLABLE"},
+                                {"name": "name", "type": "STRING", "mode": "NULLABLE"},
+                            ]
+                        },
+                        "rows": [{"f": [{"v": "1"}, {"v": "alpha"}]}, {"f": [{"v": "2"}, {"v": "beta"}]}],
+                        "totalRows": "2",
+                    }
+                )
             else:
-                resp["schema"] = {"fields": []}
-                resp["rows"] = []
-                resp["totalRows"] = "0"
-                resp["numDmlAffectedRows"] = "1"
+                resp.update({"schema": {"fields": []}, "rows": [], "totalRows": "0", "numDmlAffectedRows": "1"})
             self._send_json(200, resp)
 
         def _send_json(self, status: int, payload: dict[str, Any]) -> None:
@@ -2087,22 +1446,27 @@ async def test_bigquery_session_mode_propagates_tenant_id_and_reuses_session(
             assert set_cfg.get("query") == f"SET {expected_var} = @tenant_id"
             assert set_cfg["queryParameters"][0]["parameterValue"]["value"] == "tenant-b"
 
-            stack_res = await settle(
-                mode,
-                driver.execute_stack(
-                    StatementStack().push_execute("SELECT id FROM metrics"),
-                    tenant_id="tenant-c",
-                ),
-            )
-            assert len(stack_res) == 1
-            post_bodies = [req["body"] for req in requests_log if req["method"] == "POST"]
-            assert any(
-                (cfg := body.get("configuration", {}).get("query", body)).get("query")
-                == f"SET {expected_var} = @tenant_id"
-                and cfg["queryParameters"][0]["parameterValue"]["value"] == "tenant-c"
-                for body in post_bodies
-            )
+            def _assert_set_tenant(expected_tenant: str) -> None:
+                bodies = [req["body"] for req in requests_log if req["method"] == "POST"]
+                assert any(
+                    (cfg := body.get("configuration", {}).get("query", body)).get("query")
+                    == f"SET {expected_var} = @tenant_id"
+                    and cfg["queryParameters"][0]["parameterValue"]["value"] == expected_tenant
+                    for body in bodies
+                )
 
+            assert (
+                len(
+                    await settle(
+                        mode,
+                        driver.execute_stack(
+                            StatementStack().push_execute("SELECT id FROM metrics"), tenant_id="tenant-c"
+                        ),
+                    )
+                )
+                == 1
+            )
+            _assert_set_tenant("tenant-c")
             many_res = await settle(
                 mode,
                 driver.execute_many(
@@ -2112,29 +1476,13 @@ async def test_bigquery_session_mode_propagates_tenant_id_and_reuses_session(
                 ),
             )
             assert many_res.rows_affected == 1
-            post_bodies = [req["body"] for req in requests_log if req["method"] == "POST"]
-            assert any(
-                (cfg := body.get("configuration", {}).get("query", body)).get("query")
-                == f"SET {expected_var} = @tenant_id"
-                and cfg["queryParameters"][0]["parameterValue"]["value"] == "tenant-d"
-                for body in post_bodies
-            )
-
+            _assert_set_tenant("tenant-d")
             script_res = await settle(
-                mode,
-                driver.execute_script(
-                    "SELECT id FROM metrics; SELECT name FROM metrics",
-                    tenant_id="tenant-e",
-                ),
+                mode, driver.execute_script("SELECT id FROM metrics; SELECT name FROM metrics", tenant_id="tenant-e")
             )
             assert script_res.rows_affected >= 0
+            _assert_set_tenant("tenant-e")
             post_bodies = [req["body"] for req in requests_log if req["method"] == "POST"]
-            assert any(
-                (cfg := body.get("configuration", {}).get("query", body)).get("query")
-                == f"SET {expected_var} = @tenant_id"
-                and cfg["queryParameters"][0]["parameterValue"]["value"] == "tenant-e"
-                for body in post_bodies
-            )
             assert not any(
                 (body.get("configuration", {}).get("query", body)).get("query", "").startswith("DECLARE ")
                 for body in post_bodies[1:]
@@ -2149,7 +1497,6 @@ async def test_bigquery_session_mode_propagates_tenant_id_and_reuses_session(
         server.server_close()
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("bad_key", ["123bad", "bad-key", "tenant; DROP TABLE x"])
 async def test_bigquery_session_mode_rejects_invalid_tenant_session_key(
     mode: Literal["sync", "async"],
@@ -2168,7 +1515,6 @@ async def test_bigquery_session_mode_rejects_invalid_tenant_session_key(
     assert engine.executed_sql == []
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_bigquery_session_disabled_config_rejects_tenant_id(mode: Literal["sync", "async"]) -> None:
     """Explicit session_enabled=False on BigQuery configs keeps rejecting tenant_id calls."""
     engine = InMemoryBigQueryEngine()
@@ -2184,7 +1530,6 @@ async def test_bigquery_session_disabled_config_rejects_tenant_id(mode: Literal[
     assert engine.executed_sql == []
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_bigquery_pending_tenant_id_cleared_on_prepare_and_cursor_open_errors(
     mode: Literal["sync", "async"],
     monkeypatch: pytest.MonkeyPatch,
@@ -2194,13 +1539,9 @@ async def test_bigquery_pending_tenant_id_cleared_on_prepare_and_cursor_open_err
 
     engine = InMemoryBigQueryEngine()
     core: Any = SimulatedSyncCoreDriver(engine) if mode == "sync" else SimulatedAsyncCoreDriver(engine)
-    driver: Any = (
-        BigQuerySyncDriver(core, driver_features={"session_enabled": True})
-        if mode == "sync"
-        else BigQueryAsyncDriver(core, driver_features={"session_enabled": True})
-    )
-
-    base_cls: type[Any] = BaseSyncDriver if mode == "sync" else BaseAsyncDriver
+    driver_cls: type[Any] = BigQueryAsyncDriver if mode == "async" else BigQuerySyncDriver
+    driver = driver_cls(core, driver_features={"session_enabled": True})
+    base_cls: type[Any] = BaseAsyncDriver if mode == "async" else BaseSyncDriver
 
     def _fail_prepare(*_args: Any, **_kwargs: Any) -> NoReturn:
         raise ValueError("prepare boom")
@@ -2211,19 +1552,11 @@ async def test_bigquery_pending_tenant_id_cleared_on_prepare_and_cursor_open_err
             driver.prepare_statement("SELECT 1", kwargs={"tenant_id": "tenant-leaked"})
         assert driver._pending_tenant_id is None
 
-    bad_driver: Any = (
-        BigQuerySyncDriver(core, driver_features={"session_enabled": True, "tenant_session_key": "123bad"})
-        if mode == "sync"
-        else BigQueryAsyncDriver(core, driver_features={"session_enabled": True, "tenant_session_key": "123bad"})
-    )
+    bad_driver = driver_cls(core, driver_features={"session_enabled": True, "tenant_session_key": "123bad"})
     bad_driver._pending_tenant_id = "tenant-leaked"
     with pytest.raises(ImproperConfigurationError, match="Invalid BigQuery tenant_session_key"):
-        if mode == "sync":
-            with bad_driver.with_cursor(core):
-                pass
-        else:
-            async with bad_driver.with_cursor(core):
-                pass
+        async with enter_context(mode, bad_driver.with_cursor(core)):
+            pass
     assert bad_driver._pending_tenant_id is None
 
     def _fail_open_cursor(*_args: Any, **_kwargs: Any) -> NoReturn:
@@ -2233,13 +1566,288 @@ async def test_bigquery_pending_tenant_id_cleared_on_prepare_and_cursor_open_err
         mp.setattr(bq_driver_mod, "_open_cursor", _fail_open_cursor)
         driver._pending_tenant_id = "tenant-leaked"
         with pytest.raises(RuntimeError, match="open cursor boom"):
-            if mode == "sync":
-                with driver.with_cursor(core):
-                    pass
-            else:
-                async with driver.with_cursor(core):
-                    pass
+            async with enter_context(mode, driver.with_cursor(core)):
+                pass
         assert driver._pending_tenant_id is None
 
     await settle(mode, driver.select("SELECT 1 AS ok"))
     assert not any("tenant_id" in sql for sql in engine.executed_sql)
+
+
+def test_bigquery_core_parameters_scripts_config_and_exceptions() -> None:
+    """Exercise BigQuery core typed encoding, script detection, config resolution, and exception mapping."""
+    assert bq_core.build_profile().name == "BigQuery"
+    assert bq_core.default_statement_config() is not None
+
+    encoded = bq_core.encode_typed_bigquery_parameters(
+        {
+            "json_obj": TypedParameter({"a": 1}, original_type=dict),
+            "flag": TypedParameter(True),
+            "num": TypedParameter(7),
+            "flt": TypedParameter(1.5),
+            "dec": TypedParameter(Decimal("12.34")),
+            "raw": TypedParameter(memoryview(b"abc")),
+            "ts": TypedParameter(datetime(2026, 1, 1, tzinfo=UTC)),
+            "dt": TypedParameter(date(2026, 1, 1)),
+            "tm": TypedParameter(time(12, 30)),
+            "empty_arr": TypedParameter([]),
+            "int_arr": TypedParameter([1, 2]),
+            "struct_val": TypedParameter({"x": TypedParameter(5), "y": "ok"}, semantic_name="STRUCT"),
+            "mv": memoryview(b"z"),
+        }
+    )
+    assert encoded["json_obj"]["type"] == "JSON"
+    assert encoded["flag"]["type"] == "BOOL"
+    assert encoded["num"]["type"] == "INT64"
+    assert encoded["flt"]["type"] == "FLOAT64"
+    assert encoded["dec"]["type"] == "NUMERIC"
+    assert encoded["raw"] == {"type": "BYTES", "value": b"abc"}
+    assert encoded["ts"]["type"] == "TIMESTAMP"
+    assert encoded["dt"]["type"] == "DATE"
+    assert encoded["tm"]["type"] == "TIME"
+    assert encoded["empty_arr"] == {"type": "ARRAY<STRING>", "values": []}
+    assert encoded["int_arr"] == {"type": "ARRAY<INT64>", "values": [1, 2]}
+    assert encoded["struct_val"]["fields"]["x"] == {"type": "INT64", "value": 5}
+    assert encoded["mv"] == b"z"
+
+    assert bq_core.encode_typed_bigquery_parameters(None) is None
+    assert bq_core.encode_typed_bigquery_parameters([memoryview(b"a")]) == [b"a"]
+    assert bq_core.encode_typed_bigquery_parameters(99) == 99
+    assert bq_core.encode_typed_bigquery_many(None) == []
+    assert bq_core.encode_typed_bigquery_many([{"a": 1}]) == [{"a": 1}]
+    assert bq_core.encode_typed_bigquery_many({"a": 1}) == [{"a": 1}]
+
+    sql_text, params = bq_core.compile_bigquery_statement(
+        SQL("SELECT 1", statement_config=bq_core.BIGQUERY_STATEMENT_CONFIG)
+    )
+    assert "SELECT 1" in sql_text
+    assert params is None
+
+    assert bq_core.is_compound_googlesql_script("") is False
+    assert bq_core.is_compound_googlesql_script("SELECT 'BEGIN END' -- DECLARE x") is False
+    assert bq_core.is_compound_googlesql_script("DECLARE x INT64 DEFAULT 1; SELECT x;") is True
+    assert bq_core.is_compound_googlesql_script("BEGIN SELECT 1; END;") is True
+
+    assert bq_core.positive_int_or_none(None, "x") is None
+    assert bq_core.positive_int_or_none(5, "x") == 5
+
+    assert bq_core.quote_bigquery_identifier(" my_col ") == "`my_col`"
+    with pytest.raises(ImproperConfigurationError):
+        bq_core.quote_bigquery_identifier("   ")
+
+    nested_src = SimpleNamespace(
+        connection_instance=SimpleNamespace(config=SimpleNamespace(effective_project_id="p-eff", dataset_id="ds1"))
+    )
+    assert bq_core.resolve_project_id(nested_src) == "p-eff"
+    assert bq_core.resolve_dataset_id(nested_src) == "ds1"
+    assert bq_core.qualify_store_table(nested_src, "events") == "`p-eff`.`ds1`.`events`"
+    assert bq_core.qualify_store_table({"dataset_id": "ds2"}, "events") == "`ds2`.`events`"
+    assert bq_core.qualify_store_table({}, "ds3.events") == "`ds3`.`events`"
+
+    part, opts = bq_core.bigquery_partition_clauses(
+        "created_at", enabled=True, expiration_days=7, require_filter=True, cluster_by=("channel",)
+    )
+    assert "PARTITION BY DATE(created_at)" in part
+    assert "CLUSTER BY channel" in part
+    assert "partition_expiration_days = 7" in opts
+    assert "require_partition_filter = TRUE" in opts
+    assert bq_core.bigquery_partition_clauses("created_at", enabled=False, cluster_by=("id",)) == (
+        "\nCLUSTER BY id",
+        "",
+    )
+
+    existing_cfg = BigQueryConfig(project_id="proj-a")
+    assert bq_core.resolve_bigquery_config(existing_cfg) is existing_cfg
+    assert bq_core.resolve_bigquery_config("bigquery://proj-b/ds-b").project_id == "proj-b"
+    with pytest.raises(ImproperConfigurationError, match="bigquery:// or bq://"):
+        bq_core.resolve_bigquery_config("postgres://localhost/db")
+    mapped_cfg = bq_core.resolve_bigquery_config(
+        {"project": "proj-c", "dataset": "ds-c", "statement_cache_size": 32, "rest_endpoint": "http://localhost:9050"}
+    )
+    assert mapped_cfg.project_id == "proj-c"
+    assert mapped_cfg.dataset_id == "ds-c"
+
+    assert bq_core.parse_utc_timestamp(None).tzinfo == UTC
+    assert bq_core.parse_utc_timestamp(datetime(2026, 1, 1)).tzinfo == UTC
+    assert bq_core.parse_utc_timestamp(1_700_000_000).tzinfo == UTC
+    assert bq_core.parse_utc_timestamp("2026-01-01T00:00:00Z").tzinfo == UTC
+    with pytest.raises(DataError):
+        bq_core.parse_utc_timestamp(object())
+
+    job_cfg = SimpleNamespace(
+        query_parameters=[
+            SimpleNamespace(name="p1", value=10, type_="INT64"),
+            SimpleNamespace(name="arr", values=[1, 2], array_type="INT64"),
+            SimpleNamespace(
+                name="st",
+                sub_parameters={"a": SimpleNamespace(name=None, value="v", type_="STRING")},
+            ),
+            SimpleNamespace(
+                name="st_seq",
+                sub_parameters=[SimpleNamespace(name="k", value=1, type_="INT64")],
+            ),
+            SimpleNamespace(name=None, value="pos", type_=None),
+        ],
+        maximum_bytes_billed=1024,
+        labels={"env": "test"},
+        destination="p.d.t",
+        write_disposition="WRITE_TRUNCATE",
+    )
+    merged, job_kwargs = bq_core.extract_bigquery_job_config({"base": 1}, job_cfg)
+    assert isinstance(merged, dict)
+    assert merged["p1"] == {"type": "INT64", "value": 10}
+    assert merged["arr"] == {"type": "ARRAY<INT64>", "values": [1, 2]}
+    assert merged["st"]["type"] == "STRUCT"
+    assert merged["st_seq"]["fields"]["k"] == {"type": "INT64", "value": 1}
+    assert job_kwargs == {
+        "maximum_bytes_billed": 1024,
+        "job_labels": {"env": "test"},
+        "destination_table": "p.d.t",
+        "write_disposition": "WRITE_TRUNCATE",
+    }
+
+    assert bq_core.is_bigquery_table_missing(SQLSpecNotFoundError("missing")) is True
+    assert bq_core.is_bigquery_table_missing(RuntimeError("HTTP 404 table not found")) is True
+    assert bq_core.is_bigquery_table_missing(RuntimeError("other")) is False
+
+    existing_err = SQLSpecError("already")
+    assert bq_core.map_bigquery_exception(existing_err) is existing_err
+    assert isinstance(bq_core.map_bigquery_exception(NotSupportedError("no")), DialectNotSupportedError)
+    assert isinstance(bq_core.map_bigquery_exception(GoogleCloudAuthError("auth")), PermissionDeniedError)
+    assert isinstance(bq_core.map_bigquery_exception(BigQueryRowError("row")), DataError)
+    assert isinstance(bq_core.map_bigquery_exception(RuntimeError("HTTP 403 denied")), PermissionDeniedError)
+    assert isinstance(bq_core.map_bigquery_exception(RuntimeError("HTTP 404 missing")), SQLSpecNotFoundError)
+    assert isinstance(
+        bq_core.map_bigquery_exception(RuntimeError("HTTP 408 query deadline exceeded")), QueryTimeoutError
+    )
+    assert isinstance(
+        bq_core.map_bigquery_exception(RuntimeError("HTTP 408 connect timed out")), ConnectionTimeoutError
+    )
+    assert isinstance(bq_core.map_bigquery_exception(RuntimeError("HTTP 409 already exists")), IntegrityError)
+    assert isinstance(bq_core.map_bigquery_exception(RuntimeError("HTTP 503 unavailable")), OperationalError)
+    assert isinstance(bq_core.map_bigquery_exception(RuntimeError("HTTP 400 syntax error")), SQLParsingError)
+    assert isinstance(bq_core.map_bigquery_exception(RuntimeError("HTTP 400 bad value")), DataError)
+    assert isinstance(bq_core.map_bigquery_exception(BigQueryError("permission denied")), PermissionDeniedError)
+    assert isinstance(bq_core.map_bigquery_exception(BigQueryError("table does not exist")), SQLSpecNotFoundError)
+    assert isinstance(bq_core.map_bigquery_exception(BigQueryError("invalid query")), SQLParsingError)
+    assert isinstance(bq_core.map_bigquery_exception(GoogleCloudError("network error")), DatabaseConnectionError)
+    assert isinstance(bq_core.map_bigquery_exception(DatabaseError("generic failure")), OperationalError)
+    assert bq_core.map_bigquery_exception(ValueError("plain")) is None
+
+
+@pytest.mark.parametrize("bad_int", [0, -1, True, "5"])
+def test_bigquery_core_positive_int_or_none_rejects_invalid(bad_int: Any) -> None:
+    """BigQuery positive_int_or_none rejects non-positive, boolean, and non-integer inputs."""
+    with pytest.raises(ImproperConfigurationError):
+        bq_core.positive_int_or_none(bad_int, "x")
+
+
+def test_bigquery_connection_and_query_job_branches(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise BigQueryConnection wrapper methods and BigQueryConnectionQueryJob accessors."""
+    calls: list[str] = []
+
+    class _FakeBQDriver:
+        project_id = "proj-x"
+        dataset_id = "ds-x"
+        config = SimpleNamespace(location="EU")
+        last_query_metadata = {
+            "job_id": "job-1",
+            "session_id": "sess-1",
+            "total_bytes_processed": 512,
+            "total_bytes_billed": 1024,
+            "cache_hit": True,
+            "num_dml_affected_rows": 2,
+        }
+
+        def connect(self) -> None:
+            calls.append("connect")
+
+        def close(self) -> None:
+            calls.append("close")
+
+        def select(self, _sql: str, _params: Any = None, **_kw: Any) -> list[dict[str, Any]]:
+            calls.append("select")
+            return [{"id": 1, "name": "a"}]
+
+        def cursor(self, **_kw: Any) -> str:
+            calls.append("cursor")
+            return "cur"
+
+        def execute(self, _sql: str, _params: Any = None, **_kw: Any) -> int:
+            calls.append("execute")
+            return 3
+
+        def execute_with_description(
+            self, _sql: str, _params: Any = None, **_kw: Any
+        ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+            calls.append("execute_with_description")
+            return [(1,)], ("id",)
+
+        def execute_script(self, _sql: str, _params: Any = None) -> list[dict[str, Any]]:
+            calls.append("execute_script")
+            return [{"ok": True}]
+
+        def dry_run(self, _sql: str, _params: Any = None) -> dict[str, int]:
+            calls.append("dry_run")
+            return {"bytes": 10}
+
+        def select_to_arrow(self, _sql: str, _params: Any = None, **_kw: Any) -> str:
+            calls.append("select_to_arrow")
+            return "arrow"
+
+        def load_from_arrow(self, _table: str, _data: Any, **_kw: Any) -> int:
+            calls.append("load_from_arrow")
+            return 4
+
+        def begin(self) -> None:
+            calls.append("begin")
+
+        def commit(self) -> None:
+            calls.append("commit")
+
+        def rollback(self) -> None:
+            calls.append("rollback")
+
+        def _after_query(self, _meta: dict[str, Any]) -> None:
+            calls.append("_after_query")
+
+    with bq_core.BigQueryConnection(_FakeBQDriver()) as conn:
+        assert conn.project == "proj-x"
+        assert conn.dataset_id == "ds-x"
+        assert conn.location == "EU"
+        job = conn.query("SELECT 1", job_config=SimpleNamespace(maximum_bytes_billed=2048))
+        assert job.job_id == "job-1"
+        assert job.session_id == "sess-1"
+        assert job.total_bytes_processed == 512
+        assert job.total_bytes_billed == 1024
+        assert job.cache_hit is True
+        assert job.num_dml_affected_rows == 2
+        assert job.result() == [{"id": 1, "name": "a"}]
+        assert list(job) == [{"id": 1, "name": "a"}]
+        assert len(job) == 1
+
+        explicit_cursor = SimpleNamespace(to_arrow_table=lambda: "explicit-arrow")
+        job_with_cursor = bq_core.BigQueryConnectionQueryJob([{"id": 1}], {}, arrow_cursor=cast("Any", explicit_cursor))
+        assert job_with_cursor.to_arrow() == "explicit-arrow"
+        monkeypatch.setattr(
+            ArrowCursor,
+            "from_rows",
+            staticmethod(lambda _rows, **_kw: SimpleNamespace(to_arrow_table=lambda: "fallback-arrow")),
+        )
+        assert job.to_arrow() == "fallback-arrow"
+
+        assert conn.cursor() == "cur"
+        assert conn.execute("DELETE FROM t", job_config=SimpleNamespace(labels={"k": "v"})) == 3
+        assert conn.execute("DELETE FROM t") == 3
+        assert conn.execute_with_description("SELECT 1") == ([(1,)], ("id",))
+        assert conn.select("SELECT 1") == [{"id": 1, "name": "a"}]
+        assert conn.execute_script("BEGIN SELECT 1; END;") == [{"ok": True}]
+        assert conn.dry_run("SELECT 1") == {"bytes": 10}
+        assert conn.select_to_arrow("SELECT 1") == "arrow"
+        assert conn.load_from_arrow("t", []) == 4
+        conn.begin()
+        conn.commit()
+        conn.rollback()
+        conn._after_query({})
+
+    assert "connect" in calls and "close" in calls

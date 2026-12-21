@@ -7,10 +7,8 @@ from typing import Any, cast
 
 import pytest
 
-from tests.unit.db._doubles import (
-    ConformingAsyncChangeSource,
-    ConformingNotificationSource,
-)
+import vertebra.framework.realtime.channels as channels_mod
+from tests._support.sql import ConformingAsyncChangeSource, ConformingNotificationSource
 from vertebra.db import (
     CDCConfig,
     ChangeEvent,
@@ -411,3 +409,60 @@ async def test_channels_plugin_registers_typed_backend_and_bus() -> None:
     assert isinstance(app.dependency_context.solve_sync(ChannelsBackend), ChannelsBackend)
     assert isinstance(app.dependency_context.solve_sync(ChannelBus), ChannelBus)
     await app.shutdown()
+
+
+def test_create_channels_backend_postgres_and_oracle_wiring(monkeypatch: pytest.MonkeyPatch) -> None:
+    """create_channels_backend passes dsn=url to PostgreSQLConfig and OracleConfig with canonical driver names."""
+    recorded: list[tuple[str, Any, Any]] = []
+
+    class _FakePgConfig:
+        def __init__(self, *, dsn: str = "", **kwargs: Any) -> None:
+            self.dsn = dsn
+            self.kwargs = kwargs
+
+    class _FakeOraConfig:
+        def __init__(self, *, dsn: str = "", **kwargs: Any) -> None:
+            self.dsn = dsn
+            self.kwargs = kwargs
+
+    class _FakePgMod:
+        PostgreSQLConfig = _FakePgConfig
+        AsyncPostgreSQLDriver = staticmethod(lambda cfg: ("pg_async_drv", cfg))
+        SyncPostgreSQLDriver = staticmethod(lambda cfg: ("pg_sync_drv", cfg))
+        AsyncPostgresNotificationSource = staticmethod(lambda drv: ("pg_async_src", drv))
+        SyncPostgresNotificationSource = staticmethod(lambda drv: ("pg_sync_src", drv))
+
+    class _FakeOraMod:
+        OracleConfig = _FakeOraConfig
+        AsyncOracleDriver = staticmethod(lambda cfg: ("ora_async_drv", cfg))
+        SyncOracleDriver = staticmethod(lambda cfg: ("ora_sync_drv", cfg))
+        AsyncOracleNotificationSource = staticmethod(lambda drv: ("ora_async_src", drv))
+        SyncOracleNotificationSource = staticmethod(lambda drv: ("ora_sync_src", drv))
+
+    def _fake_import_optional(name: str) -> Any:
+        if name == "vertebra.db.adapters.postgres":
+            return _FakePgMod
+        if name == "vertebra.db.adapters.oracle":
+            return _FakeOraMod
+        return None
+
+    monkeypatch.setattr(channels_mod, "import_optional", _fake_import_optional)
+
+    pg_bus = channels_mod.create_channels_backend("postgresql", url="postgresql://localhost:5432/vtb")
+    pg_async_src: Any = pg_bus.notification_source
+    pg_sync_src: Any = pg_bus.sync_notification_source
+    recorded.append(("pg", pg_async_src, pg_sync_src))
+    assert pg_async_src[0] == "pg_async_src"
+    assert pg_async_src[1][0] == "pg_async_drv"
+    assert pg_async_src[1][1].dsn == "postgresql://localhost:5432/vtb"
+    assert pg_sync_src[1][0] == "pg_sync_drv"
+
+    ora_bus = channels_mod.create_channels_backend("oracle", url="oracle://localhost:1521/FREEPDB1")
+    ora_async_src: Any = ora_bus.notification_source
+    ora_sync_src: Any = ora_bus.sync_notification_source
+    recorded.append(("ora", ora_async_src, ora_sync_src))
+    assert ora_async_src[0] == "ora_async_src"
+    assert ora_async_src[1][0] == "ora_async_drv"
+    assert ora_async_src[1][1].dsn == "oracle://localhost:1521/FREEPDB1"
+    assert ora_sync_src[1][0] == "ora_sync_drv"
+    assert len(recorded) == 2

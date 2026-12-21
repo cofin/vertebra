@@ -6,13 +6,8 @@ from typing import Any
 import jwt as pyjwt
 import pytest
 
+from tests._support.http import JWT_ISSUER, JWT_SECRET, hs256_token, rsa_key_pair
 from tests.unit._wire import StubRequester, SyncStubRequester
-from tests.unit.framework.security._security_doubles import (
-    _JWT_ISSUER,
-    _JWT_SECRET,
-    _hs256_token,
-    _rsa_pair,
-)
 from vertebra._vertebra import HttpResponse
 from vertebra.framework.exceptions import NotAuthorizedException, ServiceUnavailableException
 from vertebra.framework.security import (
@@ -46,20 +41,20 @@ from vertebra.utils.serializers import encode_json_bytes
             {"sub": "alice", "aud": "billing-api"},
             id="per-call-audience-replaces-configured",
         ),
-        pytest.param({"issuer": _JWT_ISSUER}, {}, {"sub": "alice", "iss": _JWT_ISSUER}, id="configured-issuer"),
-        pytest.param({}, {"issuer": _JWT_ISSUER}, {"sub": "alice", "iss": _JWT_ISSUER}, id="per-call-issuer"),
+        pytest.param({"issuer": JWT_ISSUER}, {}, {"sub": "alice", "iss": JWT_ISSUER}, id="configured-issuer"),
+        pytest.param({}, {"issuer": JWT_ISSUER}, {"sub": "alice", "iss": JWT_ISSUER}, id="per-call-issuer"),
     ],
 )
 def test_jwt_auth_guard_accepts_token_with_expected_issuer_and_audience(
     guard_kwargs: dict[str, Any], call_kwargs: dict[str, Any], claims: dict[str, Any]
 ) -> None:
     """JWTAuthGuard accepts tokens matching its configured issuer and audience or the per-call ones."""
-    guard = JWTAuthGuard(_JWT_SECRET, **guard_kwargs)
+    guard = JWTAuthGuard(JWT_SECRET, **guard_kwargs)
     assert (guard.issuer, guard.audience) == (guard_kwargs.get("issuer"), guard_kwargs.get("audience"))
-    principal = guard.verify_header(f"Bearer {_hs256_token(claims)}", **call_kwargs)
+    principal = guard.verify_header(f"Bearer {hs256_token(claims)}", **call_kwargs)
     assert principal is not None
     assert principal.sub == "alice"
-    assert guard.verify_token(_hs256_token(claims), **call_kwargs).sub == "alice"
+    assert guard.verify_token(hs256_token(claims), **call_kwargs).sub == "alice"
 
 
 @pytest.mark.parametrize(
@@ -97,14 +92,14 @@ def test_jwt_auth_guard_accepts_token_with_expected_issuer_and_audience(
             id="configured-audience-replaced-per-call",
         ),
         pytest.param(
-            {"issuer": _JWT_ISSUER},
+            {"issuer": JWT_ISSUER},
             {},
             {"sub": "mallory", "iss": "https://evil.example.test"},
             "Invalid JWT issuer",
             id="configured-issuer-mismatch",
         ),
         pytest.param(
-            {}, {"issuer": _JWT_ISSUER}, {"sub": "mallory"}, "Invalid JWT issuer", id="per-call-issuer-missing"
+            {}, {"issuer": JWT_ISSUER}, {"sub": "mallory"}, "Invalid JWT issuer", id="per-call-issuer-missing"
         ),
     ],
 )
@@ -112,11 +107,11 @@ def test_jwt_auth_guard_rejects_token_with_other_issuer_or_audience(
     guard_kwargs: dict[str, Any], call_kwargs: dict[str, Any], claims: dict[str, Any], message: str
 ) -> None:
     """JWTAuthGuard rejects a token carrying an audience it does not expect, or lacking the expected claims."""
-    guard = JWTAuthGuard(_JWT_SECRET, **guard_kwargs)
+    guard = JWTAuthGuard(JWT_SECRET, **guard_kwargs)
     with pytest.raises(ValueError, match=message):
-        guard.verify_header(f"Bearer {_hs256_token(claims)}", **call_kwargs)
+        guard.verify_header(f"Bearer {hs256_token(claims)}", **call_kwargs)
     with pytest.raises(ValueError, match=message):
-        guard.verify_token(_hs256_token(claims), **call_kwargs)
+        guard.verify_token(hs256_token(claims), **call_kwargs)
 
 
 @pytest.mark.parametrize(
@@ -141,7 +136,7 @@ def test_jwks_verifier_validates_jwks_url(url: str, allow_loopback: bool, should
 
 async def test_jwks_verifier_size_lifetime_subject_and_503() -> None:
     """Enforce max_jwks_bytes, max_token_bytes, max_lifetime_seconds, subject_required, and 503 mapping."""
-    priv, jwk = _rsa_pair("kid-lim")
+    priv, jwk = rsa_key_pair("kid-lim")
     now = int(time.time())
     jwks_body = encode_json_bytes({"keys": [jwk]})
 
@@ -221,7 +216,7 @@ async def test_jwt_and_jwks_verify_inputs_and_sync_async_paths() -> None:
     assert hmac_principal is not None
     assert hmac_principal.sub == "u-hmac"
 
-    priv, jwk = _rsa_pair("kid-dual")
+    priv, jwk = rsa_key_pair("kid-dual")
     jwks_body = encode_json_bytes({"keys": [jwk]})
     verifier = JWKSVerifier(
         JWKSConfig(jwks_url="https://idp.example.com/jwks", audience="svc"),
@@ -250,8 +245,8 @@ async def test_jwt_and_jwks_verify_inputs_and_sync_async_paths() -> None:
 
 async def test_jwks_verifier_caches_keys_and_refetches_unknown_kid_once() -> None:
     """Cached JWKS keys verify without refetching, and an unknown kid refetches once."""
-    priv_a, jwk_a = _rsa_pair("kid-a")
-    priv_b, jwk_b = _rsa_pair("kid-b")
+    priv_a, jwk_a = rsa_key_pair("kid-a")
+    priv_b, jwk_b = rsa_key_pair("kid-b")
     now = int(time.time())
     clock_now = [1000.0]
     fetches = 0
@@ -306,8 +301,8 @@ async def test_jwks_verifier_caches_keys_and_refetches_unknown_kid_once() -> Non
 def test_revocation_enabled_jwt_and_jwks_fail_closed_on_sync_verification() -> None:
     """Sync verification fails closed with ImproperConfigurationError when a revocation store is configured."""
     revocation = MemoryAccessTokenRevocationStore()
-    guard = JWTAuthGuard(_JWT_SECRET, revocation=revocation)
-    token = _hs256_token({"sub": "alice", "jti": "jti-sync-1"})
+    guard = JWTAuthGuard(JWT_SECRET, revocation=revocation)
+    token = hs256_token({"sub": "alice", "jti": "jti-sync-1"})
 
     with pytest.raises(ImproperConfigurationError, match="verify_token_async"):
         guard.verify_token(token)
@@ -316,7 +311,7 @@ def test_revocation_enabled_jwt_and_jwks_fail_closed_on_sync_verification() -> N
     with pytest.raises(ImproperConfigurationError, match="verify_header_async"):
         guard.verify_header(None)
 
-    priv, jwk = _rsa_pair("kid-sync-rev")
+    priv, jwk = rsa_key_pair("kid-sync-rev")
     jwks_body = encode_json_bytes({"keys": [jwk]})
     verifier = JWKSVerifier(
         JWKSConfig(jwks_url="https://idp.example.com/jwks", audience="svc"),
@@ -336,8 +331,8 @@ def test_revocation_enabled_jwt_and_jwks_fail_closed_on_sync_verification() -> N
 
 def test_hmac_require_jti_degrades_to_none_on_excluded_routes() -> None:
     """A missing jti yields an anonymous principal only on excluded routes."""
-    plugin = SecurityPlugin(jwt_auth=JWTAuthGuard(_JWT_SECRET, require_jti=True))
-    token_without_jti = _hs256_token({"sub": "alice"})
+    plugin = SecurityPlugin(jwt_auth=JWTAuthGuard(JWT_SECRET, require_jti=True))
+    token_without_jti = hs256_token({"sub": "alice"})
     assert mechanisms.resolve_hmac_principal(plugin, f"Bearer {token_without_jti}", excluded=True) is None
     with pytest.raises(NotAuthorizedException, match="jti"):
         mechanisms.resolve_hmac_principal(plugin, f"Bearer {token_without_jti}", excluded=False)

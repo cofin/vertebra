@@ -15,7 +15,7 @@ import msgspec
 import pydantic
 import pytest
 
-from tests.unit.framework._queue_doubles import StatefulAsyncQueueStore
+from tests._support.broker import StatefulAsyncQueueStore
 from vertebra import Vertebra
 from vertebra.framework.di import (
     Dependency,

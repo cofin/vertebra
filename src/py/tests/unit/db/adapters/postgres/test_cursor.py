@@ -13,7 +13,7 @@ from typing import Any, Literal, cast
 
 import pytest
 
-from tests.unit.db._doubles import settle
+from tests._support import settle
 from tests.unit.db.adapters.postgres._doubles.wire import (
     CLIENT_FACTORIES,
     auth_ok_and_ready,

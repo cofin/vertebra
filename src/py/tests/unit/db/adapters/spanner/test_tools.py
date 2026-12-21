@@ -10,8 +10,8 @@ import pytest
 import vertebra.agent as vertebra_agent
 import vertebra.db.adapters.bigquery._native as bigquery_native
 import vertebra.db.adapters.spanner._native as spanner_native
-from tests.unit.db.adapters.bigquery._doubles import AsyncBigQueryToolClient, BigQueryToolClient
-from tests.unit.db.adapters.spanner._doubles import (
+from tests._support.sql_adapters.bigquery import AsyncBigQueryToolClient, BigQueryToolClient
+from tests._support.sql_adapters.spanner import (
     ClosableFakeSpannerClient,
     FakeAsyncReadWriteTransaction,
     FakeAsyncSpannerCursor,

@@ -23,8 +23,8 @@ sources:
     resource: sqlspec-perf-debloat-and-polyglot-surfaces_20261219.md
     title: "SQLSpec, Rust DB, WASM, MCP, and TypeScript detailed audit brief"
   - id: test-brief
-    resource: polyglot-test-suite-overhaul_20261219.md
-    title: "Separate polyglot test suite overhaul research brief"
+    resource: ../knowledge/testing/polyglot-test-matrix.md
+    title: "Polyglot test matrix and coverage knowledge chapter"
   - id: rs-tiered
     resource: repo:src/rs/vertebra-core/src/transport/ring_pair/tiered.rs
     title: "Tiered SHM ring drain and active_tier_mask fast path"
@@ -172,7 +172,7 @@ sources:
 - **Single-spec scoping verdict**: **Yes** — consolidate the entire repo-wide perf, P0 safety, and non-breaking debloat program into **one 8-chapter Flow spec** (`repo-wide-performance-and-debloat`) with a single release + `.venv-ft` benchmark baseline, while keeping the **Polyglot Test Suite Overhaul** in its own separate spec (`polyglot-test-suite-overhaul_20261219.md`).
 <!-- truth: end -->
 
-This brief expands the initial SQLSpec/WASM/MCP/TS audit[^sqlspec-brief] to every remaining module across `src/py/vertebra/`, `src/rs/`, and `src/ts/vertebra-client/`. The separate test suite overhaul remains documented in [`polyglot-test-suite-overhaul_20261219.md`](polyglot-test-suite-overhaul_20261219.md)[^test-brief].
+This brief expands the initial SQLSpec/WASM/MCP/TS audit[^sqlspec-brief] to every remaining module across `src/py/vertebra/`, `src/rs/`, and `src/ts/vertebra-client/`. The polyglot test suite architecture is documented in [`polyglot-test-matrix.md`](../knowledge/testing/polyglot-test-matrix.md)[^test-brief].
 
 ## 1. Complete Repo-Wide Footprint & Target Feasibility
 

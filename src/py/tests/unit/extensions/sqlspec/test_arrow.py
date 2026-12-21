@@ -1,13 +1,13 @@
 """Unit tests for Vertebra SQLSpec select_to_arrow dispatch and batch streaming."""
 
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
-from typing import Any
+from typing import Any, cast
 
 import pyarrow as pa
 import pytest
 from sqlspec.core import SQL
 
-from tests.unit.extensions.sqlspec._doubles import (
+from tests._support.sql import (
     RecordingAsyncCursor,
     RecordingAsyncNativeDriver,
     RecordingSyncCursor,
@@ -214,7 +214,7 @@ async def test_base_drivers_arrow_dispatch_branches_on_native_streaming() -> Non
             self.in_transaction = False
 
         def cursor(self, *, lazy_begin: bool = False) -> RecordingSyncCursor:
-            return self._backing.cursor(lazy_begin=lazy_begin)
+            return cast("RecordingSyncCursor", self._backing.cursor(lazy_begin=lazy_begin))
 
     class _CursorOnlyAsyncConn:
         def __init__(self) -> None:
@@ -222,7 +222,7 @@ async def test_base_drivers_arrow_dispatch_branches_on_native_streaming() -> Non
             self.in_transaction = False
 
         def cursor(self, *, lazy_begin: bool = False) -> RecordingAsyncCursor:
-            return self._backing.cursor(lazy_begin=lazy_begin)
+            return cast("RecordingAsyncCursor", self._backing.cursor(lazy_begin=lazy_begin))
 
     sync_native = _NativeArrowSyncDriver()
     sync_adapter = SampleSyncAdapter(sync_native)

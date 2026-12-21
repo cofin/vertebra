@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from tests.unit.db.adapters.bigquery._doubles import AsyncBigQueryToolClient, BigQueryToolClient, MockBigQueryRestServer
+from tests._support.sql_adapters.bigquery import AsyncBigQueryToolClient, BigQueryToolClient, MockBigQueryRestServer
 from vertebra.agent import AsyncConfirmationGate, PermissionDeniedError, build_tools
 from vertebra.agent.core import Tool
 from vertebra.agent.mcp.registry import ToolRegistry

@@ -1,0 +1,35 @@
+[package]
+name = "vertebra-test-support"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Shared dev-only test harnesses, protocol wire builders, and broker-pinning conformance macros for Vertebra"
+
+[lib]
+name = "vertebra_test_support"
+crate-type = ["rlib"]
+
+[dependencies]
+base64 = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+hmac = { workspace = true, optional = true }
+rcgen = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+rustls-pemfile = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+vertebra-core = { path = "../vertebra-core", default-features = false, optional = true }
+vertebra-db = { path = "../vertebra-db", default-features = false, features = ["broker", "test-support"], optional = true }
+
+[features]
+default = []
+tls = ["dep:rcgen", "dep:rustls", "dep:rustls-pemfile", "dep:tokio-rustls"]
+loopback = ["dep:tokio", "dep:bytes", "dep:sha2", "dep:hmac", "dep:base64"]
+broker = ["dep:vertebra-core", "dep:vertebra-db"]
+
+[lints]
+workspace = true

@@ -4,15 +4,14 @@ from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any, cast
 
-import django
 import pytest
-from django.conf import settings
 from django.core.management.color import no_style
 from django.db import models
 from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.backends.ddl_references import Statement
 from django.db.utils import NotSupportedError
 
+from tests.unit.extensions.django._isolation import ensure_django_configured
 from vertebra._vertebra import LeaseBroker
 from vertebra.db.adapters.bigquery.config import BigQueryConfig
 from vertebra.db.dbapi import SyncDBAPIModule
@@ -30,18 +29,7 @@ from vertebra.extensions.django.db.backends.bigquery.operations import BigQueryO
 from vertebra.extensions.django.db.backends.bigquery.schema import BigQuerySchemaEditor
 from vertebra.typing import ImproperConfigurationError
 
-if not settings.configured:
-    settings.configure(
-        INSTALLED_APPS=[
-            "vertebra.extensions.django",
-        ],
-        TASKS={
-            "default": {
-                "BACKEND": "vertebra.extensions.django.tasks.TaskBackend",
-            }
-        },
-    )
-    django.setup()
+ensure_django_configured()
 
 
 class _RecordingCursor:

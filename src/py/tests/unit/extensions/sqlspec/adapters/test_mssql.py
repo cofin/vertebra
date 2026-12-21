@@ -1,7 +1,7 @@
 """Unit tests for Vertebra SQLSpec MSSQL adapter."""
 
 import sqlite3
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pytest
 from sqlspec.exceptions import (
@@ -12,10 +12,15 @@ from sqlspec.exceptions import (
 )
 from sqlspec.migrations.context import MigrationContext
 
-from tests.unit.extensions.sqlspec._doubles import FakeAsyncPool, FakeSyncPool, TrackingStream
-from tests.unit.extensions.sqlspec.adapters._doubles import (
+from tests._support import enter_context, settle
+from tests._support.sql import (
+    CountingAsyncCursor,
+    CountingSyncCursor,
+    FakeAsyncPool,
+    FakeSyncPool,
     RecordingAsyncConn,
     RecordingSyncConn,
+    TrackingStream,
 )
 from vertebra._vertebra import IntegrityError as NativeIntegrityError
 from vertebra.db.adapters.mssql import AsyncMSSQLDriver, MSSQLConfig, SyncMSSQLDriver
@@ -51,57 +56,39 @@ from vertebra.extensions.sqlspec.adapters.mssql.core import (
 from vertebra.typing import ImproperConfigurationError
 
 
-def test_mssql_core_odbc_rewrites_savepoints_and_stores() -> None:
+async def test_mssql_core_odbc_rewrites_savepoints_and_stores(mode: Literal["sync", "async"]) -> None:
     """Verify MSSQL ODBC parsing, `@P1` placeholder rewrite, T-SQL savepoints, and store DDL."""
-    built = build_mssql_connection_config(
-        connection_config={
-            "connection_string": "Server=db.internal,14330;Database=sales;Uid=svc;Pwd=secret;ApplicationIntent=ReadOnly;TrustServerCertificate=yes"
-        }
-    )
-    assert built.host == "db.internal"
-    assert built.port == 14330
-    assert built.database == "sales"
-    assert built.read_only_intent is True
-    assert built.trust_server_certificate is True
+    if mode == "sync":
+        built = build_mssql_connection_config(
+            connection_config={
+                "connection_string": "Server=db.internal,14330;Database=sales;Uid=svc;Pwd=secret;ApplicationIntent=ReadOnly;TrustServerCertificate=yes"
+            }
+        )
+        assert (built.host, built.port, built.database) == ("db.internal", 14330, "sales")
+        assert built.read_only_intent is True and built.trust_server_certificate is True
+        rewritten, count = rewrite_mssql_placeholders("SELECT '?' AS q, * FROM t WHERE a = ? AND b = $2")
+        assert rewritten == "SELECT '?' AS q, * FROM t WHERE a = @P1 AND b = @P2" and count == 2
+        assert quote_bracket_identifier("dbo].users") == "[dbo]].users]"
 
-    rewritten, count = rewrite_mssql_placeholders("SELECT '?' AS q, * FROM t WHERE a = ? AND b = $2")
-    assert rewritten == "SELECT '?' AS q, * FROM t WHERE a = @P1 AND b = @P2"
-    assert count == 2
-    assert quote_bracket_identifier("dbo].users") == "[dbo]].users]"
+        cfg = MSSQLSyncConfig(url="mssql://sa:pw@127.0.0.1:1433/app")
+        ev_store = MSSQLEventQueueStore(cfg)
+        assert ev_store._column_types() == ("NVARCHAR(MAX)", "NVARCHAR(MAX)", "DATETIMEOFFSET(6)")
+        assert "IF OBJECT_ID" in ev_store._wrap_create_statement("CREATE TABLE q (id NVARCHAR(64))", "table")
+        lit_ddl = MSSQLLitestarStore(cfg)._table_ddl()
+        assert "VARBINARY(MAX) NOT NULL" in lit_ddl and "WHERE expires_at IS NOT NULL" in lit_ddl
 
-    conn = RecordingSyncConn(rows=[{"v": 1}], columns=["v"])
-    driver = MSSQLSyncDriver(conn)
-    driver.create_savepoint("sp_one")
-    driver.release_savepoint("sp_one")
-    driver.rollback_to_savepoint("sp_one")
-    assert ("execute", "SAVE TRANSACTION sp_one", None) in conn.calls
-    assert ("execute", "ROLLBACK TRANSACTION sp_one", None) in conn.calls
-    assert isinstance(driver.data_dictionary, MSSQLSyncDataDictionary)
-
-    cfg = MSSQLSyncConfig(url="mssql://sa:pw@127.0.0.1:1433/app")
-    ev_store = MSSQLEventQueueStore(cfg)
-    assert ev_store._column_types() == ("NVARCHAR(MAX)", "NVARCHAR(MAX)", "DATETIMEOFFSET(6)")
-    assert "IF OBJECT_ID" in ev_store._wrap_create_statement("CREATE TABLE q (id NVARCHAR(64))", "table")
-
-    lit_store = MSSQLLitestarStore(cfg)
-    lit_ddl = lit_store._table_ddl()
-    assert "VARBINARY(MAX) NOT NULL" in lit_ddl
-    assert "WHERE expires_at IS NOT NULL" in lit_ddl
+    conn: Any = RecordingAsyncConn() if mode == "async" else RecordingSyncConn(rows=[{"v": 1}], columns=["v"])
+    driver: Any = (MSSQLAsyncDriver if mode == "async" else MSSQLSyncDriver)(conn)
+    await settle(mode, driver.create_savepoint(f"sp_{mode}"))
+    if mode == "sync":
+        driver.release_savepoint(f"sp_{mode}")
+    await settle(mode, driver.rollback_to_savepoint(f"sp_{mode}"))
+    assert ("execute", f"SAVE TRANSACTION sp_{mode}", None) in conn.calls
+    assert ("execute", f"ROLLBACK TRANSACTION sp_{mode}", None) in conn.calls
+    assert isinstance(driver.data_dictionary, MSSQLAsyncDataDictionary if mode == "async" else MSSQLSyncDataDictionary)
 
 
-async def test_mssql_async_driver_savepoints() -> None:
-    """Verify `MSSQLAsyncDriver` delegates T-SQL savepoints and exposes `MSSQLAsyncDataDictionary`."""
-    conn = RecordingAsyncConn()
-    driver = MSSQLAsyncDriver(conn)
-    await driver.create_savepoint("sp_async")
-    await driver.rollback_to_savepoint("sp_async")
-    assert ("execute", "SAVE TRANSACTION sp_async", None) in conn.calls
-    assert ("execute", "ROLLBACK TRANSACTION sp_async", None) in conn.calls
-    assert isinstance(driver.data_dictionary, MSSQLAsyncDataDictionary)
-
-
-@pytest.mark.parametrize("asynchronous", [False, True])
-async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchronous: bool) -> None:
+async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(mode: Literal["sync", "async"]) -> None:
     """Verify MSSQL SQLSpec cache hit performs one native execute, CRUD/many/OUTPUT/errors, and DB-API cursor."""
     raw = sqlite3.connect(":memory:")
     raw.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
@@ -111,44 +98,24 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchr
     direct_writes: list[tuple[Any, ...]] = []
     counts = {"execute": 0, "fetchall": 0}
 
-    class _SyncCountingMSSQLCursor:
+    class _SyncCountingMSSQLCursor(CountingSyncCursor):
         def __init__(self) -> None:
-            self._cur = raw.cursor()
-
-        @property
-        def description(self) -> Any:
-            return self._cur.description
-
-        @property
-        def rowcount(self) -> int:
-            return int(self._cur.rowcount)
-
-        @property
-        def lastrowid(self) -> Any:
-            return self._cur.lastrowid
+            super().__init__(raw.cursor(), counts)
 
         def execute(self, sql: str, params: Any = None) -> Any:
-            counts["execute"] += 1
             if "DUPLICATE_TRIGGER" in sql:
+                self._bump("execute")
                 raise NativeIntegrityError("Msg 2627, Level 14, State 1: Violation of PRIMARY KEY constraint")
             bound = tuple(params) if params else ()
             if "OUTPUT INSERTED.id" in sql:
-                translated = sql.replace(" OUTPUT INSERTED.id", "") + " RETURNING id"
-                self._cur.execute(translated, bound)
+                super().execute(sql.replace(" OUTPUT INSERTED.id", "") + " RETURNING id", bound)
                 return self
-            self._cur.execute(sql, bound)
+            super().execute(sql, bound)
             return self
 
-        def executemany(self, sql: str, param_sets: Any) -> Any:
-            self._cur.executemany(sql, [tuple(row) for row in param_sets])
+        def executemany(self, sql: str, params_seq: Any) -> Any:
+            super().executemany(sql, [tuple(row) for row in params_seq])
             return self
-
-        def fetchall(self) -> list[tuple[Any, ...]]:
-            counts["fetchall"] += 1
-            return list(self._cur.fetchall())
-
-        def close(self) -> None:
-            self._cur.close()
 
     class _SyncFakeMSSQLClient:
         in_transaction: bool = False
@@ -165,36 +132,6 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchr
         def close(self) -> None:
             raw.close()
 
-    class _AsyncCountingMSSQLCursor:
-        def __init__(self) -> None:
-            self._inner = _SyncCountingMSSQLCursor()
-
-        @property
-        def description(self) -> Any:
-            return self._inner.description
-
-        @property
-        def rowcount(self) -> int:
-            return self._inner.rowcount
-
-        @property
-        def lastrowid(self) -> Any:
-            return self._inner.lastrowid
-
-        async def execute(self, sql: str, params: Any = None) -> Any:
-            self._inner.execute(sql, params)
-            return self
-
-        async def executemany(self, sql: str, param_sets: Any) -> Any:
-            self._inner.executemany(sql, param_sets)
-            return self
-
-        async def fetchall(self) -> list[tuple[Any, ...]]:
-            return self._inner.fetchall()
-
-        async def close(self) -> None:
-            self._inner.close()
-
     class _AsyncFakeMSSQLClient:
         in_transaction: bool = False
         closed: bool = False
@@ -203,209 +140,124 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchr
             direct_writes.append(params)
             return raw.execute(sql, params).rowcount
 
-        def cursor(self, *, lazy_begin: bool = False) -> _AsyncCountingMSSQLCursor:
+        def cursor(self, *, lazy_begin: bool = False) -> CountingAsyncCursor:
             _ = lazy_begin
-            return _AsyncCountingMSSQLCursor()
+            return CountingAsyncCursor(_SyncCountingMSSQLCursor())
 
         async def close(self) -> None:
             raw.close()
 
-    if asynchronous:
-        native_async = AsyncMSSQLDriver(cfg, client=cast("Any", _AsyncFakeMSSQLClient()))
-        adapter_async = MSSQLAsyncDriver(native_async, statement_config=MSSQLAsyncConfig(cfg).statement_config)
-        try:
-            assert await adapter_async.select("SELECT 1 AS a") == [{"a": 1}]
-            assert await adapter_async.select("SELECT id, name FROM items WHERE id = ?", 7) == [
-                {"id": 7, "name": "alpha"}
-            ]
-            counts["execute"] = 0
-            counts["fetchall"] = 0
-            assert await adapter_async.select("SELECT id, name FROM items WHERE id = ?", 7) == [
-                {"id": 7, "name": "alpha"}
-            ]
-            assert counts == {"execute": 1, "fetchall": 1}
-
-            upd = await adapter_async.execute("UPDATE items SET name = ? WHERE id = ?", ("beta", 7))
-            assert upd.rows_affected == 1
-            assert adapter_async._cache_hit_callables() == (
-                native_async.execute_with_description,
-                native_async.execute_dml,
-            )
-            assert not direct_writes
-            counts["execute"] = 0
-            cached = await adapter_async.execute("UPDATE items SET name = ? WHERE id = ?", ("gamma", 7))
-            assert cached.rows_affected == 1
-            assert direct_writes == [("gamma", 7)]
-            assert counts["execute"] == 0
-            assert raw.execute("SELECT name FROM items WHERE id = 7").fetchone() == ("gamma",)
-
-            empty_many = await adapter_async.execute_many("INSERT INTO items (id, name) VALUES (?, ?)", [])
-            assert empty_many.rows_affected == 0
-            many = await adapter_async.execute_many(
-                "INSERT INTO items (id, name) VALUES (?, ?)",
-                [(10, "x"), (11, "y"), (12, "z")],
-            )
-            assert many.rows_affected == 3
-
-            output_rows = await adapter_async.select(
-                "INSERT INTO items (id, name) OUTPUT INSERTED.id VALUES (?, ?)",
-                (30, "out-row"),
-            )
-            assert output_rows == [{"id": 30}]
-
-            with pytest.raises(UniqueViolationError):
-                await adapter_async.execute("INSERT INTO items (id, name) VALUES (7, 'dup') /* DUPLICATE_TRIGGER */")
-
-            dbapi_async = AsyncDBAPIConnection("mssql+vtb_async://localhost/app", driver=native_async, share_pool=False)
-            try:
-                cur = dbapi_async.cursor()
-                assert isinstance(cur, _AsyncCountingMSSQLCursor)
-            finally:
-                await dbapi_async.close()
-        finally:
-            await native_async.close()
-        return
-
-    native_sync = SyncMSSQLDriver(cfg, client=cast("Any", _SyncFakeMSSQLClient()))
-    adapter_sync = MSSQLSyncDriver(native_sync, statement_config=MSSQLSyncConfig(cfg).statement_config)
+    native: Any = (
+        AsyncMSSQLDriver(cfg, client=cast("Any", _AsyncFakeMSSQLClient()))
+        if mode == "async"
+        else SyncMSSQLDriver(cfg, client=cast("Any", _SyncFakeMSSQLClient()))
+    )
+    adapter: Any = (
+        MSSQLAsyncDriver(native, statement_config=MSSQLAsyncConfig(cfg).statement_config)
+        if mode == "async"
+        else MSSQLSyncDriver(native, statement_config=MSSQLSyncConfig(cfg).statement_config)
+    )
     try:
-        assert adapter_sync.select("SELECT 1 AS a") == [{"a": 1}]
-        assert adapter_sync.select("SELECT id, name FROM items WHERE id = ?", 7) == [{"id": 7, "name": "alpha"}]
+        assert await settle(mode, adapter.select("SELECT 1 AS a")) == [{"a": 1}]
+        assert await settle(mode, adapter.select("SELECT id, name FROM items WHERE id = ?", 7)) == [
+            {"id": 7, "name": "alpha"}
+        ]
         counts["execute"] = 0
         counts["fetchall"] = 0
-        assert adapter_sync.select("SELECT id, name FROM items WHERE id = ?", 7) == [{"id": 7, "name": "alpha"}]
-        assert counts == {"execute": 1, "fetchall": 1}
+        assert await settle(mode, adapter.select("SELECT id, name FROM items WHERE id = ?", 7)) == [
+            {"id": 7, "name": "alpha"}
+        ]
+        assert counts["execute"] == 1 and counts["fetchall"] == 1
 
-        upd = adapter_sync.execute("UPDATE items SET name = ? WHERE id = ?", ("beta", 7))
+        upd = await settle(mode, adapter.execute("UPDATE items SET name = ? WHERE id = ?", ("beta", 7)))
         assert upd.rows_affected == 1
-        assert adapter_sync._cache_hit_callables() == (native_sync.execute_with_description, native_sync.execute_dml)
+        assert adapter._cache_hit_callables() == (native.execute_with_description, native.execute_dml)
         assert not direct_writes
         counts["execute"] = 0
-        cached = adapter_sync.execute("UPDATE items SET name = ? WHERE id = ?", ("gamma", 7))
+        cached = await settle(mode, adapter.execute("UPDATE items SET name = ? WHERE id = ?", ("gamma", 7)))
         assert cached.rows_affected == 1
         assert direct_writes == [("gamma", 7)]
         assert counts["execute"] == 0
         assert raw.execute("SELECT name FROM items WHERE id = 7").fetchone() == ("gamma",)
 
-        empty_many = adapter_sync.execute_many("INSERT INTO items (id, name) VALUES (?, ?)", [])
-        assert empty_many.rows_affected == 0
-        many = adapter_sync.execute_many(
-            "INSERT INTO items (id, name) VALUES (?, ?)",
-            [(10, "x"), (11, "y"), (12, "z")],
+        assert (
+            await settle(mode, adapter.execute_many("INSERT INTO items (id, name) VALUES (?, ?)", []))
+        ).rows_affected == 0
+        many = await settle(
+            mode,
+            adapter.execute_many("INSERT INTO items (id, name) VALUES (?, ?)", [(10, "x"), (11, "y"), (12, "z")]),
         )
         assert many.rows_affected == 3
 
-        output_rows = adapter_sync.select(
-            "INSERT INTO items (id, name) OUTPUT INSERTED.id VALUES (?, ?)",
-            (30, "out-row"),
-        )
-        assert output_rows == [{"id": 30}]
+        assert await settle(
+            mode, adapter.select("INSERT INTO items (id, name) OUTPUT INSERTED.id VALUES (?, ?)", (30, "out-row"))
+        ) == [{"id": 30}]
 
         with pytest.raises(UniqueViolationError):
-            adapter_sync.execute("INSERT INTO items (id, name) VALUES (7, 'dup') /* DUPLICATE_TRIGGER */")
+            await settle(
+                mode, adapter.execute("INSERT INTO items (id, name) VALUES (7, 'dup') /* DUPLICATE_TRIGGER */")
+            )
 
-        dbapi_sync = SyncDBAPIConnection("mssql+vtb://localhost/app", driver=native_sync, share_pool=False)
+        dbapi: Any = (
+            AsyncDBAPIConnection("mssql+vtb_async://localhost/app", driver=native, share_pool=False)
+            if mode == "async"
+            else SyncDBAPIConnection("mssql+vtb://localhost/app", driver=native, share_pool=False)
+        )
         try:
-            cur = dbapi_sync.cursor()
-            assert isinstance(cur, _SyncCountingMSSQLCursor)
+            cur = dbapi.cursor()
+            assert isinstance(cur, CountingAsyncCursor if mode == "async" else _SyncCountingMSSQLCursor)
         finally:
-            dbapi_sync.close()
+            await settle(mode, dbapi.close())
     finally:
-        native_sync.close()
+        await settle(mode, native.close())
 
 
-async def test_mssql_session_context_isolation_streams_and_mark_closed() -> None:
+async def test_mssql_session_context_isolation_streams_and_mark_closed(mode: Literal["sync", "async"]) -> None:
     """Verify sync/async MSSQL session contexts yield distinct drivers, close open streams, and mark closed."""
-    sync_conn = RecordingSyncConn()
-    sync_cfg = MSSQLSyncConfig(
-        url="mssql://sa:test-token-placeholder@127.0.0.1:1433/appdb",
-        share_pool=False,
-        connection_instance=sync_conn,
+    conn: Any = RecordingAsyncConn() if mode == "async" else RecordingSyncConn()
+    cfg_cls: type[Any] = MSSQLAsyncConfig if mode == "async" else MSSQLSyncConfig
+    driver_cls: type[Any] = MSSQLAsyncDriver if mode == "async" else MSSQLSyncDriver
+    cfg = cfg_cls(
+        url="mssql://sa:test-token-placeholder@127.0.0.1:1433/appdb", share_pool=False, connection_instance=conn
     )
-    sync_stream = TrackingStream()
-    with sync_cfg.provide_session("primary", timeout=5) as d1, sync_cfg.provide_session("primary") as d2:
+    stream = TrackingStream()
+    async with (
+        enter_context(mode, cfg.provide_session("primary", timeout=5)) as d1,
+        enter_context(mode, cfg.provide_session("primary")) as d2,
+    ):
         assert d1 is not d2
-        assert isinstance(d1, MSSQLSyncDriver)
-        assert isinstance(d2, MSSQLSyncDriver)
-        assert d1.native_driver is sync_conn
-        assert d2.native_driver is sync_conn
-        d1._register_open_stream(sync_stream)
-    assert sync_stream.closed is True
-    with pytest.raises(SQLSpecImproperConfigurationError, match="already closed"):
-        _ = d1.connection.execute("SELECT 1")
-    with pytest.raises(SQLSpecImproperConfigurationError, match="already closed"):
-        _ = d2.connection.execute("SELECT 1")
-
-    async_conn = RecordingAsyncConn()
-    async_cfg = MSSQLAsyncConfig(
-        url="mssql://sa:test-token-placeholder@127.0.0.1:1433/appdb",
-        share_pool=False,
-        connection_instance=async_conn,
-    )
-    async_stream = TrackingStream()
-    async with async_cfg.provide_session("primary") as ad1, async_cfg.provide_session("primary") as ad2:
-        assert ad1 is not ad2
-        assert isinstance(ad1, MSSQLAsyncDriver)
-        assert isinstance(ad2, MSSQLAsyncDriver)
-        assert ad1.native_driver is async_conn
-        assert ad2.native_driver is async_conn
-        ad1._register_open_stream(async_stream)
-    assert async_stream.closed is True
-    with pytest.raises(SQLSpecImproperConfigurationError, match="already closed"):
-        _ = ad1.connection.execute("SELECT 1")
-    with pytest.raises(SQLSpecImproperConfigurationError, match="already closed"):
-        _ = ad2.connection.execute("SELECT 1")
+        assert isinstance(d1, driver_cls) and isinstance(d2, driver_cls)
+        assert d1.native_driver is conn and d2.native_driver is conn
+        d1._register_open_stream(stream)
+    assert stream.closed is True
+    for closed_drv in (d1, d2):
+        with pytest.raises(SQLSpecImproperConfigurationError, match="already closed"):
+            _ = closed_drv.connection.execute("SELECT 1")
 
 
-async def test_mssql_reset_session_on_release_and_connection_hooks() -> None:
+async def test_mssql_reset_session_on_release_and_connection_hooks(mode: Literal["sync", "async"]) -> None:
     """Verify `reset_session_on_release=True` rolls back state, executes `sp_reset_connection`, and runs hooks."""
-    sync_conn = RecordingSyncConn()
-    sync_hooks: list[Any] = []
-    sync_cfg = MSSQLSyncConfig(
+    conn: Any = RecordingAsyncConn() if mode == "async" else RecordingSyncConn()
+    cfg_cls: type[Any] = MSSQLAsyncConfig if mode == "async" else MSSQLSyncConfig
+    hooks: list[Any] = []
+    cfg = cfg_cls(
         url="mssql://sa:test-token-placeholder@127.0.0.1:1433/appdb",
         share_pool=False,
-        connection_instance=sync_conn,
+        connection_instance=conn,
         reset_session_on_release=True,
-        driver_features={"on_connection_create": sync_hooks.append},
+        driver_features={"on_connection_create": hooks.append},
     )
-    with sync_cfg.provide_session() as drv:
-        drv.begin()
-        in_tx_before = sync_conn.in_transaction
-        assert in_tx_before is True
-    assert len(sync_hooks) == 1
-    assert sync_hooks[0] is sync_conn
-    assert sync_conn.in_transaction is False
-    assert "rollback" in sync_conn.tx_events
-    assert ("execute", "EXEC sp_reset_connection", None) in sync_conn.calls
-    with sync_cfg.provide_connection() as conn:
-        leased_conn: object = conn
-        assert leased_conn is sync_conn
-    assert len(sync_hooks) == 1
-    assert sync_conn.calls.count(("execute", "EXEC sp_reset_connection", None)) == 2
-
-    async_conn = RecordingAsyncConn()
-    async_hooks: list[Any] = []
-    async_cfg = MSSQLAsyncConfig(
-        url="mssql://sa:test-token-placeholder@127.0.0.1:1433/appdb",
-        share_pool=False,
-        connection_instance=async_conn,
-        reset_session_on_release=True,
-        driver_features={"on_connection_create": async_hooks.append},
-    )
-    async with async_cfg.provide_session() as adrv:
-        await adrv.begin()
-        async_in_tx_before = async_conn.in_transaction
-        assert async_in_tx_before is True
-    assert len(async_hooks) == 1
-    assert async_hooks[0] is async_conn
-    assert async_conn.in_transaction is False
-    assert "rollback" in async_conn.tx_events
-    assert ("execute", "EXEC sp_reset_connection", None) in async_conn.calls
-    async with async_cfg.provide_connection() as aconn:
-        leased_aconn: object = aconn
-        assert leased_aconn is async_conn
-    assert len(async_hooks) == 1
-    assert async_conn.calls.count(("execute", "EXEC sp_reset_connection", None)) == 2
+    async with enter_context(mode, cfg.provide_session()) as drv:
+        await settle(mode, drv.begin())
+        assert conn.in_transaction is True
+    assert hooks == [conn]
+    assert not cast("bool", conn.in_transaction)
+    assert "rollback" in conn.tx_events
+    assert ("execute", "EXEC sp_reset_connection", None) in conn.calls
+    async with enter_context(mode, cfg.provide_connection()) as leased:
+        assert cast("object", leased) is conn
+    assert len(hooks) == 1
+    assert cast("Any", conn).calls.count(("execute", "EXEC sp_reset_connection", None)) == 2
 
 
 @pytest.mark.parametrize("config_cls", [MSSQLSyncConfig, MSSQLAsyncConfig])
@@ -419,77 +271,52 @@ def test_mssql_replicas_reject_boolean_shorthand(config_cls: type[Any]) -> None:
         )
 
 
-async def test_mssql_replicas_routing_and_derive_pool() -> None:
+async def test_mssql_replicas_routing_and_derive_pool(mode: Literal["sync", "async"]) -> None:
     """Verify MSSQL `replicas=` routes reads/writes and `derive_pool` preserves concrete specialization."""
-    pri_sync_conn = RecordingSyncConn(rows=[{"src": "primary"}], columns=["src"])
-    rep_sync_conn = RecordingSyncConn(rows=[{"src": "replica"}], columns=["src"])
-    sync_hooks: list[Any] = []
-    sync_hook = sync_hooks.append
-    sync_cfg = MSSQLSyncConfig(
+    conn_cls: type[Any] = RecordingAsyncConn if mode == "async" else RecordingSyncConn
+    cfg_cls: type[Any] = MSSQLAsyncConfig if mode == "async" else MSSQLSyncConfig
+    pri_conn = conn_cls(rows=[{"src": "primary"}], columns=["src"])
+    rep_conn = conn_cls(rows=[{"src": "replica"}], columns=["src"])
+    hooks: list[Any] = []
+    hook = hooks.append
+    replicas: Any = (
+        ["mssql://sa:test-token-placeholder@127.0.0.3:1435/appdb"]
+        if mode == "async"
+        else [{"host": "127.0.0.2", "port": 1434}]
+    )
+    cfg = cfg_cls(
         url="mssql://sa:test-token-placeholder@127.0.0.1:1433/appdb",
         share_pool=False,
-        connection_instance=pri_sync_conn,
+        connection_instance=pri_conn,
         reset_session_on_release=True,
-        driver_features={"on_connection_create": sync_hook},
-        replicas=[{"host": "127.0.0.2", "port": 1434}],
+        driver_features={"on_connection_create": hook},
+        replicas=replicas,
     )
-    assert sync_cfg.has_replicas is True
-    replica_cfg = sync_cfg.replica_groups["default"].specs[0].config
-    assert type(replica_cfg) is MSSQLSyncConfig
-    assert replica_cfg.driver_config.host == "127.0.0.2"
-    assert replica_cfg.driver_config.port == 1434
+    assert cfg.has_replicas is True
+    replica_cfg = cfg.replica_groups["default"].specs[0].config
+    assert type(replica_cfg) is cfg_cls
+    expected_host, expected_port = ("127.0.0.3", 1435) if mode == "async" else ("127.0.0.2", 1434)
+    assert (replica_cfg.driver_config.host, replica_cfg.driver_config.port) == (expected_host, expected_port)
     assert replica_cfg.driver_config.database == "appdb"
     assert replica_cfg.driver_features.get("reset_session_on_release") is True
-    assert replica_cfg.driver_features.get("on_connection_create") is sync_hook
-    replica_cfg.connection_instance = cast("Any", rep_sync_conn)
+    assert replica_cfg.driver_features.get("on_connection_create") is hook
+    replica_cfg.connection_instance = cast("Any", rep_conn)
 
-    derived_sync = sync_cfg.derive_pool(host="127.0.0.4", port=1436)
-    assert type(derived_sync) is MSSQLSyncConfig
-    assert derived_sync.driver_config.host == "127.0.0.4"
-    assert derived_sync.driver_config.port == 1436
-    assert derived_sync.driver_features.get("reset_session_on_release") is True
+    derived = cfg.derive_pool(host="127.0.0.4", port=1436)
+    assert type(derived) is cfg_cls
+    assert (derived.driver_config.host, derived.driver_config.port) == ("127.0.0.4", 1436)
+    assert derived.driver_features.get("reset_session_on_release") is True
 
-    with sync_cfg.provide_replica_session() as rep_drv:
-        assert rep_drv.select("SELECT 'replica' AS src") == [{"src": "replica"}]
-    routing = sync_cfg.provide_routing_session()
-    assert routing.select("SELECT src FROM notes") == [{"src": "replica"}]
-    routing.execute("INSERT INTO notes (id) VALUES (1)")
-    assert any(call[1] == "SELECT src FROM notes" for call in rep_sync_conn.calls)
-    assert any(call[1] == "INSERT INTO notes (id) VALUES (1)" for call in pri_sync_conn.calls)
-
-    pri_async_conn = RecordingAsyncConn(rows=[{"src": "primary"}], columns=["src"])
-    rep_async_conn = RecordingAsyncConn(rows=[{"src": "replica"}], columns=["src"])
-    async_cfg = MSSQLAsyncConfig(
-        url="mssql://sa:test-token-placeholder@127.0.0.1:1433/appdb",
-        share_pool=False,
-        connection_instance=pri_async_conn,
-        reset_session_on_release=True,
-        replicas=["mssql://sa:test-token-placeholder@127.0.0.3:1435/appdb"],
-    )
-    assert async_cfg.has_replicas is True
-    async_replica_cfg = async_cfg.replica_groups["default"].specs[0].config
-    assert type(async_replica_cfg) is MSSQLAsyncConfig
-    assert async_replica_cfg.driver_config.host == "127.0.0.3"
-    assert async_replica_cfg.driver_config.port == 1435
-    assert async_replica_cfg.driver_features.get("reset_session_on_release") is True
-    async_replica_cfg.connection_instance = cast("Any", rep_async_conn)
-
-    derived_async = async_cfg.derive_pool(host="127.0.0.5", port=1437)
-    assert type(derived_async) is MSSQLAsyncConfig
-    assert derived_async.driver_config.host == "127.0.0.5"
-    assert derived_async.driver_config.port == 1437
-    assert derived_async.driver_features.get("reset_session_on_release") is True
-
-    async with async_cfg.provide_replica_session() as arep_drv:
-        assert await arep_drv.select("SELECT 'replica' AS src") == [{"src": "replica"}]
-    arouting = async_cfg.provide_routing_session()
-    assert await arouting.select("SELECT src FROM notes") == [{"src": "replica"}]
-    await arouting.execute("INSERT INTO notes (id) VALUES (2)")
-    assert any(call[1] == "SELECT src FROM notes" for call in rep_async_conn.calls)
-    assert any(call[1] == "INSERT INTO notes (id) VALUES (2)" for call in pri_async_conn.calls)
+    async with enter_context(mode, cfg.provide_replica_session()) as rep_drv:
+        assert await settle(mode, rep_drv.select("SELECT 'replica' AS src")) == [{"src": "replica"}]
+    routing = cfg.provide_routing_session()
+    assert await settle(mode, routing.select("SELECT src FROM notes")) == [{"src": "replica"}]
+    await settle(mode, routing.execute("INSERT INTO notes (id) VALUES (1)"))
+    assert any(call[1] == "SELECT src FROM notes" for call in rep_conn.calls)
+    assert any(call[1] == "INSERT INTO notes (id) VALUES (1)" for call in pri_conn.calls)
 
 
-async def test_mssql_session_exit_releases_and_rolls_back_on_savepoint_error() -> None:
+async def test_mssql_session_exit_releases_and_rolls_back_on_savepoint_error(mode: Literal["sync", "async"]) -> None:
     """Verify savepoint/session exit errors roll back uncommitted transactions, release leases, and close drivers."""
     events: list[str] = []
 
@@ -501,43 +328,41 @@ async def test_mssql_session_exit_releases_and_rolls_back_on_savepoint_error() -
     class _FailingReleaseAsyncConn(RecordingAsyncConn):
         async def release_savepoint(self, name: str) -> None:
             _ = name
-            raise RuntimeError("async savepoint release boom")
+            raise RuntimeError("savepoint release boom")
 
-    sync_conn = _FailingReleaseSyncConn()
-    sync_cfg = MSSQLSyncConfig(
+    conn: Any = _FailingReleaseAsyncConn() if mode == "async" else _FailingReleaseSyncConn()
+    pool_cls: type[Any] = FakeAsyncPool if mode == "async" else FakeSyncPool
+    cfg_cls: type[Any] = MSSQLAsyncConfig if mode == "async" else MSSQLSyncConfig
+    cfg = cfg_cls(
         url="mssql://sa:test-token-placeholder@127.0.0.1:1433/appdb",
         share_pool=False,
-        connection_instance=FakeSyncPool(sync_conn, events=events),
+        connection_instance=pool_cls(conn, events=events),
         reset_session_on_release=True,
     )
-    with pytest.raises(RuntimeError, match="savepoint release boom"), sync_cfg.provide_session() as s_drv:
-        s_drv.begin()
-        s_drv.create_savepoint("sp_1")
-        s_drv.release_savepoint("sp_1")
-    assert events == ["sync_acquire", "sync_release"]
-    assert sync_conn.in_transaction is False
-    assert "rollback" in sync_conn.tx_events
+    with pytest.raises(RuntimeError, match="savepoint release boom"):
+        async with enter_context(mode, cfg.provide_session()) as drv:
+            await settle(mode, drv.begin())
+            await settle(mode, drv.create_savepoint("sp_1"))
+            await settle(mode, drv.release_savepoint("sp_1"))
+    assert events == [f"{mode}_acquire", f"{mode}_release"]
+    assert conn.in_transaction is False
+    assert "rollback" in conn.tx_events
     with pytest.raises(SQLSpecImproperConfigurationError, match="already closed"):
-        _ = s_drv.connection.execute("SELECT 1")
+        _ = drv.connection.execute("SELECT 1")
 
-    events.clear()
-    async_conn = _FailingReleaseAsyncConn()
-    async_cfg = MSSQLAsyncConfig(
-        url="mssql://sa:test-token-placeholder@127.0.0.1:1433/appdb",
-        share_pool=False,
-        connection_instance=FakeAsyncPool(async_conn, events=events),
-        reset_session_on_release=True,
-    )
-    with pytest.raises(RuntimeError, match="async savepoint release boom"):
-        async with async_cfg.provide_session() as a_drv:
-            await a_drv.begin()
-            await a_drv.create_savepoint("sp_1")
-            await a_drv.release_savepoint("sp_1")
-    assert events == ["async_acquire", "async_release"]
-    assert async_conn.in_transaction is False
-    assert "rollback" in async_conn.tx_events
-    with pytest.raises(SQLSpecImproperConfigurationError, match="already closed"):
-        _ = a_drv.connection.execute("SELECT 1")
+
+def _mssql_catalog_result(
+    existing_indexes: list[dict[str, Any]], sql: str, parameters: Any
+) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+    lowered = sql.lower()
+    if "from sys.tables" in lowered or "from information_schema.tables" in lowered:
+        return [], ("schema_name", "table_name")
+    if "from sys.indexes" in lowered:
+        cols = ("schema_name", "table_name", "index_name", "type_desc", "is_unique", "is_primary")
+        table_param = parameters[-1] if isinstance(parameters, (tuple, list)) and parameters else None
+        matched = [row for row in existing_indexes if table_param is None or row["table_name"] == table_param]
+        return [tuple(row[c] for c in cols) for row in matched], cols
+    return [], ("value",)
 
 
 class _RecordingMSSQLReconcileSyncConn(RecordingSyncConn):
@@ -548,21 +373,11 @@ class _RecordingMSSQLReconcileSyncConn(RecordingSyncConn):
         self.existing_indexes = list(existing_indexes or [])
 
     def execute_with_description(
-        self,
-        sql: str,
-        parameters: Any = None,
-        **kwargs: Any,
-    ) -> tuple[list[Any], list[str]]:
+        self, sql: str, parameters: Any = None, **kwargs: Any
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        _ = kwargs
         self.calls.append(("execute_with_description", sql, parameters))
-        lowered = sql.lower()
-        if "from sys.tables" in lowered or "from information_schema.tables" in lowered:
-            return [], ["schema_name", "table_name"]
-        if "from sys.indexes" in lowered:
-            cols = ["schema_name", "table_name", "index_name", "type_desc", "is_unique", "is_primary"]
-            table_param = parameters[-1] if isinstance(parameters, (tuple, list)) and parameters else None
-            matched = [row for row in self.existing_indexes if table_param is None or row["table_name"] == table_param]
-            return [tuple(row[c] for c in cols) for row in matched], cols
-        return [], ["value"]
+        return _mssql_catalog_result(self.existing_indexes, sql, parameters)
 
 
 class _RecordingMSSQLReconcileAsyncConn(RecordingAsyncConn):
@@ -573,34 +388,16 @@ class _RecordingMSSQLReconcileAsyncConn(RecordingAsyncConn):
         self.existing_indexes = list(existing_indexes or [])
 
     async def execute_with_description(
-        self,
-        sql: str,
-        parameters: Any = None,
-        **kwargs: Any,
-    ) -> tuple[list[Any], list[str]]:
+        self, sql: str, parameters: Any = None, **kwargs: Any
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        _ = kwargs
         self.calls.append(("execute_with_description", sql, parameters))
-        lowered = sql.lower()
-        if "from sys.tables" in lowered or "from information_schema.tables" in lowered:
-            return [], ["schema_name", "table_name"]
-        if "from sys.indexes" in lowered:
-            cols = ["schema_name", "table_name", "index_name", "type_desc", "is_unique", "is_primary"]
-            table_param = parameters[-1] if isinstance(parameters, (tuple, list)) and parameters else None
-            matched = [row for row in self.existing_indexes if table_param is None or row["table_name"] == table_param]
-            return [tuple(row[c] for c in cols) for row in matched], cols
-        return [], ["value"]
+        return _mssql_catalog_result(self.existing_indexes, sql, parameters)
 
 
-@pytest.mark.parametrize(
-    ("is_async_mode", "index_already_present"),
-    [
-        (False, False),
-        (False, True),
-        (True, False),
-        (True, True),
-    ],
-)
+@pytest.mark.parametrize("index_already_present", [False, True])
 async def test_mssql_reconcile_companion_index_metadata_and_downgrade(
-    is_async_mode: bool,
+    mode: Literal["sync", "async"],
     index_already_present: bool,
 ) -> None:
     """Verify MSSQL reconcile checks `get_indexes()` via `metadata_has_index` and emits guarded T-SQL DDL."""
@@ -630,70 +427,39 @@ async def test_mssql_reconcile_companion_index_metadata_and_downgrade(
         "litestar": {"session_table": "vtb_sessions"},
         "events": {"queue_table": "vtb_events"},
     }
-
-    if is_async_mode:
-        aconn = _RecordingMSSQLReconcileAsyncConn(existing_indexes=existing_indexes)
-        acfg = MSSQLAsyncConfig(
-            url="mssql://sa:pw@127.0.0.1:1433/app",
-            share_pool=False,
-            connection_instance=aconn,
-            extension_config=ext_cfg,
-        )
-        driver = MSSQLAsyncDriver(aconn)
-        ctx = MigrationContext(config=acfg, driver=driver)
-        awaitable = mssql_reconcile.reconcile(ctx)
-        assert awaitable is not None
-        await awaitable
-
-        executed = [*aconn.scripts, *(c[1] for c in aconn.calls)]
-        all_sql = "\n".join(executed)
-        assert "CREATE TABLE [dbo].[vtb_sessions]" in all_sql
-        assert "IF OBJECT_ID(N'[dbo].[vtb_events]', N'U') IS NULL BEGIN CREATE TABLE vtb_events" in all_sql
-        has_lit_idx = any(
-            "CREATE INDEX [IX_vtb_sessions_expires_at]" in s and "sys.indexes" in s and "CREATE TABLE" not in s
-            for s in executed
-        )
-        has_ev_idx = any("CREATE INDEX idx_vtb_events_channel_status" in s and "sys.indexes" in s for s in executed)
-        assert has_lit_idx is (not index_already_present)
-        assert has_ev_idx is (not index_already_present)
-
-        aconn.scripts.clear()
-        aconn.calls.clear()
-        down_awaitable = mssql_reconcile.downgrade(ctx)
-        assert down_awaitable is not None
-        await down_awaitable
-        drop_sql = [c[1] for c in aconn.calls if "DROP TABLE" in c[1]]
-        assert len(drop_sql) == 2
-        assert "[dbo].[vtb_events]" in drop_sql[0]
-        assert "[dbo].[vtb_sessions]" in drop_sql[1]
-        return
-
-    conn = _RecordingMSSQLReconcileSyncConn(existing_indexes=existing_indexes)
-    cfg = MSSQLSyncConfig(
+    conn: Any = (
+        _RecordingMSSQLReconcileAsyncConn(existing_indexes=existing_indexes)
+        if mode == "async"
+        else _RecordingMSSQLReconcileSyncConn(existing_indexes=existing_indexes)
+    )
+    cfg_cls: type[Any] = MSSQLAsyncConfig if mode == "async" else MSSQLSyncConfig
+    driver_cls: type[Any] = MSSQLAsyncDriver if mode == "async" else MSSQLSyncDriver
+    cfg = cfg_cls(
         url="mssql://sa:pw@127.0.0.1:1433/app",
         share_pool=False,
         connection_instance=conn,
         extension_config=ext_cfg,
     )
-    sdriver = MSSQLSyncDriver(conn)
-    sctx = MigrationContext(config=cfg, driver=sdriver)
-    assert mssql_reconcile.reconcile(sctx) is None
+    ctx = MigrationContext(config=cfg, driver=driver_cls(conn))
+    reconcile_fn: Any = mssql_reconcile.reconcile
+    downgrade_fn: Any = mssql_reconcile.downgrade
+    assert await settle(mode, reconcile_fn(ctx)) is None
 
     executed = [*conn.scripts, *(c[1] for c in conn.calls)]
     all_sql = "\n".join(executed)
     assert "CREATE TABLE [dbo].[vtb_sessions]" in all_sql
     assert "IF OBJECT_ID(N'[dbo].[vtb_events]', N'U') IS NULL BEGIN CREATE TABLE vtb_events" in all_sql
-    has_lit_idx = any(
+    assert any(
         "CREATE INDEX [IX_vtb_sessions_expires_at]" in s and "sys.indexes" in s and "CREATE TABLE" not in s
         for s in executed
+    ) is (not index_already_present)
+    assert any("CREATE INDEX idx_vtb_events_channel_status" in s and "sys.indexes" in s for s in executed) is (
+        not index_already_present
     )
-    has_ev_idx = any("CREATE INDEX idx_vtb_events_channel_status" in s and "sys.indexes" in s for s in executed)
-    assert has_lit_idx is (not index_already_present)
-    assert has_ev_idx is (not index_already_present)
 
     conn.scripts.clear()
     conn.calls.clear()
-    assert mssql_reconcile.downgrade(sctx) is None
+    assert await settle(mode, downgrade_fn(ctx)) is None
     drop_sql = [c[1] for c in conn.calls if "DROP TABLE" in c[1]]
     assert len(drop_sql) == 2
     assert "[dbo].[vtb_events]" in drop_sql[0]
@@ -1064,59 +830,30 @@ def test_mssql_sqlspec_forwards_ca_pem(ca_pem_value: str | bytes, via: str) -> N
     assert cfg.ca_pem == expected_bytes
 
 
-@pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
-async def test_mssql_driver_apply_tenant_predicate(is_async_mode: bool) -> None:
+async def test_mssql_driver_apply_tenant_predicate(mode: Literal["sync", "async"]) -> None:
     """MSSQL sync and async drivers bind sp_set_session_context and return the tenant predicate."""
-    scope = TenantScopeConfig(
-        setting_name="tenant_ctx",
-        tenant_column="org_id",
-        parameter_cast="UNIQUEIDENTIFIER",
-    )
+    scope = TenantScopeConfig(setting_name="tenant_ctx", tenant_column="org_id", parameter_cast="UNIQUEIDENTIFIER")
     default_predicate = TenantPredicate(tenant_value="tenant-42")
     scoped_predicate = TenantPredicate(table_alias="o", tenant_value="org-9", config=scope)
     bad_predicate = TenantPredicate(tenant_value="tenant-x", config=TenantScopeConfig(setting_name="bad\x00key"))
 
-    if not is_async_mode:
-        conn = RecordingSyncConn()
-        driver = MSSQLSyncDriver(conn)
-        assert driver.apply_tenant_predicate(default_predicate) == "tenant_id = ?"
-        assert driver.apply_tenant_predicate(scoped_predicate) == "o.org_id = CAST(? AS UNIQUEIDENTIFIER)"
-        assert conn.calls == [
-            (
-                "execute",
-                "EXEC sys.sp_set_session_context @key = ?, @value = ?, @read_only = ?",
-                ("app.tenant_id", "tenant-42", 1),
-            ),
-            (
-                "execute",
-                "EXEC sys.sp_set_session_context @key = ?, @value = ?, @read_only = ?",
-                ("tenant_ctx", "org-9", 1),
-            ),
-        ]
-        with pytest.raises(ImproperConfigurationError):
-            driver.apply_tenant_predicate(bad_predicate)
-        assert len(conn.calls) == 2
-        return
-
-    aconn = RecordingAsyncConn()
-    adriver = MSSQLAsyncDriver(aconn)
-    assert await adriver.apply_tenant_predicate(default_predicate) == "tenant_id = ?"
-    assert await adriver.apply_tenant_predicate(scoped_predicate) == "o.org_id = CAST(? AS UNIQUEIDENTIFIER)"
-    assert aconn.calls == [
+    conn: Any = RecordingAsyncConn() if mode == "async" else RecordingSyncConn()
+    driver: Any = (MSSQLAsyncDriver if mode == "async" else MSSQLSyncDriver)(conn)
+    assert await settle(mode, driver.apply_tenant_predicate(default_predicate)) == "tenant_id = ?"
+    assert (
+        await settle(mode, driver.apply_tenant_predicate(scoped_predicate)) == "o.org_id = CAST(? AS UNIQUEIDENTIFIER)"
+    )
+    assert conn.calls == [
         (
             "execute",
             "EXEC sys.sp_set_session_context @key = ?, @value = ?, @read_only = ?",
             ("app.tenant_id", "tenant-42", 1),
         ),
-        (
-            "execute",
-            "EXEC sys.sp_set_session_context @key = ?, @value = ?, @read_only = ?",
-            ("tenant_ctx", "org-9", 1),
-        ),
+        ("execute", "EXEC sys.sp_set_session_context @key = ?, @value = ?, @read_only = ?", ("tenant_ctx", "org-9", 1)),
     ]
     with pytest.raises(ImproperConfigurationError):
-        await adriver.apply_tenant_predicate(bad_predicate)
-    assert len(aconn.calls) == 2
+        await settle(mode, driver.apply_tenant_predicate(bad_predicate))
+    assert len(conn.calls) == 2
 
 
 def test_mssql_session_context_and_tenant_predicate_helpers() -> None:

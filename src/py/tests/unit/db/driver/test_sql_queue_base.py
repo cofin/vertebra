@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, Mock
 import msgspec
 import pytest
 
-from tests.unit.db._doubles import settle
+from tests._support import settle
 from vertebra.db.driver.capabilities import (
     AsyncQueueCancelRequestCapable,
     QueueEntry,

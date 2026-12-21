@@ -10,7 +10,7 @@ from typing import Annotated, Any, cast
 import msgspec
 import pytest
 
-from tests.unit.server._server_doubles import _dispatch_collect, _make_request
+from tests._support.http import dispatch_collect, make_request
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response
 from vertebra.framework.app import Vertebra
 from vertebra.framework.di import (
@@ -95,14 +95,14 @@ def test_handler_spec_arg_resolver_no_params() -> None:
 
     spec = compile_handler_spec(h)
     assert spec.arg_resolver is not None
-    assert spec.arg_resolver(_make_request()) == ()
+    assert spec.arg_resolver(make_request()) == ()
 
 
 def test_handler_spec_arg_resolver_request_param() -> None:
     def h(request: Request) -> None:
         pass
 
-    req = _make_request()
+    req = make_request()
     spec = compile_handler_spec(h)
     assert spec.invoker is h
     assert spec.arg_resolver is not None
@@ -113,7 +113,7 @@ def test_handler_spec_arg_resolver_body_and_request_params() -> None:
     def h(req: Request, body: RequestBody[bytes]) -> None:
         pass
 
-    req = _make_request(method="POST", body=b"payload")
+    req = make_request(method="POST", body=b"payload")
     spec = compile_handler_spec(h)
     assert spec.arg_resolver is not None
     assert spec.arg_resolver(req) == (req, b"payload")
@@ -207,10 +207,10 @@ def test_shared_root_handler_uses_each_apps_dependencies() -> None:
         Vertebra(route_handlers=[home], dependencies={"service": Provider.value("two", key="service")}),
         Vertebra(route_handlers=[home]),
     )
-    batch = [_make_request(handler_id=handler_id("GET", "/"), path="/")]
+    batch = [make_request(handler_id=handler_id("GET", "/"), path="/")]
     for app, expected in zip(apps, ("one", "two", "default"), strict=True):
         compiled = compile_handler_table(app._handlers)
-        replies = _dispatch_collect(partition_batch(batch, compiled, []))
+        replies = dispatch_collect(partition_batch(batch, compiled, []))
         assert replies[0].status == 200
         assert decode_json(replies[0].body) == {"service": expected}
 
@@ -232,8 +232,8 @@ def test_route_dependency_does_not_mutate_root_app_registry() -> None:
 
     app = Vertebra(route_handlers=[home, other])
     compiled = compile_handler_table(app._handlers)
-    batch = [_make_request(handler_id=handler_id("GET", path), path=path) for path in ("/", "/other")]
-    replies = _dispatch_collect(partition_batch(batch, compiled, []))
+    batch = [make_request(handler_id=handler_id("GET", path), path=path) for path in ("/", "/other")]
+    replies = dispatch_collect(partition_batch(batch, compiled, []))
     assert [decode_json(reply.body) for reply in replies] == [{"prefix": "acme"}, {"prefix": None}]
     assert _TenantService not in app.dependency_registry.providers
 
@@ -294,26 +294,26 @@ def test_router_and_controller_bindings_preserve_guard_order_and_dispatch() -> N
     )
     compiled = compile_handler_table(app._handlers)
     template = "/outer/inner/items/{item_id:int}"
-    request = _make_request(handler_id=handler_id("GET", template), path="/outer/inner/items/42")
-    replies = _dispatch_collect(partition_batch([request], compiled, []))
+    request = make_request(handler_id=handler_id("GET", template), path="/outer/inner/items/42")
+    replies = dispatch_collect(partition_batch([request], compiled, []))
     assert decode_json(replies[0].body) == {"id": 42, "service": "outer"}
     assert guard_calls == ["app", "outer", "inner", "controller", "route", "handler"]
 
     guard_calls.clear()
-    denied_request = _make_request(
+    denied_request = make_request(
         handler_id=handler_id("GET", template),
         path="/outer/inner/items/42",
         headers={"x-deny": "inner"},
     )
-    replies = _dispatch_collect(partition_batch([denied_request], compiled, []))
+    replies = dispatch_collect(partition_batch([denied_request], compiled, []))
     assert replies[0].status == 403
     assert guard_calls == ["app", "outer", "inner"]
 
     batch = [
-        _make_request(handler_id=handler_id("GET", f"/{prefix}/{{item_id:int}}"), path=f"/{prefix}/7")
+        make_request(handler_id=handler_id("GET", f"/{prefix}/{{item_id:int}}"), path=f"/{prefix}/7")
         for prefix in ("first", "second")
     ]
-    replies = _dispatch_collect(partition_batch(batch, compiled, []))
+    replies = dispatch_collect(partition_batch(batch, compiled, []))
     assert [(reply.status, decode_json(reply.body)) for reply in replies] == [
         (202, {"id": 7, "service": "first"}),
         (202, {"id": 7, "service": "second"}),
@@ -408,7 +408,7 @@ def test_native_dispatch_typed_params_json_msgpack_di_guards_and_generator_teard
     assert compiled[promoted_hid].is_async is True
 
     batch = [
-        _make_request(
+        make_request(
             handler_id=create_hid,
             request_id=1,
             method="POST",
@@ -417,7 +417,7 @@ def test_native_dispatch_typed_params_json_msgpack_di_guards_and_generator_teard
             headers={"x-tenant": "eu", "Cookie": "session_id=s-99; theme=dark"},
             body=encode_json_bytes(_OrderInput(sku="SKU-7", qty=3)),
         ),
-        _make_request(
+        make_request(
             handler_id=msgpack_hid,
             request_id=2,
             method="POST",
@@ -425,20 +425,20 @@ def test_native_dispatch_typed_params_json_msgpack_di_guards_and_generator_teard
             headers={"x-trace": "tr-1"},
             body=encode_msgpack_bytes(_OrderInput(sku="MP-1", qty=5)),
         ),
-        _make_request(
+        make_request(
             handler_id=promoted_hid,
             request_id=3,
             method="GET",
             path="/orders/async-promoted/15",
         ),
-        _make_request(
+        make_request(
             handler_id=admin_hid,
             request_id=4,
             method="GET",
             path="/orders/admin",
             headers={"x-role": "guest"},
         ),
-        _make_request(
+        make_request(
             handler_id=admin_hid,
             request_id=5,
             method="GET",
@@ -450,7 +450,7 @@ def test_native_dispatch_typed_params_json_msgpack_di_guards_and_generator_teard
     plan = partition_batch(batch, compiled, [])
     assert len(plan.sync_native) == 4
     assert len(plan.async_native) == 1
-    results = _dispatch_collect(plan)
+    results = dispatch_collect(plan)
     by_id = {r.request_id: r for r in results}
     assert by_id[1].status == 201
     assert decode_json(by_id[1].body, type=_OrderOutput) == _OrderOutput(
@@ -489,10 +489,10 @@ def test_dispatch_scalar_query_default_never_uses_implicit_di() -> None:
     compiled = compile_handler_table(app._handlers)
     hid = handler_id("GET", "/search")
     batch = [
-        _make_request(handler_id=hid, request_id=1, path="/search", query="service=from-query"),
-        _make_request(handler_id=hid, request_id=2, path="/search"),
+        make_request(handler_id=hid, request_id=1, path="/search", query="service=from-query"),
+        make_request(handler_id=hid, request_id=2, path="/search"),
     ]
-    replies = _dispatch_collect(partition_batch(batch, compiled, []))
+    replies = dispatch_collect(partition_batch(batch, compiled, []))
     assert replies[0].status == 200
     assert decode_json(replies[0].body) == {"service": "from-query"}
     assert replies[1].status == 400
@@ -517,8 +517,8 @@ def test_dispatch_shared_provider_and_handler_request_param_and_conflict() -> No
     )
     compiled = compile_handler_table(app._handlers)
     hid = handler_id("GET", "/tenant")
-    req = _make_request(handler_id=hid, request_id=1, path="/tenant", headers={"X-Tenant": "acme"})
-    replies = _dispatch_collect(partition_batch([req], compiled, []))
+    req = make_request(handler_id=hid, request_id=1, path="/tenant", headers={"X-Tenant": "acme"})
+    replies = dispatch_collect(partition_batch([req], compiled, []))
     assert replies[0].status == 200
     assert decode_json(replies[0].body) == {"label": "prov:acme", "tenant": "acme"}
 
@@ -559,8 +559,8 @@ def test_dispatch_guard_generator_teardown_on_deny_and_unauthenticated_seed() ->
     )
     compiled = compile_handler_table(app._handlers)
     hid = handler_id("GET", "/guarded")
-    denied_req = _make_request(handler_id=hid, request_id=1, path="/guarded", headers={"x-role": "guest"})
-    replies = _dispatch_collect(partition_batch([denied_req], compiled, []))
+    denied_req = make_request(handler_id=hid, request_id=1, path="/guarded", headers={"x-role": "guest"})
+    replies = dispatch_collect(partition_batch([denied_req], compiled, []))
     assert replies[0].status == 403
     assert teardown_events == ["enter", "exit"]
 
@@ -579,13 +579,13 @@ def test_dispatch_guard_generator_teardown_on_deny_and_unauthenticated_seed() ->
         dependencies={"tag": Provider.value("ok", key="tag", scope="request")},
     )
     unauth_compiled = compile_handler_table(unauth_app._handlers)
-    unauth_di_req = _make_request(
+    unauth_di_req = make_request(
         handler_id=handler_id("GET", "/guarded-unauth"),
         request_id=2,
         path="/guarded-unauth",
     )
-    unauth_req = _make_request(handler_id=hid, request_id=3, path="/guarded")
-    unauth_replies = _dispatch_collect(partition_batch([unauth_di_req, unauth_req], unauth_compiled, []))
+    unauth_req = make_request(handler_id=hid, request_id=3, path="/guarded")
+    unauth_replies = dispatch_collect(partition_batch([unauth_di_req, unauth_req], unauth_compiled, []))
     assert observed_contexts == [SecurityContext(principal=None)]
     assert [reply.status for reply in unauth_replies] == [403, 403]
 
@@ -615,7 +615,7 @@ def test_dispatch_one_shot_struct_validation_and_400_on_constraint_failure() -> 
     hid = handler_id("POST", "/items/{item_id:int}")
     body = encode_json_bytes(_OrderInput(sku="K1", qty=2))
     batch = [
-        _make_request(
+        make_request(
             handler_id=hid,
             request_id=1,
             method="POST",
@@ -624,7 +624,7 @@ def test_dispatch_one_shot_struct_validation_and_400_on_constraint_failure() -> 
             headers={"x-trace": "t-1", "Cookie": "session=s-7"},
             body=body,
         ),
-        _make_request(
+        make_request(
             handler_id=hid,
             request_id=2,
             method="POST",
@@ -634,7 +634,7 @@ def test_dispatch_one_shot_struct_validation_and_400_on_constraint_failure() -> 
             body=body,
         ),
     ]
-    replies = _dispatch_collect(partition_batch(batch, compiled, []))
+    replies = dispatch_collect(partition_batch(batch, compiled, []))
     assert replies[0].status == 200
     assert decode_json(replies[0].body) == {
         "id": 9,
@@ -699,16 +699,16 @@ def test_dispatch_sync_fast_path_vs_provider_async_and_sync_to_thread_promotion(
     assert compiled[async_hid].sync_to_thread is False
 
     batch = [
-        _make_request(handler_id=sync_inline_hid, request_id=1, path="/sync-inline"),
-        _make_request(handler_id=sync_hid, request_id=2, path="/sync"),
-        _make_request(handler_id=threaded_hid, request_id=3, path="/threaded"),
-        _make_request(handler_id=async_hid, request_id=4, path="/async"),
+        make_request(handler_id=sync_inline_hid, request_id=1, path="/sync-inline"),
+        make_request(handler_id=sync_hid, request_id=2, path="/sync"),
+        make_request(handler_id=threaded_hid, request_id=3, path="/threaded"),
+        make_request(handler_id=async_hid, request_id=4, path="/async"),
     ]
     plan = partition_batch(batch, compiled, [])
     assert len(plan.sync_native) == 1
     assert len(plan.sync_thread) == 1
     assert len(plan.async_native) == 2
-    replies = _dispatch_collect(plan)
+    replies = dispatch_collect(plan)
     by_id = {r.request_id: r for r in replies}
     assert [decode_json(by_id[req_id].body) for req_id in (1, 2, 3, 4)] == [
         {"val": "sync-val"},
@@ -786,7 +786,7 @@ def test_flat_invoker_positional_single_multi_and_sequence_query() -> None:
     assert compiled[search_hid].invoker is not None
 
     with pytest.raises(ParamValidationError):
-        compiled[single_hid].invoker(_make_request(handler_id=single_hid, path="/single", query="limit=bad"))
+        compiled[single_hid].invoker(make_request(handler_id=single_hid, path="/single", query="limit=bad"))
 
     with pytest.raises(NotFoundException):
         compiled[multi_hid].invoker(
@@ -799,10 +799,10 @@ def test_flat_invoker_positional_single_multi_and_sequence_query() -> None:
         )
 
     with pytest.raises(ParamValidationError):
-        compiled[search_hid].invoker(_make_request(handler_id=search_hid, path="/search", query="tags=a&page=bad"))
+        compiled[search_hid].invoker(make_request(handler_id=search_hid, path="/search", query="tags=a&page=bad"))
 
     batch = [
-        _make_request(handler_id=single_hid, request_id=1, path="/single", query="limit=15"),
+        make_request(handler_id=single_hid, request_id=1, path="/single", query="limit=15"),
         _make_routed_request(
             handler_id=multi_hid,
             request_id=2,
@@ -812,7 +812,7 @@ def test_flat_invoker_positional_single_multi_and_sequence_query() -> None:
             path_params={"item_id": "7"},
         ),
         _make_routed_request(handler_id=raw_hid, request_id=3, path="/raw/42", path_params={"item_id": "42"}),
-        _make_request(
+        make_request(
             handler_id=search_hid,
             request_id=4,
             path="/search",
@@ -821,7 +821,7 @@ def test_flat_invoker_positional_single_multi_and_sequence_query() -> None:
         _make_routed_request(handler_id=multi_hid, request_id=5, path="/items/bad", path_params={"item_id": "bad"}),
         _make_routed_request(handler_id=raw_hid, request_id=6, path="/raw/bad", path_params={"item_id": "bad"}),
     ]
-    replies = {r.request_id: r for r in _dispatch_collect(partition_batch(batch, compiled, []))}
+    replies = {r.request_id: r for r in dispatch_collect(partition_batch(batch, compiled, []))}
 
     assert replies[1].status == 200
     assert decode_json(replies[1].body) == {"limit": 15}
@@ -859,17 +859,17 @@ def test_flat_invoker_zero_arg_handler_with_layer_parameters_and_fallbacks() -> 
     assert compiled[ping_hid].invoker is not None
 
     with pytest.raises(ParamValidationError):
-        compiled[ping_hid].invoker(_make_request(handler_id=ping_hid, path="/api/ping"))
+        compiled[ping_hid].invoker(make_request(handler_id=ping_hid, path="/api/ping"))
 
     batch = [
-        _make_request(
+        make_request(
             handler_id=ping_hid,
             request_id=1,
             path="/api/ping",
             headers={"X-Api-Key": "test-token-placeholder"},
         ),
-        _make_request(handler_id=ping_hid, request_id=2, path="/api/ping"),
-        _make_request(
+        make_request(handler_id=ping_hid, request_id=2, path="/api/ping"),
+        make_request(
             handler_id=mixed_hid,
             request_id=3,
             method="POST",
@@ -878,7 +878,7 @@ def test_flat_invoker_zero_arg_handler_with_layer_parameters_and_fallbacks() -> 
             body=encode_json_bytes({"sku": "ABC", "qty": 3}),
         ),
     ]
-    replies = {r.request_id: r for r in _dispatch_collect(partition_batch(batch, compiled, []))}
+    replies = {r.request_id: r for r in dispatch_collect(partition_batch(batch, compiled, []))}
 
     assert replies[1].status == 200
     assert decode_json(replies[1].body) == {"ok": True}
@@ -921,14 +921,14 @@ def test_compile_path_extractor_untyped_reuses_path_params_and_falls_back(
     populated_req = _make_routed_request(path="/unrelated", path_params=populated_params)
     assert extractor(populated_req) == populated_params
 
-    synthetic_req = _make_request(path=path)
+    synthetic_req = make_request(path=path)
     assert extractor(synthetic_req) == expected_from_path
 
     if len(populated_params) > 1:
         partial_req = _make_routed_request(path=path, path_params={"org_id": "only-one"})
         assert extractor(partial_req) == expected_from_path
 
-    bad_req = _make_request(path="/wrong/prefix")
+    bad_req = make_request(path="/wrong/prefix")
     with pytest.raises(NotFoundException):
         extractor(bad_req)
 
@@ -1123,7 +1123,7 @@ def test_flagged_route_records_response_status_before_request_scope_exit(
     compiled = compile_handler_table(app._handlers)
     hid = handler_id("GET", "/")
     assert compiled[hid].arg_resolver is None
-    (response,) = _dispatch_collect(partition_batch([_make_request(handler_id=hid)], compiled, []))
+    (response,) = dispatch_collect(partition_batch([make_request(handler_id=hid)], compiled, []))
     assert response.status == expected
     assert probe.observed == [(expected, None)]
 
@@ -1156,8 +1156,8 @@ def test_scoped_route_records_response_status_for_dynamic_session(is_async: bool
         dependencies={"service": Provider(service, scope=scope), "session": Provider(probe.session, scope="request")},
     )
     compiled = compile_handler_table(app._handlers)
-    req = _make_request(handler_id=handler_id("GET", "/"), query="count=2")
-    (response,) = _dispatch_collect(partition_batch([req], compiled, []))
+    req = make_request(handler_id=handler_id("GET", "/"), query="count=2")
+    (response,) = dispatch_collect(partition_batch([req], compiled, []))
     assert (response.status, response.body) == (202, b"requestrequest")
     assert probe.observed == [(202, None)]
 
@@ -1189,8 +1189,8 @@ def test_context_aware_guard_owns_a_live_request_scope(direct: bool, mode: str) 
         dependencies={"session": Provider(probe.session, scope="request")},
     )
     compiled = compile_handler_table(app._handlers)
-    req = _make_request(handler_id=handler_id("GET", "/"))
-    (response,) = _dispatch_collect(partition_batch([req], compiled, []))
+    req = make_request(handler_id=handler_id("GET", "/"))
+    (response,) = dispatch_collect(partition_batch([req], compiled, []))
     assert called is (mode != "denied")
     assert response.status == {"denied": 403, "error": 404}.get(mode, 202)
     ((observed, error),) = probe.observed
@@ -1551,7 +1551,7 @@ def test_compiled_response_cache_skips_file_response_without_materializing() -> 
         return FileResponse(f"/tmp/file-{calls}.txt")
 
     spec = compile_handler_spec(app._handlers[handler_id("GET", "/file")])
-    req = _make_request(handler_id=handler_id("GET", "/file"), path="/file")
+    req = make_request(handler_id=handler_id("GET", "/file"), path="/file")
     first = spec.invoker(req)
     second = spec.invoker(req)
 

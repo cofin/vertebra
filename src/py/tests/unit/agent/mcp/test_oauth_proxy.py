@@ -13,7 +13,7 @@ import msgspec
 import pytest
 from litestar.testing import AsyncTestClient
 
-from tests.unit.agent.mcp._doubles import _stateless_request
+from tests._support.http import stateless_mcp_request
 from vertebra._vertebra import AsyncHttpClient, HttpResponse
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.guards import PermissionDeniedError, RequireScopes
@@ -1118,7 +1118,7 @@ async def test_sep_835_per_tool_scope_step_up_via_proxy_and_asgi_mcp_app() -> No
 
         read_token = await _mint_token("mcp:read")
 
-        ok_headers, ok_body = _stateless_request("tools/call", params={"name": "read_items"})
+        ok_headers, ok_body = stateless_mcp_request("tools/call", params={"name": "read_items"})
         ok_resp = await client.post(
             "/mcp",
             headers={**ok_headers, "Authorization": f"Bearer {read_token}", "Origin": "https://app.example"},
@@ -1127,7 +1127,7 @@ async def test_sep_835_per_tool_scope_step_up_via_proxy_and_asgi_mcp_app() -> No
         assert ok_resp.status_code == 200
         assert ok_resp.json()["result"]["content"][0]["text"] == "items-ok"
 
-        del_headers, del_body = _stateless_request("tools/call", params={"name": "delete_item"})
+        del_headers, del_body = stateless_mcp_request("tools/call", params={"name": "delete_item"})
         del_403 = await client.post(
             "/mcp",
             headers={**del_headers, "Authorization": f"Bearer {read_token}", "Origin": "https://app.example"},
@@ -1141,7 +1141,7 @@ async def test_sep_835_per_tool_scope_step_up_via_proxy_and_asgi_mcp_app() -> No
             'resource_metadata="https://mcp.example/.well-known/oauth-protected-resource/mcp"'
         )
 
-        guard_headers, guard_body = _stateless_request("tools/call", params={"name": "billing_charge"})
+        guard_headers, guard_body = stateless_mcp_request("tools/call", params={"name": "billing_charge"})
         guard_403 = await client.post(
             "/mcp",
             headers={**guard_headers, "Authorization": f"Bearer {read_token}"},
@@ -1153,7 +1153,7 @@ async def test_sep_835_per_tool_scope_step_up_via_proxy_and_asgi_mcp_app() -> No
             'resource_metadata="https://mcp.example/.well-known/oauth-protected-resource/mcp"'
         )
 
-        meta_headers, meta_body = _stateless_request("tools/call", params={"name": "audit_export"})
+        meta_headers, meta_body = stateless_mcp_request("tools/call", params={"name": "audit_export"})
         meta_403 = await client.post(
             "/mcp",
             headers={**meta_headers, "Authorization": f"Bearer {read_token}"},
@@ -1162,7 +1162,7 @@ async def test_sep_835_per_tool_scope_step_up_via_proxy_and_asgi_mcp_app() -> No
         assert meta_403.status_code == 403
         assert 'scope="mcp:read audit:read"' in meta_403.headers["www-authenticate"]
 
-        dyn_headers, dyn_body = _stateless_request("tools/call", params={"name": "dynamic_deploy"})
+        dyn_headers, dyn_body = stateless_mcp_request("tools/call", params={"name": "dynamic_deploy"})
         dyn_403 = await client.post(
             "/mcp",
             headers={**dyn_headers, "Authorization": f"Bearer {read_token}"},
@@ -1198,7 +1198,7 @@ async def test_sep_835_bindings_tool_scopes_without_policy_and_wsgi_handler() ->
         resource_metadata_url="https://mcp.example/.well-known/oauth-protected-resource/mcp",
     )
     handler = MCPHttpHandler(core, bindings=bindings)
-    req_headers, req_body = _stateless_request("tools/call", params={"name": "purge_cache"})
+    req_headers, req_body = stateless_mcp_request("tools/call", params={"name": "purge_cache"})
 
     limited_ctx = AgentContext(identity=CallerIdentity(user_id="alice", scopes=("cache:read",), auth_scheme="jwt"))
     resp_403 = await handler.dispatch("POST", "/mcp", req_headers, req_body, limited_ctx)

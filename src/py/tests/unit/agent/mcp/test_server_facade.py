@@ -7,7 +7,7 @@ from typing import Annotated, Any, cast
 
 import pytest
 
-from tests.unit.agent.mcp._doubles import _init_session, _stateless_request
+from tests._support.http import init_mcp_session, stateless_mcp_request
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import IconDescriptor, Tool
 from vertebra.agent.mcp import (
@@ -72,19 +72,19 @@ async def test_mcp_server_decorators_return_original_callables_and_dispatch() ->
 
     assert mcp.completion("raw_prompt")(raw_complete) is raw_complete
 
-    call_headers, call_body = _stateless_request(
+    call_headers, call_body = stateless_mcp_request(
         "tools/call", params={"name": "raw_add", "arguments": {"a": 10, "b": 5}}
     )
     call_resp = await mcp.core.handle(MCPHttpRequest(method="POST", path="/mcp", headers=call_headers, body=call_body))
     assert call_resp.status == 200
     assert decode_json(call_resp.body)["result"]["content"][0]["text"] == "15"
 
-    res_headers, res_body = _stateless_request("resources/read", params={"uri": "catalog://items/sku-7"})
+    res_headers, res_body = stateless_mcp_request("resources/read", params={"uri": "catalog://items/sku-7"})
     res_resp = await mcp.core.handle(MCPHttpRequest(method="POST", path="/mcp", headers=res_headers, body=res_body))
     assert res_resp.status == 200
     assert decode_json(res_resp.body)["result"]["contents"][0]["text"] == "item:sku-7"
 
-    prompt_headers, prompt_body = _stateless_request(
+    prompt_headers, prompt_body = stateless_mcp_request(
         "prompts/get",
         params={"name": "raw_prompt", "arguments": {"topic": "routers"}},
     )
@@ -97,7 +97,7 @@ async def test_mcp_server_decorators_return_original_callables_and_dispatch() ->
         {"role": "user", "content": {"type": "text", "text": "Summarize routers in a concise tone."}}
     ]
 
-    comp_headers, comp_body = _stateless_request(
+    comp_headers, comp_body = stateless_mcp_request(
         "completion/complete",
         params={"ref": {"type": "ref/prompt", "name": "raw_prompt"}, "argument": {"name": "tone", "value": "de"}},
     )
@@ -162,7 +162,7 @@ async def test_prompt_signature_inference_excludes_contexts_and_coerces_strings(
     assert ops_entry is not None
     assert ops_entry.arguments == (PromptArgument(name="service", description="", required=True),)
 
-    get_headers, get_body = _stateless_request(
+    get_headers, get_body = stateless_mcp_request(
         "prompts/get",
         params={"name": "review_code", "arguments": {"language": "python", "strict": True}},
     )
@@ -173,7 +173,7 @@ async def test_prompt_signature_inference_excludes_contexts_and_coerces_strings(
         == "Review python strict=True authed=False agent=True"
     )
 
-    ops_headers, ops_body = _stateless_request(
+    ops_headers, ops_body = stateless_mcp_request(
         "prompts/get",
         params={"name": "ops_brief", "arguments": {"service": "edge"}},
     )
@@ -216,10 +216,10 @@ async def test_tool_icons_and_prompt_metadata_serialize_in_list_responses(protoc
     assert calc_spec.icons == (tool_icon,)
 
     if protocol == "2026-07-28":
-        tl_hdrs, tl_body = _stateless_request("tools/list")
-        pl_hdrs, pl_body = _stateless_request("prompts/list")
+        tl_hdrs, tl_body = stateless_mcp_request("tools/list")
+        pl_hdrs, pl_body = stateless_mcp_request("prompts/list")
     else:
-        sid = await _init_session(mcp.core)
+        sid = await init_mcp_session(mcp.core)
         tl_hdrs = {"MCP-Protocol-Version": "2025-11-25", "Mcp-Session-Id": sid}
         tl_body = encode_json_bytes({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
         pl_hdrs = dict(tl_hdrs)
@@ -269,27 +269,27 @@ async def test_mcp_server_sync_to_thread_offloads_sync_handlers(sync_to_thread: 
     def sync_prompt() -> str:
         return str(threading.get_ident())
 
-    tool_hdrs, tool_body = _stateless_request("tools/call", params={"name": "sync_tool", "arguments": {}})
+    tool_hdrs, tool_body = stateless_mcp_request("tools/call", params={"name": "sync_tool", "arguments": {}})
     tool_resp = await mcp.core.handle(MCPHttpRequest(method="POST", path="/mcp", headers=tool_hdrs, body=tool_body))
     tool_tid = int(decode_json(tool_resp.body)["result"]["content"][0]["text"])
     assert (tool_tid != loop_tid) is sync_to_thread
 
-    inline_hdrs, inline_body = _stateless_request("tools/call", params={"name": "inline_tool", "arguments": {}})
+    inline_hdrs, inline_body = stateless_mcp_request("tools/call", params={"name": "inline_tool", "arguments": {}})
     inline_resp = await mcp.core.handle(
         MCPHttpRequest(method="POST", path="/mcp", headers=inline_hdrs, body=inline_body)
     )
     assert int(decode_json(inline_resp.body)["result"]["content"][0]["text"]) == loop_tid
 
-    async_hdrs, async_body = _stateless_request("tools/call", params={"name": "async_tool", "arguments": {}})
+    async_hdrs, async_body = stateless_mcp_request("tools/call", params={"name": "async_tool", "arguments": {}})
     async_resp = await mcp.core.handle(MCPHttpRequest(method="POST", path="/mcp", headers=async_hdrs, body=async_body))
     assert int(decode_json(async_resp.body)["result"]["content"][0]["text"]) == loop_tid
 
-    res_hdrs, res_body = _stateless_request("resources/read", params={"uri": "thread://current"})
+    res_hdrs, res_body = stateless_mcp_request("resources/read", params={"uri": "thread://current"})
     res_resp = await mcp.core.handle(MCPHttpRequest(method="POST", path="/mcp", headers=res_hdrs, body=res_body))
     res_tid = int(decode_json(res_resp.body)["result"]["contents"][0]["text"])
     assert (res_tid != loop_tid) is sync_to_thread
 
-    pr_hdrs, pr_body = _stateless_request("prompts/get", params={"name": "sync_prompt", "arguments": {}})
+    pr_hdrs, pr_body = stateless_mcp_request("prompts/get", params={"name": "sync_prompt", "arguments": {}})
     pr_resp = await mcp.core.handle(MCPHttpRequest(method="POST", path="/mcp", headers=pr_hdrs, body=pr_body))
     pr_tid = int(decode_json(pr_resp.body)["result"]["messages"][0]["content"]["text"])
     assert (pr_tid != loop_tid) is sync_to_thread
