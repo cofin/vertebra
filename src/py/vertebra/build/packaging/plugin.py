@@ -14,7 +14,7 @@ from vertebra.build.packaging.standalone import (
     _is_vertebra_repo_root,
     _stage_app_tree,
 )
-from vertebra.build.packaging.targets import BuildTarget
+from vertebra.build.packaging.targets import SUPPORTED_PYTHON_VERSIONS, BuildTarget
 from vertebra.utils.serializers import format_json
 
 __all__ = ("PackagingPlugin",)
@@ -91,8 +91,16 @@ class PackagingPlugin:
 
     def after_stage(self, ctx: Any) -> None:
         """Stage app sources, skills, and ``vertebra-server`` binary, wire env, and render bootstrap."""
+        python_version = str(ctx.config.python.version)
+        if (
+            self.project_dir is None
+            and self.entrypoint is None
+            and self.server_binary is None
+            and python_version not in SUPPORTED_PYTHON_VERSIONS
+        ):
+            return
         staging_dir = Path(ctx.staging_dir)
-        target = BuildTarget.resolve(ctx.target.target_triple, python_version=ctx.config.python.version)
+        target = BuildTarget.resolve(ctx.target.target_triple, python_version=python_version)
         project = self.project_dir or getattr(ctx.config, "project", None)
         has_bundle_dir = getattr(ctx.config, "bundle_dir", None) is not None
 

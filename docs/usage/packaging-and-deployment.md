@@ -37,7 +37,7 @@ vtb build --onefile
 vtb build --standalone --onefile --archive dist/app-runtime.tar.gz
 ```
 
-`vtb build --onefile` uses `vacpack` programmatically with Vertebra's registered `vacpack.plugins` entry point (`PackagingPlugin`) to stage application sources, relocate macOS `libpython` linkage for `vertebra-server`, and embed a static native Go launcher stub across all 8 supported targets (`linux-x64`, `linux-arm64`, `linux-musl-x64`, `linux-musl-arm64`, `darwin-x64`, `darwin-arm64`, `windows-x64`, `windows-arm64`).
+`vtb build --onefile` uses `vacpack` programmatically with Vertebra's registered `vacpack.plugins` entry point (`PackagingPlugin`) to stage application sources, relocate macOS `libpython` linkage for `vertebra-server`, and embed a static native Go launcher stub across all 8 supported targets (`linux-x64`, `linux-arm64`, `linux-x64-musl`, `linux-arm64-musl`, `darwin-x64`, `darwin-arm64`, `windows-x64`, `windows-arm64`).
 
 Common packaging flags:
 

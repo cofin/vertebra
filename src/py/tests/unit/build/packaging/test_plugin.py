@@ -4,10 +4,8 @@ import hashlib
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
-import vacpack
 from vacpack.config import PackConfig, PythonConfig
 from vacpack.plugins import PackContext, PluginRegistry, VacpackPlugin
 from vacpack.targets import TargetSpec
@@ -151,8 +149,25 @@ def test_packaging_plugin_relocates_macos_server_libpython(
         cmd[0] == "install_name_tool" and "@loader_path/../python/lib/libpython3.12.dylib" in cmd for cmd in recorded
     )
     assert any(cmd[0] == "codesign" for cmd in recorded)
-    assert vacpack.__version__
-    assert SimpleNamespace(ok=True).ok
+
+
+def test_packaging_plugin_ignores_non_vertebra_python_versions(tmp_path: Path) -> None:
+    """Zero-arg entry-point PackagingPlugin skips unrelated vacpack builds targeting unsupported Python versions."""
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    target = TargetSpec.resolve("linux-x64")
+    cfg = PackConfig(
+        name="plain-cli",
+        script="main.py",
+        target=target,
+        python=PythonConfig(version="3.11"),
+    )
+    ctx = PackContext(config=cfg, target=target, work_dir=tmp_path, staging_dir=staging)
+
+    PackagingPlugin().after_stage(ctx)
+
+    assert not (staging / "__main__.py").exists()
+    assert ctx.extra_env == {}
 
 
 def test_packaging_plugin_excludes_src_tauri_and_in_project_outputs(tmp_path: Path) -> None:

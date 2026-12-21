@@ -156,8 +156,7 @@ const child = await Command.sidecar("binaries/demo-desktop", [], {
 
 Bind the app server to the loopback address configured in the SPA and wait for its health endpoint before issuing application requests. Retain the child handle with the app lifecycle and call `await child.kill()` on shutdown. For this macOS configuration, allow `tauri://localhost` in the API's CORS policy. Handle the webview's `OPTIONS` preflight and permit the methods and headers the frontend sends. [Tauri external binaries](https://v2.tauri.app/develop/sidecar/)
 
-Keep writable application files outside the extracted runtime cache. The
-launcher checks every cached file against its compiled-in manifest before each start.
+Keep writable application files outside the content-addressed `vacpack` runtime cache. Cached extraction directories are keyed by payload digest and reused or replaced across upgrades.
 
 ## Verify a packaged launch
 
