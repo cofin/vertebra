@@ -164,9 +164,7 @@ def test_core_and_server_entry_points_are_partitioned() -> None:
         "vertebra.server.lifespan_hooks",
     }
     assert set(server_project["entry-points"].keys()) == expected_server_groups
-    assert server_project["entry-points"]["vacpack.plugins"] == {
-        "vertebra": "vertebra.build.packaging:PackagingPlugin"
-    }
+    assert server_project["entry-points"]["vacpack.plugins"] == {"vertebra": "vertebra.build.packaging:PackagingPlugin"}
     assert "pack" in core_project["optional-dependencies"]
     assert "pack" in server_project["optional-dependencies"]
     assert "scripts" not in server_project

@@ -292,15 +292,19 @@ def test_js_install_forwards_flags_to_npm_installer(
         ),
         (
             ["--target", "static", "--standalone"],
-            "--target static and --target tauri cannot be combined with --standalone, --onefile, or --tauri-sidecar",
+            "--target static and --target tauri cannot be combined with --standalone, --onefile, --tauri-sidecar, or --archive",
         ),
         (
             ["--target", "tauri", "--onefile"],
-            "--target static and --target tauri cannot be combined with --standalone, --onefile, or --tauri-sidecar",
+            "--target static and --target tauri cannot be combined with --standalone, --onefile, --tauri-sidecar, or --archive",
         ),
         (
             ["--target", "static", "--standalone", "--onefile", "--tauri-sidecar"],
-            "--target static and --target tauri cannot be combined with --standalone, --onefile, or --tauri-sidecar",
+            "--target static and --target tauri cannot be combined with --standalone, --onefile, --tauri-sidecar, or --archive",
+        ),
+        (
+            ["--target", "tauri", "--archive", "out.tar.gz"],
+            "--target static and --target tauri cannot be combined with --standalone, --onefile, --tauri-sidecar, or --archive",
         ),
     ],
     ids=[
@@ -310,6 +314,7 @@ def test_js_install_forwards_flags_to_npm_installer(
         "static_standalone",
         "tauri_onefile",
         "static_tauri_sidecar",
+        "tauri_archive",
     ],
 )
 def test_build_spa_target_validation(

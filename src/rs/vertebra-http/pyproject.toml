@@ -124,7 +124,6 @@ include = [
 exclude = [
     "**/__pycache__/**",
     "**/*.pyc",
-    "**/py/vertebra/build/packaging/_tauri_launcher/target/**",
     "**/py/vertebra/__init__.py",
     "**/py/vertebra/py.typed",
     "**/py/vertebra/typing.py",

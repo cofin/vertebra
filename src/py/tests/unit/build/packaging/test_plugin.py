@@ -153,3 +153,41 @@ def test_packaging_plugin_relocates_macos_server_libpython(
     assert any(cmd[0] == "codesign" for cmd in recorded)
     assert vacpack.__version__
     assert SimpleNamespace(ok=True).ok
+
+
+def test_packaging_plugin_excludes_src_tauri_and_in_project_outputs(tmp_path: Path) -> None:
+    """PackagingPlugin excludes src-tauri/ and any configured in-project output/archive/directory paths."""
+    project = tmp_path / "tauri_app"
+    project.mkdir()
+    (project / "app.py").write_text("def main() -> int:\n    return 0\n", encoding="utf-8")
+    tauri_bin = project / "src-tauri" / "binaries" / "tauri-app-aarch64-apple-darwin"
+    tauri_bin.parent.mkdir(parents=True)
+    tauri_bin.write_bytes(b"sidecar-binary")
+    in_project_output = project / "custom-bin"
+    in_project_output.write_bytes(b"prior-output")
+    in_project_archive = project / "bundle.tar.gz"
+    in_project_archive.write_bytes(b"prior-archive")
+    in_project_dir = project / "staged-out"
+    in_project_dir.mkdir()
+    (in_project_dir / "old.txt").write_text("stale", encoding="utf-8")
+
+    staging = tmp_path / "staging"
+    target = TargetSpec.resolve("linux-x64")
+    cfg = PackConfig(
+        name="tauri-app",
+        script="__main__.py",
+        target=target,
+        python=PythonConfig(version="3.12"),
+        output=in_project_output,
+        archive=in_project_archive,
+        directory=in_project_dir,
+    )
+    ctx = PackContext(config=cfg, target=target, work_dir=tmp_path, staging_dir=staging)
+
+    PackagingPlugin(project_dir=project, entrypoint="app:main", entry_kind="command").after_stage(ctx)
+
+    assert (staging / "app" / "app.py").is_file()
+    assert not (staging / "app" / "src-tauri").exists()
+    assert not (staging / "app" / "custom-bin").exists()
+    assert not (staging / "app" / "bundle.tar.gz").exists()
+    assert not (staging / "app" / "staged-out").exists()

@@ -82,10 +82,12 @@ class PackagingPlugin:
         if project is not None and not has_bundle_dir:
             project_root = Path(project).resolve()
             if getattr(ctx.config, "project", None) is None:
+                excluded = self._collect_excluded_paths(ctx, staging_dir)
                 agent_skills_staged = _stage_app_tree(
                     project_root,
                     staging_dir / "app",
                     include_agent_skills=self.include_agent_skills,
+                    excluded=excluded,
                 )
             elif self.include_agent_skills:
                 if _is_vertebra_repo_root(project_root):
@@ -150,6 +152,24 @@ class PackagingPlugin:
     def after_pack(self, ctx: Any, result: Any) -> None:
         """Run post-pack hook."""
         _ = (ctx, result)
+
+    def _collect_excluded_paths(self, ctx: Any, staging_dir: Path) -> set[Path]:
+        excluded: set[Path] = {staging_dir.resolve()}
+        config = getattr(ctx, "config", None)
+        if config is not None:
+            for attr in ("output", "archive", "directory", "requirements"):
+                value = getattr(config, attr, None)
+                if value is not None:
+                    excluded.add(Path(value).resolve())
+            python_cfg = getattr(config, "python", None)
+            python_path = getattr(python_cfg, "path", None) if python_cfg is not None else None
+            if python_path is not None:
+                excluded.add(Path(python_path).resolve())
+            for wheel_dir in getattr(config, "wheels_dir", ()) or ():
+                excluded.add(Path(wheel_dir).resolve())
+        if self.server_binary is not None:
+            excluded.add(self.server_binary.resolve())
+        return excluded
 
     def _stage_server_binary(
         self,
