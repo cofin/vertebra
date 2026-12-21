@@ -7,11 +7,13 @@ import io
 import json
 import subprocess
 import sysconfig
+import tomllib
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 from tools.scripts import build_ci_wheels as build_ci_wheels_mod
 from tools.scripts import build_server_binary as build_server_binary_mod
 from tools.scripts import smoke_vtb_run as smoke_vtb_run_mod
@@ -780,3 +782,119 @@ def test_from_host_explicit_python_version_ignores_host_gil_disabled(
     monkeypatch.setattr("tools.scripts.build_server_binary.sysconfig.get_config_var", lambda _name: 1)
     target = ServerBinaryTarget.from_host(python_version=python_version, free_threaded=free_threaded)
     assert target.free_threaded is expected_ft
+
+
+@pytest.mark.parametrize(
+    ("python_version", "expected_abi"),
+    [
+        ("3.12", "cp312"),
+        ("3.14t", "cp314t"),
+    ],
+)
+def test_link_build_python_creates_and_replaces_abi_symlink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    python_version: str,
+    expected_abi: str,
+) -> None:
+    """Verify link-build-python creates and atomically replaces ABI-named shared-Python symlinks."""
+    first_py = tmp_path / "py-first"
+    second_py = tmp_path / "py-second"
+    first_py.write_text("", encoding="utf-8")
+    second_py.write_text("", encoding="utf-8")
+    selected = {"path": first_py}
+
+    def _fake_select(_self: ServerBinaryBuilder, _candidate: str | Path | None = None) -> Path:
+        return selected["path"]
+
+    monkeypatch.setattr(ServerBinaryBuilder, "select_build_python", _fake_select)
+    link_dir = tmp_path / "shared-py"
+
+    rc = build_server_binary_mod.main(
+        [
+            "link-build-python",
+            str(link_dir),
+            "--repo-root",
+            str(tmp_path),
+            "--python-version",
+            python_version,
+            "--platform",
+            "linux",
+        ]
+    )
+    assert rc == 0
+    link_path = link_dir / expected_abi
+    assert link_path.is_symlink()
+    assert link_path.resolve() == first_py.resolve()
+
+    selected["path"] = second_py
+    rc = build_server_binary_mod.main(
+        [
+            "link-build-python",
+            str(link_dir),
+            "--repo-root",
+            str(tmp_path),
+            "--python-version",
+            python_version,
+            "--platform",
+            "linux",
+        ]
+    )
+    assert rc == 0
+    assert link_path.resolve() == second_py.resolve()
+    assert sorted(p.name for p in link_dir.iterdir()) == [expected_abi]
+
+
+def test_link_build_python_propagates_missing_shared_python(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify link-build-python raises SystemExit when no shared Python is available."""
+
+    def _fail_select(_self: ServerBinaryBuilder, _candidate: str | Path | None = None) -> Path:
+        msg = "no shared python"
+        raise SystemExit(msg)
+
+    monkeypatch.setattr(ServerBinaryBuilder, "select_build_python", _fail_select)
+    builder = ServerBinaryBuilder(
+        repo_root=tmp_path,
+        target=ServerBinaryTarget.from_host(python_version="3.12", target_platform="linux"),
+    )
+    with pytest.raises(SystemExit, match="no shared python"):
+        builder.link_build_python(tmp_path / "shared-py")
+
+
+def test_release_workflow_owns_release_environment_and_linux_server_python_overrides() -> None:
+    """Verify release.yaml is the sole release workflow and maps every ABI to a shared Python symlink."""
+    repo_root = Path(__file__).resolve().parents[6]
+    workflows_dir = repo_root / ".github" / "workflows"
+    release_triggers: list[str] = []
+    release_env_owners: list[tuple[str, str]] = []
+    for wf_path in sorted(workflows_dir.glob("*.y*ml")):
+        data = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+        on_block = data.get("on", data.get(True, {}))
+        if isinstance(on_block, dict) and "release" in on_block:
+            release_triggers.append(wf_path.name)
+        for job_id, job in data.get("jobs", {}).items():
+            env_spec = job.get("environment")
+            env_name = env_spec.get("name") if isinstance(env_spec, dict) else env_spec
+            if env_name == "release":
+                release_env_owners.append((wf_path.name, job_id))
+
+    assert release_triggers == ["release.yaml"]
+    assert release_env_owners == [("release.yaml", "approve_release")]
+
+    release_wf = yaml.safe_load((workflows_dir / "release.yaml").read_text(encoding="utf-8"))
+    canary_job = release_wf["jobs"]["build_core_canary"]
+    abis = [token.split("-", 1)[0] for token in canary_job["env"]["CIBW_BUILD"].split()]
+    server_step = next(step for step in canary_job["steps"] if step.get("name") == "Build server wheels")
+    server_env = server_step["env"]
+    assert "uv python install" in server_env["CIBW_BEFORE_ALL_LINUX"]
+    assert "link-build-python /tmp/cibw-shared-py" in server_env["CIBW_BEFORE_BUILD_LINUX"]
+
+    server_pyproject = tomllib.loads((repo_root / "src" / "rs" / "vertebra-http" / "pyproject.toml").read_text("utf-8"))
+    overrides = server_pyproject["tool"]["cibuildwheel"]["overrides"]
+    override_map = {
+        entry["select"]: entry["config-settings"]["maturin.build-args"] for entry in overrides if "select" in entry
+    }
+    assert override_map == {f"{abi}-manylinux*": f"--interpreter=/tmp/cibw-shared-py/{abi}" for abi in abis}

@@ -174,3 +174,27 @@ exclude = [
     "**/py/vertebra/extensions/sqlspec/provider/**",
     "**/py/vertebra/extensions/sqlspec/proxy/**",
 ]
+
+[[tool.cibuildwheel.overrides]]
+select = "cp312-manylinux*"
+config-settings = { "maturin.build-args" = "--interpreter=/tmp/cibw-shared-py/cp312" }
+
+[[tool.cibuildwheel.overrides]]
+select = "cp313-manylinux*"
+config-settings = { "maturin.build-args" = "--interpreter=/tmp/cibw-shared-py/cp313" }
+
+[[tool.cibuildwheel.overrides]]
+select = "cp314-manylinux*"
+config-settings = { "maturin.build-args" = "--interpreter=/tmp/cibw-shared-py/cp314" }
+
+[[tool.cibuildwheel.overrides]]
+select = "cp314t-manylinux*"
+config-settings = { "maturin.build-args" = "--interpreter=/tmp/cibw-shared-py/cp314t" }
+
+[[tool.cibuildwheel.overrides]]
+select = "cp315-manylinux*"
+config-settings = { "maturin.build-args" = "--interpreter=/tmp/cibw-shared-py/cp315" }
+
+[[tool.cibuildwheel.overrides]]
+select = "cp315t-manylinux*"
+config-settings = { "maturin.build-args" = "--interpreter=/tmp/cibw-shared-py/cp315t" }

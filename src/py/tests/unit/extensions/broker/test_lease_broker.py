@@ -831,9 +831,13 @@ def test_async_broker_weakref_evicts_closed_event_loop(disable_add_reader: bool)
 
     loop_ref = _run_and_close_loop()
     gc.collect()
-    if loop_ref() is not None:
-        finalized.wait(timeout=1.0)
+    deadline = time.monotonic() + 1.0
+    while loop_ref() is not None and time.monotonic() < deadline:
+        transport.metrics()
         gc.collect()
+        if loop_ref() is None:
+            break
+        finalized.wait(timeout=0.05)
     assert loop_ref() is None
 
 
