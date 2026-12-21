@@ -13,7 +13,7 @@ from vacpack.plugins import PackContext, PluginRegistry, VacpackPlugin
 from vacpack.targets import TargetSpec
 
 from vertebra.build.packaging import BuildTarget, PackagingPlugin
-from vertebra.build.packaging import standalone as standalone_mod
+from vertebra.build.packaging import plugin as plugin_mod
 from vertebra.utils.serializers import decode_json
 
 _REPO_ROOT = Path(__file__).resolve().parents[6]
@@ -142,10 +142,10 @@ def test_packaging_plugin_relocates_macos_server_libpython(
             return f"{server}:\n\t/opt/homebrew/lib/libpython3.12.dylib (compatibility version 3.12.0)\n"
         return ""
 
-    monkeypatch.setattr(standalone_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
-    monkeypatch.setattr(standalone_mod, "_run_checked", _fake_run)
+    monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(plugin_mod, "_run_checked", _fake_run)
 
-    relocated = standalone_mod._relocate_server_binary(server, lib_dir, target)
+    relocated = plugin_mod._relocate_server_binary(server, lib_dir, target)
     assert relocated == "libpython3.12.dylib"
     assert any(
         cmd[0] == "install_name_tool" and "@loader_path/../python/lib/libpython3.12.dylib" in cmd for cmd in recorded

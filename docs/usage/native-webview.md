@@ -64,11 +64,21 @@ When the Vertebra ingress serves the build directory outside dev mode, it indexe
 
 Bodies above 256 KiB (`STREAM_THRESHOLD_BYTES`) stream from disk in frames of up to 128 KiB (`STREAM_FRAME_BYTES`). One blocking read queues at most 32 frames (`STREAM_HOP_FRAMES`, 4 MiB) before it yields, and at most two streams (`STREAM_READ_CONCURRENCY`) read from disk at once. `HEAD` and `304` replies open no file. Fingerprinted files listed in the Vite manifest, up to 1 MiB each, are cached in memory within a 64 MiB budget per directory.
 
-## Package an offline Tauri sidecar
+## Package a Tauri sidecar
 
-Prepare the release inputs on the target host. Pin the CPython archive and `vertebra-server` with trusted SHA-256 checksums. Both artifacts must match the target CPU, operating system, Python version, and free-threaded ABI. Use an install-only python-build-standalone archive and a server executable linked to shared libpython. The `.tar.zst` input requires the Vertebra `zstandard` extra. [Python distribution archives](https://gregoryszorc.com/docs/python-build-standalone/main/distributions.html)
+Install the `pack` extra (`uv add 'vertebra-server[pack]'` or `pip install 'vertebra-server[pack]'`) to build native Tauri sidecar executables backed by `vacpack`. Because `vacpack` bundles prebuilt static Go launchers for all supported platforms, building a Tauri sidecar requires no Rust toolchain or Cargo dependency prefetch on the packaging host.
 
-Export the project's lock to exact, hashed requirements. Download compatible wheels into a local directory during input preparation. Use a release Python environment with `pip` available for the download command.
+For online builds on a connected host:
+
+```sh
+vtb build --onefile --tauri-sidecar \
+  --target aarch64-apple-darwin --python-version 3.12 \
+  --entrypoint app:app
+```
+
+For air-gapped or offline release builds, prepare the target runtime and wheel inputs first. Pin the CPython archive and `vertebra-server` with trusted SHA-256 checksums matching the target CPU, operating system, Python version, and free-threaded ABI. Use an install-only `python-build-standalone` archive and a server executable linked to shared `libpython`. [Python distribution archives](https://gregoryszorc.com/docs/python-build-standalone/main/distributions.html)
+
+Export the project's lock to exact, hashed requirements and download compatible wheels into a local directory:
 
 ```sh
 mkdir -p inputs/wheels
@@ -78,40 +88,27 @@ python -m pip download --only-binary=:all: --require-hashes \
   --requirement inputs/requirements.lock --dest inputs/wheels
 ```
 
-Use version-pinned wheel requirements with SHA-256 hashes for local dependencies as well. Prefetch the launcher's locked Rust dependencies before disconnecting the build host, and run the fetch again after upgrading Vertebra, because the launcher lockfile changes with it. The installed Vertebra package carries the launcher manifest and lockfile.
-
-```sh
-launcher_manifest="$(python - <<'PY'
-from pathlib import Path
-from vertebra.build.packaging import onefile
-
-print(Path(onefile.__file__).with_name("_tauri_launcher") / "Cargo.toml")
-PY
-)"
-cargo fetch --locked --manifest-path "$launcher_manifest" \
-  --target aarch64-apple-darwin
-```
-
-Build the executable using the pinned hashes from your prepared release manifest. In this example, `inputs/python.sha256` and `inputs/server.sha256` each contain the trusted digest followed by the file name.
+Build the sidecar offline using the pinned hashes from your prepared release manifest. In this example, `inputs/python.sha256` and `inputs/server.sha256` each contain the trusted digest followed by the file name.
 
 ```sh
 read -r runtime_hash _ < inputs/python.sha256
 read -r server_hash _ < inputs/server.sha256
-vtb build --standalone --onefile --tauri-sidecar \
+vtb build --onefile --tauri-sidecar --offline \
   --target aarch64-apple-darwin --python-version 3.12 \
   --entrypoint app:app \
-  --runtime-archive inputs/python.tar.zst --runtime-sha256 "$runtime_hash" \
+  --runtime-archive inputs/python.tar.gz --runtime-sha256 "$runtime_hash" \
   --wheelhouse inputs/wheels --requirements-lock inputs/requirements.lock \
-  --server-binary inputs/vertebra-server --server-sha256 "$server_hash"
+  --server-binary inputs/vertebra-server --server-sha256 "$server_hash" \
+  --compile-bytecode unchecked-hash
 ```
 
-For a project named `demo-desktop`, this creates `src-tauri/binaries/demo-desktop-aarch64-apple-darwin`. Project names come from `[project].name` when configured. `--output` selects a directory in Tauri mode. The packaged sidecar starts the pinned interpreter from a private extraction directory keyed by the payload checksum. Before each start, the launcher checks every cached file's content, size, mode, ownership, and link count, and the exact set of cached paths, against a per-file manifest compiled into the executable. On first launch it verifies the embedded archive's checksum, then verifies each extracted file against the same manifest before publishing the directory. The packaged runtime and wheels support launch with an empty `PATH` and outbound networking disabled.
+For a project named `demo-desktop`, this creates `src-tauri/binaries/demo-desktop-aarch64-apple-darwin` (or `.exe` on Windows `x86_64` and `aarch64`). Project names come from `[project].name` when configured, and `--output` selects a directory in Tauri mode.
 
-Tauri sidecars compress their payload with zstd by default. The build host then needs the Vertebra `zstandard` extra and a C compiler, which builds the launcher's zstd decoder. Pass `--compression zlib` to build without either.
+The packaged sidecar embeds a `VACPCK01` trailer with a SHA-256 verified payload and starts the pinned interpreter from a content-addressed runtime cache keyed by the payload digest. On first launch the static launcher verifies the embedded archive checksum, confines extraction within the cache directory, and publishes the runtime atomically; subsequent launches reuse the cached runtime. On macOS, `--sign-mode auto` applies an ad-hoc signature automatically (pass `--sign-mode sign --sign-identity <id>` for Developer ID signing). The packaged runtime and wheels support launch with an empty `PATH` and outbound networking disabled.
 
-The bundle ships bytecode for the standard library, the installed wheels, and the application, so the sidecar imports without compiling. Nothing is written into the extraction directory at run time.
+Pass `--compile-bytecode checked-hash` or `--compile-bytecode unchecked-hash` to ship precompiled bytecode for the standard library, installed wheels, and application sources so the sidecar imports without writing `.pyc` files at run time.
 
-`--entry-kind` fixes how the sidecar starts. The default, `auto`, imports the entrypoint once on the build host to classify it: a zero-argument callable, or an object with a zero-argument `run`, is a command; anything else is served by `vertebra-server`. A server-kind launch starts the server without importing the application first. Pass `--entry-kind server` or `--entry-kind command` to skip the build-time import, for example when importing the entrypoint has side effects on the build host.
+`--entry-kind` fixes how the sidecar starts. The default, `auto`, imports the entrypoint once on the build host to classify it: a zero-argument callable, or an object with a zero-argument `run`, is a command; anything else is served by `vertebra-server`. A server-kind launch starts the server without importing the application first. Pass `--entry-kind server` or `--entry-kind command` to skip the build-time import, for example when importing the entrypoint has side effects on the build host or when cross-compiling.
 
 ## Wire Tauri to the export
 

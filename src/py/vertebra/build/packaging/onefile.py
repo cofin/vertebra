@@ -444,8 +444,7 @@ def _read_pyproject(project_root: Path) -> dict[str, Any]:
     if not pyproject.is_file():
         return {}
     with pyproject.open("rb") as stream:
-        parsed = tomllib.load(stream)
-    return parsed if isinstance(parsed, dict) else {}
+        return tomllib.load(stream)
 
 
 def _resolve_app_name(

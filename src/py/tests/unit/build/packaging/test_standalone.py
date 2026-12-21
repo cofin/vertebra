@@ -21,6 +21,7 @@ from vertebra.build.packaging import (
     OnefileBuilder,
     StandaloneBuilder,
 )
+from vertebra.build.packaging import plugin as plugin_mod
 from vertebra.build.packaging import standalone as standalone_mod
 from vertebra.build.packaging.standalone import detect_freethreaded_sdist_packages
 from vertebra.cli import cli
@@ -996,14 +997,14 @@ sdist = { url = "https://example.com/sdist_only-2.0.0.tar.gz" }
 def test_standalone_hash_and_relocation_helpers(tmp_path: Path) -> None:
     """Exercise SHA-256 verification helpers used by packaging."""
     with pytest.raises(ValueError, match="pinned SHA-256 digest"):
-        standalone_mod._expected_hash("short", "Archive")
+        plugin_mod._expected_hash("short", "Archive")
 
     sample = tmp_path / "artifact.bin"
     sample.write_bytes(b"payload")
-    good_digest = standalone_mod._file_hash(sample)
-    standalone_mod._require_digest(sample, f"sha256:{good_digest}", "Artifact")
+    good_digest = plugin_mod._file_hash(sample)
+    plugin_mod._require_digest(sample, f"sha256:{good_digest}", "Artifact")
     with pytest.raises(ValueError, match="SHA-256 digest mismatch"):
-        standalone_mod._require_digest(sample, "0" * 64, "Artifact")
+        plugin_mod._require_digest(sample, "0" * 64, "Artifact")
 
 
 def test_standalone_builder_build_and_sidecar_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1052,8 +1053,8 @@ def test_standalone_builder_build_and_sidecar_validation(tmp_path: Path, monkeyp
     with pytest.raises(FileNotFoundError, match="Server binary does not exist"):
         bad_srv_builder.build(tmp_path / "dist_bad", emit_warnings=False)
 
-    assert "os.execve" in standalone_mod._render_onefile_bootstrap("app:app", entry_kind="server", target=target)
-    assert "_accepts_zero_positional_args" in standalone_mod._render_onefile_bootstrap(
+    assert "os.execve" in plugin_mod._render_onefile_bootstrap("app:app", entry_kind="server", target=target)
+    assert "_accepts_zero_positional_args" in plugin_mod._render_onefile_bootstrap(
         "app:app", entry_kind="command", target=target
     )
 
@@ -1065,7 +1066,7 @@ def test_standalone_builder_build_and_sidecar_validation(tmp_path: Path, monkeyp
         "run",
         lambda *_a, **_kw: subprocess.CompletedProcess([], 0, stdout="server\n", stderr=""),
     )
-    assert standalone_mod._probe_entry_kind(stage_dir, "app", "app") == "server"
+    assert plugin_mod._probe_entry_kind(stage_dir, "app", "app") == "server"
 
     monkeypatch.setattr(
         subprocess,
@@ -1073,4 +1074,4 @@ def test_standalone_builder_build_and_sidecar_validation(tmp_path: Path, monkeyp
         lambda *_a, **_kw: subprocess.CompletedProcess([], 1, stdout="", stderr="ImportError: nope\n"),
     )
     with pytest.raises(ValueError, match="Unable to classify"):
-        standalone_mod._probe_entry_kind(stage_dir, "app", "app")
+        plugin_mod._probe_entry_kind(stage_dir, "app", "app")
