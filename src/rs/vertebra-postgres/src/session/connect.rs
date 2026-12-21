@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Duration;
 
 use bytes::BytesMut;
