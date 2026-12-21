@@ -11,6 +11,7 @@ from sqlspec.core import (
     ParameterStyle,
     StatementConfig,
 )
+from sqlspec.core.type_converter import build_uuid_coercions
 from sqlspec.exceptions import (
     CheckViolationError,
     ConnectionTimeoutError,
@@ -31,7 +32,6 @@ from sqlspec.exceptions import (
 )
 from sqlspec.utils.config_tools import parse_odbc_connection_string
 from sqlspec.utils.text import split_qualified_identifier
-from sqlspec.utils.type_converters import build_uuid_coercions
 
 from vertebra.db.adapters.mssql.config import MSSQLConfig
 from vertebra.db.adapters.mssql.core import MSSQLCore

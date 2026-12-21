@@ -10,6 +10,7 @@ from sqlspec.core import (
     ParameterStyle,
     StatementConfig,
 )
+from sqlspec.core.type_converter import build_decimal_converter, build_uuid_coercions
 from sqlspec.data_dictionary.dialects.sqlite import list_sqlite_available_features, resolve_sqlite_json_type
 from sqlspec.data_dictionary.dialects.sqlite.config import (
     format_sqlite_schema_prefix,
@@ -34,7 +35,6 @@ from sqlspec.exceptions import (
     SQLParsingError,
     UniqueViolationError,
 )
-from sqlspec.utils.type_converters import build_decimal_converter, build_uuid_coercions
 
 from vertebra.db.adapters.sqlite.config import SQLiteConfig
 from vertebra.extensions.sqlspec.driver._helpers import ensure_utc

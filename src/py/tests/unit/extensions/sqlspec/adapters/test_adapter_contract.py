@@ -1088,8 +1088,8 @@ def test_adapter_statement_config_isolates_codecs(engine: str) -> None:
         assert custom.parameter_config.json_serializer is repr
         assert custom.parameter_config.json_deserializer is str
     first.parameter_config.type_coercion_map[bytes] = repr
-    first.parameter_config.json_serializer = str
     second = factory()
+    assert first.parameter_config is not second.parameter_config
     assert bytes not in second.parameter_config.type_coercion_map
     assert second.parameter_config.json_serializer is encode_json
     assert second.parameter_config.json_deserializer is decode_json
@@ -1100,8 +1100,10 @@ def test_adapter_statement_config_isolates_codecs(engine: str) -> None:
     for extra_dialect, extra_style in case.extra_statement_config_dialects:
         dialect_first = factory(extra_dialect)
         assert dialect_first.parameter_config.default_execution_parameter_style == extra_style
-        dialect_first.parameter_config.json_serializer = repr
+        dialect_first.parameter_config.type_coercion_map[bytes] = repr
         dialect_second = factory(extra_dialect)
+        assert dialect_first.parameter_config is not dialect_second.parameter_config
+        assert bytes not in dialect_second.parameter_config.type_coercion_map
         assert dialect_second.parameter_config.json_serializer is encode_json
         assert dialect_second.parameter_config.json_deserializer is decode_json
     if case.driver_profile_name is not None:

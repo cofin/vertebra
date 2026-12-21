@@ -116,8 +116,9 @@ class DB2LitestarStore(AdapterLitestarStore):
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_db2_table_missing(exc)
 
-    def _row_value(self, row: Any, column: str, index: int) -> Any:
-        return db2_row_value(row, column, index)
+    @staticmethod
+    def _row_value(row: object, key: str, index: int) -> Any:
+        return db2_row_value(row, key, index)
 
     def _encode_expires_at(self, expires_at: datetime | None) -> datetime | None:
         return None if expires_at is None else db2_naive_utc(expires_at)

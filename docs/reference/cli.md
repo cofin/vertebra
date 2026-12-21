@@ -149,21 +149,27 @@ vtb build [OPTIONS]
 | `--asset-base-url` | `text` | - | Set the static SPA asset base path (defaults to ./). |
 | `--profile` | `text` | `"release"` | Build profile: debug, release |
 | `--standalone` | `flag` | `False` | Assemble a relocatable standalone distribution directory |
-| `--onefile` | `flag` | `False` | Package application into a self-extracting single-file executable |
-| `--tauri-sidecar` | `flag` | `False` | Emit a native Tauri binary. Requires --standalone --onefile. |
-| `--runtime-archive` | `file` | - | Local target Python archive for the native Tauri sidecar. |
+| `--onefile` | `flag` | `False` | Package application into a self-extracting single-file executable via vacpack |
+| `--tauri-sidecar` | `flag` | `False` | Emit a native Tauri sidecar binary using target-triple naming (requires --onefile) |
+| `--archive` | `path` | - | Emit a reproducible .tar.gz runtime archive alongside or instead of a single-file binary |
+| `--runtime-archive` | `file` | - | Local target Python archive for onefile or Tauri sidecar packaging |
 | `--runtime-sha256` | `text` | - | Pinned SHA-256 checksum of --runtime-archive. |
-| `--wheelhouse` | `directory` | - | Local directory of offline wheels for the native Tauri sidecar. |
-| `--requirements-lock` | `file` | - | Requirements lock with exact versions and SHA-256 wheel hashes. |
-| `--server-sha256` | `text` | - | Pinned SHA-256 checksum of --server-binary for the native Tauri sidecar. |
+| `--wheelhouse` | `directory` | - | Local directory of wheels for offline or air-gapped packaging |
+| `--requirements-lock` | `file` | - | Requirements lock file with pinned versions and optional SHA-256 hashes |
+| `--server-sha256` | `text` | - | Pinned SHA-256 checksum of --server-binary. |
 | `--server-binary` | `file` | - | Compiled vertebra-server executable to bundle under bin/ in the staged distribution |
 | `--entrypoint` | `text` | `"app:app"` | Application entrypoint module:attribute (default: app:app) |
 | `--python-version` | `text` | `"3.12"` | Target Python runtime version (3.12, 3.13, 3.14, 3.14t, 3.15, 3.15t) |
-| `--output` | `path` | - | Output directory for --standalone or --tauri-sidecar, or binary path for ordinary --onefile |
+| `--output` | `path` | - | Output directory for --standalone or --tauri-sidecar, or binary path for --onefile |
 | `--project-dir` | `directory` | - | Project directory containing pyproject.toml and any frontend workspace |
 | `--include-agent-skills` | `flag` | `False` | Stage .agents/skills into the standalone bundle (application repositories only) |
-| `--compression` | `choice(zlib | zstd)` | - | Compression for --onefile payloads (default: zstd with --tauri-sidecar, zlib otherwise) |
-| `--entry-kind` | `choice(auto | server | command)` | - | Tauri sidecar entry kind (default: auto, resolved by importing the entry once at build time). |
+| `--entry-kind` | `choice(auto | server | command)` | - | Onefile or Tauri sidecar entry kind (default: auto, resolved by probing the entrypoint) |
+| `--offline` | `flag` | `False` | Disable network access during onefile Python and dependency staging |
+| `--no-pypi` | `flag` | `False` | Disable PyPI index lookups during dependency installation |
+| `--sign-mode` | `choice(auto | adhoc | sign | none)` | `"auto"` | Code-signing mode for onefile binaries (auto, adhoc, sign, none) |
+| `--sign-identity` | `text` | - | Signing identity or certificate reference for --sign-mode sign |
+| `--compile-bytecode` | `choice(none | checked-hash | unchecked-hash)` | `"none"` | Bytecode precompilation mode for onefile bundles |
+| `--skip-compat-check` | `flag` | `False` | Skip ELF/Mach-O/PE binary compatibility checks during onefile packaging |
 
 #### `vtb doctor`
 

@@ -44,15 +44,29 @@
 
 ## Standalone & Onefile Packaging
 
-::: vertebra.build.packaging.standalone.BuildTarget
+::: vertebra.build.packaging.BuildTarget
     options:
       heading_level: 4
       members: false
 
-::: vertebra.build.packaging.standalone.StandaloneBuilder
+::: vertebra.build.packaging.StandaloneBuilder
     options:
       heading_level: 3
 
-::: vertebra.build.packaging.onefile.OnefileBuilder
+::: vertebra.build.packaging.OnefileConfig
+    options:
+      heading_level: 4
+      members: false
+
+::: vertebra.build.packaging.OnefileResult
+    options:
+      heading_level: 4
+      members: false
+
+::: vertebra.build.packaging.OnefileBuilder
+    options:
+      heading_level: 3
+
+::: vertebra.build.packaging.PackagingPlugin
     options:
       heading_level: 3

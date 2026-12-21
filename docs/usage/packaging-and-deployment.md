@@ -4,31 +4,87 @@ Deploy Vertebra applications as standard Python packages (`vtb run`), containers
 
 ## Standalone & Single-File Binaries
 
-Build a relocatable directory or a SHA-256 verified single-file executable containing your Python application, compiled extensions, Python runtime, and frontend assets:
+Install the optional `pack` extra to enable `vacpack`-backed single-file executables and reproducible runtime archives:
+
+=== "uv"
+
+    ```bash
+    uv add 'vertebra-server[pack]'
+    ```
+
+=== "pip"
+
+    ```bash
+    pip install 'vertebra-server[pack]'
+    ```
+
+=== "pdm"
+
+    ```bash
+    pdm add 'vertebra-server[pack]'
+    ```
+
+=== "poetry"
+
+    ```bash
+    poetry add 'vertebra-server[pack]'
+    ```
+
+Build a relocatable directory (`--standalone`), a `VACPCK01` single-file executable (`--onefile`), or a reproducible `.tar.gz` runtime archive (`--archive`):
 
 ```bash
-vtb build --standalone --onefile
+vtb build --onefile
+vtb build --standalone --onefile --archive dist/app-runtime.tar.gz
 ```
 
-Pass `--include-agent-skills` to bundle `.agents/skills` inside the output (`AGENTS.md` and `CLAUDE.md` are excluded, and `VERTEBRA_APP_ROOT` is set at launch).
+`vtb build --onefile` uses `vacpack` programmatically with Vertebra's registered `vacpack.plugins` entry point (`PackagingPlugin`) to stage application sources, relocate macOS `libpython` linkage for `vertebra-server`, and embed a static native Go launcher stub across all 8 supported targets (`linux-x64`, `linux-arm64`, `linux-x64-musl`, `linux-arm64-musl`, `darwin-x64`, `darwin-arm64`, `windows-x64`, `windows-arm64`).
 
-You can also drive builds from Python:
+Common packaging flags:
+
+- `--offline` / `--no-pypi`: disable network access or PyPI index lookups when staging from `--runtime-archive`, `--wheelhouse`, and `--requirements-lock`.
+- `--sign-mode auto|adhoc|sign|none` and `--sign-identity <id>`: control native code signing (macOS `codesign` ad-hoc by default, or explicit signing identity).
+- `--compile-bytecode none|checked-hash|unchecked-hash`: precompile deterministic `.pyc` files into the bundle.
+- `--skip-compat-check`: bypass ELF, Mach-O, and PE binary compatibility verification when needed.
+- `--include-agent-skills`: bundle `.agents/skills` inside the output (`AGENTS.md` and `CLAUDE.md` are excluded, and `VERTEBRA_APP_ROOT` is set at launch).
+
+Projects may also declare `[tool.vacpack]` settings in `pyproject.toml` (such as extra assets, environment variables, or target overrides); CLI flags take precedence over `[tool.vacpack]`.
+
+Drive standalone and single-file builds programmatically from Python:
 
 ```python
 from pathlib import Path
 from vertebra.build import BuildConfig
-from vertebra.build.packaging import BuildTarget, OnefileBuilder, StandaloneBuilder
+from vertebra.build.packaging import (
+    BuildTarget,
+    OnefileBuilder,
+    OnefileConfig,
+    PackagingPlugin,
+    StandaloneBuilder,
+)
 
 config = BuildConfig.load(Path("."))
 target = BuildTarget.detect_host()
+
+# 1. Relocatable standalone directory (no vacpack required)
 standalone = StandaloneBuilder(
     project_dir=Path("."),
     target=target,
     entrypoint=config.app or "app:app",
 )
 dist_dir = standalone.build(Path("dist/standalone"))
-onefile = OnefileBuilder(dist_dir=dist_dir, target=target)
+
+# 2. Single-file VACPCK01 executable via programmatic vacpack
+onefile_cfg = OnefileConfig(
+    project_dir=Path("."),
+    target=target,
+    entrypoint=config.app or "app:app",
+    compile_bytecode="checked-hash",
+    sign_mode="auto",
+)
+result = OnefileBuilder.from_config(onefile_cfg).pack(Path("dist/myapp"))
 ```
+
+`PackagingPlugin` is also registered under `[project.entry-points."vacpack.plugins"]` as `vertebra`, so direct `vacpack` workflows discover it automatically.
 
 ## TypeScript, Zod, Valibot, OpenAPI & Protobuf Codegen
 

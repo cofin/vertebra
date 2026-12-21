@@ -133,8 +133,9 @@ class OracleLitestarStore(AdapterLitestarStore):
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_oracle_table_missing(exc)
 
-    def _row_value(self, row: Any, column: str, index: int) -> Any:
-        return oracle_row_value(row, column, index)
+    @staticmethod
+    def _row_value(row: object, key: str, index: int) -> Any:
+        return oracle_row_value(row, key, index)
 
     def _decode_expires_at(self, raw: Any) -> datetime | None:
         return None if raw is None else oracle_ensure_utc(raw)

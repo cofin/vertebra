@@ -473,7 +473,7 @@ class _BaseProxyDriverMixin:
             return (
                 sql,
                 self._coerce_rpc_params(_unwrap_typed_value(seq_params)),
-                driver._cached_statement(
+                driver._build_cached_statement(
                     statement, seq_params, cached, seq_params, params_are_simple=True, compiled_sql=sql
                 )
                 if bind_statement

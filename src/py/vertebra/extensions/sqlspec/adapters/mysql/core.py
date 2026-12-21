@@ -11,6 +11,7 @@ from sqlspec.core import (
     StatementConfig,
     TypedParameter,
 )
+from sqlspec.core.type_converter import build_decimal_converter
 from sqlspec.exceptions import (
     CheckViolationError,
     ConnectionTimeoutError,
@@ -29,7 +30,6 @@ from sqlspec.exceptions import (
     TransactionError,
     UniqueViolationError,
 )
-from sqlspec.utils.type_converters import build_decimal_converter
 
 from vertebra.db.adapters.mysql.config import MySQLConfig
 from vertebra.extensions.sqlspec.driver._helpers import (

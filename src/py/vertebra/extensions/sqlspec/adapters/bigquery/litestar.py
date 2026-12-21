@@ -121,13 +121,14 @@ class BigQueryLitestarStore(AdapterLitestarStore):
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_bigquery_table_missing(exc)
 
-    def _coerce_bytes(self, value: Any) -> bytes:
+    @staticmethod
+    def _coerce_bytes(value: Any, *, decode_hex_str: bool = False) -> bytes:
         if isinstance(value, str):
             try:
                 return base64.b64decode(value, validate=True)
             except (binascii.Error, ValueError):
                 return value.encode("utf-8")
-        return super()._coerce_bytes(value)
+        return BaseSQLSpecStore._coerce_bytes(value, decode_hex_str=decode_hex_str)
 
     def _encode_expires_at(self, expires_at: datetime | None) -> str | None:
         return None if expires_at is None else expires_at.isoformat()

@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Any, ClassVar
 
-from sqlspec.extensions.litestar.store import MAX_TABLE_NAME_LENGTH, VALID_TABLE_NAME_PATTERN
+from sqlspec.extensions.litestar.store import MAX_TABLE_NAME_LENGTH, VALID_TABLE_NAME_PATTERN, BaseSQLSpecStore
 from sqlspec.migrations.schema import SchemaTarget
 
 from vertebra.extensions.sqlspec.adapters.databricks.core import (
@@ -86,10 +86,12 @@ class DatabricksLitestarStore(AdapterLitestarStore):
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_databricks_table_missing(exc)
 
-    def _row_value(self, row: Any, column: str, index: int) -> Any:
-        return databricks_row_value(row, column, index)
+    @staticmethod
+    def _row_value(row: object, key: str, index: int) -> Any:
+        return databricks_row_value(row, key, index)
 
-    def _decode_binary(self, value: Any) -> bytes:
+    @staticmethod
+    def _decode_binary(value: Any, *, decode_hex_str: bool = False) -> bytes:
         """Decode Databricks ``BINARY`` payloads returned as raw bytes or hexadecimal strings."""
         if isinstance(value, str):
             cleaned = value.strip()
@@ -99,10 +101,11 @@ class DatabricksLitestarStore(AdapterLitestarStore):
                 return bytes.fromhex(cleaned)
             except ValueError:
                 return value.encode("utf-8")
-        return super()._coerce_bytes(value)
+        return BaseSQLSpecStore._coerce_bytes(value, decode_hex_str=decode_hex_str)
 
-    def _coerce_bytes(self, value: Any) -> bytes:
-        return self._decode_binary(value)
+    @staticmethod
+    def _coerce_bytes(value: Any, *, decode_hex_str: bool = False) -> bytes:
+        return DatabricksLitestarStore._decode_binary(value, decode_hex_str=decode_hex_str)
 
     def _encode_set_data(self, data: bytes) -> str:
         return data.hex()

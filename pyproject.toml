@@ -133,6 +133,9 @@ mysql = [
 oracle = [
     "vertebra-oracle==0.12.0",
 ]
+pack = [
+    "vacpack>=0.1.1",
+]
 postgres = [
     "vertebra-postgres==0.12.0",
 ]
@@ -168,6 +171,7 @@ test-core = [
     "pytest-databases",
     "pytest-xdist",
     "pyyaml",
+    "vacpack>=0.1.1",
 ]
 test-frameworks = [
     "django",
@@ -195,7 +199,7 @@ test-db = [
     "aiosqlite",
     "alembic",
     "sqlalchemy",
-    "sqlspec",
+    "sqlspec>=0.77.0",
 ]
 test-data = [
     "attrs",
@@ -494,7 +498,6 @@ max-returns = 28
 "src/py/vertebra/_typing.py" = ["PLC0415"]
 "src/py/vertebra/typing.py" = ["TID251", "PLC0415"]
 "src/py/vertebra/utils/module_loader.py" = ["TID251"]
-"src/py/vertebra/build/packaging/_onefile_extract.py" = ["TID251"]
 "src/py/vertebra/utils/serializers/_schema.py" = ["TID251"]
 "src/py/vertebra/extensions/broker/host.py" = ["BLE001"]
 "src/py/vertebra/extensions/web/cache_codec.py" = ["S301"]

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from sqlspec.core import DriverParameterProfile, ParameterStyle, StatementConfig
+from sqlspec.core.type_converter import build_decimal_converter, build_uuid_coercions, time_iso_convert
 from sqlspec.exceptions import (
     DatabaseConnectionError,
     DataError,
@@ -19,7 +20,6 @@ from sqlspec.exceptions import (
     UniqueViolationError,
 )
 from sqlspec.utils.text import quote_identifier, split_qualified_identifier
-from sqlspec.utils.type_converters import build_decimal_converter, build_uuid_coercions, time_iso_convert
 
 from vertebra.db.adapters.datafusion.config import DataFusionConfig, TableRegistration
 from vertebra.db.adapters.datafusion.core import DataFusionCore

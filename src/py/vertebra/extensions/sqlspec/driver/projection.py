@@ -502,6 +502,16 @@ class SyncProjection(SyncDriverAdapterBase):
             raw_executor(self.connection, statement, seq_params, cached, self.statement_config, raw_state),
         )
 
+    @classmethod
+    def _resolve_driver_class_flags(cls) -> tuple[bool, bool, bool]:
+        """Treat the default projection wrapper as SQLSpec's standard ``execute`` path."""
+        _, uses_default_prepare, uses_default_cache_hit = super()._resolve_driver_class_flags()
+        return (
+            getattr(cls, "execute", None) is SyncProjection.execute,
+            uses_default_prepare,
+            uses_default_cache_hit,
+        )
+
     @abstractmethod
     def _select_structs(
         self,
@@ -768,6 +778,16 @@ class AsyncProjection(AsyncDriverAdapterBase):
         if isawaitable(outcome):
             return cast("tuple[list[Any], list[str], Literal['tuple']] | None", await outcome)
         return cast("tuple[list[Any], list[str], Literal['tuple']] | None", outcome)
+
+    @classmethod
+    def _resolve_driver_class_flags(cls) -> tuple[bool, bool, bool]:
+        """Treat the default projection wrapper as SQLSpec's standard ``execute`` path."""
+        _, uses_default_prepare, uses_default_cache_hit = super()._resolve_driver_class_flags()
+        return (
+            getattr(cls, "execute", None) is AsyncProjection.execute,
+            uses_default_prepare,
+            uses_default_cache_hit,
+        )
 
     @abstractmethod
     async def _select_structs(

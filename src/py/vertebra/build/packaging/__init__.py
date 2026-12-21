@@ -9,7 +9,10 @@ from vertebra.build.packaging.onefile import (
     ONEFILE_MAGIC,
     ONEFILE_TRAILER_SIZE,
     OnefileBuilder,
+    OnefileConfig,
+    OnefileResult,
 )
+from vertebra.build.packaging.plugin import PackagingPlugin
 from vertebra.build.packaging.standalone import StandaloneBuilder
 from vertebra.build.packaging.targets import (
     KNOWN_TARGETS,
@@ -28,5 +31,8 @@ __all__ = (
     "SUPPORTED_PYTHON_VERSIONS",
     "BuildTarget",
     "OnefileBuilder",
+    "OnefileConfig",
+    "OnefileResult",
+    "PackagingPlugin",
     "StandaloneBuilder",
 )

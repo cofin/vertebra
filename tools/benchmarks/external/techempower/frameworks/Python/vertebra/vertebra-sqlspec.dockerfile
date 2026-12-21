@@ -24,12 +24,12 @@ RUN --mount=type=bind,from=repo,target=/tmp/vertebra-src \
     set -eu; \
     case "${INSTALL_SOURCE}" in \
         pypi) \
-            pip install --no-cache-dir "vertebra-core[cli,postgres]==${VERTEBRA_VERSION}" "sqlspec>=0.76.2" ;; \
+            pip install --no-cache-dir "vertebra-core[cli,postgres]==${VERTEBRA_VERSION}" "sqlspec>=0.77.0" ;; \
         source) \
             apt-get update && apt-get install -y --no-install-recommends build-essential curl git pkg-config libssl-dev cmake perl ca-certificates; \
             curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal; \
             export PATH="/root/.cargo/bin:${PATH}" CARGO_TARGET_DIR=/tmp/cargo-target; \
-            pip install --no-cache-dir maturin "sqlspec>=0.76.2"; \
+            pip install --no-cache-dir maturin "sqlspec>=0.77.0"; \
             if [ -f /tmp/vertebra-src/pyproject.toml ]; then \
                 SRC_DIR=/tmp/vertebra-src; \
             else \

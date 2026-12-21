@@ -326,22 +326,6 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
     def _is_table_missing(self, exc: Exception) -> bool:
         return False
 
-    def _coerce_bytes(self, value: Any) -> bytes:
-        if value is None:
-            return b""
-        if isinstance(value, bytes):
-            return value
-        if isinstance(value, (bytearray, memoryview)):
-            return bytes(value)
-        if isinstance(value, str):
-            return value.encode("utf-8")
-        return bytes(value)
-
-    def _row_value(self, row: Any, column: str, index: int) -> Any:
-        if isinstance(row, dict):
-            return row.get(column)
-        return row[index]
-
     def _encode_expires_at(self, expires_at: datetime | None) -> Any:
         return expires_at
 
