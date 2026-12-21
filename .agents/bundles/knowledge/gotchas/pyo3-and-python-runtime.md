@@ -14,6 +14,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-learn
+    at: "2026-12-19T23:45:00Z"
+    commit: "1a00d9f8"
   - by: agent:flow-archive
     at: "2026-12-13T16:44:29Z"
     commit: 4e918cc9
@@ -168,12 +171,22 @@ sources:
   - id: src-vertebra-postgres-src-async-client-rs
     resource: repo:src/rs/vertebra-postgres/src/async_client.rs
     title: "PostgreSQL async listener PendingDeliveryGuard cancellation bridge"
+  - id: src-storage-it-engine
+    resource: repo:src/rs/vertebra-storage/tests/it/engine.rs::test_pyo3_sync_and_async_streaming_multipart_conditional_pagination_and_rename
+    title: "Synthetic parent module registration for pure-Rust PyO3 integration tests without _vertebra"
+  - id: src-check-package-metadata
+    resource: repo:tools/scripts/check_package_metadata.py::find_metadata_problems
+    title: "Manifest field and maturin>=1.12,<2 checks across all 18 manifests"
+  - id: src-import-map
+    resource: repo:src/py/vertebra/build/import_map.py::ImportMapGenerator.sync_wheel_client
+    title: "Wheel client package.json sideEffects: false for Bun worker tree-shaking"
 ---
 
 # PyO3 FFI, Embedded Globals & Python Runtime Gotchas
 
 <!-- truth: start -->
-- All 17 PyO3 extensions declare `#[pymodule(gil_used = false)]`. Test the exact binary that imports the extension, since embedded Python shares the executable’s statically linked globals.
+- All 17 PyO3 extensions declare `#[pymodule(gil_used = false)]` (16 companions export `#[pymodule(name = "_native", gil_used = false)]` into owning subpackages while retaining unique Cargo `[lib] name = "_<pkg>"`). Test the exact binary that imports the extension, since embedded Python shares the executable’s statically linked globals.
+- Pure-Rust PyO3 integration tests (`cargo nextest` in CI) run without a built `vertebra._vertebra` binary: synthesize `PyModule::new(py, "vertebra.<subpkg>")` in `sys.modules` instead of `py.import("vertebra.<subpkg>")` whenever `<subpkg>/__init__.py` imports `vertebra._vertebra` [^src-storage-it-engine].
 - Pass borrowed `slf.as_ptr()` (never `into_ptr()`) to `PyBuffer_FillInfo`, copy writable (`!readonly()`) or non-contiguous `PyBuffer<u8>` views via `to_vec(py)` before `py.detach`, run `ArrowCursor::read_ipc_from_shm` inside `py.detach`, serialize multi-thread SHM response writes via `ShmResponseLock`, wrap background-thread `Py<PyAny>` handles in `GilSafePyObject`, shut down the worker-scoped `ThreadPoolExecutor` and Rust `WsgiExecutor` (detaching the GIL across joins) on worker exit, keep `_vertebra.pyi` constructors/`Buffer` types synchronized (`stubtest` + `pyright`), run `maturin develop` for `vertebra-py` from repository root without `-m`, and keep `tools/docs/generate_cli_docs.py` `fallback_none_attrs` synchronized with `--only-group doc` builds.
 - Transfer cross-extension Arrow buffers through unregistered `ShmRegion` writers, `vertebra.ShmCapsule` single-claim adoption, and per-extension `vertebra-core::py_async` drainer attributes; gate ordered stream commits with `spawn_rust_db_task_with_attr_and_future` (`ReplicationInFlightGuard` / `ReplicationEventDelivery`) and listener delivery with `spawn_rust_db_task_with_attr_and_cancel` (`PendingDeliveryGuard`) so cancelled futures retire without advancing stream state.
 - `msgspec_bridge.rs` probes a 128-slot thread-local L1 and a shared L2 with 16 `RwLock` shards. Non-weak-referenceable targets use a bounded 256-entry LRU [^cache-dto].
@@ -195,7 +208,10 @@ sources:
 - **Non-Instantiable `.pyi` Constructors & `Buffer` Typing**: Classes with no native Python constructor (`Request`, `Headers`, `HeadersIterator`, `RequestBatch`, `RequestBatchIterator`, `AsgiScopeIterator`, `WsgiEnviron`, `WsgiEnvironIterator`, `_WsgiStartResponse`, `RsgiTransport`) must omit `__new__` in [`_vertebra.pyi`](../../../../src/py/vertebra/_vertebra.pyi)[^src-vertebra-pyi], and buffer-protocol parameters (such as `RsgiHttpProtocol.response_bytes`) must be typed as `collections.abc.Buffer` without `Any` leakage so `mypy.stubtest vertebra._vertebra` and `pyright` pass.
 - Build `vertebra-http` with `PYO3_PYTHON="$(CURDIR)/.venv/bin/python"`. `prepare_embedded_python_env` and `ensure_embedded_python_path` anchor `.venv` resolution [^src-vertebra-http-src-main-rs].
 - Run `uv run --no-sync maturin develop --uv` at the repository root for `vertebra-py` so maturin uses the root `pyproject.toml` [^src-pyproject-toml]. For any of the 16 companions in `EXTENSIONS`, `make dev-ext EXT=<name>` supplies `-m src/rs/vertebra-<name>/Cargo.toml` and the required feature flags [^extension-builds].
-- `find_server_binary()` checks `VERTEBRA_SERVER_BINARY`, `CARGO_TARGET_DIR`, packaged `vertebra/bin` and workspace targets. It prefers release builds and picks the newest workspace binary within a profile [^src-supervisor-supervisor-py]. The `bench` group includes `duckdb` on Python below 3.14, plus `spikard` and `granian` [^src-pyproject-toml].
+- `find_server_binary()` checks `VERTEBRA_SERVER_BINARY`, `CARGO_TARGET_DIR`, packaged `vertebra/bin` and workspace targets. It prefers release builds and picks the newest workspace binary within a profile [^src-supervisor-supervisor-py]. Benchmark dependencies live in `[dependency-groups].bench` (`duckdb`, `granian`, `uvicorn[standard]`, and `test-loops`) and `postgres-bench` / `bench-*` [^src-pyproject-toml].
+- **Relocated `_native` Modules, Maturin `exclude` Precedence & PEP 639**: Companion crates export `#[pymodule(name = "_native", gil_used = false)]` under `vertebra.build._native`, `vertebra.storage._native`, or `vertebra.db.adapters.<engine>._native` while keeping unique Cargo `[lib] name = "_<pkg>"` so shared `CARGO_TARGET_DIR` never collides on `lib_native.{dylib,so}`. Companion manifests set `python-packages = []` with separate `**/*.so`, `**/*.pyd`, and `**/*.dylib` excludes (and the 14 database companions add a globset brace exclude for sibling adapter directories); never put `**/*.pyi` in `exclude`, because maturin `exclude` overrides `include` and strips the crate's own `_native.pyi`. Because no root `LICENSE` file exists, manifests declare PEP 639 `license = "MIT"` without `license-files` and omit deprecated `"License :: OSI Approved :: MIT License"` classifiers as required by the manifest checker [^src-check-package-metadata].
+- **Pure-Rust PyO3 Integration Tests Without `_vertebra`**: CI `test-rust` (`cargo nextest`) executes Rust integration tests without compiling `vertebra._vertebra`. Never call `py.import("vertebra.storage")` (or any subpackage whose `__init__.py` imports `vertebra._vertebra`) when registering a companion `_native` module in Rust tests; create `PyModule::new(py, "vertebra.storage")`, bind `_native` onto it, bind `storage` onto the lazy `vertebra` package, and insert both into `sys.modules` [^src-storage-it-engine].
+- **Bun Worker Bundle Tree-Shaking**: [`ImportMapGenerator.sync_wheel_client`](../../../../src/py/vertebra/build/import_map.py)[^src-import-map] writes `"sideEffects": False` into the generated `@vertebra/client/package.json`; omitting it causes Bun to retain unused `/__vertebra/hmr` chunks in dedicated Web Worker static exports.
 
 Each registered route freezes its own route-local `DIRegistry` (`self._di_registry.merge(effective_route.dependencies).freeze()`), checks divergence against the app and sibling registries on shared `"app"` scope providers (`check_divergence(..., shared_scopes=("app",))`), and shares the single root `"app"` `DIContext` (`__vertebra_app_di_context__`, closed in `app.shutdown()`). Route-local providers never mutate `app.di_registry` or leak into sibling routes, while missing required `Dependency`/`TypeDependency` providers fail fast with `MissingProviderError` at compile time unless a parameter default is provided. [Regression coverage](../../../../src/py/tests/unit/server/test_dispatch_handler_spec.py).
 
@@ -266,3 +282,6 @@ A target-built executable embeds a digest-verified Python runtime and wheel set.
 [^raw-response]: `src/rs/vertebra-py/src/response.rs::RawJsonResponse` — Immutable JSON and MessagePack response buffers.
 [^wire-submit]: `src/rs/vertebra-py/src/transport/submit.rs::submit_batch_raw` — Batch response handoff.
 [^extension-builds]: `Makefile` — Companion extension inventory, build commands and wheel checks.
+[^src-storage-it-engine]: `src/rs/vertebra-storage/tests/it/engine.rs::test_pyo3_sync_and_async_streaming_multipart_conditional_pagination_and_rename` — Synthetic parent module registration for pure-Rust PyO3 integration tests without `_vertebra`.
+[^src-check-package-metadata]: `tools/scripts/check_package_metadata.py::find_metadata_problems` — Manifest field and `maturin>=1.12,<2` checks across all 18 manifests.
+[^src-import-map]: `src/py/vertebra/build/import_map.py::ImportMapGenerator.sync_wheel_client` — Wheel client `package.json` `"sideEffects": False` for Bun worker tree-shaking.

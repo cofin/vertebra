@@ -4,13 +4,13 @@ description: Use when reviewing PyO3 native extension modules, GIL release disci
 ---
 
 <!-- truth: start -->
-- **Crates & Stubs**: All 17 PyO3 crates (`vertebra-py`, `vertebra-bundler`, `vertebra-storage`, `vertebra-mysql`, `vertebra-bigquery`, `vertebra-databricks`, `vertebra-db2`, `vertebra-mongodb`, `vertebra-mssql`, `vertebra-spanner`, `vertebra-duckdb`, `vertebra-oracle`, `vertebra-postgres`, `vertebra-sqlite`, `vertebra-sybase`, `vertebra-redis`, `vertebra-valkey`) and matching `src/py/vertebra/_*.pyi` stubs.
+- **Crates & Stubs**: All 17 PyO3 crates (`vertebra-py`, `vertebra-bundler`, `vertebra-storage`, `vertebra-mysql`, `vertebra-bigquery`, `vertebra-databricks`, `vertebra-db2`, `vertebra-mongodb`, `vertebra-mssql`, `vertebra-spanner`, `vertebra-duckdb`, `vertebra-oracle`, `vertebra-postgres`, `vertebra-sqlite`, `vertebra-sybase`, `vertebra-redis`, `vertebra-valkey`) and matching stubs (`src/py/vertebra/_vertebra.pyi`, `src/py/vertebra/{build,storage}/_native.pyi`, and `src/py/vertebra/db/adapters/<engine>/_native.pyi`).
 - **GIL**: Every `#[pymodule]` declares `gil_used = false` (`FFI-01`).
 - **Detach**: Blocking I/O, waits, and transforms run inside `py.detach(...)` without Python references (`FFI-02`, `FFI-03`).
 - **Lifetimes**: Zero-copy views (`PyBuffer`, `body_view`) never outlive their backing SHM slot (`FFI-04`).
 - **Free-threaded**: Shared mutable state uses atomics or `Mutex`; no `static mut` (`FFI-05`).
 - **Errors**: No `unwrap()` on caller-controlled input; map to typed `PyErr` (`FFI-06`).
-- **Stubs**: All 17 `src/py/vertebra/_*.pyi` stub signatures match Rust `#[pyfunction]` and `#[pymethods]` exports (`FFI-09`).
+- **Stubs**: All 17 `.pyi` stubs (`_vertebra.pyi` and nested `**/_native.pyi`) match Rust `#[pyfunction]` and `#[pymethods]` exports (`FFI-09`).
 - **Suppressions**: Respect `FP-FFI-05`..`FP-FFI-06` in the shared catalog.
 <!-- truth: end -->
 
@@ -35,7 +35,7 @@ description: Use when reviewing PyO3 native extension modules, GIL release disci
 2. **Boundary isolation**: Verify no Python object reference crosses into `py.detach` closures (`FFI-03`).
 3. **Buffer lifetimes**: Audit SHM memoryview exposures to ensure release cannot cause use-after-free (`FFI-04`).
 4. **Thread safety**: Check that `#[pyclass]` instances are safe under concurrent multi-threaded access without the GIL (`FFI-05`).
-5. **Stub parity**: Verify that all 17 `src/py/vertebra/_*.pyi` stub signatures match Rust implementations across `vertebra-py`, `vertebra-bundler`, `vertebra-storage`, `vertebra-mysql`, `vertebra-bigquery`, `vertebra-databricks`, `vertebra-db2`, `vertebra-mongodb`, `vertebra-mssql`, `vertebra-spanner`, `vertebra-duckdb`, `vertebra-oracle`, `vertebra-postgres`, `vertebra-sqlite`, `vertebra-sybase`, `vertebra-redis`, and `vertebra-valkey` (`FFI-09`).
+5. **Stub parity**: Verify that all 17 `.pyi` stubs (`src/py/vertebra/_vertebra.pyi`, `src/py/vertebra/{build,storage}/_native.pyi`, and `src/py/vertebra/db/adapters/<engine>/_native.pyi`) match Rust implementations across `vertebra-py`, `vertebra-bundler`, `vertebra-storage`, `vertebra-mysql`, `vertebra-bigquery`, `vertebra-databricks`, `vertebra-db2`, `vertebra-mongodb`, `vertebra-mssql`, `vertebra-spanner`, `vertebra-duckdb`, `vertebra-oracle`, `vertebra-postgres`, `vertebra-sqlite`, `vertebra-sybase`, `vertebra-redis`, and `vertebra-valkey` (`FFI-09`).
 6. **Interning**: Verify hot headers and dictionary keys use `intern!` (`FFI-08`).
 
 ## Suppressions Index

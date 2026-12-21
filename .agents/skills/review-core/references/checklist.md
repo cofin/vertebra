@@ -44,7 +44,7 @@ Shared checklist with stable IDs across all 8 review domains. Every rule require
 - **FFI-06**: No `unwrap`/`expect` on caller-controlled data in `#[pyfunction]`/`#[pymethods]`; errors map to typed `PyErr`. Verify: grep `unwrap()` in `vertebra-py/src`.
 - **FFI-07**: Long-lived `Py<T>` held in Rust structs have a defined drop path; `clone_ref` is deliberate; no reference leak in loops. Verify: `sys.getrefcount` assertions in tests.
 - **FFI-08**: Hot attribute/key names use `intern!`; no per-call `PyString::new` inside per-request loops. Verify: `asgi/scope.rs`, `rsgi/scope.rs`, and `request.rs`.
-- **FFI-09**: Check PyO3 signatures and return types against the `.pyi` files for `_vertebra`, `_bundler`, `_storage`, `_mysql`, `_bigquery`, `_databricks`, `_db2`, `_mongodb`, `_mssql`, `_spanner`, `_duckdb`, `_oracle`, `_postgres`, `_sqlite`, `_redis`, `_valkey` and `_sybase`. Run `make stubtest` for all 17 modules.
+- **FFI-09**: Check PyO3 signatures and return types against `src/py/vertebra/_vertebra.pyi`, `src/py/vertebra/{build,storage}/_native.pyi`, and all 14 `src/py/vertebra/db/adapters/<engine>/_native.pyi` stubs (16 companions declare `#[pymodule(name = "_native", gil_used = false)]` with unique Cargo `[lib] name = "_<pkg>"`). Run `make stubtest` for all 17 modules.
 - **FFI-10**: Embedding registers `_vertebra` via `append_to_inittab!(pymodule_init)` (`use _vertebra::pymodule_init`) before Tokio/Python worker initialization. Verify: `src/rs/vertebra-http/src/main.rs`.
 
 ## PY: Python framework and server
